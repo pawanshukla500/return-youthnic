@@ -58,7 +58,8 @@ export function findExistingTicketForOrder(rows: string[][], orderRefs: Array<st
   for (const cells of rows) {
     if (!Array.isArray(cells)) continue
     const text = cells.join(" | ")
-    if (![...needleRuns].some((run) => text.includes(run))) continue
+    // Whole digit runs only: an 8-digit packet ID must not match inside another row's 18-digit sub-order.
+    if (!(text.match(/\d{8,25}/g) || []).some((run) => needleRuns.has(run))) continue
     const ticket = (text.match(/\b\d{9,15}\b/g) || []).find((id) => !needleRuns.has(id))
     if (ticket) return ticket
   }

@@ -169,6 +169,13 @@ describe("Meesho already-filed check", () => {
     ]
     assert.equal(findExistingTicketForOrder(rows, ["900000000000000001_1"]), "900000000101")
   })
+
+  it("matches whole digit runs, so a short packet ID inside another row's sub-order is not that row's ticket", () => {
+    // Synthetic: the 8-digit packet ID 90000001 sits inside the 18-digit sub-order of an unrelated ticket.
+    const rows = [["Ticket 900000000201", "Sub Order 123490000001567890_1", "Resolved"]]
+    assert.equal(findExistingTicketForOrder(rows, ["SYN-SUB-NEW", "90000001"]), null)
+    assert.equal(findExistingTicketForOrder(rows, ["123490000001567890_1"]), "900000000201")
+  })
 })
 
 describe("Meesho upload-field mapping (M9 Phase 6: Claim #1 regression)", () => {
