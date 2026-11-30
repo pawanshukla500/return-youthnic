@@ -13,6 +13,7 @@ import {
   daysBetween,
   meeshoClaimDueDate,
   meeshoClaimDescription,
+  meeshoClaimSubOrder,
 } from "./meesho-claims.js"
 
 // AES-256-GCM encryption for marketplace portal credentials. Production must provide a unique key; there is no
@@ -2153,10 +2154,8 @@ export async function lookupReturnForClaim(
        ORDER BY rsi.line_no, rsi_issue.id`,
       [row.scan_id],
     )
+    scannedSubOrderId = meeshoClaimSubOrder(scanItemsRes.rows)
     for (const r of scanItemsRes.rows) {
-      if (r.order_item_id && !scannedSubOrderId) {
-        scannedSubOrderId = String(r.order_item_id).trim()
-      }
       if (r.return_type) {
         scanReturnTypes.add(String(r.return_type).trim())
       }

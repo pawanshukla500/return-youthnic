@@ -405,13 +405,13 @@ describe("Meesho autonomous claim loop hardening", () => {
     })
   })
 
-  it("handles legacy RTO claims with Customer Return issue 'wrong_return' and trims multi-sub-order strings", async () => {
+  it("handles legacy RTO claims with Customer Return issue 'wrong_return'", async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-meesho-rto-legacy-"))
     tempRoots.push(tmpRoot)
 
     const evidenceMap = makeEvidenceSet(tmpRoot, false)
     const bundle = makeBundle({ jobId: 491, claimId: 850, issueCode: "wrong_return", returnType: "RTO" })
-    bundle.claim.subOrderId = "SYN-SUB-850_1, SYN-SUB-850_2"
+    bundle.claim.subOrderId = "SYN-SUB-850_1"
 
     const simState: CategorySimState = {
       route: `https://supplier.meesho.com/panel/v3/new/growth/${SLUG}/home`,

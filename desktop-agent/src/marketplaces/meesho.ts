@@ -448,6 +448,15 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         manualActionReason: `Parcel condition is "${this.job.claim.packetState || "unknown"}", not a verified Intact/Tampered observation. An operator must confirm the shipment condition before Meesho filing.`,
       }
     }
+    const subOrderId = (this.job.claim.subOrderId || this.job.claim.orderNumber || "").trim()
+    if (subOrderId.includes(",")) {
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        checkpoint: "multiple_sub_orders",
+        manualActionReason: `This scan has issues on more than one sub-order (${subOrderId}). Meesho takes one sub-order per ticket, so an operator must file each one by hand; the bot will not pick one.`,
+      }
+    }
     const portalLoginUrl = resolvePortalLoginUrl("Meesho", this.job.portalUrl)
     logger.info(`Starting Meesho claim automation for Job #${this.job.jobId} (Sub-Order: ${this.job.claim.subOrderId}, Action: ${action})...`)
 
@@ -659,8 +668,6 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     }
 
     // Step 6: Fill the Claim Form
-    const rawSubOrder = (this.job.claim.subOrderId || this.job.claim.orderNumber || "").trim()
-    const subOrderId = rawSubOrder.includes(",") ? rawSubOrder.split(",")[0].trim() : rawSubOrder
     logger.info(`Filling claim details for Sub-Order: ${subOrderId}...`)
 
     // Sub-order ID / Order ID input

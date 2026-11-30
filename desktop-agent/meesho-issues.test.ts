@@ -329,6 +329,28 @@ class TestableMeeshoAutomation extends MeeshoAutomation {
   }
 }
 
+describe("Meesho claim on several sub-orders", () => {
+  it("stops for a person before touching the portal instead of filing on the first sub-order", async () => {
+    const touched: string[] = []
+    const mockBrowser: any = new Proxy({}, {
+      get: (_target, prop) => (prop === "then" ? undefined : async () => { touched.push(String(prop)); return false }),
+    })
+    const mockJob: any = {
+      jobId: 1,
+      claimId: 1,
+      portalUrl: "",
+      credentials: { username: "", password: "" },
+      claim: { marketplaceIssueCode: "missing_items", packetState: "Intact", subOrderId: "SYN-SUB-A, SYN-SUB-B" },
+    }
+    const res = await new MeeshoAutomation(mockBrowser, mockJob).execute("submit")
+    assert.equal(res.success, false)
+    assert.equal(res.stage, "manual_intervention_required")
+    assert.equal(res.checkpoint, "multiple_sub_orders")
+    assert.match(res.manualActionReason || "", /SYN-SUB-A, SYN-SUB-B/)
+    assert.deepEqual(touched, [])
+  })
+})
+
 describe("MeeshoAutomation and BaseMarketplaceAutomation defaults", () => {
   it("initializes with default evidenceFilesMap and workDir when optional arguments are omitted", () => {
     const mockBrowser: any = {}
