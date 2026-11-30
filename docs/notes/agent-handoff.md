@@ -4146,3 +4146,11 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 
 
 
+
+### 2026-11-30, Claude Code, bench scan lookup speed (branch perf/scan-lookup-indexes)
+- Why: Sentry (7 days) showed `POST /api/scan/lookup`, the lookup every bench scan makes, at 7,040 calls averaging 1.56 s (p95 2.3 s), about 90% of all slow request time. `ACTIVE_MATCH_SQL` and `SCAN_MATCH_SQL` matched the scanned code with one OR chain of `UPPER`/`REPLACE`/`COALESCE` comparisons plus a correlated `EXISTS` on items, which no index can serve, so every scan read `expected_returns` in full twice. `masterSkusForListings` also read `product_master` in full (its `replace(lower(listing_sku), ' ', '')` had no index).
+- Changed: `server/register-service.ts`: both match queries now use `er.id IN (MATCHING_RETURN_IDS_SQL)`, a UNION of one lookup per rule. The ten rules are the same as before, and the account scope and active filter are unchanged. `server/schema-register.sql`: 11 expression indexes, each on exactly the expression one rule compares, plus `product_master (replace(lower(listing_sku), ' ', ''))`. Additive only (rule 6).
+- Tests: `server/tests/register-db.test.ts`: with `enable_seqscan = off`, the plans of both match queries and the master-SKU query read none of `expected_returns`, `expected_return_items` or `product_master` in full. The two-line test now also finds the return by a lower-case order item.
+- Ran: `npm run typecheck` -> exit 0; `npm test` -> 1,215 tests, 1,145 pass, 0 fail, 70 skipped (DB tests need `TEST_DATABASE_URL`; CI runs them); `/ponytail-review` -> ship. Not run: the real production plan and index build time (no production DB access). Check Sentry's `/api/scan/lookup` average after the deploy.
+- Costs: the first start after deploy builds the 11 indexes inside the schema transaction (seconds), and each return-report upload maintains 11 more indexes.
+- The next agent must not: put a match rule back into an OR chain, or change a rule's expression without changing its index to match.

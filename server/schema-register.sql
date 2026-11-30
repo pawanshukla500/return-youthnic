@@ -245,6 +245,29 @@ CREATE INDEX IF NOT EXISTS register_audit_log_actor_idx
 CREATE INDEX IF NOT EXISTS register_audit_log_occurred_at_idx
   ON register_audit_log (occurred_at DESC);
 
+-- Scan lookup indexes. Each one is built on exactly the expression a rule in MATCHING_RETURN_IDS_SQL
+-- (register-service.ts) compares, so every rule of a bench scan lookup reads an index instead of the whole table.
+-- server/tests/register-db.test.ts checks that the lookup plans read no table in full.
+CREATE INDEX IF NOT EXISTS expected_returns_tracking_idx ON expected_returns (tracking_id);
+CREATE INDEX IF NOT EXISTS expected_returns_upper_order_number_idx ON expected_returns (UPPER(order_number));
+CREATE INDEX IF NOT EXISTS expected_returns_compact_order_number_idx
+  ON expected_returns (REPLACE(REPLACE(UPPER(order_number), '-', ''), ' ', ''));
+CREATE INDEX IF NOT EXISTS expected_returns_upper_forward_tracking_idx
+  ON expected_returns (UPPER(COALESCE(forward_tracking_id, '')));
+CREATE INDEX IF NOT EXISTS expected_returns_upper_return_event_idx
+  ON expected_returns (UPPER(COALESCE(return_event_id, '')));
+CREATE INDEX IF NOT EXISTS expected_return_items_upper_display_order_item_idx
+  ON expected_return_items (UPPER(display_order_item_id));
+CREATE INDEX IF NOT EXISTS expected_return_items_upper_order_line_idx
+  ON expected_return_items (UPPER(order_line_id));
+CREATE INDEX IF NOT EXISTS expected_return_items_upper_shipment_idx
+  ON expected_return_items (UPPER(COALESCE(shipment_id, '')));
+CREATE INDEX IF NOT EXISTS expected_return_items_compact_display_order_item_idx
+  ON expected_return_items (REPLACE(REPLACE(UPPER(COALESCE(display_order_item_id, '')), '-', ''), ' ', ''));
+-- masterSkusForListings (lookup-import.ts) matches replace(lower(listing_sku), ' ', ''); the older LOWER index cannot serve it.
+CREATE INDEX IF NOT EXISTS product_master_compact_listing_idx
+  ON product_master (replace(lower(listing_sku), ' ', ''));
+
 -- ---------------------------------------------------------------------------------------------------------------
 -- Persistent device sessions: long-lived remembered warehouse devices, idle/absolute expiry, and revocation.
 -- ---------------------------------------------------------------------------------------------------------------
