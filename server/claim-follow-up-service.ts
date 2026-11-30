@@ -788,9 +788,9 @@ export async function listFollowUps(
                       ORDER BY h.n DESC LIMIT 1), '') AS last_status_text,
             f.created_at, f.updated_at,
             COALESCE(m.name, '') AS marketplace,
-            COALESCE(c.sub_order_id_snapshot, er.order_number, '') AS order_number,
+            COALESCE(NULLIF(c.sub_order_id_snapshot, ''), er.order_number, '') AS order_number,
             COALESCE(c.sub_order_id_snapshot, '') AS sub_order_id,
-            COALESCE(c.awb_snapshot, rs.scanned_tracking, '') AS awb,
+            COALESCE(NULLIF(c.awb_snapshot, ''), rs.scanned_tracking, '') AS awb,
             COALESCE(c.claim_amount, 0)::float AS claim_amount,
             COALESCE(c.approved_amount, 0)::float AS approved_amount,
             c.status AS claim_status, (COUNT(*) OVER())::int AS total_count

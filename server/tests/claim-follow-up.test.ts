@@ -880,3 +880,13 @@ test("the follow-up list carries the last check's own ticket text next to its no
   assert.match(list.sql, /c\.marketplace_id = ANY\(\$1::integer\[\]\)/)
   assert.deepEqual(list.params[0], [7])
 })
+
+test("an empty claim snapshot falls back to the order number and the scanned AWB", async () => {
+  // sub_order_id_snapshot and awb_snapshot are NOT NULL DEFAULT '' (schema-meesho-claims.sql), so a plain
+  // COALESCE never reaches the fallback and non-Meesho rows showed a blank order number.
+  const { pool, queries } = fakeListPool({ id: 6, claim_id: 5, order_number: "SYN-ORDER-6" })
+  await listFollowUps(pool, allAccounts, {})
+  const list = queries[1].sql
+  assert.match(list, /COALESCE\(NULLIF\(c\.sub_order_id_snapshot, ''\), er\.order_number, ''\) AS order_number/)
+  assert.match(list, /COALESCE\(NULLIF\(c\.awb_snapshot, ''\), rs\.scanned_tracking, ''\) AS awb/)
+})
