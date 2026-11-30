@@ -141,6 +141,8 @@ describe("classifyMeeshoTicketPageText", () => {
       "Please upload the unboxing video for SYN-900000000000000001 within 48 hours otherwise your claim will be rejected",
       "The compensation for SYN-900000000000000001 will be credited once the claim is approved by the review team",
       "If approved, the amount will be settled to your account in the next payment cycle for SYN-900000000000000001",
+      "The amount for SYN-900000000000000001 will not be credited until the claim is approved by the team",
+      "Your claim for SYN-900000000000000001 will be reviewed before it is approved or rejected by the team",
     ]
     for (const body of bodies) {
       const result = classifyMeeshoTicketPageText(`Status: In Progress\n${body}`)

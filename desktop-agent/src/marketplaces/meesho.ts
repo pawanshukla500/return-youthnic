@@ -190,7 +190,8 @@ const STANDALONE_OPEN_RE = /\bstatus\s*:?\s*open\b|^open(?:\s+ticket)?$|\bticket
 // A conditional/future clause ("make sure our claim will be approved", "otherwise your
 // claim will be rejected", "if approved") is not a verdict: our own claim description
 // and portal instructions use them on undecided tickets.
-const CONDITIONAL_VERDICT_RE = /\b(?:if|once|when|unless|otherwise|else|will|would|may|might|make\s+sure)\b[^.;!?\n]*?\b(?:approved|accepted|rejected|declined|denied|credited|settled|paid)\b/gi
+// Greedy to the clause's last verdict word, so "before it is approved or rejected" goes whole.
+const CONDITIONAL_VERDICT_RE = /\b(?:if|once|when|unless|until|till|before|after|otherwise|else|will|would|may|might|make\s+sure)\b[^.;!?\n]*\b(?:approved|accepted|rejected|declined|denied|credited|settled|paid)\b/gi
 
 function classifyTicketPageLine(line: string): MeeshoTicketPageNormalizedStatus {
   const lowered = line.toLowerCase().replace(CONDITIONAL_VERDICT_RE, " ")
