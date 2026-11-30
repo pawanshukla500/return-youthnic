@@ -46,7 +46,8 @@ describe('followUpStateLabel', () => {
         errorStreak: 0,
         checkIntervalHours: 48,
         stopReason: '',
-        statusAtLastCheck: 'Please provide clear unboxing video within 24 hours',
+        statusAtLastCheck: 'under_review',
+        lastStatusText: 'Please provide clear unboxing video within 24 hours',
       }),
       'action required',
     )
@@ -56,7 +57,8 @@ describe('followUpStateLabel', () => {
         errorStreak: 0,
         checkIntervalHours: 48,
         stopReason: '',
-        statusAtLastCheck: 'Action required: waiting for seller response',
+        statusAtLastCheck: 'under_review',
+        lastStatusText: 'Action required: waiting for seller response',
       }),
       'action required',
     )
@@ -105,36 +107,37 @@ describe('followUpSummaryText', () => {
 })
 
 describe('isResponseNeeded', () => {
+  // The server's real shape: statusAtLastCheck is the normalized key, lastStatusText the portal's own words.
   it('identifies action and response request phrases from the marketplace', () => {
     assert.equal(
-      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'Please provide unboxing video' }),
+      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'under_review', lastStatusText: 'Please provide unboxing video' }),
       true,
     )
     assert.equal(
-      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'Action required: share proof' }),
+      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'under_review', lastStatusText: 'Action required: share proof' }),
       true,
     )
     assert.equal(
-      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'Waiting for you to reply' }),
+      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'under_review', lastStatusText: 'Waiting for you to reply' }),
       true,
     )
     assert.equal(
-      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'Upload new label photo' }),
+      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'under_review', lastStatusText: 'Upload new label photo' }),
       true,
     )
   })
 
   it('returns false for regular under review, approved, or rejected tickets', () => {
     assert.equal(
-      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'Ticket under review by Meesho' }),
+      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'under_review', lastStatusText: 'Ticket under review by Meesho' }),
       false,
     )
     assert.equal(
-      isResponseNeeded({ claimStatus: 'approved', statusAtLastCheck: 'Claim approved for ₹450' }),
+      isResponseNeeded({ claimStatus: 'approved', statusAtLastCheck: 'approved', lastStatusText: 'Claim approved for ₹450' }),
       false,
     )
     assert.equal(
-      isResponseNeeded({ claimStatus: 'rejected', statusAtLastCheck: 'Rejected: Product arrived intact' }),
+      isResponseNeeded({ claimStatus: 'rejected', statusAtLastCheck: 'rejected', lastStatusText: 'Rejected: Product arrived intact' }),
       false,
     )
   })
@@ -151,7 +154,8 @@ describe('filterFollowUps', () => {
       awb: 'SYN-AWB-0001',
       marketplaceClaimId: 'SYN-900000000101',
       claimStatus: 'approved',
-      statusAtLastCheck: 'Claim approved for ₹618.24',
+      statusAtLastCheck: 'approved',
+      lastStatusText: 'Claim approved for ₹618.24',
       approvedAmount: 618.24,
       lastCheckedAt: '2026-11-20T10:00:00.000Z',
       nextCheckAt: '',
@@ -171,7 +175,8 @@ describe('filterFollowUps', () => {
       awb: 'SYN-AWB-0002',
       marketplaceClaimId: 'SYN-900000000102',
       claimStatus: 'in_progress',
-      statusAtLastCheck: 'Please provide clear unboxing video within 24 hours',
+      statusAtLastCheck: 'under_review',
+      lastStatusText: 'Please provide clear unboxing video within 24 hours',
       claimAmount: 499.0,
       lastCheckedAt: '2026-11-22T08:00:00.000Z',
       nextCheckAt: '2026-11-24T08:00:00.000Z',
@@ -191,7 +196,8 @@ describe('filterFollowUps', () => {
       awb: 'FMPC1234567',
       marketplaceClaimId: 'IN261103001',
       claimStatus: 'under_review',
-      statusAtLastCheck: 'Investigating incident with courier partner',
+      statusAtLastCheck: 'under_review',
+      lastStatusText: 'Investigating incident with courier partner',
       claimAmount: 850.0,
       lastCheckedAt: '2026-11-23T00:00:00.000Z',
       nextCheckAt: '2026-11-25T00:00:00.000Z',
@@ -211,7 +217,8 @@ describe('filterFollowUps', () => {
       awb: '13380099',
       marketplaceClaimId: 'TKT-MYN-001',
       claimStatus: 'rejected',
-      statusAtLastCheck: 'Claim rejected: Return window elapsed',
+      statusAtLastCheck: 'rejected',
+      lastStatusText: 'Claim rejected: Return window elapsed',
       claimAmount: 1200.0,
       lastCheckedAt: '2026-11-19T14:00:00.000Z',
       nextCheckAt: '',

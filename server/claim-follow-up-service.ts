@@ -258,6 +258,8 @@ export type FollowUpRow = {
   isActive: boolean
   stopReason: string
   statusAtLastCheck: string
+  /** The portal's own words from the last status read; statusAtLastCheck holds only its normalized key. */
+  lastStatusText: string
   lastCheckedAt: string | null
   nextCheckAt: string
   checkIntervalHours: number
@@ -780,6 +782,10 @@ export async function listFollowUps(
     `SELECT f.id, f.claim_id, f.job_id, f.marketplace_id, f.marketplace_claim_id, f.account_name, f.stage,
             f.is_active, f.stop_reason, f.status_at_last_check, f.last_checked_at, f.next_check_at,
             f.check_interval_hours, f.check_count, f.error_streak, f.last_error, f.history,
+            COALESCE((SELECT h.entry ->> 'statusText'
+                      FROM jsonb_array_elements(f.history) WITH ORDINALITY AS h(entry, n)
+                      WHERE h.entry ->> 'outcome' = 'status_read'
+                      ORDER BY h.n DESC LIMIT 1), '') AS last_status_text,
             f.created_at, f.updated_at,
             COALESCE(m.name, '') AS marketplace,
             COALESCE(c.sub_order_id_snapshot, er.order_number, '') AS order_number,
@@ -813,6 +819,7 @@ export async function listFollowUps(
     isActive: Boolean(r.is_active),
     stopReason: String(r.stop_reason || ""),
     statusAtLastCheck: String(r.status_at_last_check || ""),
+    lastStatusText: String(r.last_status_text || ""),
     lastCheckedAt: iso(r.last_checked_at),
     nextCheckAt: iso(r.next_check_at) || "",
     checkIntervalHours: Number(r.check_interval_hours || FOLLOW_UP_INTERVAL_HOURS),

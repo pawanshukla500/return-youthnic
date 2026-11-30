@@ -14,7 +14,8 @@ function row(overrides: Partial<FollowUpRow> & { id?: number } = {}): FollowUpRo
     orderNumber: "SYN-ORDER-1",
     marketplaceClaimId: "SYN-TICKET-1",
     claimStatus: "submitted",
-    statusAtLastCheck: "Ticket created",
+    statusAtLastCheck: "submitted",
+    lastStatusText: "Ticket created",
     lastCheckedAt: "2026-11-14T06:00:00.000Z",
     nextCheckAt: "2026-11-16T06:00:00.000Z",
     checkCount: 1,
@@ -75,8 +76,8 @@ describe("detectFollowUpNotifications — status transitions", () => {
 
   it("stays silent while approved stays approved", () => {
     const before = [row({ claimStatus: "approved" })]
-    const after = [row({ claimStatus: "approved", statusAtLastCheck: "Claim approved" })]
-    // statusAtLastCheck changed, but the new status is neither a transition nor response wording.
+    const after = [row({ claimStatus: "approved", statusAtLastCheck: "approved", lastStatusText: "Claim approved" })]
+    // the last check text changed, but the new status is neither a transition nor response wording.
     assert.deepEqual(detectFollowUpNotifications(before, after), [])
   })
 
@@ -95,23 +96,24 @@ describe("detectFollowUpNotifications — Meesho response wording", () => {
     "Reply required: claim clarification",
     "Action required from supplier",
   ]
-  for (const statusAtLastCheck of cases) {
-    it(`fires 'Meesho needs a response' for wording: ${statusAtLastCheck}`, () => {
-      const notes = detectFollowUpNotifications([row()], [row({ statusAtLastCheck })])
+  // The server keeps statusAtLastCheck as the normalized key; the portal's words arrive in lastStatusText.
+  for (const lastStatusText of cases) {
+    it(`fires 'Meesho needs a response' for wording: ${lastStatusText}`, () => {
+      const notes = detectFollowUpNotifications([row()], [row({ statusAtLastCheck: "under_review", lastStatusText })])
       assert.equal(notes.length, 1)
       assert.equal(notes[0].title, "Meesho needs a response")
-      assert.equal(notes[0].body, `SYN-TICKET-1: ${statusAtLastCheck}`)
+      assert.equal(notes[0].body, `SYN-TICKET-1: ${lastStatusText}`)
     })
   }
 
   it("matches response wording case-insensitively", () => {
-    const notes = detectFollowUpNotifications([row()], [row({ statusAtLastCheck: "PROVIDE invoice copy" })])
+    const notes = detectFollowUpNotifications([row()], [row({ statusAtLastCheck: "under_review", lastStatusText: "PROVIDE invoice copy" })])
     assert.equal(notes.length, 1)
     assert.equal(notes[0].title, "Meesho needs a response")
   })
 
   it("ignores unrelated status text", () => {
-    const notes = detectFollowUpNotifications([row()], [row({ statusAtLastCheck: "Under review by Meesho" })])
+    const notes = detectFollowUpNotifications([row()], [row({ statusAtLastCheck: "under_review", lastStatusText: "Under review by Meesho" })])
     assert.deepEqual(notes, [])
   })
 

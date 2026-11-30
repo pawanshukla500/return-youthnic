@@ -19,6 +19,7 @@ import {
   FOLLOW_UP_TERMINAL_STATUSES,
   isTerminalFollowUpStatus,
   leaseNextDueFollowUp,
+  listFollowUps,
   nextCheckAtFrom,
   normalizeFollowUpStatus,
   PAID_WITHOUT_PAYOUT_NOTE,
@@ -844,4 +845,38 @@ test("follow-up terminal outcomes sync linked register claim_tickets and backfil
   const ticketAppUpdate = matching(queries, /UPDATE claim_tickets/)
   assert.equal(ticketAppUpdate.length, 1)
   assert.deepEqual(ticketAppUpdate[0].params, [77, "Approved", ""])
+})
+
+function fakeListPool(listRow: Record<string, unknown>) {
+  const queries: Captured[] = []
+  const pool = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      if (/COUNT\(\*\) FILTER/.test(sql)) return { rows: [{ active: 1 }], rowCount: 1 }
+      return { rows: [{ total_count: 1, ...listRow }], rowCount: 1 }
+    },
+  } as unknown as pg.Pool
+  return { pool, queries }
+}
+
+test("the follow-up list carries the last check's own ticket text next to its normalized key", async () => {
+  const { pool, queries } = fakeListPool({
+    id: 5,
+    claim_id: 4,
+    marketplace_claim_id: "SYN-TICKET-5",
+    is_active: true,
+    // recordFollowUpResult stores the normalized key here on every status read...
+    status_at_last_check: "under_review",
+    // ...and the raw portal text only in the history entry, which the list now reads.
+    last_status_text: "Please provide the unboxing video for SYN-ORDER-5",
+  })
+  const { rows } = await listFollowUps(pool, oneAccount, {})
+  assert.equal(rows[0].statusAtLastCheck, "under_review")
+  assert.equal(rows[0].lastStatusText, "Please provide the unboxing video for SYN-ORDER-5")
+  const list = queries[1]
+  assert.match(list.sql, /jsonb_array_elements\(f\.history\)/)
+  assert.match(list.sql, /h\.entry ->> 'outcome' = 'status_read'/)
+  // Account scope stays bound as a parameter on the list query.
+  assert.match(list.sql, /c\.marketplace_id = ANY\(\$1::integer\[\]\)/)
+  assert.deepEqual(list.params[0], [7])
 })

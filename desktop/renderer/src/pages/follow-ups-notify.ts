@@ -9,10 +9,11 @@ import type { FollowUpRow } from '../types/engine'
  * Triggers:
  *  - prev empty/null + a row with a marketplaceClaimId → "Ticket tracking
  *    started" (a freshly filed ticket's first follow-up row appeared).
- *  - a row's claimStatus/statusAtLastCheck/lastError changed vs prev:
+ *  - a row's claimStatus/lastStatusText/lastError changed vs prev:
  *      - claimStatus becomes approved or paid (case-insensitive) → "Claim approved"
  *      - claimStatus becomes rejected → "Claim rejected"
- *      - statusAtLastCheck asks for a response — the same trigger words the
+ *      - lastStatusText (the portal's own words; statusAtLastCheck is only the
+ *        normalized key) asks for a response — the same trigger words the
  *        engine classifier uses (provide / upload / reply / action) →
  *        "Meesho needs a response"
  *
@@ -48,7 +49,7 @@ function ticketLabel(row: FollowUpRow): string {
 /** Stable per-state key: identity + the two status fields that define the state. */
 function notificationKey(row: FollowUpRow): string {
   const id = (row as Record<string, unknown>).id
-  return `${row.marketplaceClaimId || id}:${row.claimStatus}:${row.statusAtLastCheck}`
+  return `${row.marketplaceClaimId || id}:${row.claimStatus}:${row.lastStatusText ?? ''}`
 }
 
 export function detectFollowUpNotifications(prev: FollowUpRow[] | null, next: FollowUpRow[]): FollowUpNotification[] {
@@ -75,7 +76,7 @@ export function detectFollowUpNotifications(prev: FollowUpRow[] | null, next: Fo
     // A row that appeared after the first batch has no baseline to diff against.
     if (!before) continue
     const statusChanged = before.claimStatus !== row.claimStatus
-    const noteChanged = before.statusAtLastCheck !== row.statusAtLastCheck
+    const noteChanged = before.lastStatusText !== row.lastStatusText
     if (!statusChanged && !noteChanged && before.lastError === row.lastError) continue
 
     const status = (row.claimStatus || '').toLowerCase()
@@ -91,11 +92,11 @@ export function detectFollowUpNotifications(prev: FollowUpRow[] | null, next: Fo
         title: 'Claim rejected',
         body: `${ticketLabel(row)} — ${row.claimStatus}.`,
       })
-    } else if (noteChanged && RESPONSE_TRIGGER_WORDS.some((word) => (row.statusAtLastCheck || '').toLowerCase().includes(word))) {
+    } else if (noteChanged && RESPONSE_TRIGGER_WORDS.some((word) => (row.lastStatusText || '').toLowerCase().includes(word))) {
       notifications.push({
         key: notificationKey(row),
         title: 'Meesho needs a response',
-        body: `${ticketLabel(row)}: ${row.statusAtLastCheck}`,
+        body: `${ticketLabel(row)}: ${row.lastStatusText}`,
       })
     }
   }

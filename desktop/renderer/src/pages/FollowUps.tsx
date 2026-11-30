@@ -57,8 +57,8 @@ const RESPONSE_TRIGGER_WORDS = [
 /**
  * Detects if a ticket follow-up requires action or response from the seller.
  */
-export function isResponseNeeded(row: Pick<FollowUpRow, 'claimStatus' | 'statusAtLastCheck'>): boolean {
-  const combined = `${row.claimStatus || ''} ${row.statusAtLastCheck || ''}`.toLowerCase()
+export function isResponseNeeded(row: Pick<FollowUpRow, 'claimStatus' | 'lastStatusText'> & { statusAtLastCheck?: string }): boolean {
+  const combined = `${row.claimStatus || ''} ${row.lastStatusText || ''}`.toLowerCase()
   return RESPONSE_TRIGGER_WORDS.some((word) => combined.includes(word))
 }
 
@@ -67,7 +67,7 @@ export function isResponseNeeded(row: Pick<FollowUpRow, 'claimStatus' | 'statusA
  * dashboard: active rows report their check cadence (or an error streak),
  * stopped rows report why they stopped.
  */
-export function followUpStateLabel(row: FollowUpStateInput & { statusAtLastCheck?: string; claimStatus?: string }): string {
+export function followUpStateLabel(row: FollowUpStateInput & { statusAtLastCheck?: string; lastStatusText?: string; claimStatus?: string }): string {
   if (row.isActive) {
     if (isResponseNeeded(row as any)) return 'action required'
     if (row.errorStreak > 0) return `errors ×${row.errorStreak}`
@@ -76,7 +76,7 @@ export function followUpStateLabel(row: FollowUpStateInput & { statusAtLastCheck
   return STOP_REASON_LABELS[row.stopReason ?? ''] ?? 'stopped'
 }
 
-function stateToneClass(row: FollowUpStateInput & { statusAtLastCheck?: string; claimStatus?: string }): string {
+function stateToneClass(row: FollowUpStateInput & { statusAtLastCheck?: string; lastStatusText?: string; claimStatus?: string }): string {
   if (row.isActive) {
     if (isResponseNeeded(row as any)) return 'text-amber font-semibold'
     return row.errorStreak > 0 ? 'text-orange' : 'text-green'
@@ -139,7 +139,7 @@ export function filterFollowUps(
       const subOrder = (row.subOrderId || '').toLowerCase()
       const awb = (row.awb || '').toLowerCase()
       const account = (row.accountName || '').toLowerCase()
-      const lastCheck = (row.statusAtLastCheck || '').toLowerCase()
+      const lastCheck = `${row.statusAtLastCheck || ''} ${row.lastStatusText || ''}`.toLowerCase()
       const status = (row.claimStatus || '').toLowerCase()
 
       const matches =
@@ -257,8 +257,8 @@ const columns: Array<DataTableColumn<FollowUpRow>> = [
               <span className="text-[11px] font-mono text-muted">₹{row.claimAmount.toFixed(2)}</span>
             ) : null}
           </div>
-          {row.statusAtLastCheck ? (
-            <div className="mt-0.5 max-w-[280px] break-words text-[11px] text-muted">{row.statusAtLastCheck}</div>
+          {row.lastStatusText || row.statusAtLastCheck ? (
+            <div className="mt-0.5 max-w-[280px] break-words text-[11px] text-muted">{row.lastStatusText || row.statusAtLastCheck}</div>
           ) : null}
         </div>
       )
