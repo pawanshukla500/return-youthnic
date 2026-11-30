@@ -6,7 +6,6 @@ import { agentDataDir } from "../paths.js"
 import { proposeSelectorFallback, type VisibleDomCandidate } from "../ai-center-assist.js"
 import { logger } from "../logger.js"
 import {
-  resolveMeeshoScenario,
   analyzeMeeshoFollowUpResponse,
   isMeeshoTicketTerminal,
 } from "./meesho-scenarios.js"
@@ -458,6 +457,16 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         stage: "manual_intervention_required",
         checkpoint: "multiple_sub_orders",
         manualActionReason: `This scan has issues on more than one sub-order (${subOrderId}). Meesho takes one sub-order per ticket, so an operator must file each one by hand; the bot will not pick one.`,
+      }
+    }
+    // Only the description a person wrote or approved is typed; the bot never writes one from a template.
+    const description = (this.job.claim.claimDescription || this.job.claim.claimContent || "").trim()
+    if (!description) {
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        checkpoint: "description_missing",
+        manualActionReason: "This claim has no description. An operator must write what was observed before Meesho filing; the bot will not invent one.",
       }
     }
     const portalLoginUrl = resolvePortalLoginUrl("Meesho", this.job.portalUrl)
@@ -1000,19 +1009,6 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
 
     await this.reportCheckpoint("evidence_uploaded", `Verified ${verifications.length} evidence upload(s) on Meesho form.`)
 
-    // Description text (uses verified scenario template as factual non-invented fallback)
-    const scenario = resolveMeeshoScenario(this.job.claim.marketplaceIssueCode, this.job.claim.returnType)
-    const fallbackDescription = scenario
-      ? scenario.descriptionTemplate({
-          subOrderId: this.job.claim.subOrderId,
-          awb: this.job.claim.trackingId,
-          packetState: packetState,
-          packetId: this.job.claim.packetId,
-          expectedItem: this.job.claim.sku,
-          notes: this.job.claim.remarks,
-        })
-      : this.job.claim.remarks
-    const description = this.job.claim.claimDescription || this.job.claim.claimContent || fallbackDescription
     if (description) {
       const descReady = await this.browser.evaluate<boolean>(`
         (() => {

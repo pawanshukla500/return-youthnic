@@ -358,6 +358,27 @@ describe("Meesho claim on several sub-orders", () => {
   })
 })
 
+describe("Meesho claim without a stored description", () => {
+  it("stops for a person instead of generating a description with facts nobody observed", async () => {
+    const touched: string[] = []
+    const mockBrowser: any = new Proxy({}, {
+      get: (_target, prop) => (prop === "then" ? undefined : async () => { touched.push(String(prop)); return false }),
+    })
+    const mockJob: any = {
+      jobId: 2,
+      claimId: 2,
+      portalUrl: "",
+      credentials: { username: "", password: "" },
+      claim: { marketplaceIssueCode: "missing_items", packetState: "Intact", subOrderId: "SYN-SUB-A", claimDescription: "", claimContent: "  " },
+    }
+    const res = await new MeeshoAutomation(mockBrowser, mockJob).execute("submit")
+    assert.equal(res.success, false)
+    assert.equal(res.stage, "manual_intervention_required")
+    assert.equal(res.checkpoint, "description_missing")
+    assert.deepEqual(touched, [])
+  })
+})
+
 describe("MeeshoAutomation and BaseMarketplaceAutomation defaults", () => {
   it("initializes with default evidenceFilesMap and workDir when optional arguments are omitted", () => {
     const mockBrowser: any = {}
