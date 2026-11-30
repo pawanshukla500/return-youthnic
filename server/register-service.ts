@@ -459,74 +459,47 @@ export type LookupResponse =
   | { status: "choose"; trackingId: string; candidates: LookupEntry[] }
   | { status: "not_found"; trackingId: string }
 
+// The returns a scanned code ($1) matches, by any of the bench's rules. Each rule is its own lookup on an index built
+// on exactly that expression (schema-register.sql, "Scan lookup indexes"), joined with UNION. One OR chain of these
+// rules, with a correlated EXISTS, could use no index, so every bench scan read the whole table (about 1.5 s).
+const MATCHING_RETURN_IDS_SQL = `
+  SELECT id FROM expected_returns WHERE tracking_id = $1::text
+  UNION SELECT id FROM expected_returns WHERE alt_tracking_id = $1::text
+  UNION SELECT id FROM expected_returns WHERE UPPER(order_number) = UPPER($1::text)
+  UNION SELECT id FROM expected_returns
+    WHERE LENGTH(REPLACE(REPLACE($1::text, '-', ''), ' ', '')) >= 8
+      AND REPLACE(REPLACE(UPPER(order_number), '-', ''), ' ', '') = REPLACE(REPLACE(UPPER($1::text), '-', ''), ' ', '')
+  UNION SELECT id FROM expected_returns WHERE UPPER(COALESCE(forward_tracking_id, '')) = UPPER($1::text)
+  UNION SELECT id FROM expected_returns WHERE UPPER(COALESCE(return_event_id, '')) = UPPER($1::text)
+  UNION SELECT expected_return_id FROM expected_return_items WHERE UPPER(display_order_item_id) = UPPER($1::text)
+  UNION SELECT expected_return_id FROM expected_return_items WHERE UPPER(order_line_id) = UPPER($1::text)
+  UNION SELECT expected_return_id FROM expected_return_items WHERE UPPER(COALESCE(shipment_id, '')) = UPPER($1::text)
+  UNION SELECT expected_return_id FROM expected_return_items
+    WHERE LENGTH(REPLACE(REPLACE($1::text, '-', ''), ' ', '')) >= 8
+      AND REPLACE(REPLACE(UPPER(COALESCE(display_order_item_id, '')), '-', ''), ' ', '') = REPLACE(REPLACE(UPPER($1::text), '-', ''), ' ', '')`
+
 // $4 is the account list (null for every account). It is applied in SQL, so a restricted user never sees another
 // account's return.
-const ACTIVE_MATCH_SQL = `
+export const ACTIVE_MATCH_SQL = `
   SELECT er.id, er.tracking_id, er.alt_tracking_id, er.order_number, m.id AS marketplace_id, m.name AS marketplace,
          (SELECT COUNT(*)::int FROM expected_return_items eri WHERE eri.expected_return_id = er.id) AS item_count
   FROM expected_returns er
   JOIN marketplaces m ON m.id = er.marketplace_id
   WHERE er.lookup_status = 'active'
-    AND (
-      er.tracking_id = $1::text
-      OR er.alt_tracking_id = $1::text
-      OR UPPER(er.order_number) = UPPER($1::text)
-      OR (
-        LENGTH(REPLACE(REPLACE($1::text, '-', ''), ' ', '')) >= 8
-        AND REPLACE(REPLACE(UPPER(er.order_number), '-', ''), ' ', '') = REPLACE(REPLACE(UPPER($1::text), '-', ''), ' ', '')
-      )
-      OR UPPER(COALESCE(er.forward_tracking_id, '')) = UPPER($1::text)
-      OR UPPER(COALESCE(er.return_event_id, '')) = UPPER($1::text)
-      OR EXISTS (
-        SELECT 1 FROM expected_return_items eri
-        WHERE eri.expected_return_id = er.id
-          AND (
-            UPPER(eri.display_order_item_id) = UPPER($1::text)
-            OR UPPER(eri.order_line_id) = UPPER($1::text)
-            OR UPPER(COALESCE(eri.shipment_id, '')) = UPPER($1::text)
-            OR (
-              LENGTH(REPLACE(REPLACE($1::text, '-', ''), ' ', '')) >= 8
-              AND REPLACE(REPLACE(UPPER(COALESCE(eri.display_order_item_id, '')), '-', ''), ' ', '') = REPLACE(REPLACE(UPPER($1::text), '-', ''), ' ', '')
-            )
-          )
-      )
-    )
+    AND er.id IN (${MATCHING_RETURN_IDS_SQL})
     AND ($2::text = '' OR m.name = $2::text)
     AND ($3::integer IS NULL OR er.id = $3::integer)
     AND ($4::integer[] IS NULL OR m.id = ANY($4::integer[]))
   ORDER BY m.sort_order, m.id, er.id`
 
 // $3 is the account list. A duplicate is reported only for an account the user may see.
-const SCAN_MATCH_SQL = `
+export const SCAN_MATCH_SQL = `
   SELECT rs.id AS scan_id, rs.scanned_time_label, scanner.name AS scanned_by, m.id AS marketplace_id, m.name AS marketplace
   FROM receipt_scans rs
   JOIN expected_returns er ON er.id = rs.expected_return_id
   JOIN marketplaces m ON m.id = er.marketplace_id
   JOIN users scanner ON scanner.id = rs.scanned_by
-  WHERE (
-      er.tracking_id = $1::text
-      OR er.alt_tracking_id = $1::text
-      OR UPPER(er.order_number) = UPPER($1::text)
-      OR (
-        LENGTH(REPLACE(REPLACE($1::text, '-', ''), ' ', '')) >= 8
-        AND REPLACE(REPLACE(UPPER(er.order_number), '-', ''), ' ', '') = REPLACE(REPLACE(UPPER($1::text), '-', ''), ' ', '')
-      )
-      OR UPPER(COALESCE(er.forward_tracking_id, '')) = UPPER($1::text)
-      OR UPPER(COALESCE(er.return_event_id, '')) = UPPER($1::text)
-      OR EXISTS (
-        SELECT 1 FROM expected_return_items eri
-        WHERE eri.expected_return_id = er.id
-          AND (
-            UPPER(eri.display_order_item_id) = UPPER($1::text)
-            OR UPPER(eri.order_line_id) = UPPER($1::text)
-            OR UPPER(COALESCE(eri.shipment_id, '')) = UPPER($1::text)
-            OR (
-              LENGTH(REPLACE(REPLACE($1::text, '-', ''), ' ', '')) >= 8
-              AND REPLACE(REPLACE(UPPER(COALESCE(eri.display_order_item_id, '')), '-', ''), ' ', '') = REPLACE(REPLACE(UPPER($1::text), '-', ''), ' ', '')
-            )
-          )
-      )
-    )
+  WHERE er.id IN (${MATCHING_RETURN_IDS_SQL})
     AND ($2::text = '' OR m.name = $2::text)
     AND ($3::integer[] IS NULL OR m.id = ANY($3::integer[]))
   ORDER BY rs.scanned_at DESC`

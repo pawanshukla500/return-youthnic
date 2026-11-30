@@ -12,6 +12,8 @@ import { applySchema, connectionSettingsFor } from "../db.js"
 import { commitLookupUpload, type ProductSource } from "../lookup-import.js"
 import { ensureReferenceData } from "../reference-data.js"
 import {
+  ACTIVE_MATCH_SQL,
+  SCAN_MATCH_SQL,
   ServiceError,
   exportRegister,
   listRegister,
@@ -193,6 +195,8 @@ test("a return with two lines lists every line with its own order item and quant
   assert.deepEqual(multi.items.map((item) => item.expectedQty), [1, 2])
   assert.deepEqual(multi.items.map((item) => item.orderItemId), ["SYN-EJ-L2", "SYN-EJ-L3"])
   assert.equal(multi.isMulti, true)
+  // A line's order item, in any letter case, finds the same return through the item-table rule.
+  assert.equal((await found("syn-ej-l3", "Myntra EJ")).shipmentId, multi.shipmentId)
 })
 
 test("a clean scan is saved once, a retry with the same key is idempotent, and a second scan is refused", { skip: skip || false }, async () => {
@@ -554,6 +558,30 @@ test("one AWB in Myntra EJ and Myntra VB: a scan in one account leaves the other
   assert.equal(Number(ej.physical_scan_id), receipt.scan.id)
   assert.equal(ej.claim_eligibility_status, "delivered_normal")
   assert.deepEqual(await trackingState(vbTracking), vbBefore, "the other account's row with the same AWB and order is unchanged")
+})
+
+test("the bench lookup reads no lookup table in full: every match rule has its index", { skip: skip || false }, async () => {
+  const client = await pool.connect()
+  try {
+    await client.query("BEGIN")
+    // These test tables are small, so the planner would read them in full anyway. With full reads switched off, a
+    // rule that has no matching index still plans one (at a huge cost), which is what this check catches.
+    await client.query("SET LOCAL enable_seqscan = off")
+    const plans: [string, unknown[]][] = [
+      [ACTIVE_MATCH_SQL, ["SYN-PLAN-0001", "", null, null]],
+      [SCAN_MATCH_SQL, ["SYN-PLAN-0001", "", null]],
+      ["SELECT listing_sku FROM product_master WHERE replace(lower(listing_sku), ' ', '') = ANY($1::text[])", [["syn-plan"]]],
+    ]
+    for (const [sql, params] of plans) {
+      const plan = (await client.query(`EXPLAIN ${sql}`, params)).rows.map((row) => String(row["QUERY PLAN"])).join("\n")
+      for (const table of ["expected_returns", "expected_return_items", "product_master"]) {
+        assert.ok(!new RegExp(`Seq Scan on ${table}\\b`).test(plan), `the lookup reads ${table} in full:\n${plan}`)
+      }
+    }
+  } finally {
+    await client.query("ROLLBACK")
+    client.release()
+  }
 })
 
 test("persistence: a new connection and a second schema run keep every scan", { skip: skip || false }, async () => {
