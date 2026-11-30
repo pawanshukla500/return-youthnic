@@ -4135,7 +4135,11 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
   - `npm run typecheck` -> 0 errors across all 4 tsconfig projects.
   - `npm run build` (`vite build` + `server/dist.js`), `npm run desktop:renderer:build`, and `npm run desktop:build` -> all exited 0.
   - `npm test` -> 1,214 tests across 103 suites: **1,148 pass**, 0 fail, 66 skipped (`TEST_DATABASE_URL`-gated DB checks).
-  - Bumped version `1.3.26 -> 1.3.27` (`package.json`).
+  - Bumped version `1.3.26 -> 1.3.27` (`package.json`), merged PR #109 (`c8caac9`), published `desktop-v1.3.27.201` (`Return.App.Setup.1.3.27.exe`, 127,477,450 bytes), and deployed to production VPS (`/api/health` -> `ok: true`).
+- **Live GUI Interface Verification & Documentation Sync (post-1.3.27)**:
+  - Exercised the real bundled Electron Desktop App (`desktop/dist/main.cjs` + `returnapp://desktop/` + embedded `desktop-app-server.ts` engine) over CDP: verified offline/connecting state, operator sign-in gate, all 7 navigation tabs (`Dashboard`, `Claims`, `Follow-ups`, `Browsers`, `Settings`, `AI Center`, `Updates`), Follow-ups StatCards/filters/**Check tickets now** (`POST /api/follow-ups/poll-now` triggering `/api/automation/follow-ups/due`), bounded `Browsers` workspace (`x=216 >= 150`), `4 MB` renderer heap, `0` console errors, `0` uncaught exceptions.
+  - Exercised the real built Web Console (`dist/`) over CDP: verified `ClaimDetailModal` renders real `Intact` packet state badge, `CreateClaimModal` enables `Tampered`/`Intact` selection with live description preview and sends `packetState` to `POST /api/claims/unified-create`, and navigated all 8 routes (`Overview`, `Scan`, `Register`, `Tracking`, `Claims`, `Iron`, `Uploads`, `Admin`) with `0` console errors, `0` uncaught exceptions, and `0` 5xx responses.
+  - Updated `docs/DESKTOP-APP.md`, `docs/TICKET-TRACKING.md`, `docs/LINUX-SERVER.md`, and `docs/API.md` to document `1.3.27` tracking/filing fixes, `claim_tickets` sync, `packetState` preservation, `POST /api/follow-ups/poll-now`, and `desktop-v1.3.27.201`.
 - **The next agent must not**: bypass M9's `requireApprovalBeforeSubmitForMarketplace` or `submitting`-lease gates; log or expose secrets or API keys; exceed 256MB V8 heap on desktop automation.
 
 

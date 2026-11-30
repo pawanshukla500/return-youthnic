@@ -104,6 +104,7 @@ engine is bound to a non-loopback host.
 | `/api/panels` | GET | Per-panel state, cookie/session status, last result. |
 | `/api/panels/:key/clear` | POST | Clear a panel hold so it rejoins the rotation. |
 | `/api/follow-ups` | GET | Ticket follow-ups for the dashboard (proxied to the backend with the operator's token). |
+| `/api/follow-ups/poll-now` | POST | Trigger one due ticket follow-up check immediately (`409` if busy). |
 | `/api/jobs` | GET | Recent claim jobs. |
 | `/api/jobs/run-one` | POST | Queue one specific claim now. |
 | `/api/scheduler/toggle` | POST | Pause / resume the worker. |

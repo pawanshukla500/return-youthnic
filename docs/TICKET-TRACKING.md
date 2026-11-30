@@ -22,19 +22,17 @@ As of **2026-11-23**, Return App tracks **142 total claims** recorded in the liv
 | **Permanently Rejected in DB** | 0 | ₹0.00 | Zero unhandled rejections |
 | **Manual Action Required / Failed** | 2 | — | Edge cases flagged for operator intervention |
 
-### Verified Approved Claims & Payout Details
-1. **Ticket `794219443852`**:
+### Verified Approved Claims in Live DB (Audited 2026-11-30)
+1. **Ticket `794219443852`** (Claim `#2`):
    - Sub-Order ID: `342207442614944832_1`
    - AWB: `R2744240422FPL`
-   - Account: Meesho (Ethnic Junction)
-   - Status: `approved` (Stop reason: `ticket_resolved`)
-   - Settled Payout: **₹618.24**
-2. **Ticket `794219052322`**:
+   - Claim Status: `approved` (`approved_amount = ₹618.24`)
+   - Follow-up / Register Note: Follow-up ID `#2` remained `is_active = true` (`check_count = 2`, `error_streak = 2`, `last_error = "Desktop check timed out and was reset; will retry on schedule."`) and `claim_tickets.status = 'Raised'`, because the warehouse desktop agent (`Warehouse-Agent-Pawan-Shukla`) last checked in on `2026-11-22T06:23:47Z` (`117` due follow-ups queued across all channels). Fixed in `v1.3.27` so the next portal check closes the follow-up and syncs `claim_tickets` automatically.
+2. **Ticket `794219052322`** (Claim `#4`):
    - Sub-Order ID: `344400518893652096_1`
    - AWB: `R2752538828MEO`
-   - Account: Meesho (VB Exports)
-   - Status: `approved` (Stop reason: `ticket_resolved`)
-   - Settled Payout: **₹258.33**
+   - Claim Status: `approved` (`approved_amount = ₹258.33`)
+   - Follow-up / Register Note: Follow-up ID `#1` similarly showed `is_active = true`, `error_streak = 2`, and `claim_tickets.status = 'Raised'`, queued for automatic sync on the next `v1.3.27` check.
 
 ---
 
@@ -113,7 +111,7 @@ The automation scheduler table for status checks:
   - `max_checks_reached`: Exceeded safety inspection limit.
 
 ### 3.3 `claim_tickets`
-Direct association between return scans and ticket identifiers.
+Direct association between return scans and ticket identifiers. Since `v1.3.27`, `recordFollowUpResult()` automatically syncs terminal follow-up verdicts into `claim_tickets` (`Approved` or `Rejected` with `rejection_reason` + `claim_ticket_history`), keeping the Return Register in sync with automated claim tracking.
 
 ### 3.4 `claim_automation_jobs`
 Execution and audit history of every automated interaction with timestamps, attempt counts, and structured logs.
@@ -144,6 +142,9 @@ Every Ticket ID features a dedicated clipboard copy button with visual checkmark
 
 ### 4.4 Order Context Display
 Displays the marketplace badge, account name, order number, 18-digit Meesho sub-order ID, AWB, and approved settlement amount badges (`+₹<amount>`).
+
+### 4.5 Immediate Check Trigger (`Check tickets now`, `v1.3.27`)
+The **Follow-ups** header includes a **Check tickets now** button that calls `POST /api/follow-ups/poll-now` (`engineFollowUpNow()`) to lease and inspect the next due ticket immediately, even if the scheduler is paused or `FOLLOWUP_NIGHTLY_ONLY=1` is set (returns `409` if a worker cycle or browser hold is active).
 
 ---
 
@@ -182,7 +183,7 @@ Below is the verified record of all **104 Meesho claims** in the production data
 - **Waiting for Approval (Staged)**: 6 claims
 - **Manual Intervention Required / Failed**: 2 claims (Claim #6 parcel condition unverified, Claim #7 viz error)
 
-## 4. Complete Master Table of All 104 Meesho Claims
+### 7.1 Complete Master Table of All 104 Meesho Claims
 
 | # | Claim ID | Status | Sub-Order ID | Courier AWB | Ticket ID | Claim (₹) | Approved (₹) | Issue Description | Follow-Up State |
 |---|---|---|---|---|---|---|---|---|---|

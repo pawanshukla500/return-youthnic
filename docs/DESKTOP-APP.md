@@ -167,6 +167,7 @@ Since v1.3.25, the page includes:
 - **Marketplace pills**: Filter by Meesho, Flipkart, Myntra, or All.
 - **1-Click Ticket ID Copy**: Copies the marketplace ticket number to the clipboard with visual checkmark feedback.
 - **Detailed Order Context**: Displays the 18-digit Meesho Sub-Order ID, AWB, and approved settlement amounts (+₹).
+- **Check tickets now (`1.3.27`)**: Triggers `POST /api/follow-ups/poll-now` for an immediate one-shot follow-up check (works even if the worker is paused or `FOLLOWUP_NIGHTLY_ONLY=1` is enabled; returns 409 if the worker is busy).
 See [docs/TICKET-TRACKING.md](docs/TICKET-TRACKING.md) for the full ticket tracking architecture, database tables, and live audit metrics.
 
 The check stops by itself when there is nothing left to chase:
@@ -192,7 +193,7 @@ A job is never marked submitted from a screenshot alone. Duplicate filing is
 prevented by server-side leases + bounded attempts; an uncertain submission
 stops for manual reconciliation instead of retrying blind.
 
-**Ticket status reading exists for Meesho.** `desktop-agent/src/marketplaces/meesho.ts:1040` implements `checkClaimStatus()` by opening the ticket's own deep link (`…/support/ticket/{ticketId}`) and classifying the page deterministically, with the ticket-table DOM reader kept as the fallback (fixture-tested; live-portal verification still pending). All other panels use the shared default that answers "not implemented", which stops the follow-up for that panel instead of guessing. Once the status page for another marketplace is described, that marketplace implements `checkClaimStatus()` and its tickets start being tracked automatically.
+**Ticket status reading exists for Meesho.** `desktop-agent/src/marketplaces/meesho.ts` implements `checkClaimStatus()` by opening the ticket's own deep link (`…/support/ticket/{ticketId}`) and classifying the page deterministically across priority tiers (terminal verdicts before progress/action-required states before open state, preferring status chips inside each tier; bare `"Resolved"` is never auto-treated as approval without payout/approval wording), with the Support ticket-table DOM reader as the fallback. All other panels use the shared default that answers "not implemented", which stops the follow-up for that panel instead of guessing. Once the status page for another marketplace is described, that marketplace implements `checkClaimStatus()` and its tickets start being tracked automatically.
 
 ## 5. Recovery
 
@@ -251,7 +252,8 @@ and consumed by the bundled renderer over the preload bridge:
 | `POST /api/operator/login` / `POST /api/operator/logout` | Operator sign-in (Admin/Supervisor only) and sign-out |
 | `GET /api/panels` | Six panels: state, active job, cookie status, last result |
 | `GET /api/jobs` | Recent claim jobs |
-| `GET /api/follow-ups` | Ticket follow-ups (proxied to the server with the operator's token) |
+| `GET /api/follow-ups` | Ticket follow-ups (proxied to the server with the operator's token; supports `search`, `page`, `pageSize`, `activeOnly`) |
+| `POST /api/follow-ups/poll-now` | Trigger one due follow-up ticket check immediately without changing scheduler running/paused state (`409` if busy) |
 | `GET /api/evidence/:claimId` and `GET /api/evidence/:claimId/:fileName` | Local evidence cache listing/streaming; traversal-safe, work while the backend is down |
 | `POST /api/panels/:key/clear` | Clear a panel hold so it rejoins rotation |
 | `GET /api/security` | Whether OS credential store encryption is active |
@@ -415,6 +417,8 @@ Full server setup, health checks, systemd and Docker are in
   **Test connection** falls back to the catalog default model when none is
   picked. The top bar gained the CPU/RAM pill (`desktop:get-system-stats`;
   app + system RAM/uptime tooltip; 5s poll).
+- **1.3.6 – 1.3.26** — added per-cycle watchdogs (`desktop-agent/src/cycle-watchdog.ts`: 20 min filing, 8 min follow-up) so a hung browser await resets cleanly; expanded `FollowUps.tsx` with search, status tabs (`All`, `Action Required`, `Active`, `Resolved`), marketplace pills, 18-digit sub-order context, approved ₹ badges, and 1-click ticket copy; added deterministic resolution extraction (`extractMeeshoResolution`) and seller-demand detection (`analyzeMeeshoFollowUpResponse`).
+- **1.3.27** — hardened Meesho ticket classification priority so earlier `"Open Tickets"` / `"Ticket created"` / `"In Progress"` headers cannot mask final approvals or rejections, removed bare `"resolved"` from `"approved"`, aligned server action-prompt wording, and synced terminal outcomes back into `claim_tickets` (`Approved` / `Rejected` + `rejection_reason` + `claim_ticket_history`) with `approved_amount` backfill; hardened upload acknowledgement so `files.length > 0` or helper `".mp4"` instructions never pass `portalAck`; added legacy RTO Customer Return tab fallback (without issue substitution) and primary `subOrderId` trimming; preserved `packet_state_snapshot` in `unified-create` and enabled `Tampered`/`Intact` selection on web `Claims.tsx`; added **Check tickets now** (`POST /api/follow-ups/poll-now`) in desktop Follow-ups.
 
 ## 11. Honestly not yet done
 
