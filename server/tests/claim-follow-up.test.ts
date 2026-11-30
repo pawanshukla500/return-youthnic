@@ -890,3 +890,15 @@ test("an empty claim snapshot falls back to the order number and the scanned AWB
   assert.match(list, /COALESCE\(NULLIF\(c\.sub_order_id_snapshot, ''\), er\.order_number, ''\) AS order_number/)
   assert.match(list, /COALESCE\(NULLIF\(c\.awb_snapshot, ''\), rs\.scanned_tracking, ''\) AS awb/)
 })
+
+test("the follow-up list ships no history JSON and searches every row on the server, inside account scope", async () => {
+  const { pool, queries } = fakeListPool({ id: 7, claim_id: 6, history: [{ statusText: "SYN-old" }] })
+  const { rows } = await listFollowUps(pool, oneAccount, { search: "SYN-Account" })
+  // Up to 90 history entries per row were parsed and re-sent every minute; nothing in the list reads them.
+  assert.equal("history" in rows[0], false)
+  const list = queries[1]
+  assert.doesNotMatch(list.sql, /f\.history,/)
+  // The search box promises Account too, so the server search covers the account name.
+  assert.match(list.sql, /f\.account_name ILIKE \$2/)
+  assert.deepEqual(list.params.slice(0, 2), [[7], "%SYN-Account%"])
+})

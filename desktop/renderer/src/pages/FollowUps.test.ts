@@ -4,6 +4,7 @@ import {
   filterFollowUps,
   followUpStateLabel,
   followUpSummaryText,
+  followUpsUrl,
   isResponseNeeded,
   whenText,
 } from './FollowUps.js'
@@ -306,5 +307,13 @@ describe('filterFollowUps', () => {
 
     const noResult = filterFollowUps(sampleRows, '', 'flipkart', 'action_required')
     assert.equal(noResult.length, 0)
+  })
+})
+
+describe('followUpsUrl', () => {
+  it('asks the engine for every follow-up, and sends a search to the server so rows past the first 500 are found', () => {
+    assert.equal(followUpsUrl(''), '/api/follow-ups?pageSize=500')
+    assert.equal(followUpsUrl('  '), '/api/follow-ups?pageSize=500')
+    assert.equal(followUpsUrl(' SYN-TICKET 9&x '), '/api/follow-ups?pageSize=500&search=SYN-TICKET+9%26x')
   })
 })

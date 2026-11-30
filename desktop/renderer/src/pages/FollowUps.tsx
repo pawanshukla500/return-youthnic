@@ -19,6 +19,12 @@ export function followUpSummaryText(summary: FollowUpsResponse['summary'] | unde
 
 const POLL_MS = 60_000
 
+/** Engine follow-ups URL; a search goes to the server so rows past the first 500 are found too. */
+export function followUpsUrl(search: string): string {
+  const q = search.trim()
+  return `/api/follow-ups?${new URLSearchParams(q ? { pageSize: '500', search: q } : { pageSize: '500' })}`
+}
+
 const STOP_REASON_LABELS: Record<string, string> = {
   ticket_resolved: 'resolved',
   check_not_supported: 'tracking not supported',
@@ -300,20 +306,27 @@ export default function FollowUpsPage() {
   const [error, setError] = useState<EngineApiError | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
   const [searchQuery, setSearchQuery] = useState('')
+  const [serverSearch, setServerSearch] = useState('')
   const [statusTab, setStatusTab] = useState<StatusTab>('all')
   const [marketplaceFilter, setMarketplaceFilter] = useState<MarketplaceFilter>('all')
   const [checkBusy, setCheckBusy] = useState(false)
   const [checkNote, setCheckNote] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null)
   const { handleAuthError } = useSession()
 
-  // Poll the engine directly: fetch with pageSize=500 to cover all tracked claims
+  // Send the search to the server once typing pauses, not on every keystroke.
+  useEffect(() => {
+    const timer = window.setTimeout(() => setServerSearch(searchQuery.trim()), 400)
+    return () => window.clearTimeout(timer)
+  }, [searchQuery])
+
+  // Poll the engine directly: up to 500 rows, narrowed on the server by the search
   useEffect(() => {
     let cancelled = false
     let timer: number | undefined
 
     const tick = async () => {
       try {
-        const result = await apiGet<FollowUpsResponse>('/api/follow-ups?pageSize=500')
+        const result = await apiGet<FollowUpsResponse>(followUpsUrl(serverSearch))
         if (cancelled) return
         setData(result)
         setError(null)
@@ -335,7 +348,7 @@ export default function FollowUpsPage() {
       cancelled = true
       if (timer !== undefined) window.clearTimeout(timer)
     }
-  }, [refreshKey, handleAuthError])
+  }, [refreshKey, handleAuthError, serverSearch])
 
   const retry = useCallback(() => setRefreshKey((key) => key + 1), [])
 

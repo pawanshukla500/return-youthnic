@@ -266,7 +266,6 @@ export type FollowUpRow = {
   checkCount: number
   errorStreak: number
   lastError: string
-  history: Array<Record<string, unknown>>
   createdAt: string
   updatedAt: string
   subOrderId?: string
@@ -747,7 +746,7 @@ export async function listFollowUps(
   if (search) {
     params.push(`%${search}%`)
     conditions.push(
-      `(f.marketplace_claim_id ILIKE $${params.length} OR er.order_number ILIKE $${params.length} OR COALESCE(c.sub_order_id_snapshot, '') ILIKE $${params.length} OR COALESCE(c.awb_snapshot, '') ILIKE $${params.length})`,
+      `(f.marketplace_claim_id ILIKE $${params.length} OR er.order_number ILIKE $${params.length} OR COALESCE(c.sub_order_id_snapshot, '') ILIKE $${params.length} OR COALESCE(c.awb_snapshot, '') ILIKE $${params.length} OR f.account_name ILIKE $${params.length})`,
     )
   }
   const where = conditions.join(" AND ")
@@ -781,7 +780,7 @@ export async function listFollowUps(
   const listRes = await db.query(
     `SELECT f.id, f.claim_id, f.job_id, f.marketplace_id, f.marketplace_claim_id, f.account_name, f.stage,
             f.is_active, f.stop_reason, f.status_at_last_check, f.last_checked_at, f.next_check_at,
-            f.check_interval_hours, f.check_count, f.error_streak, f.last_error, f.history,
+            f.check_interval_hours, f.check_count, f.error_streak, f.last_error,
             COALESCE((SELECT h.entry ->> 'statusText'
                       FROM jsonb_array_elements(f.history) WITH ORDINALITY AS h(entry, n)
                       WHERE h.entry ->> 'outcome' = 'status_read'
@@ -826,7 +825,6 @@ export async function listFollowUps(
     checkCount: Number(r.check_count || 0),
     errorStreak: Number(r.error_streak || 0),
     lastError: String(r.last_error || ""),
-    history: Array.isArray(r.history) ? (r.history as Array<Record<string, unknown>>) : [],
     createdAt: iso(r.created_at) || "",
     updatedAt: iso(r.updated_at) || "",
     subOrderId: String(r.sub_order_id || ""),
