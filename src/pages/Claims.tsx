@@ -1786,7 +1786,7 @@ function ManualRequiredTab({ onResolved }: { onResolved: () => void }) {
               <input
                 type="text"
                 autoFocus
-                placeholder="e.g. 795277339384"
+                placeholder="e.g. 790000000001"
                 value={ticketInput}
                 onChange={(e) => setTicketInput(e.target.value)}
                 style={{ width: "100%", marginTop: 6 }}

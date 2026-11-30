@@ -18,7 +18,7 @@ Audited on the operator's live PC against the production backend (`https://retur
 ## 2. Production backend — live and real
 
 - `GET /api/health` → `{"ok":true,"database":"connected","name":"return-scan_youthnic"}`.
-- Real claims with real Meesho ticket IDs recorded by the system: `794219857178` (claim 5), `794219052322` (claim 4), `794219443852` (claim 2) — completed 2026-11-09, each with `Claim successfully submitted on marketplace. Ref ID: …` in its log.
+- Real claims with real Meesho ticket IDs recorded by the system: `[redacted]` (claim 5), `[redacted]` (claim 4), `[redacted]` (claim 2) — completed 2026-11-09, each with `Claim successfully submitted on marketplace. Ref ID: …` in its log.
 - Three `claim_automation_follow_ups` rows exist (48h interval, `isActive`, tickets above) — the tracking data model is wired and live.
 
 ## 3. Installed app (this PC)

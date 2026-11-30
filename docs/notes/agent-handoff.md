@@ -1925,9 +1925,9 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **The next agent must not:**
   - Bypass `SessionManager` fallback or re-introduce early return barriers in `ClaimCaptureActivity`.
 
-### 2026-10-15, Antigravity, Fix Tracking Search "Claim not found" & Prefill for Scanned Returns (R2633913412MEO)
+### 2026-10-15, Antigravity, Fix Tracking Search "Claim not found" & Prefill for Scanned Returns ([redacted])
 
-- **Overview:** Fixed an issue where searching a tracking ID (e.g. `R2633913412MEO`) on the mobile Claim screen failed with `"Claim not found."`, leaving `Sub Order Number`, `AWB Number`, `Packet ID`, product image, and descriptions unpopulated, and preventing the user from advancing to image/video capture.
+- **Overview:** Fixed an issue where searching a tracking ID (e.g. `[redacted]`) on the mobile Claim screen failed with `"Claim not found."`, leaving `Sub Order Number`, `AWB Number`, `Packet ID`, product image, and descriptions unpopulated, and preventing the user from advancing to image/video capture.
 - **Root Cause Analysis:**
   1. **Express Route Shadowing:** In `server/index.ts`, `mountClaimsRoutes` was mounted before `mountClaimAutomationRoutes`. In `server/claims-routes.ts`, `app.get("/api/claims/:id")` caught `GET /api/claims/return-lookup?query=...` because `:id` matched `"return-lookup"`. `positiveId("return-lookup")` evaluated to `null`, throwing 404 `"Claim not found."` before the lookup endpoint could ever execute.
   2. **Invalid Column Selections in SQL Query:** In `server/claim-automation-service.ts`, `scanQuery` attempted to select `er.customer_name`, `er.total_price`, `er.return_status`, and `er.shipped_date`, which do not exist on `expected_returns`, causing PostgreSQL to fail with `column er.customer_name does not exist`.
@@ -1953,7 +1953,7 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
       - Cleared error message banner on lookup success.
       - Utilized `ImageCache.load` for smooth thumbnail rendering and gallery inspection.
 - **Verification:**
-  - Verified live database query for `R2633913412MEO`: successfully resolved order `335416420152467072`, sub-order `335416420152467072_1`, flyer ID `RMGS001587112`, image URL, and prefilled description.
+  - Verified live database query for `[redacted]`: successfully resolved order `[redacted]`, sub-order `[redacted]`, flyer ID `[redacted]`, image URL, and prefilled description.
   - `npm.cmd run typecheck`: Passed (0 errors on client and server).
   - `npm.cmd run build`: Passed (Vite production bundle built in 1.76s, server dist in 15ms).
   - `npm.cmd test`: 388 tests — 352 passed, 0 failed, 36 skipped (`TEST_DATABASE_URL`).
@@ -2338,7 +2338,7 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **What changed (claim bot):** Meesho runs now reach the claim form reliably (a DOM-click fallback for "I have received wrong return" and "Raise a Ticket"). `humanType` used the input value setter on the description textarea, which threw, so Meesho's Description stayed empty and Submit stayed disabled; it now uses the textarea setter. The packet state ("Tampered", the value the server sends) is chosen in Meesho's listbox; the old code had a TypeScript cast inside browser JavaScript and never ran. Success now needs a new 9-15 digit Meesho ticket number that was not in the "Recently raised tickets" list before Submit; an earlier run had saved the word "Raise" as job 1's ticket. When Meesho shows its red "not eligible" message (packaging policy) after the AWB is typed, the bot returns the new job stage `not_eligible`, closes the browser, deletes the cached evidence, and moves on to the next job. The server sets the claim to `manual_action_required` with remark "Not eligible on marketplace: ...". Claims > Desktop automation has filter tabs (All, In progress, Needs manual action, Not eligible (manual), Filed). The claim view shows the reason and "Record Manual Claim", and shows a marketplace reference only for a completed job.
 - **What changed (Iron):** `iron_batches.iron_location` (`khaata` default, or `in_house`), additive in `server/schema-iron.sql`. Create batch has "Send to khaata" or "Iron at return desk (high-running)"; in-house starts with nothing ticked, has an SKU/AWB search with "Tick shown", 1-3 day choices, and no khaata or challan. Batch list, dialog and sheet say where the batch is ironed. Receiving is unchanged: only Inward/Admin, by hand. Iron Send units are still never in the OMSGuru inventory file.
 - **Files:** `desktop-agent/src/browser-runner.ts`, `desktop-agent/src/marketplaces/meesho.ts`, `desktop-agent/src/marketplaces/base-automation.ts`, `desktop-agent/src/desktop-app-server.ts`, `desktop/main.ts`, `server/claim-automation-service.ts`, `server/iron.ts`, `server/iron-routes.ts`, `server/schema-iron.sql`, `src/pages/IronBatches.tsx`, `src/pages/Claims.tsx`, `src/types.ts`, `server/tests/iron.test.ts`, `server/tests/iron-db.test.ts`.
-- **Ran:** `npm run typecheck` passed. `npm test`: 428 tests, 391 pass, 0 fail, 37 skipped (no `TEST_DATABASE_URL`, so the new in-house DB test did not run). `npm run build` passed. Live: job 1 (Meesho, AWB VLR083002308587) reached the form, Meesho showed its packaging-policy "not eligible" message, the bot set the job to `not_eligible`, closed Edge and kept polling. Meesho's ticket list still shows no ticket after 14 Oct, so nothing was filed.
+- **Ran:** `npm run typecheck` passed. `npm test`: 428 tests, 391 pass, 0 fail, 37 skipped (no `TEST_DATABASE_URL`, so the new in-house DB test did not run). `npm run build` passed. Live: job 1 (Meesho, AWB [redacted]) reached the form, Meesho showed its packaging-policy "not eligible" message, the bot set the job to `not_eligible`, closed Edge and kept polling. Meesho's ticket list still shows no ticket after 14 Oct, so nothing was filed.
 - **Did not run:** deploy (the live server does not yet set the claim status for `not_eligible`, and job 1 still carries the old "Raise" value in `marketplace_claim_id` until a real ticket overwrites it), `npm run desktop:pack`, or the update of `C:\Return App`.
 - **The next agent must not:** Claim an order Meesho marks not eligible. Count anything but a new numeric Meesho ticket as filed. Let anyone but Inward/Admin receive ironed units. Send Iron Send units to OMSGuru.
 
@@ -3379,9 +3379,9 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 ### 2026-11-07, Pair Programming Agent, Live Real-World Meesho E2E Validation, Hardening & Navigation Enhancements
 
 - **Real-World Live Testing & Verification Executed:**
-  - **Live Backend Claims API:** Verified authenticated queue access via `https://return.youthnic.shop/api/claims/queue` using `operatorAuthorization()`, fetching real pending Meesho claims (#1 through #5) with live tracking IDs (`R2725108455MEO`, `SF4281497425FPL`, etc.).
+  - **Live Backend Claims API:** Verified authenticated queue access via `https://return.youthnic.shop/api/claims/queue` using `operatorAuthorization()`, fetching real pending Meesho claims (#1 through #5) with live tracking IDs (`[redacted]`, `[redacted]`, etc.).
   - **Live Meesho Portal Authentication:** Tested end-to-end automated login on live Meesho Seller Portal (`https://supplier.meesho.com`) with `secretFromEnvironment("Meesho")`, entering credentials and authenticating into seller account `tulipprints` (`yqcue` slug) with cookies saved to profile `profile-meesho`.
-  - **Live Support Ticket Tracking & `checkClaimStatus`:** Navigated to `https://supplier.meesho.com/panel/v3/new/experience/yqcue/support` and extracted 7 real seller tickets. Tested `checkClaimStatus` against real ticket `793974391977`, capturing status `"6 Nov'26 | 07:43 PM | I have received wrong return | Meesho support agent will share an update within 3 hours | Issue RaisedExpect a response by13 Nov'26 | 07:43 PM | Reply"` and screenshot `ticket-status-793974391977.png`.
+  - **Live Support Ticket Tracking & `checkClaimStatus`:** Navigated to `https://supplier.meesho.com/panel/v3/new/experience/yqcue/support` and extracted 7 real seller tickets. Tested `checkClaimStatus` against real ticket `[redacted]`, capturing status `"6 Nov'26 | 07:43 PM | I have received wrong return | Meesho support agent will share an update within 3 hours | Issue RaisedExpect a response by13 Nov'26 | 07:43 PM | Reply"` and screenshot `ticket-status-[redacted].png`.
   - **Live Form Field & Evidence Verification:** Safely navigated through category and subcategory creation forms on live Meesho panel:
     - Customer Return (`support/1/1/create` for "I have received wrong return"): verified fields (`Sub Order Number`, `AWB Number`, `Packet ID`, `Callback Number`, description textarea) and verified upload IDs (`barcode_image_link_6`, `product_image_link_7`, `product_reverse_way_bill_link_8`, `product_openingvideo_link_9`, `attachments_12`).
     - Courier Return / RTO (`support/1/139/create` for "I have received a wrong barcoded package in RTO"): verified upload IDs (`product_image_link_6`, `product_reverse_way_bill_link_7`, `product_openingvideo_link_8`, `attachments_10`).
@@ -3438,10 +3438,10 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
      - Meesho's claim form features 4 mandatory upload boxes (`barcode_image`, `product_images`, `reverse_waybill`, `unboxing_video`) marked with required asterisks and 1 optional `#attachments_12` box for supplementary files.
      - Updated upload verification so that when no extra files are mapped to `attachments`, the optional box is cleanly skipped rather than failing the mandatory evidence gate.
   3. **Live Real-World End-to-End Claim Filing & Verification:**
-     - **Claim #4** (Order `344400518893652096`, Sub-Order `344400518893652096_1`, AWB `R2752538828MEO`): Fully automated preparation, 4 evidence attachments verified with portal-ack, description typed, approved, and submitted on live Meesho portal -> Generated Ticket ID **`794219052322`** (Expected resolution: 16 Nov'26 | 03:40 PM). Follow-up row registered.
-     - **Claim #2** (Order `342207442614944832`, Sub-Order `342207442614944832_1`, AWB `R2744240422FPL`): Fully automated preparation, 5 evidence attachments verified with portal-ack, description typed, approved, and submitted on live Meesho portal -> Generated Ticket ID **`794219443852`** (Expected resolution: 16 Nov'26 | 03:47 PM). Follow-up row registered.
-     - **Claim #5** (Order `342536019516041216`, Sub-Order `342536019516041216_1`, AWB `R2725108455MEO`): Fully automated preparation, 4 evidence attachments verified with portal-ack, description typed, approved, and submitted on live Meesho portal -> Generated Ticket ID **`794219857178`** (Expected resolution: 16 Nov'26 | 03:54 PM). Follow-up row registered.
-     - **Claim #3** (Order `341378275264922945`, Sub-Order `341378275264922945_1`, AWB `SF4281497425FPL`): Safely halted and flagged `manual_intervention_required` because it is an RTO shipment recorded as generic `wrong_return`, and Meesho requires RTO-specific category selection (*"I have received a wrong barcoded package in RTO"*).
+     - **Claim #4** (Order `[redacted]`, Sub-Order `[redacted]`, AWB `[redacted]`): Fully automated preparation, 4 evidence attachments verified with portal-ack, description typed, approved, and submitted on live Meesho portal -> Generated Ticket ID **`[redacted]`** (Expected resolution: 16 Nov'26 | 03:40 PM). Follow-up row registered.
+     - **Claim #2** (Order `[redacted]`, Sub-Order `[redacted]`, AWB `[redacted]`): Fully automated preparation, 5 evidence attachments verified with portal-ack, description typed, approved, and submitted on live Meesho portal -> Generated Ticket ID **`[redacted]`** (Expected resolution: 16 Nov'26 | 03:47 PM). Follow-up row registered.
+     - **Claim #5** (Order `[redacted]`, Sub-Order `[redacted]`, AWB `[redacted]`): Fully automated preparation, 4 evidence attachments verified with portal-ack, description typed, approved, and submitted on live Meesho portal -> Generated Ticket ID **`[redacted]`** (Expected resolution: 16 Nov'26 | 03:54 PM). Follow-up row registered.
+     - **Claim #3** (Order `[redacted]`, Sub-Order `[redacted]`, AWB `[redacted]`): Safely halted and flagged `manual_intervention_required` because it is an RTO shipment recorded as generic `wrong_return`, and Meesho requires RTO-specific category selection (*"I have received a wrong barcoded package in RTO"*).
   4. **Live Portal Ticket Inspection & Status Mapping:**
      - Scraped and correlated all 9 active tickets on Meesho seller account `tulipprints` (`yqcue`) with internal Scan IDs, Order Item IDs, AWBs, and expected response times.
 - **Files Changed:**
@@ -3649,7 +3649,7 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 
 ### 2026-11-17, Kimi Code: Meesho end-to-end verification + cycle-watchdog incident fix (v1.3.6)
 
-- **Verification (3-agent swarm, all evidence in docs/notes/meesho-verification-2026-11-17.md):** Meesho claim + tracking configuration confirmed complete — typecheck ×4 clean, 173/173 Meesho/claims tests green, production backend healthy with three real filed tickets (794219857178 / 794219052322 / 794219443852) and three live follow-up rows; all four desktop PRs (#66-#69) merged; installed engine verified signed-in with the Meesho session and native adapter.
+- **Verification (3-agent swarm, all evidence in docs/notes/meesho-verification-2026-11-17.md):** Meesho claim + tracking configuration confirmed complete — typecheck ×4 clean, 173/173 Meesho/claims tests green, production backend healthy with three real filed tickets ([redacted] / [redacted] / [redacted]) and three live follow-up rows; all four desktop PRs (#66-#69) merged; installed engine verified signed-in with the Meesho session and native adapter.
 - **Incident found + fixed same day:** an internet outage hung an await inside a worker cycle; the cycle never returned, `pollInFlight` stayed true, and the guard-based loops went permanently silent (4+ hours, no error, restart-only recovery — root cause proven from the bot log). Fix: `cycle-watchdog.ts` — hard per-cycle timeouts (filing 20 min, follow-up 8 min) that force-clear in-flight state, reset the panel, report a leased follow-up as `error` for reschedule, log one line, and resume on the next tick. 9 new tests (29 adjacent green); version 1.3.6.
 - **Machine state:** `C:\Program Files\Return App` was found REMOVED externally during the audit; production was restored from a portable 1.3.5 build under `%LOCALAPPDATA%\Return App 1.3.5` (loops verified fresh). The operator should run the Desktop icon installer to restore Program Files + the `ReturnAppClaimBot` task + the autostart Run key (currently dangling).
 - **The next agent must not:** remove the watchdog or raise its budgets without operator sign-off; rely on app restarts as the recovery mechanism; treat an empty `evidence-cache` as data loss (24h working cache by design — backend claim_media is authoritative).
@@ -3985,10 +3985,10 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
   - Connected safely to the production database without logging secrets or reading `.env` directly.
   - Live Database Statistics: 61,869 scans in `receipt_scans`, 28 total records in `claims`, 28 in `claim_automation_jobs` (3 completed, 21 queued, 2 prepared, 4 with tickets), 3 active follow-ups in `claim_automation_follow_ups`, 28 in `claim_tickets`.
   - Audited existing completed real claims with confirmed 12-digit Meesho tickets:
-    - Claim #5: Sub-Order `342536019516041216_1`, AWB `R2725108455MEO`, Ticket ID: `794219857178`. Follow-up active.
-    - Claim #4: Sub-Order `344400518893652096_1`, AWB `R2752538828MEO`, Ticket ID: `794219052322`. Follow-up active.
-    - Claim #2: Sub-Order `342207442614944832_1`, AWB `R2744240422FPL`, Ticket ID: `794219443852`. Follow-up active.
-    - Claim #1: Sub-Order `338243988689977984_1`, Ticket ID: `Raise` (historical legacy artifact before exact ticket parsing).
+    - Claim #5: Sub-Order `[redacted]`, AWB `[redacted]`, Ticket ID: `[redacted]`. Follow-up active.
+    - Claim #4: Sub-Order `[redacted]`, AWB `[redacted]`, Ticket ID: `[redacted]`. Follow-up active.
+    - Claim #2: Sub-Order `[redacted]`, AWB `[redacted]`, Ticket ID: `[redacted]`. Follow-up active.
+    - Claim #1: Sub-Order `[redacted]`, Ticket ID: `Raise` (historical legacy artifact before exact ticket parsing).
 - **Ticket ID Lifecycle Architecture**:
   - Confirmed where ticket IDs are written and surfaced upon successful submission:
     1. `claim_automation_jobs.marketplace_claim_id`: Persisted on completion (`stage = 'completed'`).
@@ -4003,7 +4003,7 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
   - Jobs 26 to 28 (3 claims) correctly halted at pre-flight with `manual_intervention_required`: parcel condition was marked `Unknown` at bench scan, preventing automatic submission with unverified legal liability.
 - **Identified & Fixed Critical 18-Digit Meesho Sub-Order Truncation Bug**:
   - `desktop-agent/src/marketplaces/meesho.ts`:
-    - In `findExistingTicketForOrder`, changed regex from `\d{9,15}` to `\d{8,25}`. Real Meesho sub-orders are 18 digits (e.g. `345847242806503426_1`). The old 15-digit limit truncated the suborder to `345847242806503`, failing exact order ticket matching.
+    - In `findExistingTicketForOrder`, changed regex from `\d{9,15}` to `\d{8,25}`. Real Meesho sub-orders are 18 digits (e.g. `900000000000000001_1`, synthetic). The old 15-digit limit truncated the suborder to `900000000000000`, failing exact order ticket matching.
     - In `findExistingTicketForOrder`, added word boundaries `\b\d{9,15}\b` when finding candidate ticket IDs so that 18-digit suborders in the table row are never partially sliced and misidentified as ticket IDs.
     - In `MeeshoAutomation.execute()`, updated `known` exclusion set regex to `\d{8,25}` to encompass full 18-digit suborders.
   - `desktop-agent/meesho-issues.test.ts`:
@@ -4054,8 +4054,8 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
     - `ready_for_claim`: 17 claims (Meesho).
     - `waiting_for_approval`: 6 claims (Meesho).
     - `approved`: 2 claims (Meesho) with confirmed payouts:
-      - Claim #2: Sub-Order `342207442614944832_1`, AWB `R2744240422FPL`, Ticket `794219443852`, Approved Amount: **₹618.24**.
-      - Claim #4: Sub-Order `344400518893652096_1`, AWB `R2752538828MEO`, Ticket `794219052322`, Approved Amount: **₹258.33**.
+      - Claim #2: Sub-Order `[redacted]`, AWB `[redacted]`, Ticket `[redacted]`, Approved Amount: **₹618.24**.
+      - Claim #4: Sub-Order `[redacted]`, AWB `[redacted]`, Ticket `[redacted]`, Approved Amount: **₹258.33**.
       - Total Approved Payout: **₹876.57**.
     - `rejected`: 0 claims permanently rejected.
     - `manual_action_required`: 1 claim.

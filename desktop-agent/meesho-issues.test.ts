@@ -163,10 +163,11 @@ describe("Meesho already-filed check", () => {
   })
 
   it("handles real 18-digit Meesho sub-orders and 12-digit ticket IDs without truncation", () => {
+    // Synthetic values in the real shape: the matcher reads pure digit runs, so no SYN- prefix.
     const rows = [
-      ["Ticket 794219857178", "Sub Order 345847242806503426_1", "Resolved"],
+      ["Ticket 900000000101", "Sub Order 900000000000000001_1", "Resolved"],
     ]
-    assert.equal(findExistingTicketForOrder(rows, ["345847242806503426_1"]), "794219857178")
+    assert.equal(findExistingTicketForOrder(rows, ["900000000000000001_1"]), "900000000101")
   })
 })
 

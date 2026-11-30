@@ -147,9 +147,9 @@ describe('filterFollowUps', () => {
       marketplace: 'meesho',
       accountName: 'Ethnic Junction',
       orderNumber: 'ORD-101',
-      subOrderId: '342207442614944832_1',
-      awb: 'R2744240422FPL',
-      marketplaceClaimId: '794219443852',
+      subOrderId: 'SYN-900000000000000001_1',
+      awb: 'SYN-AWB-0001',
+      marketplaceClaimId: 'SYN-900000000101',
       claimStatus: 'approved',
       statusAtLastCheck: 'Claim approved for ₹618.24',
       approvedAmount: 618.24,
@@ -167,9 +167,9 @@ describe('filterFollowUps', () => {
       marketplace: 'meesho',
       accountName: 'VB Exports',
       orderNumber: 'ORD-102',
-      subOrderId: '344400518893652096_1',
-      awb: 'R2752538828MEO',
-      marketplaceClaimId: '794219052322',
+      subOrderId: 'SYN-900000000000000002_1',
+      awb: 'SYN-AWB-0002',
+      marketplaceClaimId: 'SYN-900000000102',
       claimStatus: 'in_progress',
       statusAtLastCheck: 'Please provide clear unboxing video within 24 hours',
       claimAmount: 499.0,
@@ -230,13 +230,13 @@ describe('filterFollowUps', () => {
   })
 
   it('filters by search query matching Ticket ID', () => {
-    const result = filterFollowUps(sampleRows, '794219443852', 'all', 'all')
+    const result = filterFollowUps(sampleRows, 'SYN-900000000101', 'all', 'all')
     assert.equal(result.length, 1)
     assert.equal(result[0]?.id, 1)
   })
 
   it('filters by search query matching Sub-Order ID', () => {
-    const result = filterFollowUps(sampleRows, '344400518893652096_1', 'all', 'all')
+    const result = filterFollowUps(sampleRows, 'SYN-900000000000000002_1', 'all', 'all')
     assert.equal(result.length, 1)
     assert.equal(result[0]?.id, 2)
   })
