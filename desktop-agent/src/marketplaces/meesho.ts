@@ -185,9 +185,13 @@ const NEGATED_APPROVAL_RE = /\b(?:not|never|cannot|can't|isn't|wasn't|couldn't|c
 const PENDING_YET_RE = /\byet\b/i
 const NEGATED_PAYOUT_RE = /\b(?:not|never|hasn't|haven't)\b(?:\s+\w+){0,3}\s+\b(?:settled|credited|paid)\b/i
 const STANDALONE_OPEN_RE = /\bstatus\s*:?\s*open\b|^open(?:\s+ticket)?$|\bticket\s+(?:is\s+)?open\b/i
+// A conditional/future clause ("make sure our claim will be approved", "otherwise your
+// claim will be rejected", "if approved") is not a verdict: our own claim description
+// and portal instructions use them on undecided tickets.
+const CONDITIONAL_VERDICT_RE = /\b(?:if|once|when|unless|otherwise|else|will|would|may|might|make\s+sure)\b[^.;!?\n]*?\b(?:approved|accepted|rejected|declined|denied|credited|settled|paid)\b/gi
 
 function classifyTicketPageLine(line: string): MeeshoTicketPageNormalizedStatus {
-  const lowered = line.toLowerCase()
+  const lowered = line.toLowerCase().replace(CONDITIONAL_VERDICT_RE, " ")
   const beforeReason = lowered.split(/\s*\|\s*reason\s*[:\-]|\breason\s*[:\-]/i)[0] || lowered
   const hasUnderReviewOrAction = TICKET_PAGE_STATUS_CLASSES
     .filter((c) => c.normalizedStatus === "under_review")
