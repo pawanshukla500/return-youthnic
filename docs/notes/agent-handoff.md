@@ -3997,7 +3997,7 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
     4. `claim_tickets.ticket_code`: Synced into the Return Scan Register with status `'Raised'`.
     5. UI Surface: Displayed in `/register` (Ticket badge), `/claims` (Claim Detail modal and copy button), and Desktop App (Ticket Follow-Ups tab).
 - **Auditing & Testing 10 Real Claims from Live Database**:
-  - Inspected and tested the top 10 queued real claims (Jobs 19 to 28) using `server/scripts/test-real-claims.ts`.
+  - Inspected and tested the top 10 queued real claims (Jobs 19 to 28) using a one-off script against the live database (removed on 2026-11-30: it ran without account scope against production data and drove a fake browser, so its results proved nothing).
   - Verified real warehouse evidence files in `claim_media` (`reverse_waybill`, `unboxing_video`, `product_images`, `attachments`).
   - Jobs 19 to 25 (7 claims) succeeded through the complete automation pipeline: login verification -> support category -> form fields (suborder, AWB, flyer) -> packet state ('Tampered') -> 4-5 evidence uploads verified with portal ack -> dynamic description -> submission -> ticket extraction.
   - Jobs 26 to 28 (3 claims) correctly halted at pre-flight with `manual_intervention_required`: parcel condition was marked `Unknown` at bench scan, preventing automatic submission with unverified legal liability.
