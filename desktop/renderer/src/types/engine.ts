@@ -188,7 +188,7 @@ export type SchedulerToggleResponse = {
   isRunning: boolean
 }
 
-/** POST /api/scheduler/poll-now → { ok } */
+/** POST /api/scheduler/poll-now and POST /api/follow-ups/poll-now → { ok } */
 export type OkResponse = {
   ok: boolean
 }

@@ -755,7 +755,19 @@ function ClaimDetailModal({
               )}
               <div className="claim-detail-row">
                 <span className="label">Packet State</span>
-                <span className="val"><Badge tone="warning">Tampered</Badge></span>
+                <span className="val">
+                  <Badge
+                    tone={
+                      claim.packetState === "Intact"
+                        ? "success"
+                        : claim.packetState === "Tampered"
+                          ? "warning"
+                          : "danger"
+                    }
+                  >
+                    {claim.packetState || "Unknown"}
+                  </Badge>
+                </span>
               </div>
               {claim.totalPrice > 0 && (
                 <div className="claim-detail-row">
@@ -1095,6 +1107,7 @@ function CreateClaimModal({
   const [lookupResult, setLookupResult] = useState<ClaimReturnLookup | null>(null)
   const [selectedTemplateId, setSelectedTemplateId] = useState("")
   const [selectedReason, setSelectedReason] = useState("wrong_return")
+  const [packetState, setPacketState] = useState<"Tampered" | "Intact">("Tampered")
   const [subOrderNumber, setSubOrderNumber] = useState("")
   const [awbNumber, setAwbNumber] = useState("")
   const [packetId, setPacketId] = useState("")
@@ -1111,12 +1124,13 @@ function CreateClaimModal({
     subOrderVal: string,
     awbVal: string,
     pktVal: string,
+    pktStateVal: string = packetState,
   ) => {
     const subId = subOrderVal || res.subOrderId || res.orderId
     const awbNo = awbVal || res.awb || res.trackingNumber
     const pId = pktVal || res.packetId || "NA"
     const masterSku = res.items[0]?.masterSku || res.items[0]?.sku || "item"
-    const packetState = "Tampered"
+    const effectivePacketState = pktStateVal || "Tampered"
 
     if (reasonCode === "missing_items") {
       let missingDesc = "one or more item/s"
@@ -1126,23 +1140,23 @@ function CreateClaimModal({
           .join(", ")
       }
       const amtStr = res.missingAmount > 0 ? `Total claim amount: ₹${res.missingAmount}.\n` : ""
-      return `Team,\n\nPlease Note This Sub Order ID ${subId} has item/s missing in the return package: ${missingDesc}.\n${amtStr}Please check attached all proof and video and make sure our claim will be approved.\n\nSub Order ID: ${subId}\nAWB Number: ${awbNo}\nState of the packet: ${packetState}\nPacket ID: ${pId}\n\nRegards,\nReturn Team Tullipprints`
+      return `Team,\n\nPlease Note This Sub Order ID ${subId} has item/s missing in the return package: ${missingDesc}.\n${amtStr}Please check attached all proof and video and make sure our claim will be approved.\n\nSub Order ID: ${subId}\nAWB Number: ${awbNo}\nState of the packet: ${effectivePacketState}\nPacket ID: ${pId}\n\nRegards,\nReturn Team Tullipprints`
     }
 
     if (reasonCode === "wrong_barcode_rto") {
-      return `Team,\n\nPlease Note This Sub Order ID ${subId} has received a wrong barcoded package in RTO instead of ordered item (${masterSku}). Outer package barcode label does not match our return manifest. Please check attached proof and video and make sure our claim will be approved.\n\nSub Order ID: ${subId}\nAWB Number: ${awbNo}\nState of the packet: ${packetState}\nPacket ID: ${pId}\n\nRegards,\nReturn Team Tullipprints`
+      return `Team,\n\nPlease Note This Sub Order ID ${subId} has received a wrong barcoded package in RTO instead of ordered item (${masterSku}). Outer package barcode label does not match our return manifest. Please check attached proof and video and make sure our claim will be approved.\n\nSub Order ID: ${subId}\nAWB Number: ${awbNo}\nState of the packet: ${effectivePacketState}\nPacket ID: ${pId}\n\nRegards,\nReturn Team Tullipprints`
     }
 
     if (reasonCode === "damaged_return") {
-      return `Team,\n\nPlease Note This Sub Order ID ${subId} has received damaged return product (${masterSku}). Product arrived physically damaged/torn. Please check attached proof and video and make sure our claim will be approved.\n\nSub Order ID: ${subId}\nAWB Number: ${awbNo}\nState of the packet: ${packetState}\nPacket ID: ${pId}\n\nRegards,\nReturn Team Tullipprints`
+      return `Team,\n\nPlease Note This Sub Order ID ${subId} has received damaged return product (${masterSku}). Product arrived physically damaged/torn. Please check attached proof and video and make sure our claim will be approved.\n\nSub Order ID: ${subId}\nAWB Number: ${awbNo}\nState of the packet: ${effectivePacketState}\nPacket ID: ${pId}\n\nRegards,\nReturn Team Tullipprints`
     }
 
     if (reasonCode === "used_product") {
-      return `Team,\n\nPlease Note This Sub Order ID ${subId} has received used/soiled product as return instead of fresh ${masterSku}. Returned product shows evident signs of wear/use. Please check attached proof and video and make sure our claim will be approved.\n\nSub Order ID: ${subId}\nAWB Number: ${awbNo}\nState of the packet: ${packetState}\nPacket ID: ${pId}\n\nRegards,\nReturn Team Tullipprints`
+      return `Team,\n\nPlease Note This Sub Order ID ${subId} has received used/soiled product as return instead of fresh ${masterSku}. Returned product shows evident signs of wear/use. Please check attached proof and video and make sure our claim will be approved.\n\nSub Order ID: ${subId}\nAWB Number: ${awbNo}\nState of the packet: ${effectivePacketState}\nPacket ID: ${pId}\n\nRegards,\nReturn Team Tullipprints`
     }
 
     // Default: wrong_return
-    return `Team,\n\nPlease Note This Sub Order ID ${subId} Has received Us the wrong please check attached all the prrof and video and and make sure we claim will be approved )\n\nSub Order ID: ${subId}\nAWB Number: ${awbNo}\nState of the packet: ${packetState}\nPacket ID: ${pId}\n\nRegards,\nReturn Team Tullipprints`
+    return `Team,\n\nPlease Note This Sub Order ID ${subId} Has received Us the wrong please check attached all the prrof and video and and make sure we claim will be approved )\n\nSub Order ID: ${subId}\nAWB Number: ${awbNo}\nState of the packet: ${effectivePacketState}\nPacket ID: ${pId}\n\nRegards,\nReturn Team Tullipprints`
   }
 
   const handleSearch = async () => {
@@ -1164,9 +1178,11 @@ function CreateClaimModal({
 
       if (data.templates[0]) setSelectedTemplateId(String(data.templates[0].id))
       const initialReason = data.standardReasons[0]?.code || "wrong_return"
+      const initialPacketState: "Tampered" | "Intact" = initialReason === "damaged_return" ? "Intact" : "Tampered"
       setSelectedReason(initialReason)
+      setPacketState(initialPacketState)
       setClaimTitle(data.standardReasons[0]?.suggestedTitle || "I have received wrong return")
-      setClaimContent(generateDescription(initialReason, data, initialSubOrder, initialAwb, initialPacket))
+      setClaimContent(generateDescription(initialReason, data, initialSubOrder, initialAwb, initialPacket, initialPacketState))
     } catch (err: any) {
       setFormError(err.message || "No matching return found.")
       setLookupResult(null)
@@ -1176,13 +1192,15 @@ function CreateClaimModal({
   }
 
   const handleReasonChange = (code: string) => {
+    const nextPacketState: "Tampered" | "Intact" = code === "damaged_return" ? "Intact" : packetState
     setSelectedReason(code)
+    setPacketState(nextPacketState)
     if (!lookupResult) return
     const match = lookupResult.standardReasons.find((r) => r.code === code)
     if (match) {
       setClaimTitle(match.suggestedTitle)
     }
-    setClaimContent(generateDescription(code, lookupResult, subOrderNumber, awbNumber, packetId))
+    setClaimContent(generateDescription(code, lookupResult, subOrderNumber, awbNumber, packetId, nextPacketState))
   }
 
   const copySubOrder = () => {
@@ -1207,7 +1225,7 @@ function CreateClaimModal({
           subOrderId: subOrderNumber.trim() || lookupResult.subOrderId || lookupResult.orderId,
           awb: awbNumber.trim() || lookupResult.awb || lookupResult.trackingNumber,
           orderId: lookupResult.orderId,
-          packetState: "Tampered",
+          packetState,
           packetId: packetId.trim() || lookupResult.packetId || "NA",
           customerName: lookupResult.customerName,
           totalPrice: lookupResult.totalPrice,
@@ -1442,18 +1460,25 @@ function CreateClaimModal({
                 />
               </div>
 
-              {/* State of the packet (ALWAYS Tampered) */}
+              {/* State of the packet */}
               <div>
                 <label style={{ fontSize: 13, fontWeight: 600 }}>State of the packet *</label>
                 <select
-                  disabled
-                  value="Tampered"
-                  style={{ width: "100%", marginTop: 4, padding: "8px 10px", borderRadius: 6, border: "1px solid #cbd5e1", background: "#f1f5f9", cursor: "not-allowed" }}
+                  value={packetState}
+                  onChange={(e) => {
+                    const next = e.target.value === "Intact" ? "Intact" : "Tampered"
+                    setPacketState(next)
+                    if (lookupResult) {
+                      setClaimContent(generateDescription(selectedReason, lookupResult, subOrderNumber, awbNumber, packetId, next))
+                    }
+                  }}
+                  style={{ width: "100%", marginTop: 4, padding: "8px 10px", borderRadius: 6, border: "1px solid #cbd5e1", background: "#ffffff" }}
                 >
-                  <option value="Tampered">Tampered (Auto-fixed for claims)</option>
+                  <option value="Tampered">Tampered</option>
+                  <option value="Intact">Intact</option>
                 </select>
                 <small style={{ color: "var(--muted)", fontSize: 11, display: "block", marginTop: 2 }}>
-                  Per Meesho Claim Policy, return claims must always have packet state selected as Tampered.
+                  Match the actual outer parcel condition observed on camera (Tampered for wrong/missing/opened packets, Intact for damaged-inside-sealed-box or intact RTO packets).
                 </small>
               </div>
 

@@ -103,8 +103,8 @@ export function extractMeeshoResolution(text: string): { rejectionReason?: strin
   const result: { rejectionReason?: string; approvedAmount?: number } = {}
 
   // Approved amount detection
-  const amtMatch = text.match(/(?:approved(?:\s+(?:compensation|for|amount|claim))*|compensation(?:\s+amount)?|refund\s+amount|credit(?:ed)?)\s*(?:is|of|:)?\s*(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)/i)
-    || text.match(/(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(?:approved|credited|refunded|compensation)/i)
+  const amtMatch = text.match(/(?:approved(?:\s+(?:compensation|for|amount|claim))*|compensation(?:\s+amount)?|settlement(?:\s+amount)?|payout(?:\s+amount)?|refund(?:\s+amount)?|credit(?:ed)?(?:\s+amount)?)\s*(?:is|of|:)?\s*(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)/i)
+    || text.match(/(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(?:approved|credited|refunded|compensation|settled)/i)
   if (amtMatch) {
     const num = parseFloat(amtMatch[1].replace(/,/g, ""))
     if (!isNaN(num) && num > 0) result.approvedAmount = num
@@ -153,23 +153,25 @@ export type MeeshoTicketPageNormalizedStatus =
 
 /**
  * Deterministic keyword classes for the per-ticket deep-link page, checked in
- * priority order (first class with a keyword substring in the line wins; the
- * first keyword within the class wins). Ported from the operator's legacy
- * meesho_tracker.py fallback, re-targeted at the table reader/server vocabulary.
+ * priority order so earlier nav/timeline headers ("Open", "Ticket created",
+ * "In Progress") never mask a later terminal decision ("Approved", "Rejected",
+ * "Credited"). Bare "Resolved" stays excluded so it matches parseMeeshoTicketRow
+ * and server normalizeFollowUpStatus, never turning a "Resolved" rejection page
+ * into an approval.
  */
 const TICKET_PAGE_STATUS_CLASSES: ReadonlyArray<{
   normalizedStatus: Exclude<MeeshoTicketPageNormalizedStatus, undefined>
   keywords: readonly string[]
 }> = [
-  { normalizedStatus: "rejected", keywords: ["rejected", "not eligible", "denied", "invalid claim", "not approved", "claim rejected"] },
-  { normalizedStatus: "approved", keywords: ["approved", "resolved", "claim approved"] },
-  { normalizedStatus: "paid", keywords: ["credited", "settled", "refund issued", "payment processed"] },
+  { normalizedStatus: "rejected", keywords: ["rejected", "not eligible", "denied", "invalid claim", "not approved", "claim rejected", "declined"] },
+  { normalizedStatus: "approved", keywords: ["approved", "claim approved", "claim accepted"] },
+  { normalizedStatus: "paid", keywords: ["credited", "settled", "refund issued", "payment processed", "payment done", "payment completed", "payment released", "claim paid"] },
   // Response/action-needed wording shares the server's "under_review" bucket; the
   // matched phrase stays visible in statusText so the operator sees what is asked.
-  { normalizedStatus: "under_review", keywords: ["please provide", "waiting for you", "share proof", "action required", "reply required"] },
+  { normalizedStatus: "under_review", keywords: ["please provide", "waiting for you", "share proof", "action required", "reply required", "seller response"] },
   { normalizedStatus: "under_review", keywords: ["pending", "in progress", "under review", "awaiting"] },
   { normalizedStatus: "escalated", keywords: ["escalated"] },
-  { normalizedStatus: "submitted", keywords: ["open", "ticket created"] },
+  { normalizedStatus: "submitted", keywords: ["ticket created", "ticket open"] },
 ]
 
 /** Status-chip-like lines: short banner/chip text is a more reliable verdict than body copy. */
@@ -179,12 +181,38 @@ const TICKET_PAGE_STATUS_TEXT_MAX_CHARS = 200
 /** Cap for the raw page text extracted from the ticket page. */
 export const TICKET_PAGE_TEXT_MAX_CHARS = 8000
 
+const NEGATED_APPROVAL_RE = /\b(?:not|never|cannot|can't|isn't|wasn't|couldn't|could not)\b(?:\s+\w+){0,3}\s+\b(?:approved|accepted)\b/i
+const PENDING_YET_RE = /\byet\b/i
+const NEGATED_PAYOUT_RE = /\b(?:not|never|hasn't|haven't)\b(?:\s+\w+){0,3}\s+\b(?:settled|credited|paid)\b/i
+const STANDALONE_OPEN_RE = /\bstatus\s*:?\s*open\b|^open(?:\s+ticket)?$|\bticket\s+(?:is\s+)?open\b/i
+
+function classifyTicketPageLine(line: string): MeeshoTicketPageNormalizedStatus {
+  const lowered = line.toLowerCase()
+  const beforeReason = lowered.split(/\s*\|\s*reason\s*[:\-]|\breason\s*[:\-]/i)[0] || lowered
+  const hasUnderReviewOrAction = TICKET_PAGE_STATUS_CLASSES
+    .filter((c) => c.normalizedStatus === "under_review")
+    .some((c) => c.keywords.some((kw) => lowered.includes(kw)))
+
+  if (
+    /\breject|\bdeclin|\bdenied\b|\bnot eligible\b|\binvalid claim\b/i.test(lowered)
+    || (NEGATED_APPROVAL_RE.test(beforeReason) && !PENDING_YET_RE.test(beforeReason))
+  ) {
+    return "rejected"
+  }
+  if (hasUnderReviewOrAction || PENDING_YET_RE.test(beforeReason) || NEGATED_PAYOUT_RE.test(beforeReason)) {
+    return "under_review"
+  }
+  for (const cls of TICKET_PAGE_STATUS_CLASSES) {
+    if (cls.keywords.some((keyword) => lowered.includes(keyword))) return cls.normalizedStatus
+  }
+  if (STANDALONE_OPEN_RE.test(lowered)) return "submitted"
+  return undefined
+}
+
 /**
- * Classifies raw per-ticket page text into a deterministic status, scanning
- * line-by-line in two passes: short status-chip-like lines first, then all lines.
- * Pure so fixtures can test it without a browser. Returns the matched line
- * trimmed (max 200 chars) as statusText; empty or unmatched text yields
- * normalizedStatus undefined and statusText "".
+ * Classifies raw per-ticket page text into a deterministic status across
+ * priority tiers (terminal decisions -> progress/escalated -> open), preferring
+ * short status-chip lines over long body prose within each tier.
  */
 export function classifyMeeshoTicketPageText(text: string): {
   statusText: string
@@ -196,20 +224,27 @@ export function classifyMeeshoTicketPageText(text: string): {
     .filter(Boolean)
   if (!lines.length) return { statusText: "", normalizedStatus: undefined }
 
-  const matches = (line: string): MeeshoTicketPageNormalizedStatus => {
-    const lowered = line.toLowerCase()
-    for (const cls of TICKET_PAGE_STATUS_CLASSES) {
-      if (cls.keywords.some((keyword) => lowered.includes(keyword))) return cls.normalizedStatus
-    }
-    return undefined
-  }
+  const classified = lines.map((line) => ({
+    line,
+    isChip: line.length <= TICKET_PAGE_CHIP_LINE_MAX_CHARS,
+    status: classifyTicketPageLine(line),
+  }))
 
-  const chipLike = lines.filter((line) => line.length <= TICKET_PAGE_CHIP_LINE_MAX_CHARS)
-  for (const pass of [chipLike, lines]) {
-    for (const line of pass) {
-      const normalizedStatus = matches(line)
-      if (normalizedStatus) {
-        return { statusText: line.trim().slice(0, TICKET_PAGE_STATUS_TEXT_MAX_CHARS), normalizedStatus }
+  const passes: Array<{ isChip?: boolean; statuses: readonly Exclude<MeeshoTicketPageNormalizedStatus, undefined>[] }> = [
+    { isChip: true, statuses: ["rejected", "approved", "paid"] },
+    { statuses: ["rejected", "approved", "paid"] },
+    { isChip: true, statuses: ["under_review", "escalated"] },
+    { statuses: ["under_review", "escalated"] },
+    { isChip: true, statuses: ["submitted"] },
+    { statuses: ["submitted"] },
+  ]
+  for (const pass of passes) {
+    for (const targetStatus of pass.statuses) {
+      const hit = classified.find(
+        (entry) => entry.status === targetStatus && (pass.isChip === undefined || entry.isChip === pass.isChip),
+      )
+      if (hit) {
+        return { statusText: hit.line.slice(0, TICKET_PAGE_STATUS_TEXT_MAX_CHARS), normalizedStatus: targetStatus }
       }
     }
   }
@@ -516,19 +551,26 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         await this.delay(1500)
       }
 
-      // Check for subcategory tabs (Customer Return vs Courier Return / RTO)
-      if (isRto) {
-        logger.info("Return type is RTO/Courier Return. Selecting Courier Return subcategory...")
-        for (const tab of ["Courier Return", "Courier Return (RTO)", "RTO", "RTO Returns"]) {
-          const clicked = await this.browser.clickVisibleLabel(tab)
-          if (clicked) {
-            await this.delay(1000)
-            break
+      const tryOpenIssueInCurrentTab = async (attempts: number): Promise<void> => {
+        for (let attempt = 0; attempt < attempts && !openedIssue; attempt++) {
+          if (attempt % 2 === 0) {
+            await this.browser.clickVisibleLabel(issueLabel)
+          } else {
+            const dom = await this.browser.clickLabelInDom(issueLabel)
+            await this.delay(1500)
+            if (dom.href && !(await issueOpen())) {
+              await this.browser.navigate(dom.href)
+              await this.waitForContent()
+            }
           }
+          await this.delay(1500)
+          openedIssue = await issueOpen()
         }
-      } else {
-        logger.info("Return type is Customer Return. Selecting Customer Return subcategory...")
-        for (const tab of ["Customer Return", "Customer Returns"]) {
+      }
+
+      const selectSubcategoryTab = async (tabs: readonly string[], label: string): Promise<void> => {
+        logger.info(`Return type is ${label}. Selecting ${label} subcategory...`)
+        for (const tab of tabs) {
           const clicked = await this.browser.clickVisibleLabel(tab)
           if (clicked) {
             await this.delay(1000)
@@ -537,20 +579,26 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         }
       }
 
-      for (let attempt = 0; attempt < 6 && !openedIssue; attempt++) {
-        if (attempt % 2 === 0) {
-          await this.browser.clickVisibleLabel(issueLabel)
-        } else {
-          const dom = await this.browser.clickLabelInDom(issueLabel)
-          await this.delay(1500)
-          if (dom.href && !(await issueOpen())) {
-            await this.browser.navigate(dom.href)
-            await this.waitForContent()
-          }
-        }
-        await this.delay(1500)
-        openedIssue = await issueOpen()
+      // Check for subcategory tabs (Customer Return vs Courier Return / RTO)
+      if (isRto) {
+        await selectSubcategoryTab(["Courier Return", "Courier Return (RTO)", "RTO", "RTO Returns"], "Courier Return / RTO")
+      } else {
+        await selectSubcategoryTab(["Customer Return", "Customer Returns"], "Customer Return")
       }
+
+      await tryOpenIssueInCurrentTab(6)
+
+      // Legacy RTO claims marked with a Customer Return issue code (e.g. "wrong_return")
+      // live on Meesho's Customer Return tab rather than Courier Return; retry that tab
+      // with the exact same issueLabel without substituting another issue code.
+      const isCustomerCategoryCode = ["wrong_return", "missing_items", "damaged_return", "used_product"].includes(
+        this.job.claim.marketplaceIssueCode,
+      )
+      if (!openedIssue && isRto && isCustomerCategoryCode) {
+        await selectSubcategoryTab(["Customer Return", "Customer Returns"], "Customer Return")
+        await tryOpenIssueInCurrentTab(4)
+      }
+
       if (!openedIssue) {
         const pickedByAi = await this.tryAiControlFallback(
           "select_issue_category",
@@ -565,11 +613,15 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     }
     if (!openedIssue) {
       const href = await this.browser.evaluate<string>(`window.location.href`)
+      const rtoHint =
+        /rto|courier/i.test(this.job.claim.returnType || "") && this.job.claim.marketplaceIssueCode === "wrong_return"
+          ? " Note: this RTO claim still carries Customer Return issue 'wrong_return' (verify if it needs 'wrong_barcode_rto')."
+          : ""
       return {
         success: false,
         stage: "manual_intervention_required",
         checkpoint: "category_open_failed",
-        manualActionReason: `The Meesho issue page for "${issueLabel}" did not open (page: ${href}). An operator must navigate to the right category by hand.`,
+        manualActionReason: `The Meesho issue page for "${issueLabel}" did not open (page: ${href}). An operator must navigate to the right category by hand.${rtoHint}`,
       }
     }
 
@@ -603,7 +655,8 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     }
 
     // Step 6: Fill the Claim Form
-    const subOrderId = this.job.claim.subOrderId || this.job.claim.orderNumber
+    const rawSubOrder = (this.job.claim.subOrderId || this.job.claim.orderNumber || "").trim()
+    const subOrderId = rawSubOrder.includes(",") ? rawSubOrder.split(",")[0].trim() : rawSubOrder
     logger.info(`Filling claim details for Sub-Order: ${subOrderId}...`)
 
     // Sub-order ID / Order ID input
@@ -863,12 +916,14 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       chosen.forEach((file) => attachedFiles.add(file))
       logger.info(`Attached ${chosen.length} file(s) to ${rawId}; verifying portal acknowledgement…`)
       let ack: { files: number; ack: boolean; error: string } = { files: 0, ack: false, error: "no acknowledgement yet" }
+      const expectedBasenames = JSON.stringify(chosen.map((f) => path.basename(f).toLowerCase()))
       const ackMaxPolls = isVideoBox ? 16 : 8
       for (let poll = 0; poll < ackMaxPolls; poll++) {
         await this.delay(poll === 0 ? 900 : 750)
-        // Portal acknowledgement: files.length AND a visible ack near the input
-        // (file name, thumbnail, success chip) with no error text. The portal may
-        // reset the input after upload, so files.length alone never counts.
+        // Portal acknowledgement: visible confirmation near the input (uploaded file
+        // name, thumbnail/preview element, or uploaded chip) with no error text.
+        // `files.length` alone never counts because setFileInputFiles populates it
+        // even before (or even if) the portal uploads the asset.
         ack = await this.browser.evaluate<{ files: number; ack: boolean; error: string }>(`
           (() => {
             const input = document.querySelector(${JSON.stringify(`#${rawId}`)});
@@ -876,11 +931,15 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
             const files = input.files ? input.files.length : 0;
             const scope = (input.closest('div, section, li, td') || input.parentElement || document.body);
             const text = ((scope && scope.innerText) || '').slice(0, 2000);
-            const hasName = /\\.(jpe?g|png|webp|mp4|webm|mov)\\b/i.test(text) || /uploaded|attached|success|preview/i.test(text);
-            const hasThumb = Boolean(scope && scope.querySelector && scope.querySelector('img, video, canvas'));
+            const loweredText = text.toLowerCase();
+            const expectedNames = ${expectedBasenames};
+            const hasChosenName = expectedNames.some((n) => n && loweredText.includes(n));
+            const hasName = hasChosenName || /[^\\s/.\\\\]+\\.(jpe?g|png|webp|mp4|webm|mov)\\b/i.test(text);
+            const hasChip = /\\b(?:uploaded|attached|successfully|upload\\s*complete|remove\\s*file)\\b/i.test(text);
+            const hasThumb = Boolean(scope && scope.querySelector && scope.querySelector('img[src], video[src], video, canvas'));
             const errEl = scope ? Array.from(scope.querySelectorAll('*')).find((el) => el.childElementCount === 0 && /error|failed|invalid|exceed|limit|required/i.test(el.textContent || '') && (el.textContent || '').trim().length > 8) : null;
             const error = errEl ? (errEl.textContent || '').trim().slice(0, 200) : '';
-            return { files, ack: Boolean((files > 0 || hasName || hasThumb) && !error), error };
+            return { files, ack: Boolean((hasName || hasChip || hasThumb) && !error), error };
           })()
         `).catch(() => ({ files: 0, ack: false, error: "ack read failed" }))
         if (ack.error || ack.ack) break

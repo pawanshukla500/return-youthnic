@@ -131,6 +131,13 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
         }
       }
 
+      // Only overwrite packet_state_snapshot when the caller explicitly supplied a
+      // verified Intact/Tampered value; an omitted or "Unknown" value preserves any
+      // existing verified observation on the claim row.
+      const rawPacketState = text(body.packetState)
+      const normalizedPacketState = rawPacketState ? normalizeMeeshoPacketState(rawPacketState) : "Unknown"
+      const packetStateUpdate = normalizedPacketState === "Unknown" ? "" : normalizedPacketState
+
       // Update snapshots on claims row
       await db.query(
         `UPDATE claims
@@ -154,7 +161,7 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
           text(body.packetId),
           text(body.subOrderId),
           text(body.awb),
-          normalizeMeeshoPacketState(body.packetState),
+          packetStateUpdate,
           text(body.claimContent || body.claimDescription).slice(0, 2000),
           Number(body.missingAmount) || 0,
         ],

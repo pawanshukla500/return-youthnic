@@ -152,16 +152,17 @@ export const MEESHO_SCENARIOS: Record<MeeshoScenarioId, MeeshoScenarioDefinition
  */
 export function resolveMeeshoScenario(issueCodeOrLabel: string, returnType: string = "customer"): MeeshoScenarioDefinition {
   const norm = String(issueCodeOrLabel || "").trim().toLowerCase()
+  const isCourierRto = /rto|courier/i.test(returnType || "")
   if (norm === "missing_items" || norm.includes("missing") || norm.includes("empty")) {
     return MEESHO_SCENARIOS.customer_missing_items
   }
   if (norm === "damaged" || norm.includes("damage") || norm.includes("broken") || norm.includes("defective")) {
-    return returnType.toLowerCase() === "courier" ? MEESHO_SCENARIOS.courier_damaged_rto : MEESHO_SCENARIOS.customer_damaged_return
+    return isCourierRto ? MEESHO_SCENARIOS.courier_damaged_rto : MEESHO_SCENARIOS.customer_damaged_return
   }
   if (norm === "used" || norm.includes("used") || norm.includes("worn") || norm.includes("washed")) {
     return MEESHO_SCENARIOS.customer_used_return
   }
-  if (norm === "courier_return" || norm.includes("wrong_barcode") || norm.includes("courier") || returnType.toLowerCase() === "courier") {
+  if (norm === "courier_return" || norm.includes("wrong_barcode") || norm.includes("courier") || (isCourierRto && norm !== "wrong_return")) {
     return MEESHO_SCENARIOS.courier_wrong_barcode
   }
   // Default to wrong_return

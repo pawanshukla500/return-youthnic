@@ -850,10 +850,10 @@ type LeasedFollowUp = { followUpId: number; claimId: number; marketplace: string
  * On any failure after the server handed out a ticket, the outcome is reported as an error so the ticket is
  * rescheduled rather than left leased until the lease expires.
  */
-async function pollAndProcessFollowUp(): Promise<boolean> {
-  if (!isWorkerRunning) return false
+async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
+  if (!manual && !isWorkerRunning) return false
   if (engineBusy() || holdPortalBrowser()) return false
-  if (shouldSkipFollowUpCycle(new Date(), nightlyFollowUpOnly())) {
+  if (!manual && shouldSkipFollowUpCycle(new Date(), nightlyFollowUpOnly())) {
     lastFollowUpResult = "Next nightly tracking window 01:00-02:00 IST"
     return false
   }
@@ -1132,6 +1132,26 @@ export function engineRunOnceNow(): Promise<void> {
     // A rejected link must not wedge the chain for every later request.
     .catch(() => undefined)
   return manualRunChain
+}
+
+let manualFollowUpChain: Promise<boolean> = Promise.resolve(false)
+
+/**
+ * Run one follow-up ticket check now without resuming a paused worker.
+ */
+export function engineFollowUpNow(): Promise<boolean> {
+  if (!operatorSignedIn) return Promise.resolve(false)
+  manualFollowUpChain = manualFollowUpChain
+    .then(async () => {
+      try {
+        return await pollAndProcessFollowUp(true)
+      } catch (err) {
+        logger.error("Manual follow-up check failed.", err)
+        return false
+      }
+    })
+    .catch(() => false)
+  return manualFollowUpChain
 }
 
 // First follow-up look-up after the scheduler starts: overdue tickets are
@@ -3974,6 +3994,21 @@ export function startDesktopAppServer(bind: EngineBind = resolveEngineBind()): P
         logger.info("Manual claim check triggered from the desktop bot.")
         // A one-shot check must not resume a paused worker (see engineRunOnceNow).
         void engineRunOnceNow()
+        sendJson(res, 200, { ok: true })
+        return
+      }
+
+      if (url.pathname === "/api/follow-ups/poll-now" && req.method === "POST") {
+        if (!operatorSignedIn) {
+          sendJson(res, 401, { error: "Sign in before checking ticket follow-ups." })
+          return
+        }
+        if (engineBusy() || holdPortalBrowser()) {
+          sendJson(res, 409, { error: "The bot is currently busy with another claim or browser check. Wait a moment and try again." })
+          return
+        }
+        logger.info("Manual follow-up ticket check triggered from the desktop bot.")
+        void engineFollowUpNow()
         sendJson(res, 200, { ok: true })
         return
       }

@@ -753,3 +753,95 @@ test("a manual status change locks the claim row first, so a stale read cannot o
   assert.deepEqual(db.queries[read].params, [4, [7]])
   assert.ok(read < db.queries.findIndex((q) => /UPDATE claims/.test(q.sql)), "the lock must come before the update")
 })
+
+test("follow-up terminal outcomes sync linked register claim_tickets and backfill missing approved_amount", async () => {
+  const queries: Captured[] = []
+  let ticketStatus = "Raised"
+  const client = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      if (/FROM claim_automation_agents/.test(sql)) return { rows: [{ id: 11 }], rowCount: 1 }
+      if (/f\.agent_id = \$2/.test(sql)) {
+        return {
+          rows: [{
+            id: 9,
+            claim_id: 4,
+            check_count: 1,
+            error_streak: 0,
+            status_at_last_check: "under_review",
+            marketplace_claim_id: "SYN-TICKET-99",
+            marketplace_id: 7,
+            marketplace: "Meesho",
+            claim_status: "submitted",
+            remarks: "",
+            receipt_scan_id: 404,
+            approved_amount: "0.00",
+          }],
+          rowCount: 1,
+        }
+      }
+      if (/FROM claim_tickets/.test(sql)) return { rows: [{ id: 77, status: ticketStatus }], rowCount: 1 }
+      if (/UPDATE claims/.test(sql) || /UPDATE claim_tickets/.test(sql)) return { rows: [], rowCount: 1 }
+      return { rows: [], rowCount: 0 }
+    },
+    release: () => undefined,
+  }
+  const pool = { connect: async () => client } as unknown as pg.Pool
+
+  const rej = await recordFollowUpResult(pool, "agent-uuid", 9, {
+    outcome: "status_read",
+    statusText: "Claim Rejected",
+    note: "Rejected: Outer video blurry",
+  })
+  assert.equal(rej.normalizedStatus, "rejected")
+  assert.equal(rej.isActive, false)
+  const ticketRejUpdate = matching(queries, /UPDATE claim_tickets/)
+  assert.equal(ticketRejUpdate.length, 1)
+  assert.deepEqual(ticketRejUpdate[0].params, [77, "Rejected", "Outer video blurry"])
+  assert.equal(matching(queries, /INSERT INTO claim_ticket_history/).length, 1)
+
+  // Already-approved claim with 0 approved_amount gets amount backfilled and claim_tickets synced to Approved
+  queries.length = 0
+  ticketStatus = "Raised"
+  const clientAlreadyApproved = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      if (/FROM claim_automation_agents/.test(sql)) return { rows: [{ id: 11 }], rowCount: 1 }
+      if (/f\.agent_id = \$2/.test(sql)) {
+        return {
+          rows: [{
+            id: 9,
+            claim_id: 4,
+            check_count: 1,
+            error_streak: 0,
+            status_at_last_check: "",
+            marketplace_claim_id: "SYN-TICKET-99",
+            marketplace_id: 7,
+            marketplace: "Meesho",
+            claim_status: "approved",
+            remarks: "",
+            receipt_scan_id: 404,
+            approved_amount: "0.00",
+          }],
+          rowCount: 1,
+        }
+      }
+      if (/FROM claim_tickets/.test(sql)) return { rows: [{ id: 77, status: ticketStatus }], rowCount: 1 }
+      if (/UPDATE claims/.test(sql) || /UPDATE claim_tickets/.test(sql)) return { rows: [], rowCount: 1 }
+      return { rows: [], rowCount: 0 }
+    },
+    release: () => undefined,
+  }
+  const appRes = await recordFollowUpResult({ connect: async () => clientAlreadyApproved } as unknown as pg.Pool, "agent-uuid", 9, {
+    outcome: "status_read",
+    statusText: "Claim Approved | Approved Amount: ₹618.24",
+    normalizedStatus: "approved",
+  })
+  assert.equal(appRes.isActive, false)
+  const amtBackfill = matching(queries, /SET approved_amount = \$2::numeric/)
+  assert.equal(amtBackfill.length, 1)
+  assert.deepEqual(amtBackfill[0].params, [4, 618.24])
+  const ticketAppUpdate = matching(queries, /UPDATE claim_tickets/)
+  assert.equal(ticketAppUpdate.length, 1)
+  assert.deepEqual(ticketAppUpdate[0].params, [77, "Approved", ""])
+})

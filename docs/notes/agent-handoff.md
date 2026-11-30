@@ -4116,6 +4116,28 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
   - Bumped version `1.3.25 -> 1.3.26` (`package.json`).
 - **The next agent must not**: bypass M9's `requireApprovalBeforeSubmitForMarketplace` or `submitting`-lease gates; log or expose secrets or API keys; exceed 256MB V8 heap on desktop automation.
 
+### 2026-11-30, Antigravity, Meesho Deep Filing & Ticket Tracking Fixes, Register Ticket Sync, Upload Ack & Snapshot Hardening (1.3.27)
+- **Meesho Ticket Tracking & Database Sync (`desktop-agent/src/marketplaces/meesho.ts`, `server/claim-follow-up-service.ts`)**:
+  - Fixed `classifyMeeshoTicketPageText` priority & nav false positives: removed bare `"resolved"` from `approved`, handled standalone `open`/`ticket open` regex instead of substring `"open"` (`"Open Tickets"` nav link / `"opening video"`), matched `"not yet"` / `"refund not credited"` as `under_review`, and checked terminal classes (`rejected` -> `approved` -> `paid`) before progress (`under_review` / `escalated`) and `submitted` (`chipLike` preferred over prose within each tier) so earlier headers never mask terminal decisions.
+  - Added settlement/payout patterns in `extractMeeshoResolution` and aligned action-prompt keywords (`please provide`, `waiting for you/your`, `share proof`, `reply required`) in `server/claim-follow-up-service.ts`.
+  - Updated `recordFollowUpResult` to sync terminal outcomes (`Approved` / `Rejected` + non-empty `rejection_reason` + `claim_ticket_history`) to linked `claim_tickets` and backfill `approved_amount` when missing on already-approved claims.
+- **Meesho Filing, RTO Handling, Upload Verification & Snapshot Integrity (`desktop-agent/src/marketplaces/meesho.ts`, `meesho-scenarios.ts`, `server/meesho-claims.ts`, `server/claim-automation-routes.ts`, `src/pages/Claims.tsx`)**:
+  - Added a `Customer Return` subcategory fallback when an RTO claim explicitly carries a Customer Return issue code (`wrong_return`, etc.), keeping the exact requested `issueLabel` (zero issue substitution) and stripping secondary comma-separated sub-order IDs before typing into Meesho's Sub-Order input.
+  - Fixed `meesho.ts` DOM upload-ack verification so `input.files.length > 0` alone never counts as `portalAck`, helper instructions like `".mp4"` or `"preview"` do not pass, and actual uploaded filenames/chips/thumbnails are required.
+  - Fixed `resolveMeeshoScenario` to detect `/rto|courier/i` on `returnType` and keep `wrong_return` distinct unless `wrong_barcode`/`courier`.
+  - Fixed `server/meesho-claims.ts` (`subOrderId` primary ID instead of comma-joining) and `POST /api/claims/unified-create` (`packet_state_snapshot` preserved when `packetState` is omitted or `"Unknown"`).
+  - Updated `src/pages/Claims.tsx`: `ClaimDetailModal` now shows real `claim.packetState || "Unknown"` instead of hardcoded `Tampered`, and `CreateClaimModal` enables selecting `Tampered` vs `Intact` dynamically.
+- **Immediate Follow-Up Trigger (`desktop-agent/src/desktop-app-server.ts`, `desktop/renderer/src/pages/FollowUps.tsx`)**:
+  - Added `engineFollowUpNow()` + `POST /api/follow-ups/poll-now` (401 auth gate, 409 when busy, works in manual check even if `FOLLOWUP_NIGHTLY_ONLY=1` is active) and a **Check tickets now** button on the desktop Follow-ups page.
+- **Verification & Checks**:
+  - Live read-only PostgreSQL audit re-verified: 104 Meesho claims (77 `submitted` + 2 `approved` still holding `is_active = true` follow-ups from prior 8-min timeouts; Claim #1 `waiting_for_approval` holding stale `'Raise'` text in `marketplace_claim_id`; Claims #3, #9, #14, #15 carrying `wrong_return` + `RTO`; Claims #26–#28 carrying `Unknown` packet state).
+  - `graphify update .` -> 5,101 nodes, 13,445 edges, 192 communities.
+  - `npm run typecheck` -> 0 errors across all 4 tsconfig projects.
+  - `npm run build` (`vite build` + `server/dist.js`), `npm run desktop:renderer:build`, and `npm run desktop:build` -> all exited 0.
+  - `npm test` -> 1,214 tests across 103 suites: **1,148 pass**, 0 fail, 66 skipped (`TEST_DATABASE_URL`-gated DB checks).
+  - Bumped version `1.3.26 -> 1.3.27` (`package.json`).
+- **The next agent must not**: bypass M9's `requireApprovalBeforeSubmitForMarketplace` or `submitting`-lease gates; log or expose secrets or API keys; exceed 256MB V8 heap on desktop automation.
+
 
 
 
