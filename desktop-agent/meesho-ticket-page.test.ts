@@ -227,4 +227,20 @@ describe("extractMeeshoResolution", () => {
     assert.deepEqual(extractMeeshoResolution(""), {})
     assert.deepEqual(extractMeeshoResolution("Ticket is currently in progress"), {})
   })
+
+  it("never takes the customer's return reason as the rejection reason", () => {
+    const text = [
+      "Sub Order ID: SYN-900000000000000001_1",
+      "Return reason: Size too small",
+      "Status: Rejected",
+      "Rejection reason: Unboxing video does not show the SYN label",
+    ].join("\n")
+    assert.equal(extractMeeshoResolution(text).rejectionReason, "Unboxing video does not show the SYN label")
+    assert.equal(extractMeeshoResolution("Return reason: Size too small\nStatus: Rejected").rejectionReason, undefined)
+  })
+
+  it("never takes the customer's refund as the approved amount", () => {
+    assert.deepEqual(extractMeeshoResolution("Customer refund: ₹799 processed for SYN-ORDER-1"), {})
+    assert.deepEqual(extractMeeshoResolution("Refund amount: ₹258.33"), { approvedAmount: 258.33 })
+  })
 })

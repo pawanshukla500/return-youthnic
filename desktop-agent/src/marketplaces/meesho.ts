@@ -103,16 +103,18 @@ export function extractMeeshoResolution(text: string): { rejectionReason?: strin
   const result: { rejectionReason?: string; approvedAmount?: number } = {}
 
   // Approved amount detection
-  const amtMatch = text.match(/(?:approved(?:\s+(?:compensation|for|amount|claim))*|compensation(?:\s+amount)?|settlement(?:\s+amount)?|payout(?:\s+amount)?|refund(?:\s+amount)?|credit(?:ed)?(?:\s+amount)?)\s*(?:is|of|:)?\s*(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)/i)
+  const amtMatch = text.match(/(?:approved(?:\s+(?:compensation|for|amount|claim))*|compensation(?:\s+amount)?|settlement(?:\s+amount)?|payout(?:\s+amount)?|refund\s+amount|credit(?:ed)?(?:\s+amount)?)\s*(?:is|of|:)?\s*(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)/i)
     || text.match(/(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(?:approved|credited|refunded|compensation|settled)/i)
   if (amtMatch) {
     const num = parseFloat(amtMatch[1].replace(/,/g, ""))
     if (!isNaN(num) && num > 0) result.approvedAmount = num
   }
 
-  // Rejection reason patterns from Meesho support
+  // Rejection reason patterns from Meesho support. A bare "Reason:" counts only right after a rejection
+  // status, never anywhere on the page (the page also shows the customer's "Return reason").
   const rejKeywords = [
-    /(?:rejection\s*reason|reason\s*(?:for\s*rejection)?|resolution\s*notes?|agent\s*remarks?|remarks?|resolution)\s*[:\-]\s*([^.\n\r]+)/i,
+    /(?:rejection\s*reason|reason\s*for\s*rejection|resolution\s*notes?|agent\s*remarks?|remarks?|resolution)\s*[:\-]\s*([^.\n\r]+)/i,
+    /\brejected\b[^\n|]*(?:\||\r?\n)\s*reason\s*[:\-]\s*([^.\n\r]+)/i,
     /(?:rejected\s*(?:due\s*to|because|as))\s*[:\-]?\s*([^.\n\r]+)/i,
     /(?:claim\s*(?:is|has\s*been)?\s*rejected\s*[:\-])\s*([^.\n\r]+)/i,
     /(?:not\s*eligible\s*for\s*(?:claim|compensation|refund)\s*[:\-]?)\s*([^.\n\r]+)/i,
