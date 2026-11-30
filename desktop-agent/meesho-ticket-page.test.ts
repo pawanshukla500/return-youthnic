@@ -110,6 +110,38 @@ describe("classifyMeeshoTicketPageText", () => {
     assert.deepEqual(classifyMeeshoTicketPageText(""), { statusText: "", normalizedStatus: undefined })
     assert.deepEqual(classifyMeeshoTicketPageText("  \n \n"), { statusText: "", normalizedStatus: undefined })
   })
+
+  it("never lets earlier nav headers or In Progress chips mask a later terminal decision", () => {
+    const approvedText = [
+      "Open Tickets",
+      "Ticket created",
+      "In Progress",
+      "Approved compensation amount of ₹618.24 will be credited within 3 days",
+    ].join("\n")
+    assert.equal(classifyMeeshoTicketPageText(approvedText).normalizedStatus, "approved")
+
+    const rejectedText = [
+      "Status: Open",
+      "Status: In Progress",
+      "Claim Rejected",
+      "Rejection reason: Unboxing video does not show AWB.",
+    ].join("\n")
+    const rej = classifyMeeshoTicketPageText(rejectedText)
+    assert.equal(rej.normalizedStatus, "rejected")
+    assert.equal(rej.statusText, "Claim Rejected")
+  })
+
+  it("ignores nav 'Open Tickets' and substring 'opening', keeps negated wait under_review, and never lets bare Resolved hide rejection", () => {
+    assert.equal(classifyMeeshoTicketPageText("Open Tickets\nClosed Tickets").normalizedStatus, undefined)
+    assert.equal(classifyMeeshoTicketPageText("Please attach full opening video").normalizedStatus, undefined)
+    assert.equal(classifyMeeshoTicketPageText("Not approved yet").normalizedStatus, "under_review")
+    assert.equal(classifyMeeshoTicketPageText("Refund has not been credited").normalizedStatus, "under_review")
+    assert.equal(classifyMeeshoTicketPageText("Status: Resolved").normalizedStatus, undefined)
+    assert.equal(
+      classifyMeeshoTicketPageText("Resolved\nReason: Your claim was rejected due to invalid video").normalizedStatus,
+      "rejected",
+    )
+  })
 })
 
 describe("pickLongestTicketText", () => {
@@ -141,6 +173,14 @@ describe("extractMeeshoResolution", () => {
     assert.deepEqual(
       extractMeeshoResolution("₹1,250.00 approved for this SPF claim"),
       { approvedAmount: 1250.0 },
+    )
+    assert.deepEqual(
+      extractMeeshoResolution("Settlement amount: ₹618.24"),
+      { approvedAmount: 618.24 },
+    )
+    assert.deepEqual(
+      extractMeeshoResolution("Payout amount: Rs. 258.33"),
+      { approvedAmount: 258.33 },
     )
   })
 

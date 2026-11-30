@@ -404,4 +404,95 @@ describe("Meesho autonomous claim loop hardening", () => {
       reason: "Submit button",
     })
   })
+
+  it("handles legacy RTO claims with Customer Return issue 'wrong_return' and trims multi-sub-order strings", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-meesho-rto-legacy-"))
+    tempRoots.push(tmpRoot)
+
+    const evidenceMap = makeEvidenceSet(tmpRoot, false)
+    const bundle = makeBundle({ jobId: 491, claimId: 850, issueCode: "wrong_return", returnType: "RTO" })
+    bundle.claim.subOrderId = "SYN-SUB-850_1, SYN-SUB-850_2"
+
+    const simState: CategorySimState = {
+      route: `https://supplier.meesho.com/panel/v3/new/growth/${SLUG}/home`,
+      selectedSubcategoryTab: "",
+      selectedIssueLabel: "",
+      subOrderId: "",
+      awb: "",
+      packetId: "",
+      packetState: "",
+      description: "",
+      uploadedInputs: {},
+      submitted: false,
+      ticketId: "795277339850",
+      screenshotThrows: true,
+    }
+    const baseBrowser = createCategoryBrowser(simState, tmpRoot)
+    const capturedAckScripts: string[] = []
+    let activeTab = "Courier Return"
+    const browser: SupplierBrowserApi = {
+      ...baseBrowser,
+      async evaluate<T>(script: string): Promise<T> {
+        if (script.includes("expectedNames")) {
+          capturedAckScripts.push(script)
+        }
+        return baseBrowser.evaluate<T>(script)
+      },
+      async clickVisibleLabel(text: string): Promise<boolean> {
+        if (/^(courier return|courier return \(rto\)|rto|rto returns)$/i.test(text.trim())) {
+          activeTab = "Courier Return"
+          return baseBrowser.clickVisibleLabel(text)
+        }
+        if (/^(customer return|customer returns)$/i.test(text.trim())) {
+          activeTab = "Customer Return"
+          return baseBrowser.clickVisibleLabel(text)
+        }
+        if (text === "I have received wrong return" && activeTab !== "Customer Return") {
+          return false
+        }
+        return baseBrowser.clickVisibleLabel(text)
+      },
+      async clickLabelInDom(text: string) {
+        if (text === "I have received wrong return" && activeTab !== "Customer Return") {
+          return { clicked: false, href: "" }
+        }
+        return baseBrowser.clickLabelInDom(text)
+      },
+    }
+
+    const meesho = new MeeshoAutomation(browser, bundle, evidenceMap, tmpRoot)
+    const res = await meesho.execute("submit")
+    assert.equal(res.success, true, `Expected legacy RTO fallback to succeed, got: ${res.manualActionReason}`)
+    assert.equal(res.marketplaceClaimId, "795277339850")
+    assert.equal(simState.selectedSubcategoryTab, "Customer Return")
+    assert.equal(simState.subOrderId, "SYN-SUB-850_1")
+
+    // Verify the REAL upload-ack script rejects files.length>0 + placeholder ".mp4" instructions
+    assert.ok(capturedAckScripts.length > 0, "expected real DOM upload-ack script to be evaluated")
+    const ackFn = new Function("document", `return (${capturedAckScripts[capturedAckScripts.length - 1].trim()})`)
+    const noAck = ackFn({
+      querySelector: () => ({
+        files: [{ name: "SYN-unboxing.mp4" }],
+        closest: () => ({
+          innerText: "Upload .mp4 video (max 23 MB). Click to preview instructions.",
+          querySelector: () => null,
+          querySelectorAll: () => [],
+        }),
+      }),
+    })
+    assert.equal(noAck.files, 1)
+    assert.equal(noAck.ack, false, "files.length > 0 and helper '.mp4' instruction must NOT pass ack")
+
+    const realAck = ackFn({
+      querySelector: () => ({
+        files: [],
+        closest: () => ({
+          innerText: "Uploaded SYN-unboxing.mp4",
+          querySelector: () => null,
+          querySelectorAll: () => [],
+        }),
+      }),
+    })
+    assert.equal(realAck.ack, true, "real filename/uploaded confirmation passes ack even if input was reset")
+  })
 })

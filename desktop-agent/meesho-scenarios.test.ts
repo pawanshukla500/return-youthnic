@@ -38,6 +38,12 @@ describe("Meesho Claim Scenarios Registry & Verification Rules", () => {
     const courierDamaged = resolveMeeshoScenario("damaged", "courier")
     assert.equal(courierDamaged.id, "courier_damaged_rto")
     assert.equal(courierDamaged.portalCategoryLabel, "Damaged RTO received")
+
+    const rtoDamaged = resolveMeeshoScenario("damaged_return", "RTO")
+    assert.equal(rtoDamaged.id, "courier_damaged_rto")
+
+    const rtoLegacyWrong = resolveMeeshoScenario("wrong_return", "RTO")
+    assert.equal(rtoLegacyWrong.id, "customer_wrong_return")
   })
 
   it("generates strict factual claim descriptions without inventing details", () => {

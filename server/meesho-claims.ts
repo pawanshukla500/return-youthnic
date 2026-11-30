@@ -252,7 +252,7 @@ export async function getMeeshoClaimDraft(
   const daysRemaining = daysBetween(today, dueDate)
   const missingAmount = missingItems.reduce((total, item) => total + item.amount, 0)
   const base = {
-    subOrderId: [...subOrders].join(", ") || String(scan.order_id || ""),
+    subOrderId: [...subOrders][0] || String(scan.order_id || ""),
     awb: String(scan.awb || ""),
     packetId: String(scan.flyer_id || "NA"),
     missingItems,

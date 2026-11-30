@@ -63,7 +63,7 @@ const STATUS_PATTERNS: ReadonlyArray<{ key: string; test: RegExp; beforeReasonOn
   { key: "rejected", test: /\breject|\bdeclin|\bdenied|\bclosed\s+without|\bnot\s+eligible/i },
   {
     key: "under_review",
-    test: /\bpending\b|\bawait|\byet\b|\b(?:under|in|for)\s*review|in\s*progress|on\s*hold|verification|action\s+required/i,
+    test: /\bpending\b|\bawait|\byet\b|\b(?:under|in|for)\s*review|in\s*progress|on\s*hold|verification|action\s+required|please\s+provide|waiting\s+for\s+(?:you|your)|share\s+proof|reply\s+required/i,
     beforeReasonOnly: true,
   },
   { key: "rejected", test: negated("approved|accepted|eligible") },
@@ -435,6 +435,57 @@ export type FollowUpResultInput = {
  * history advance when the ticket state maps to a lifecycle status, and the next check is scheduled. Terminal
  * states, a missing status reader, and repeated failures stop the row without deleting it.
  */
+function extractFollowUpApprovedAmount(text: string): number {
+  const amtMatch = text.match(/(?:approved(?:\s+(?:compensation|for|amount|claim))?|compensation(?:\s+amount)?|settlement(?:\s+amount)?|payout(?:\s+amount)?|refund\s+amount|credit(?:ed)?)\s*(?:is|of|:)?\s*(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)/i)
+    || text.match(/(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(?:approved|credited|refunded|compensation|settled)/i)
+  if (!amtMatch) return 0
+  const num = Number.parseFloat(amtMatch[1].replace(/,/g, ""))
+  return Number.isFinite(num) && num > 0 ? num : 0
+}
+
+function extractFollowUpRejectionReason(note: string, statusText: string, normalizedStatus: string): string {
+  const rawNote = (note || "").trim()
+  let explicitReason = ""
+  if (rawNote.startsWith("Rejected:")) {
+    explicitReason = rawNote.replace(/^Rejected:\s*/, "").trim()
+  }
+  return (explicitReason || statusText || normalizedStatus || "Rejected on marketplace portal").slice(0, 500)
+}
+
+async function syncClaimTicketFromFollowUp(
+  client: pg.PoolClient,
+  receiptScanId: number,
+  ticketCodeHint: string,
+  targetOutcome: "approved" | "rejected",
+  historyReason: string,
+  rejectionReason: string,
+): Promise<void> {
+  if (!receiptScanId) return
+  const ticketRes = await client.query<{ id: number; status: string }>(
+    `SELECT id, status
+     FROM claim_tickets
+     WHERE receipt_scan_id = $1
+     ORDER BY (ticket_code = $2) DESC, id DESC
+     LIMIT 1
+     FOR UPDATE`,
+    [receiptScanId, ticketCodeHint],
+  )
+  const ticketRow = ticketRes.rows[0]
+  if (!ticketRow) return
+  const targetTicketStatus = targetOutcome === "approved" ? "Approved" : "Rejected"
+  const storedRejection = targetOutcome === "rejected" ? (rejectionReason || "Rejected on marketplace portal").slice(0, 500) : ""
+  if (String(ticketRow.status) === targetTicketStatus) return
+  await client.query(
+    `UPDATE claim_tickets SET status = $2, rejection_reason = $3, updated_at = now() WHERE id = $1`,
+    [Number(ticketRow.id), targetTicketStatus, storedRejection],
+  )
+  await client.query(
+    `INSERT INTO claim_ticket_history (claim_ticket_id, from_status, to_status, reason, changed_by)
+     VALUES ($1, $2, $3, $4, NULL)`,
+    [Number(ticketRow.id), String(ticketRow.status), targetTicketStatus, historyReason.slice(0, 500)],
+  )
+}
+
 export async function recordFollowUpResult(
   db: pg.Pool,
   agentUuid: string,
@@ -457,7 +508,8 @@ export async function recordFollowUpResult(
     // The claim row is locked with the follow-up, so its status cannot change while this result is applied.
     const leaseRes = await client.query(
       `SELECT f.id, f.claim_id, f.check_count, f.error_streak, f.status_at_last_check, f.marketplace_claim_id,
-              f.marketplace_id, COALESCE(m.name, '') AS marketplace, c.status AS claim_status, c.remarks
+              f.marketplace_id, COALESCE(m.name, '') AS marketplace, c.status AS claim_status, c.remarks,
+              c.receipt_scan_id, COALESCE(c.approved_amount, 0)::numeric AS approved_amount
        FROM claim_automation_follow_ups f
        JOIN claims c ON c.id = f.claim_id
        LEFT JOIN marketplaces m ON m.id = c.marketplace_id
@@ -545,19 +597,19 @@ export async function recordFollowUpResult(
 
     // Advance the claim when the ticket state is an allowed forward move (followUpClaimChange).
     const claimStatus = claimChange.toStatus
+    const receiptScanId = Number(row.receipt_scan_id || 0)
+    const ticketCodeHint = String(row.marketplace_claim_id || "")
+    const parsedAmount = (claimStatus === "approved" || (currentClaimStatus === "approved" && (normalizedStatus === "approved" || normalizedStatus === "paid")))
+      ? extractFollowUpApprovedAmount(`${input.note || ""} ${statusText || ""}`)
+      : 0
     if (claimStatus) {
       const currentRemarks = String(row.remarks || "").trim()
       let updateRes: { rowCount: number | null } = { rowCount: 0 }
       let historyReason = `Follow-up check: ${statusText || normalizedStatus}`
+      let rejectionReason = ""
 
       if (claimStatus === "rejected") {
-        const rawNote = input.note || ""
-        let explicitReason = ""
-        if (rawNote.startsWith("Rejected:")) {
-          explicitReason = rawNote.replace(/^Rejected:\s*/, "").trim()
-        }
-        const rawReason = explicitReason || statusText || normalizedStatus
-        const rejectionReason = rawReason.slice(0, 500)
+        rejectionReason = extractFollowUpRejectionReason(input.note || "", statusText, normalizedStatus)
         historyReason = `Follow-up check: Rejected - Reason: ${rejectionReason}`
         const newRemarks = currentRemarks
           ? (currentRemarks.includes(rejectionReason) ? currentRemarks : `${currentRemarks} | Rejection reason: ${rejectionReason}`.slice(0, 1000))
@@ -572,10 +624,6 @@ export async function recordFollowUpResult(
           [row.claim_id, claimStatus, newRemarks],
         )
       } else if (claimStatus === "approved") {
-        const textToSearch = `${input.note || ""} ${statusText || ""}`
-        const amtMatch = textToSearch.match(/(?:approved(?:\s+(?:for|amount))?|refund\s+amount|compensation|credit(?:ed)?)\s*(?:is|of|:)?\s*(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)/i)
-          || textToSearch.match(/(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(?:approved|credited|refunded|compensation)/i)
-        const parsedAmount = amtMatch ? parseFloat(amtMatch[1].replace(/,/g, "")) : 0
         if (parsedAmount > 0) {
           historyReason = `Follow-up check: Approved (Amount: ₹${parsedAmount})`
           updateRes = await client.query(
@@ -607,6 +655,29 @@ export async function recordFollowUpResult(
           [row.claim_id, currentClaimStatus, claimStatus, historyReason],
         )
       }
+      if (claimStatus === "approved" || claimStatus === "rejected") {
+        await syncClaimTicketFromFollowUp(client, receiptScanId, ticketCodeHint, claimStatus, historyReason, rejectionReason)
+      }
+    } else if (
+      (currentClaimStatus === "approved" && (normalizedStatus === "approved" || normalizedStatus === "paid"))
+      || (currentClaimStatus === "rejected" && normalizedStatus === "rejected")
+    ) {
+      // Backfill approved_amount (when missing) and keep the linked register ticket in sync
+      // even when the claim row had already moved to its terminal status beforehand.
+      const reason = `Follow-up check: ${statusText || normalizedStatus}`
+      if (currentClaimStatus === "approved" && parsedAmount > 0 && Number(row.approved_amount || 0) <= 0) {
+        await client.query(
+          `UPDATE claims
+           SET approved_amount = $2::numeric,
+               updated_at = now()
+           WHERE id = $1 AND COALESCE(approved_amount, 0) <= 0`,
+          [row.claim_id, parsedAmount],
+        )
+      }
+      const rejectionReason = currentClaimStatus === "rejected"
+        ? extractFollowUpRejectionReason(input.note || "", statusText, normalizedStatus)
+        : ""
+      await syncClaimTicketFromFollowUp(client, receiptScanId, ticketCodeHint, currentClaimStatus, reason, rejectionReason)
     }
 
     await client.query(

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { FollowUpRow, FollowUpsResponse } from '../types/engine'
-import { apiGet, EngineApiError } from '../services/engineApi'
+import type { FollowUpRow, FollowUpsResponse, OkResponse } from '../types/engine'
+import { apiGet, apiPost, EngineApiError } from '../services/engineApi'
 import { useSession } from '../state/SessionContext'
 import { DataTable, type DataTableColumn } from '../components/ui/DataTable'
 import { MarketplaceBadge } from '../components/ui/MarketplaceBadge'
@@ -302,6 +302,8 @@ export default function FollowUpsPage() {
   const [searchQuery, setSearchQuery] = useState('')
   const [statusTab, setStatusTab] = useState<StatusTab>('all')
   const [marketplaceFilter, setMarketplaceFilter] = useState<MarketplaceFilter>('all')
+  const [checkBusy, setCheckBusy] = useState(false)
+  const [checkNote, setCheckNote] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null)
   const { handleAuthError } = useSession()
 
   // Poll the engine directly: fetch with pageSize=500 to cover all tracked claims
@@ -337,6 +339,23 @@ export default function FollowUpsPage() {
 
   const retry = useCallback(() => setRefreshKey((key) => key + 1), [])
 
+  const triggerFollowUpCheck = useCallback(async () => {
+    if (checkBusy) return
+    setCheckBusy(true)
+    setCheckNote(null)
+    try {
+      await apiPost<OkResponse>('/api/follow-ups/poll-now')
+      setCheckNote({ tone: 'ok', text: 'Started a due ticket check in the background.' })
+      setRefreshKey((key) => key + 1)
+    } catch (cause) {
+      handleAuthError(cause)
+      const message = cause instanceof EngineApiError ? cause.message : cause instanceof Error ? cause.message : String(cause)
+      setCheckNote({ tone: 'err', text: message })
+    } finally {
+      setCheckBusy(false)
+    }
+  }, [checkBusy, handleAuthError])
+
   const rows = data?.rows ?? []
   const summary = data?.summary
   const headlineCount = followUpSummaryText(summary, Boolean(error))
@@ -356,21 +375,39 @@ export default function FollowUpsPage() {
 
   return (
     <section aria-labelledby="followups-title">
-      <div className="flex flex-wrap items-center gap-3">
-        <h1 id="followups-title" className="font-display text-xl font-bold text-ink">
-          Ticket follow-ups <span className="text-sm font-normal text-muted">{headlineCount}</span>
-        </h1>
-        {needsResponseCount > 0 ? (
-          <Badge variant="orange" title="Follow-ups where the marketplace requires seller response or proof">
-            {needsResponseCount} action required
-          </Badge>
-        ) : null}
-        {summary && summary.withErrors > 0 ? (
-          <Badge variant="red" title="Follow-ups whose last check failed">
-            {summary.withErrors} with errors
-          </Badge>
-        ) : null}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <h1 id="followups-title" className="font-display text-xl font-bold text-ink">
+            Ticket follow-ups <span className="text-sm font-normal text-muted">{headlineCount}</span>
+          </h1>
+          {needsResponseCount > 0 ? (
+            <Badge variant="orange" title="Follow-ups where the marketplace requires seller response or proof">
+              {needsResponseCount} action required
+            </Badge>
+          ) : null}
+          {summary && summary.withErrors > 0 ? (
+            <Badge variant="red" title="Follow-ups whose last check failed">
+              {summary.withErrors} with errors
+            </Badge>
+          ) : null}
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void triggerFollowUpCheck()}
+            disabled={checkBusy}
+            title="Check the next due marketplace ticket immediately"
+            className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-ink shadow-sm transition-colors hover:bg-surface-2 disabled:opacity-60"
+          >
+            {checkBusy ? 'Checking...' : 'Check tickets now'}
+          </button>
+        </div>
       </div>
+      {checkNote ? (
+        <p className={`mt-2 text-xs font-medium ${checkNote.tone === 'err' ? 'text-red' : 'text-green'}`} role="status">
+          {checkNote.text}
+        </p>
+      ) : null}
       <p className="mt-1 max-w-3xl text-sm text-muted">
         Once a claim is submitted, the automation engine checks the marketplace ticket every 48 hours until approved,
         rejected, or paid. Search, filter and monitor all ticket outcomes below.
