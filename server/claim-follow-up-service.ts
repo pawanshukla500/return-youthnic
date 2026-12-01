@@ -1074,7 +1074,7 @@ export async function listFollowUps(
   if (search) {
     params.push(`%${search}%`)
     conditions.push(
-      `(f.marketplace_claim_id ILIKE $${params.length} OR er.order_number ILIKE $${params.length} OR COALESCE(c.sub_order_id_snapshot, '') ILIKE $${params.length} OR COALESCE(c.awb_snapshot, '') ILIKE $${params.length} OR f.account_name ILIKE $${params.length})`,
+      `(f.marketplace_claim_id ILIKE $${params.length} OR er.order_number ILIKE $${params.length} OR COALESCE(c.sub_order_id_snapshot, '') ILIKE $${params.length} OR COALESCE(c.awb_snapshot, '') ILIKE $${params.length} OR f.account_name ILIKE $${params.length} OR c.status ILIKE $${params.length} OR f.status_at_last_check ILIKE $${params.length} OR ${LAST_STATUS_TEXT_SQL} ILIKE $${params.length})`,
     )
   }
   const where = conditions.join(" AND ")

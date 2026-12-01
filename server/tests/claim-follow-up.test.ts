@@ -910,6 +910,11 @@ test("the follow-up list ships no history JSON and searches every row on the ser
   assert.doesNotMatch(list.sql, /f\.history,/)
   // The search box promises Account too, so the server search covers the account name.
   assert.match(list.sql, /f\.account_name ILIKE \$2/)
+  // The local filter also matched the claim status and the last portal text; the server search must too.
+  assert.match(list.sql, /c\.status ILIKE \$2/)
+  assert.match(list.sql, /f\.status_at_last_check ILIKE \$2/)
+  // ticket, order, sub-order, AWB, account, claim status, last status, last portal text
+  assert.equal(list.sql.match(/ILIKE \$2/g)?.length, 8)
   assert.deepEqual(list.params.slice(0, 2), [[7], "%SYN-Account%"])
 })
 
