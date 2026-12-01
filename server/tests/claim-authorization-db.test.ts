@@ -19,6 +19,8 @@
 //  - Ticket tracking for claims filed outside the filing path: start-up enrollment finds the ticket number on the
 //    newest job, then in a manual import's remarks or description, and skips final claims, claims with no ticket and
 //    claims whose follow-up was stopped; a supervisor's Track starts or re-arms one open claim inside scope.
+//  - Teach it: a supervisor's verdict on unclear ticket text moves the claim through the manual status path, stops the
+//    ticket, and the learned phrase decides the next check that reads the same wording with other numbers.
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
 import pg from "pg"
@@ -30,7 +32,13 @@ import {
   pollNextAutomationJob,
   retryAutomationJob,
 } from "../claim-automation-service.js"
-import { enrollUntrackedClaims, getClaimFollowUp, recordFollowUpResult, trackClaimTicket } from "../claim-follow-up-service.js"
+import {
+  enrollUntrackedClaims,
+  getClaimFollowUp,
+  recordFollowUpResult,
+  teachClaimStatus,
+  trackClaimTicket,
+} from "../claim-follow-up-service.js"
 import { ServiceError, type Actor } from "../register-service.js"
 import type { AccountScope } from "../access.js"
 
@@ -449,4 +457,48 @@ test("db: Track starts or re-arms one open claim's ticket inside scope and refus
   const hidden: AccountScope = { all: false, marketplaceIds: [-1] }
   assert.equal(await errCode(trackClaimTicket(pool, supervisor, hidden, claimId, `${ticketBase}9`)), 404)
   assert.equal(await getClaimFollowUp(pool, hidden, claimId), null, "the detail read is scoped too")
+})
+
+test("db: a taught phrase moves the claim, stops its ticket, and decides the next unclear check on its own", { skip: skip || false }, async () => {
+  // Unclear to the wording rules, so the bot cannot decide it alone.
+  const text = (order: string) => `SYN-${run} Your compensation ticket for order ${order} has been closed by the seller support team`
+  const taughtClaim = await openClaim("TEACH", "submitted")
+  await pool.query(
+    `INSERT INTO claim_automation_follow_ups (claim_id, marketplace_id, marketplace_claim_id, status_at_last_check, history)
+     VALUES ($1, $2, $3, 'unknown', $4::jsonb)`,
+    [taughtClaim, meeshoId, `${ticketBase}10`, JSON.stringify([{ outcome: "status_read", statusText: text("4455") }])],
+  )
+  assert.equal((await getClaimFollowUp(pool, scope, taughtClaim))?.lastStatusText, text("4455"))
+
+  const taught = await teachClaimStatus(pool, supervisor, scope, taughtClaim, "rejected")
+  assert.equal(taught.statusChanged, true)
+  assert.equal((await claimRow(taughtClaim)).status, "rejected")
+  const history = await statusHistory(taughtClaim)
+  assert.equal(history.at(-1)?.to_status, "rejected")
+  assert.match(String(history.at(-1)?.reason), /^Taught from the ticket text the bot read/)
+  const stoppedRow = await followUpOf(taughtClaim)
+  assert.equal(stoppedRow?.is_active, false)
+  assert.equal(stoppedRow?.stop_reason, "ticket_resolved")
+  const phrase = await pool.query(
+    `SELECT verdict, created_by, is_active FROM claim_status_phrases WHERE marketplace_id = $1 AND phrase = $2`,
+    [meeshoId, taught.phrase],
+  )
+  assert.deepEqual(phrase.rows[0], { verdict: "rejected", created_by: supervisor.id, is_active: true })
+
+  // The same wording on another ticket, with another order number: the phrase decides it.
+  const { claimId, followUpId } = await leasedFollowUp("TAUGHT-NEXT", "submitted")
+  const result = await recordFollowUpResult(pool, agentUuid1, followUpId, { outcome: "status_read", statusText: text("998877") })
+  assert.equal(result.normalizedStatus, "rejected")
+  assert.equal((await claimRow(claimId)).status, "rejected")
+  assert.match(String((await statusHistory(claimId)).at(-1)?.reason), /Decided by a phrase a supervisor taught\./)
+
+  // Text too short to learn from is refused, and nothing changes.
+  const shortClaim = await openClaim("TEACH-SHORT", "submitted")
+  await pool.query(
+    `INSERT INTO claim_automation_follow_ups (claim_id, marketplace_id, marketplace_claim_id, history)
+     VALUES ($1, $2, $3, $4::jsonb)`,
+    [shortClaim, meeshoId, `${ticketBase}11`, JSON.stringify([{ outcome: "status_read", statusText: "Closed" }])],
+  )
+  assert.equal(await errCode(teachClaimStatus(pool, supervisor, scope, shortClaim, "rejected")), 409)
+  assert.equal((await claimRow(shortClaim)).status, "submitted")
 })

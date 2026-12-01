@@ -1,6 +1,6 @@
 import type pg from "pg"
 import { accountCondition, type AccountScope } from "./access.js"
-import { auditClaimChange, claimTransitionError, isValidStatus, type ClaimStatus } from "./claims-service.js"
+import { auditClaimChange, claimTransitionError, isValidStatus, updateClaimStatus, type ClaimStatus } from "./claims-service.js"
 import { ServiceError, type Actor } from "./register-service.js"
 import { nextEligibleCheckAt } from "./nightly-window.js"
 
@@ -303,6 +303,34 @@ export const CLAIM_TICKET_PATTERNS = {
   description: "manually filed claim ticket\\s*([0-9]{9,20})(?![0-9])",
 } as const
 
+/** What a supervisor can teach a piece of ticket text to mean. */
+export const TEACH_VERDICTS = ["approved", "rejected", "under_review"] as const
+export type TeachVerdict = (typeof TEACH_VERDICTS)[number]
+
+export const MAX_TICKET_PHRASE = 400
+export const MIN_PHRASE_WORDS = 6
+
+/**
+ * Ticket text in the form a taught phrase is stored and matched in: lower case, every SYN- style id and every run of
+ * digits (order ids, amounts, dates) as "#", whitespace collapsed, at most 400 characters. Two tickets that differ
+ * only in their numbers then share one phrase.
+ */
+export function normalizeTicketPhrase(text: string): string {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/\bsyn-[a-z0-9-]*/g, "#")
+    .replace(/[0-9]+/g, "#")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, MAX_TICKET_PHRASE)
+    .trim()
+}
+
+/** A phrase is learnable with at least six words that carry a letter, so a chip such as "Closed" never becomes a rule. */
+export function isLearnablePhrase(phrase: string): boolean {
+  return phrase.split(" ").filter((word) => /[a-z]/.test(word)).length >= MIN_PHRASE_WORDS
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Writing
 // ---------------------------------------------------------------------------------------------------------------
@@ -527,6 +555,86 @@ export async function getClaimFollowUp(db: pg.Pool, scope: AccountScope, claimId
   }
 }
 
+/**
+ * A supervisor says what the last ticket text the bot read means. The claim moves through updateClaimStatus, the
+ * same transition rules, history and audit as any manual status change (a refused move refuses the whole request and
+ * nothing is learned). Then the normalized text is saved as a phrase for the claim's marketplace, so the next check
+ * that reads it decides on its own, and an approved or rejected verdict stops the follow-up as resolved.
+ */
+export async function teachClaimStatus(
+  db: pg.Pool,
+  actor: Actor,
+  scope: AccountScope,
+  claimId: number,
+  verdictInput: string,
+): Promise<{ claimId: number; marketplaceId: number; verdict: TeachVerdict; phrase: string; statusChanged: boolean }> {
+  const verdict = String(verdictInput || "").trim() as TeachVerdict
+  if (!TEACH_VERDICTS.includes(verdict)) throw new ServiceError(400, "Choose approved, rejected or under_review.")
+
+  const params: unknown[] = [claimId]
+  const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
+  const res = await db.query(
+    `SELECT c.status, c.marketplace_id, f.id AS follow_up_id, ${LAST_STATUS_TEXT_SQL} AS last_status_text
+     FROM claims c
+     LEFT JOIN claim_automation_follow_ups f ON f.claim_id = c.id
+     WHERE c.id = $1 AND ${scopeCondition}`,
+    params,
+  )
+  const row = res.rows[0]
+  if (!row) throw new ServiceError(404, "Claim not found.")
+  const statusText = String(row.last_status_text || "").trim()
+  if (!row.follow_up_id || !statusText) throw new ServiceError(409, "The bot has not read any ticket text for this claim yet.")
+  const phrase = normalizeTicketPhrase(statusText)
+  if (!isLearnablePhrase(phrase)) {
+    throw new ServiceError(409, `The last ticket text is too short to learn from: it needs at least ${MIN_PHRASE_WORDS} words.`)
+  }
+  const marketplaceId = Number(row.marketplace_id)
+
+  const statusChanged = String(row.status || "") !== verdict
+  if (statusChanged) {
+    await updateClaimStatus(db, actor, scope, claimId, {
+      status: verdict,
+      reason: `Taught from the ticket text the bot read: ${statusText}`.slice(0, 500),
+    })
+  }
+
+  const client = await db.connect()
+  try {
+    await client.query("BEGIN")
+    const saved = await client.query(
+      `INSERT INTO claim_status_phrases (marketplace_id, phrase, verdict, created_by)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (marketplace_id, phrase) DO UPDATE
+         SET verdict = EXCLUDED.verdict, created_by = EXCLUDED.created_by, is_active = true
+       RETURNING id`,
+      [marketplaceId, phrase, verdict, actor.id],
+    )
+    if (verdict !== "under_review") {
+      await client.query(
+        `UPDATE claim_automation_follow_ups
+         SET stage = 'stopped', is_active = false, stop_reason = 'ticket_resolved', status_at_last_check = $2,
+             lease_expires_at = NULL, agent_id = NULL, last_error = '', updated_at = now()
+         WHERE id = $1`,
+        [Number(row.follow_up_id), verdict],
+      )
+    }
+    await auditClaimChange(client, actor.id, "claim.teach_status", String(claimId), {
+      verdict,
+      phrase,
+      phraseId: Number(saved.rows[0]?.id || 0),
+      marketplaceId,
+      statusChanged,
+    })
+    await client.query("COMMIT")
+  } catch (error) {
+    await client.query("ROLLBACK")
+    throw error
+  } finally {
+    client.release()
+  }
+  return { claimId, marketplaceId, verdict, phrase, statusChanged }
+}
+
 export type FollowUpLease = {
   followUpId: number
   claimId: number
@@ -725,8 +833,25 @@ export async function recordFollowUpResult(
     // The server reads the ticket text itself (one place for the wording rules). When the desktop's reading
     // differs, the less final of the two is kept, so a disagreement never closes a ticket.
     const reportedStatus = String(input.normalizedStatus || "").trim()
-    const normalizedStatus =
+    let normalizedStatus =
       input.outcome === "status_read" ? agreedFollowUpStatus(normalizeFollowUpStatus(statusText), reportedStatus) : ""
+    // Text the wording rules leave unclear is decided by a phrase a supervisor taught for this marketplace, if any.
+    // The verdict still goes through the same forward-only claim rules below.
+    let learnedVerdict = ""
+    if (normalizedStatus === "unknown" || normalizedStatus === "under_review") {
+      const phrase = normalizeTicketPhrase(statusText)
+      if (isLearnablePhrase(phrase)) {
+        const learned = await client.query(
+          `SELECT verdict FROM claim_status_phrases WHERE marketplace_id = $1 AND phrase = $2 AND is_active = true`,
+          [row.marketplace_id, phrase],
+        )
+        const verdict = String(learned.rows[0]?.verdict || "")
+        if (verdict && verdict !== normalizedStatus) {
+          learnedVerdict = verdict
+          normalizedStatus = verdict
+        }
+      }
+    }
     const marketplace = String(row.marketplace || "")
     const currentClaimStatus = String(row.claim_status || "")
 
@@ -760,6 +885,7 @@ export async function recordFollowUpResult(
         statusText: statusText.slice(0, 500),
         normalizedStatus,
         reportedStatus: reportedStatus.slice(0, 50),
+        ...(learnedVerdict ? { decidedBy: "learned_phrase" } : {}),
         claimNote: claimChange.note,
         note: String(input.note || "").slice(0, 500),
         agentId,
@@ -849,6 +975,7 @@ export async function recordFollowUpResult(
       }
 
       if (claimChange.note) historyReason = `${historyReason}. ${claimChange.note}`
+      if (learnedVerdict) historyReason = `${historyReason}. Decided by a phrase a supervisor taught.`
       if (updateRes && (updateRes.rowCount ?? 0) > 0) {
         await client.query(
           `INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by)
@@ -892,6 +1019,7 @@ export async function recordFollowUpResult(
           outcome: input.outcome,
           statusText: statusText.slice(0, 200),
           normalizedStatus,
+          ...(learnedVerdict ? { decidedBy: "learned_phrase" } : {}),
           stopReason: decision.stopReason,
           screenshotPath: String(input.screenshotPath || ""),
         }),

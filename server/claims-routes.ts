@@ -5,6 +5,7 @@
 //  POST   /api/claims                    create a claim (duplicate prevention, immutable scan linkage)
 //  PATCH  /api/claims/:id/status         update claim status (audited)
 //  POST   /api/claims/:id/track-ticket   start or restart ticket tracking with the marketplace ticket number (audited)
+//  POST   /api/claims/:id/teach-status   say what the last ticket text means; moves the claim and learns the phrase (audited)
 //  POST   /api/claims/:id/media/upload   validate and upload one evidence file to Firebase (streamed via a temp file)
 //  GET    /api/claims/:id/media/:mediaId secure scoped file retrieval (streams from Firebase with Range/206, no public link)
 //  PATCH  /api/claims/:id/media/:mediaId  deactivate media (soft delete, audited)
@@ -47,7 +48,7 @@ import {
 import { ServiceError } from "./register-service.js"
 import { getMeeshoClaimDraft } from "./meesho-claims.js"
 import { createOrQueueAutomationJob, resolveManualClaim } from "./claim-automation-service.js"
-import { getClaimFollowUp, trackClaimTicket } from "./claim-follow-up-service.js"
+import { getClaimFollowUp, teachClaimStatus, trackClaimTicket } from "./claim-follow-up-service.js"
 
 function text(value: unknown): string {
   return typeof value === "string" ? value : ""
@@ -270,6 +271,19 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
       if (!id) throw new ServiceError(404, "Claim not found.")
       const body = (req.body ?? {}) as Record<string, unknown>
       const result = await trackClaimTicket(getPool(), actorOf(req), scopeOf(req), id, text(body.ticketId))
+      publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actorOf(req).id })
+      res.json({ ok: true, ...result })
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.post("/api/claims/:id(\\d+)/teach-status", requireUser, requireSupervisorOrAdmin, async (req, res, next) => {
+    try {
+      const id = positiveId(req.params.id)
+      if (!id) throw new ServiceError(404, "Claim not found.")
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const result = await teachClaimStatus(getPool(), actorOf(req), scopeOf(req), id, text(body.verdict))
       publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actorOf(req).id })
       res.json({ ok: true, ...result })
     } catch (error) {

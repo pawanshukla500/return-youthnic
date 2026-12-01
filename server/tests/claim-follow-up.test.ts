@@ -20,14 +20,18 @@ import {
   FOLLOW_UP_MAX_ERROR_STREAK,
   FOLLOW_UP_TERMINAL_STATUSES,
   getClaimFollowUp,
+  isLearnablePhrase,
   isTerminalFollowUpStatus,
   isTicketNumber,
   leaseNextDueFollowUp,
   listFollowUps,
   nextCheckAtFrom,
   normalizeFollowUpStatus,
+  normalizeTicketPhrase,
   PAID_WITHOUT_PAYOUT_NOTE,
   recordFollowUpResult,
+  TEACH_VERDICTS,
+  teachClaimStatus,
   trackClaimTicket,
   TRACKABLE_CLAIM_STATUSES,
 } from "../claim-follow-up-service.js"
@@ -1083,4 +1087,170 @@ test("the claim detail's follow-up is read inside account scope and is null when
     statusAtLastCheck: "unknown",
     lastStatusText: "SYN-ticket text the bot read",
   })
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// Teach it: a supervisor says what unclear ticket text means; the phrase then decides later checks.
+// ---------------------------------------------------------------------------------------------------------------
+
+const UNCLEAR_TEXT = "SYN-AB12 Your compensation ticket for order 4455 has been closed by the seller support team"
+
+test("a taught phrase ignores case, numbers and SYN- ids, and is capped", () => {
+  assert.equal(
+    normalizeTicketPhrase("  SYN-AB12   Your Ticket for Order 4455\n was CLOSED on 30/11/2026 "),
+    "# your ticket for order # was closed on #/#/#",
+  )
+  assert.equal(normalizeTicketPhrase(UNCLEAR_TEXT), normalizeTicketPhrase(UNCLEAR_TEXT.replace("4455", "998877")))
+  assert.equal(normalizeTicketPhrase(`word ${"x".repeat(600)}`).length, 400)
+})
+
+test("only text of at least six words can be learned, so a chip like Closed never becomes a rule", () => {
+  assert.equal(isLearnablePhrase(normalizeTicketPhrase("Closed")), false)
+  assert.equal(isLearnablePhrase(normalizeTicketPhrase("ticket closed by support team")), false)
+  assert.equal(isLearnablePhrase(normalizeTicketPhrase("ticket 12 34 56 78 closed")), false, "numbers are not words")
+  assert.equal(isLearnablePhrase(normalizeTicketPhrase("your ticket was closed by support")), true)
+  assert.deepEqual([...TEACH_VERDICTS], ["approved", "rejected", "under_review"])
+})
+
+function fakeTeachDb(options: { found?: Record<string, unknown> | null; claimStatus?: string } = {}) {
+  const queries: Captured[] = []
+  const answer = (sql: string, params: unknown[]) => {
+    queries.push({ sql, params })
+    if (/LEFT JOIN claim_automation_follow_ups f ON f\.claim_id = c\.id/.test(sql)) {
+      const found = options.found === undefined ? null : options.found
+      return { rows: found ? [found] : [], rowCount: found ? 1 : 0 }
+    }
+    if (/FROM claims c WHERE c\.id = \$1/.test(sql)) {
+      return { rows: [{ id: 4, status: options.claimStatus || "submitted", marketplace_id: 7 }], rowCount: 1 }
+    }
+    if (/INSERT INTO claim_status_phrases/.test(sql)) return { rows: [{ id: 21 }], rowCount: 1 }
+    return { rows: [], rowCount: 0 }
+  }
+  const client = { query: async (sql: string, params: unknown[] = []) => answer(sql, params), release: () => undefined }
+  const pool = {
+    query: async (sql: string, params: unknown[] = []) => answer(sql, params),
+    connect: async () => client,
+  } as unknown as pg.Pool
+  return { pool, queries }
+}
+
+const teachRow = (overrides: Record<string, unknown> = {}) => ({
+  status: "submitted",
+  marketplace_id: 7,
+  follow_up_id: 9,
+  last_status_text: UNCLEAR_TEXT,
+  ...overrides,
+})
+
+test("teaching refuses an unknown verdict before touching the database", async () => {
+  const db = fakeTeachDb({ found: teachRow() })
+  assert.equal(await statusOf(teachClaimStatus(db.pool, syncActor, allAccounts, 4, "paid")), 400)
+  assert.equal(db.queries.length, 0)
+})
+
+test("teaching reads the claim inside account scope and reports a hidden claim as not found", async () => {
+  const db = fakeTeachDb({ found: null })
+  assert.equal(await statusOf(teachClaimStatus(db.pool, syncActor, oneAccount, 4, "rejected")), 404)
+  assert.match(db.queries[0].sql, /c\.marketplace_id = ANY\(\$2::integer\[\]\)/)
+  assert.deepEqual(db.queries[0].params, [4, [7]])
+})
+
+test("teaching needs ticket text the bot read, long enough to learn from", async () => {
+  for (const found of [teachRow({ follow_up_id: null, last_status_text: "" }), teachRow({ last_status_text: "" }), teachRow({ last_status_text: "Closed" })]) {
+    const db = fakeTeachDb({ found })
+    assert.equal(await statusOf(teachClaimStatus(db.pool, syncActor, allAccounts, 4, "rejected")), 409)
+    assert.equal(matching(db.queries, /INSERT INTO claim_status_phrases/).length, 0)
+    assert.equal(matching(db.queries, /UPDATE claims/).length, 0)
+  }
+})
+
+test("teaching a rejection moves the claim through the manual status path, learns the phrase and stops the ticket", async () => {
+  const db = fakeTeachDb({ found: teachRow() })
+  const result = await teachClaimStatus(db.pool, syncActor, allAccounts, 4, "rejected")
+  assert.deepEqual(result, {
+    claimId: 4,
+    marketplaceId: 7,
+    verdict: "rejected",
+    phrase: normalizeTicketPhrase(UNCLEAR_TEXT),
+    statusChanged: true,
+  })
+  // updateClaimStatus: the locked scoped read, the move, its history row by the actor, its audit row.
+  assert.equal(matching(db.queries, /FROM claims c WHERE c\.id = \$1 AND .* FOR UPDATE/).length, 1)
+  const history = matching(db.queries, /INSERT INTO claim_status_history/)[0]
+  assert.deepEqual(history.params.slice(0, 3), [4, "submitted", "rejected"])
+  assert.match(String(history.params[3]), /^Taught from the ticket text the bot read: SYN-AB12/)
+  assert.equal(history.params[4], 3)
+  const phrase = matching(db.queries, /INSERT INTO claim_status_phrases/)[0]
+  assert.deepEqual(phrase.params, [7, normalizeTicketPhrase(UNCLEAR_TEXT), "rejected", 3])
+  assert.match(phrase.sql, /ON CONFLICT \(marketplace_id, phrase\) DO UPDATE/)
+  assert.match(phrase.sql, /is_active = true/)
+  const stop = matching(db.queries, /UPDATE claim_automation_follow_ups/)[0]
+  assert.match(stop.sql, /is_active = false, stop_reason = 'ticket_resolved'/)
+  assert.deepEqual(stop.params, [9, "rejected"])
+  const audits = matching(db.queries, /INSERT INTO register_audit_log/)
+  assert.deepEqual(audits.map((a) => a.params[1]), ["claim.status_change", "claim.teach_status"])
+})
+
+test("teaching 'still under review' keeps the ticket scheduled, and a verdict equal to the status only learns", async () => {
+  const review = fakeTeachDb({ found: teachRow({ status: "under_review" }), claimStatus: "under_review" })
+  const result = await teachClaimStatus(review.pool, syncActor, allAccounts, 4, "under_review")
+  assert.equal(result.statusChanged, false)
+  assert.equal(matching(review.queries, /UPDATE claims/).length, 0, "no status change when the claim is already there")
+  assert.equal(matching(review.queries, /UPDATE claim_automation_follow_ups/).length, 0, "the follow-up keeps running")
+  assert.equal(matching(review.queries, /INSERT INTO claim_status_phrases/).length, 1)
+})
+
+test("teaching a move the transition rules refuse changes nothing and learns nothing", async () => {
+  const db = fakeTeachDb({ found: teachRow({ status: "reclaim" }), claimStatus: "reclaim" })
+  assert.equal(await statusOf(teachClaimStatus(db.pool, syncActor, allAccounts, 4, "approved")), 409)
+  assert.equal(matching(db.queries, /INSERT INTO claim_status_phrases/).length, 0)
+  assert.equal(matching(db.queries, /UPDATE claim_automation_follow_ups/).length, 0)
+})
+
+function fakeLearnedDb(lease: Record<string, unknown>, learned: string | null) {
+  const db = fakeDb({ lease })
+  const inner = db.client.query.bind(db.client) as (sql: string, params?: unknown[]) => Promise<unknown>
+  ;(db.client as unknown as { query: unknown }).query = async (sql: string, params: unknown[] = []) => {
+    if (/FROM claim_status_phrases/.test(sql)) {
+      db.queries.push({ sql, params })
+      return { rows: learned ? [{ verdict: learned }] : [], rowCount: learned ? 1 : 0 }
+    }
+    return inner(sql, params)
+  }
+  return db
+}
+
+test("a check that reads unclear text is decided by a taught phrase for that marketplace", async () => {
+  const db = fakeLearnedDb(leaseRow(), "rejected")
+  const result = await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "status_read", statusText: UNCLEAR_TEXT })
+  const lookup = matching(db.queries, /FROM claim_status_phrases/)[0]
+  assert.match(lookup.sql, /is_active = true/)
+  assert.deepEqual(lookup.params, [7, normalizeTicketPhrase(UNCLEAR_TEXT)])
+  assert.equal(result.normalizedStatus, "rejected")
+  assert.equal(result.stopReason, "ticket_resolved")
+  const history = matching(db.queries, /INSERT INTO claim_status_history/)[0]
+  assert.deepEqual(history.params.slice(1, 3), ["submitted", "rejected"])
+  assert.match(String(history.params[3]), /Decided by a phrase a supervisor taught\./)
+  const entry = JSON.parse(String(matching(db.queries, /UPDATE claim_automation_follow_ups/)[0].params[9]))[0]
+  assert.equal(entry.decidedBy, "learned_phrase")
+})
+
+test("a taught verdict still follows the forward-only claim rules", async () => {
+  const db = fakeLearnedDb(leaseRow({ claim_status: "reclaim" }), "approved")
+  const result = await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "status_read", statusText: UNCLEAR_TEXT })
+  assert.equal(result.normalizedStatus, "approved")
+  assert.equal(matching(db.queries, /UPDATE claims/).length, 0, "reclaim cannot move to approved")
+  assert.equal(matching(db.queries, /INSERT INTO claim_status_history/).length, 0)
+})
+
+test("clear readings and text too short to learn never consult the taught phrases", async () => {
+  for (const statusText of ["Claim approved", "Closed", ""]) {
+    const db = fakeLearnedDb(leaseRow(), "rejected")
+    await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "status_read", statusText })
+    assert.equal(matching(db.queries, /FROM claim_status_phrases/).length, 0, statusText)
+  }
+  const none = fakeLearnedDb(leaseRow(), null)
+  const result = await recordFollowUpResult(none.pool, "agent-uuid", 9, { outcome: "status_read", statusText: UNCLEAR_TEXT })
+  assert.equal(result.normalizedStatus, "unknown", "with no taught phrase the reading stays unknown")
+  assert.equal(result.isActive, true)
 })

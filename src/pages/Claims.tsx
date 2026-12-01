@@ -21,7 +21,14 @@ import {
 } from "../types"
 import { DataTable, Icon, MarketplaceBadge, Modal, StatCard, Badge } from "../ui"
 import { isSupervisorOrAdminUser } from "../access"
-import { TRACKABLE_CLAIM_STATUSES, trackDisabledReason, trackingStateLabel } from "../claim-tracking"
+import {
+  isUnclearReading,
+  TEACH_CHOICES,
+  teachDisabledReason,
+  TRACKABLE_CLAIM_STATUSES,
+  trackDisabledReason,
+  trackingStateLabel,
+} from "../claim-tracking"
 import { useWorkspace } from "../workspace"
 import { useLiveChanges } from "../live"
 
@@ -542,6 +549,7 @@ function ClaimDetailModal({
   const [copiedKey, setCopiedKey] = useState("")
   const [ticketInput, setTicketInput] = useState("")
   const [tracking, setTracking] = useState(false)
+  const [teaching, setTeaching] = useState(false)
 
   const copyText = (val: string, key: string) => {
     if (!val) return
@@ -686,6 +694,28 @@ function ClaimDetailModal({
       setError(err instanceof Error ? err.message : "Failed to start ticket tracking.")
     } finally {
       setTracking(false)
+    }
+  }
+
+  const teachStatus = async (verdict: string, label: string) => {
+    const question =
+      verdict === "under_review"
+        ? `Keep claim #${claimId} under review and teach the bot that this ticket text means it is still under review?`
+        : `Mark claim #${claimId} ${label.toLowerCase()} and teach the bot that this ticket text means ${label.toLowerCase()}? This changes the claim status.`
+    if (!window.confirm(question)) return
+    setTeaching(true)
+    setError("")
+    try {
+      await api(`/api/claims/${claimId}/teach-status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ verdict }),
+      })
+      load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to teach the ticket status.")
+    } finally {
+      setTeaching(false)
     }
   }
 
@@ -944,6 +974,36 @@ function ClaimDetailModal({
                     <div style={{ marginTop: 10 }}>
                       <span className="label" style={{ display: "block", marginBottom: 4 }}>Last text the bot read:</span>
                       <div className="claim-desc-block">{followUp.lastStatusText}</div>
+                    </div>
+                  )}
+                  {followUp.lastStatusText && isUnclearReading(followUp.statusAtLastCheck) && (
+                    <div style={{ marginTop: 10 }}>
+                      <span className="label" style={{ display: "block", marginBottom: 6 }}>
+                        The bot could not tell what this text means. What does it say?
+                      </span>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        {TEACH_CHOICES.map(({ verdict, label }) => {
+                          const blocked = teachDisabledReason(
+                            canApprove,
+                            followUp.lastStatusText,
+                            claim.status,
+                            verdict,
+                            NEXT_STATUSES[claim.status as ClaimStatus] || [],
+                          )
+                          return (
+                            <button
+                              key={verdict}
+                              type="button"
+                              className="btn secondary small"
+                              disabled={Boolean(blocked) || teaching}
+                              title={blocked || `Set the claim to ${label.toLowerCase()} and remember this wording for later checks`}
+                              onClick={() => void teachStatus(verdict, label)}
+                            >
+                              {label}
+                            </button>
+                          )
+                        })}
+                      </div>
                     </div>
                   )}
                 </>
