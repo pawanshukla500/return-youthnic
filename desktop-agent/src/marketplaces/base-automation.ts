@@ -34,6 +34,8 @@ export type ClaimStatusCheckResult =
       loginRequired?: boolean
       screenshotPath?: string
       note?: string
+      /** The ticket page's own text (capped), kept on the PC for the AI check of an unclear reading; never reported. */
+      pageText?: string
     }
 
 export abstract class BaseMarketplaceAutomation {

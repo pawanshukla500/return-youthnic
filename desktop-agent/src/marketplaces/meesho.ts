@@ -1294,6 +1294,8 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       // PRIMARY read: the ticket page carries the full timeline, so rejection reasons
       // and approved amounts come from the page text itself — no drawer click needed.
       const page = await this.readTicketPage(ticketId, slug)
+      // Already capped at TICKET_PAGE_TEXT_MAX_CHARS; the engine's AI check reads it only when the reading is unclear.
+      const pageText = page.ok && page.text.length > 30 ? page.text : ""
       if (page.ok && page.text.length > 30) {
         const classification = classifyMeeshoTicketPageText(page.text)
         if (classification.normalizedStatus) {
@@ -1334,6 +1336,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
             normalizedStatus,
             screenshotPath: shot,
             note: resolutionNote,
+            pageText,
           }
         }
         logger.info(`Ticket page for ${ticketId} gave no deterministic status; falling back to the Support table.`)
@@ -1368,7 +1371,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         if (!isPortalLoggedIn("Meesho", postAuth.href, postAuth.text, postAuth.hasPassword)) {
           return { supported: true, statusText: "", loginRequired: true, screenshotPath: shot, note: "Meesho session expired; sign in again to check ticket status." }
         }
-        return { supported: true, statusText: "", screenshotPath: shot, note: `Ticket ${ticketId} was not found on the Meesho Support page.` }
+        return { supported: true, statusText: "", screenshotPath: shot, note: `Ticket ${ticketId} was not found on the Meesho Support page.`, pageText }
       }
 
       let resolutionNote = `Ticket ${ticketId} read from the Meesho Support page.`
@@ -1433,6 +1436,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         normalizedStatus,
         screenshotPath: finalScreenshot,
         note: resolutionNote,
+        pageText,
       }
     } catch (error) {
       return { supported: true, statusText: "", note: `Ticket read failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300) }

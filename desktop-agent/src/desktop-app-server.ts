@@ -59,7 +59,8 @@ import type { OperatorTaskKind } from "./agent-client.js"
 import { normalizeErrorSignature } from "../../server/ai-memory.js"
 import { buildAiMemoryPayload, disableLocalProcedure } from "./ai-memory-panel.js"
 import { nightlyFollowUpOnly, nightlyWindowStatus, shouldSkipFollowUpCycle } from "./follow-up-window.js"
-import { runRoutedAssist } from "./ai-center-assist.js"
+import { proposeTicketStatus, runRoutedAssist } from "./ai-center-assist.js"
+import { classifyMeeshoTicketPageText, TICKET_PAGE_TEXT_MAX_CHARS } from "./marketplaces/meesho.js"
 import { handleAiCenterRoute } from "./ai-center-routes.js"
 import { corsAllowedOrigin, corsHeadersFor } from "./cors.js"
 import { evidenceStreamHeaders, isValidEvidenceClaimId, listEvidenceFiles, resolveEvidenceFile } from "./evidence-files.js"
@@ -953,7 +954,29 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
         await client.reportFollowUp(followUp.followUpId, { outcome: "not_supported", note: result.reason })
         lastFollowUpResult = `${followUp.marketplace}: status check not implemented`
       } else {
-        const statusText = String(result.statusText || "").trim()
+        let statusText = String(result.statusText || "").trim()
+        let normalizedStatus = result.normalizedStatus
+        let note = result.note
+        // AI only when unsure: an unclear Meesho reading of a page the bot did read gets one model call, dormant until
+        // an AI provider key is stored. Its verdict counts only when its quote is on the page and the Meesho ticket
+        // rules read the quote the same way; otherwise the check carries on to the operator task as before.
+        const unclear = !normalizedStatus || normalizedStatus === "under_review"
+        if (unclear && !result.loginRequired && result.pageText && /meesho/i.test(followUp.marketplace)) {
+          const answer = await proposeTicketStatus({
+            dir: agentDataDir(),
+            pageText: result.pageText.slice(0, TICKET_PAGE_TEXT_MAX_CHARS),
+            classify: (text) => classifyMeeshoTicketPageText(text).normalizedStatus,
+            claimId: followUp.claimId,
+            marketplace: followUp.marketplace,
+          })
+          if (generation !== cycleGeneration) return false
+          if (answer) {
+            statusText = answer.quote
+            normalizedStatus = answer.verdict
+            note = `AI read the ticket page as ${answer.verdict}; the Meesho ticket rules agree with the quoted sentence.`
+            logger.info(`Follow-up #${followUp.followUpId}: unclear reading decided as ${answer.verdict} from a quoted sentence.`)
+          }
+        }
         if (!statusText) {
           const isLoginExpired = result.loginRequired === true || String(result.note || "").toLowerCase().includes("session expired")
           if (isLoginExpired) {
@@ -974,12 +997,12 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
           const followUpReport = await client.reportFollowUp(followUp.followUpId, {
             outcome: "status_read",
             statusText,
-            normalizedStatus: result.normalizedStatus,
-            note: result.note,
+            normalizedStatus,
+            note,
             screenshotPath: result.screenshotPath,
           })
           lastFollowUpResult = `${followUp.marketplace}: ${statusText}`
-          await runFollowUpAssist({ followUpId: followUp.followUpId, claimId: followUp.claimId, marketplace: followUp.marketplace, marketplaceClaimId: followUp.marketplaceClaimId, ...assistClientHooks(client, followUp.claimId, followUp.marketplace), outcome: "status_read", note: result.note || "", statusText, normalizedStatus: result.normalizedStatus || "", statusChanged: followUpReport.statusChanged })
+          await runFollowUpAssist({ followUpId: followUp.followUpId, claimId: followUp.claimId, marketplace: followUp.marketplace, marketplaceClaimId: followUp.marketplaceClaimId, ...assistClientHooks(client, followUp.claimId, followUp.marketplace), outcome: "status_read", note: note || "", statusText, normalizedStatus: normalizedStatus || "", statusChanged: followUpReport.statusChanged })
         }
       }
     } finally {
