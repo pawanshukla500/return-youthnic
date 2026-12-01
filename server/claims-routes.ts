@@ -73,6 +73,7 @@ function safeSheetValue(value: string | number): string | number {
 function claimFilters(q: Record<string, unknown>) {
   return {
     status: text(q.status) || undefined,
+    tab: text(q.tab) || undefined,
     marketplaceId: positiveId(q.marketplaceId),
     search: text(q.search).slice(0, 80),
     dateFrom: text(q.dateFrom),

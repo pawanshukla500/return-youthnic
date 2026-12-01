@@ -90,14 +90,6 @@ export function mapReturn(row: ReturnRecord) {
   }
 }
 
-// Claim tone used by the claims page colour key.
-export function claimTone(status: string) {
-  if (status === "Approved" || ["approved", "reconciled", "paid"].includes(status)) return "approved"
-  if (status === "Rejected" || status === "rejected" || status === "failed" || status === "manual_action_required") return "rejected"
-  if (status === "Review" || status === "Raised" || ["ready_for_claim", "processing", "waiting_for_approval", "submitted", "under_review", "reclaim", "escalated"].includes(status)) return "review"
-  return "draft"
-}
-
 export async function listRecentReturns(db: pg.Pool, scope: AccountScope, limit: number): Promise<ReturnRecord[]> {
   const params: unknown[] = []
   const condition = accountCondition(scope, "er.marketplace_id", params)
@@ -715,6 +707,39 @@ export function closedClaimStatuses(): ClaimStatus[] {
   return [...claimStatusesFor("approved"), ...claimStatusesFor("rejected")]
 }
 
+// Register tickets from before the claims table carry their own status words.
+const LEGACY_OUTCOMES: Record<string, ClaimOutcome> = { Approved: "approved", Rejected: "rejected", Review: "review", Raised: "review" }
+
+export function claimOutcomeOf(status: string): ClaimOutcome | null {
+  return CLAIM_OUTCOMES[status as ClaimStatus] ?? LEGACY_OUTCOMES[status] ?? null
+}
+
+// The queue tabs' order: open first, then what needs a person, then the marketplace's decisions.
+const OUTCOME_ORDER: ClaimOutcome[] = ["review", "needs_action", "approved", "rejected"]
+const OUTCOME_TONES: Record<ClaimOutcome, string> = { review: "review", needs_action: "action", approved: "approved", rejected: "rejected" }
+
+// One legend row per label (a register ticket's "Approved" and a claim's "approved" are one status to a reader),
+// grouped by outcome so the donut's colours form whole segments. share (0-100) draws the donut from the real counts.
+export function presentClaimSlices(rows: { status_name: string; claim_count: number | string }[], total: number) {
+  const merged = new Map<string, { name: string; count: number; outcome: ClaimOutcome | null }>()
+  for (const row of rows) {
+    const name = STATUS_LABELS[row.status_name] || row.status_name
+    const slice = merged.get(name) ?? { name, count: 0, outcome: claimOutcomeOf(row.status_name) }
+    slice.count += Number(row.claim_count)
+    merged.set(name, slice)
+  }
+  const rank = (outcome: ClaimOutcome | null) => (outcome ? OUTCOME_ORDER.indexOf(outcome) : OUTCOME_ORDER.length)
+  return [...merged.values()]
+    .sort((a, b) => rank(a.outcome) - rank(b.outcome) || b.count - a.count || a.name.localeCompare(b.name))
+    .map((slice) => ({
+      name: slice.name,
+      count: formatCount(slice.count),
+      pct: percentOf(slice.count, total),
+      share: total > 0 ? (slice.count / total) * 100 : 0,
+      tone: slice.outcome ? OUTCOME_TONES[slice.outcome] : "draft",
+    }))
+}
+
 export type ClaimMarketCounts = {
   market: string
   raised: number
@@ -885,17 +910,13 @@ export async function loadClaims(db: pg.Pool, scope: AccountScope) {
         label: "Approval rate",
         value: markets.approvalRate,
         delta: "Approved, reconciled or paid, out of the claims the marketplace approved or rejected",
-        icon: "alert",
-        tone: "orange",
+        // A rate, not a warning: the alert triangle read as a problem whatever the number.
+        icon: "report",
+        tone: "green",
       },
     ],
     total: formatCount(claims),
-    slices: slices.rows.map((row) => ({
-      name: STATUS_LABELS[row.status_name] || row.status_name,
-      count: formatCount(row.claim_count),
-      pct: percentOf(row.claim_count, claims),
-      tone: claimTone(row.status_name),
-    })),
+    slices: presentClaimSlices(slices.rows, claims),
     rows: markets.rows,
   }
 }
