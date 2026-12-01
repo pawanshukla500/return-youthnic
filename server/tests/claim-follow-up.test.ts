@@ -9,24 +9,30 @@ import type pg from "pg"
 import type { AccountScope } from "../access.js"
 import {
   agreedFollowUpStatus,
+  CLAIM_TICKET_PATTERNS,
   claimStatusForFollowUp,
   createFollowUpForJob,
   decideFollowUpStep,
+  enrollUntrackedClaims,
   followUpClaimChange,
   FOLLOW_UP_INTERVAL_HOURS,
   FOLLOW_UP_MAX_CHECKS,
   FOLLOW_UP_MAX_ERROR_STREAK,
   FOLLOW_UP_TERMINAL_STATUSES,
+  getClaimFollowUp,
   isTerminalFollowUpStatus,
+  isTicketNumber,
   leaseNextDueFollowUp,
   listFollowUps,
   nextCheckAtFrom,
   normalizeFollowUpStatus,
   PAID_WITHOUT_PAYOUT_NOTE,
   recordFollowUpResult,
+  trackClaimTicket,
+  TRACKABLE_CLAIM_STATUSES,
 } from "../claim-follow-up-service.js"
 import { updateClaimStatus } from "../claims-service.js"
-import type { Actor } from "../register-service.js"
+import { ServiceError, type Actor } from "../register-service.js"
 
 test("the cadence is two days and a stopped follow-up is a documented state", () => {
   assert.equal(FOLLOW_UP_INTERVAL_HOURS, 48)
@@ -901,4 +907,180 @@ test("the follow-up list ships no history JSON and searches every row on the ser
   // The search box promises Account too, so the server search covers the account name.
   assert.match(list.sql, /f\.account_name ILIKE \$2/)
   assert.deepEqual(list.params.slice(0, 2), [[7], "%SYN-Account%"])
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// Ticket tracking for claims filed outside the filing path: start-up enrollment, a supervisor's Track, and the
+// follow-up shown in the claim detail.
+// ---------------------------------------------------------------------------------------------------------------
+
+const syncActor = { id: 3, name: "SYN supervisor" } as Actor
+
+function statusOf(promise: Promise<unknown>): Promise<number> {
+  return promise.then(
+    () => -1,
+    (err) => {
+      assert.ok(err instanceof ServiceError, `expected ServiceError, got ${String(err)}`)
+      return (err as ServiceError).status
+    },
+  )
+}
+
+test("a marketplace ticket number is 9 to 20 digits and nothing else", () => {
+  for (const ok of ["123456789", "12345678901234567890", " 2500000000001 "]) assert.equal(isTicketNumber(ok), true, ok)
+  for (const bad of ["", "12345678", "123456789012345678901", "SYN-123456789", "12345 6789", "1234567890a"]) {
+    assert.equal(isTicketNumber(bad), false, bad)
+  }
+})
+
+test("only claims whose marketplace ticket is still open are tracked", () => {
+  assert.deepEqual([...TRACKABLE_CLAIM_STATUSES], ["submitted", "under_review", "escalated", "reclaim"])
+  for (const final of ["approved", "rejected", "paid", "reconciled"]) assert.equal(TRACKABLE_CLAIM_STATUSES.includes(final), false)
+})
+
+test("a manual import's ticket number is found in its remarks or its description", () => {
+  const remarks = new RegExp(CLAIM_TICKET_PATTERNS.remarks, "i")
+  const description = new RegExp(CLAIM_TICKET_PATTERNS.description, "i")
+  assert.equal("SYN-note | Marketplace Claim ID: 2500000000123".match(remarks)?.[1], "2500000000123")
+  assert.equal("SYN-note marketplace claim id:2500000000123".match(remarks)?.[1], "2500000000123")
+  assert.equal("SYN-Imported from manually filed claim ticket 2500000000456".match(description)?.[1], "2500000000456")
+  // Too short, too long, or not digits: no ticket, so the claim is skipped rather than chased under a wrong number.
+  assert.equal("Marketplace Claim ID: 12345678".match(remarks), null)
+  assert.equal("Marketplace Claim ID: 123456789012345678901".match(remarks), null)
+  assert.equal("Marketplace Claim ID: SYN-TICKET".match(remarks), null)
+})
+
+function fakeEnrollPool(enrolled: number[]) {
+  const queries: Captured[] = []
+  const client = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      if (/INSERT INTO claim_automation_follow_ups/.test(sql)) {
+        return { rows: enrolled.map((claimId) => ({ claim_id: claimId })), rowCount: enrolled.length }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+    release: () => undefined,
+  }
+  return { pool: { connect: async () => client } as unknown as pg.Pool, queries }
+}
+
+test("start-up enrollment adds a due follow-up for open claims with a ticket and never re-arms an existing one", async () => {
+  const { pool, queries } = fakeEnrollPool([41, 42])
+  assert.equal(await enrollUntrackedClaims(pool), 2)
+  const insert = matching(queries, /INSERT INTO claim_automation_follow_ups/)[0]
+  assert.match(insert.sql, /c\.status = ANY\(\$1::text\[\]\)/)
+  assert.match(insert.sql, /NOT EXISTS \(SELECT 1 FROM claim_automation_follow_ups f WHERE f\.claim_id = c\.id\)/)
+  assert.match(insert.sql, /ON CONFLICT \(claim_id\) DO NOTHING/)
+  assert.doesNotMatch(insert.sql, /DO UPDATE/)
+  // Newest non-empty job ticket first, then the remarks, then the description; no ticket means no row.
+  assert.match(insert.sql, /COALESCE\(jt\.marketplace_claim_id,\s+\(regexp_match\(c\.remarks, \$3, 'i'\)\)\[1\],\s+\(regexp_match\(c\.claim_description, \$4, 'i'\)\)\[1\]\)/)
+  assert.match(insert.sql, /WHERE t\.ticket IS NOT NULL/)
+  assert.match(insert.sql, /'scheduled', true, '', now\(\), \$2::int/)
+  assert.deepEqual(insert.params, [
+    TRACKABLE_CLAIM_STATUSES,
+    FOLLOW_UP_INTERVAL_HOURS,
+    CLAIM_TICKET_PATTERNS.remarks,
+    CLAIM_TICKET_PATTERNS.description,
+  ])
+  const audit = matching(queries, /INSERT INTO register_audit_log/)
+  assert.equal(audit.length, 1)
+  assert.match(audit[0].sql, /'claim\.follow_up_enroll'/)
+  assert.deepEqual(JSON.parse(String(audit[0].params[0])), { count: 2, claimIds: [41, 42] })
+  assert.equal(matching(queries, /^COMMIT$/).length, 1)
+})
+
+test("start-up enrollment with nothing to enroll writes no audit row", async () => {
+  const { pool, queries } = fakeEnrollPool([])
+  assert.equal(await enrollUntrackedClaims(pool), 0)
+  assert.equal(matching(queries, /INSERT INTO register_audit_log/).length, 0)
+})
+
+test("Track refuses a ticket number that is not 9 to 20 digits before touching the database", async () => {
+  const db = fakeDb()
+  assert.equal(await statusOf(trackClaimTicket(db.pool, syncActor, allAccounts, 4, "SYN-12345")), 400)
+  assert.equal(await statusOf(trackClaimTicket(db.pool, syncActor, allAccounts, 4, "12345678")), 400)
+  assert.equal(db.queries.length, 0)
+})
+
+test("Track reports a claim outside the caller's accounts as not found, with the scope bound as a parameter", async () => {
+  const db = fakeDb()
+  assert.equal(await statusOf(trackClaimTicket(db.pool, syncActor, oneAccount, 4, "2500000000001")), 404)
+  const read = matching(db.queries, /FROM claims c WHERE c\.id = \$1/)[0]
+  assert.match(read.sql, /c\.marketplace_id = ANY\(\$2::integer\[\]\)/)
+  assert.match(read.sql, /FOR UPDATE/)
+  assert.deepEqual(read.params, [4, [7]])
+  assert.equal(matching(db.queries, /INSERT INTO claim_automation_follow_ups/).length, 0)
+  assert.equal(matching(db.queries, /^ROLLBACK$/).length, 1)
+})
+
+test("Track refuses a claim whose outcome is final or that was never filed", async () => {
+  for (const status of ["approved", "rejected", "paid", "reconciled", "pending_evidence"]) {
+    const db = fakeDb({ claim: { id: 4, status, marketplace_id: 7 } })
+    assert.equal(await statusOf(trackClaimTicket(db.pool, syncActor, allAccounts, 4, "2500000000001")), 409, status)
+    assert.equal(matching(db.queries, /INSERT INTO claim_automation_follow_ups/).length, 0)
+  }
+})
+
+test("Track starts the follow-up now, re-arms a stopped one like a completed filing, and audits the actor", async () => {
+  const db = fakeDb({ claim: { id: 4, status: "submitted", marketplace_id: 7 } })
+  const result = await trackClaimTicket(db.pool, syncActor, allAccounts, 4, " 2500000000001 ")
+  assert.deepEqual(result, { claimId: 4, followUpId: 0, marketplaceId: 7, marketplaceClaimId: "2500000000001" })
+  const upsert = matching(db.queries, /INSERT INTO claim_automation_follow_ups/)[0]
+  assert.deepEqual(upsert.params, [4, "2500000000001", FOLLOW_UP_INTERVAL_HOURS])
+  assert.match(upsert.sql, /ON CONFLICT \(claim_id\) DO UPDATE/)
+  for (const reset of [
+    /stage = 'scheduled'/,
+    /is_active = true/,
+    /stop_reason = ''/,
+    /check_count = 0/,
+    /error_streak = 0/,
+    /agent_id = NULL/,
+    /next_check_at = now\(\)/,
+    /marketplace_claim_id = EXCLUDED\.marketplace_claim_id/,
+  ]) {
+    assert.match(upsert.sql, reset)
+  }
+  const audit = matching(db.queries, /INSERT INTO register_audit_log/)[0]
+  assert.equal(audit.params[0], 3)
+  assert.equal(audit.params[1], "claim.track_ticket")
+  assert.equal(audit.params[2], "4")
+  assert.equal(JSON.parse(String(audit.params[3])).marketplaceClaimId, "2500000000001")
+  assert.equal(matching(db.queries, /^COMMIT$/).length, 1)
+})
+
+test("the claim detail's follow-up is read inside account scope and is null when the claim is not tracked", async () => {
+  const queries: Captured[] = []
+  let row: Record<string, unknown> | null = null
+  const pool = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 }
+    },
+  } as unknown as pg.Pool
+  assert.equal(await getClaimFollowUp(pool, oneAccount, 4), null)
+  assert.match(queries[0].sql, /c\.marketplace_id = ANY\(\$2::integer\[\]\)/)
+  assert.match(queries[0].sql, /h\.entry ->> 'outcome' = 'status_read'/)
+  assert.deepEqual(queries[0].params, [4, [7]])
+
+  row = {
+    is_active: false,
+    stage: "stopped",
+    stop_reason: "repeated_errors",
+    marketplace_claim_id: "2500000000001",
+    last_checked_at: new Date("2026-11-30T10:00:00.000Z"),
+    next_check_at: new Date("2026-12-02T10:00:00.000Z"),
+    status_at_last_check: "unknown",
+    last_status_text: "SYN-ticket text the bot read",
+  }
+  assert.deepEqual(await getClaimFollowUp(pool, oneAccount, 4), {
+    isActive: false,
+    stage: "stopped",
+    stopReason: "repeated_errors",
+    marketplaceClaimId: "2500000000001",
+    lastCheckedAt: "2026-11-30T10:00:00.000Z",
+    nextCheckAt: "2026-12-02T10:00:00.000Z",
+    statusAtLastCheck: "unknown",
+    lastStatusText: "SYN-ticket text the bot read",
+  })
 })

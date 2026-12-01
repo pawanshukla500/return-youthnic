@@ -1,7 +1,7 @@
 import type pg from "pg"
 import { accountCondition, type AccountScope } from "./access.js"
-import { claimTransitionError, isValidStatus, type ClaimStatus } from "./claims-service.js"
-import { ServiceError } from "./register-service.js"
+import { auditClaimChange, claimTransitionError, isValidStatus, type ClaimStatus } from "./claims-service.js"
+import { ServiceError, type Actor } from "./register-service.js"
 import { nextEligibleCheckAt } from "./nightly-window.js"
 
 /**
@@ -279,6 +279,30 @@ function iso(value: unknown): string | null {
   return value instanceof Date ? value.toISOString() : String(value)
 }
 
+/** The portal's own words from the newest status read in a follow-up's history (alias f). */
+const LAST_STATUS_TEXT_SQL = `COALESCE((SELECT h.entry ->> 'statusText'
+                      FROM jsonb_array_elements(f.history) WITH ORDINALITY AS h(entry, n)
+                      WHERE h.entry ->> 'outcome' = 'status_read'
+                      ORDER BY h.n DESC LIMIT 1), '')`
+
+/** Claim states whose marketplace ticket is still open. Approved, rejected, paid and reconciled are final. */
+export const TRACKABLE_CLAIM_STATUSES: readonly string[] = ["submitted", "under_review", "escalated", "reclaim"]
+
+/** A marketplace ticket number as the console accepts it: 9 to 20 digits. */
+export function isTicketNumber(value: string): boolean {
+  return /^[0-9]{9,20}$/.test(String(value || "").trim())
+}
+
+/**
+ * Where a claim filed outside the filing path keeps its ticket number (PostgreSQL and JavaScript regex alike, read
+ * case-insensitively): the remarks a manual import writes ("Marketplace Claim ID: <digits>") and its description
+ * ("... manually filed claim ticket <digits>").
+ */
+export const CLAIM_TICKET_PATTERNS = {
+  remarks: "Marketplace Claim ID:\\s*([0-9]{9,20})(?![0-9])",
+  description: "manually filed claim ticket\\s*([0-9]{9,20})(?![0-9])",
+} as const
+
 // ---------------------------------------------------------------------------------------------------------------
 // Writing
 // ---------------------------------------------------------------------------------------------------------------
@@ -325,6 +349,182 @@ export async function createFollowUpForJob(
            updated_at = now()`,
     [jobId, ref, FOLLOW_UP_INTERVAL_HOURS],
   )
+}
+
+/**
+ * Start tracking open claims that have a ticket number but no follow-up: claims filed by hand or imported, which
+ * never passed through a filing job's completion. The ticket number is the newest non-empty job ticket, else the
+ * digits a manual import left in the remarks or the description. A claim with no ticket number is skipped, and an
+ * existing follow-up (a stopped one included) is never touched, so a ticket a person or the rules stopped stays
+ * stopped. Runs at server start; returns how many claims it enrolled.
+ */
+export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
+  const client = await db.connect()
+  try {
+    await client.query("BEGIN")
+    const res = await client.query(
+      `INSERT INTO claim_automation_follow_ups (
+         claim_id, job_id, marketplace_id, marketplace_credential_id, marketplace_claim_id, account_name,
+         stage, is_active, stop_reason, next_check_at, check_interval_hours, updated_at
+       )
+       SELECT t.claim_id, t.job_id, t.marketplace_id, t.marketplace_credential_id, t.ticket, t.account_name,
+              'scheduled', true, '', now(), $2::int, now()
+       FROM (
+         SELECT c.id AS claim_id, c.marketplace_id, j.id AS job_id, j.marketplace_credential_id,
+                COALESCE(mc.account_name, '') AS account_name,
+                COALESCE(jt.marketplace_claim_id,
+                         (regexp_match(c.remarks, $3, 'i'))[1],
+                         (regexp_match(c.claim_description, $4, 'i'))[1]) AS ticket
+         FROM claims c
+         LEFT JOIN LATERAL (
+           SELECT id, marketplace_credential_id FROM claim_automation_jobs WHERE claim_id = c.id ORDER BY id DESC LIMIT 1
+         ) j ON true
+         LEFT JOIN LATERAL (
+           SELECT btrim(marketplace_claim_id) AS marketplace_claim_id FROM claim_automation_jobs
+           WHERE claim_id = c.id AND btrim(marketplace_claim_id) <> '' ORDER BY id DESC LIMIT 1
+         ) jt ON true
+         LEFT JOIN marketplace_credentials mc ON mc.id = j.marketplace_credential_id
+         WHERE c.status = ANY($1::text[])
+           AND NOT EXISTS (SELECT 1 FROM claim_automation_follow_ups f WHERE f.claim_id = c.id)
+       ) t
+       WHERE t.ticket IS NOT NULL
+       ON CONFLICT (claim_id) DO NOTHING
+       RETURNING claim_id`,
+      [TRACKABLE_CLAIM_STATUSES, FOLLOW_UP_INTERVAL_HOURS, CLAIM_TICKET_PATTERNS.remarks, CLAIM_TICKET_PATTERNS.description],
+    )
+    const claimIds = res.rows.map((row) => Number(row.claim_id))
+    if (claimIds.length > 0) {
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES (NULL, 'claim.follow_up_enroll', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
+        [JSON.stringify({ count: claimIds.length, claimIds })],
+      )
+    }
+    await client.query("COMMIT")
+    return claimIds.length
+  } catch (error) {
+    await client.query("ROLLBACK")
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
+/**
+ * A supervisor starts (or restarts) ticket tracking for one open claim with the marketplace's ticket number. The
+ * follow-up is re-armed the way a completed filing re-arms it, and checked at the engine's next poll.
+ */
+export async function trackClaimTicket(
+  db: pg.Pool,
+  actor: Actor,
+  scope: AccountScope,
+  claimId: number,
+  ticketId: string,
+): Promise<{ claimId: number; followUpId: number; marketplaceId: number; marketplaceClaimId: string }> {
+  const ticket = String(ticketId || "").trim()
+  if (!isTicketNumber(ticket)) throw new ServiceError(400, "The marketplace ticket number must be 9 to 20 digits.")
+  const client = await db.connect()
+  try {
+    await client.query("BEGIN")
+    const params: unknown[] = [claimId]
+    const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
+    const claimRes = await client.query(
+      `SELECT c.id, c.status, c.marketplace_id FROM claims c WHERE c.id = $1 AND ${scopeCondition} FOR UPDATE`,
+      params,
+    )
+    const claim = claimRes.rows[0]
+    if (!claim) throw new ServiceError(404, "Claim not found.")
+    const status = String(claim.status || "")
+    if (!TRACKABLE_CLAIM_STATUSES.includes(status)) {
+      throw new ServiceError(
+        409,
+        `A ${status} claim is not tracked. Only submitted, under review, escalated and reclaim claims have an open ticket; approved, rejected, paid and reconciled are final.`,
+      )
+    }
+    const res = await client.query(
+      `INSERT INTO claim_automation_follow_ups (
+         claim_id, job_id, marketplace_id, marketplace_credential_id, marketplace_claim_id, account_name,
+         stage, is_active, stop_reason, next_check_at, check_interval_hours, updated_at
+       )
+       SELECT c.id, j.id, c.marketplace_id, j.marketplace_credential_id, $2, COALESCE(mc.account_name, ''),
+              'scheduled', true, '', now(), $3::int, now()
+       FROM claims c
+       LEFT JOIN LATERAL (
+         SELECT id, marketplace_credential_id FROM claim_automation_jobs WHERE claim_id = c.id ORDER BY id DESC LIMIT 1
+       ) j ON true
+       LEFT JOIN marketplace_credentials mc ON mc.id = j.marketplace_credential_id
+       WHERE c.id = $1
+       ON CONFLICT (claim_id) DO UPDATE
+         SET job_id = COALESCE(EXCLUDED.job_id, claim_automation_follow_ups.job_id),
+             marketplace_id = EXCLUDED.marketplace_id,
+             marketplace_credential_id = COALESCE(EXCLUDED.marketplace_credential_id, claim_automation_follow_ups.marketplace_credential_id),
+             marketplace_claim_id = EXCLUDED.marketplace_claim_id,
+             account_name = CASE WHEN EXCLUDED.account_name <> '' THEN EXCLUDED.account_name ELSE claim_automation_follow_ups.account_name END,
+             stage = 'scheduled',
+             is_active = true,
+             stop_reason = '',
+             status_at_last_check = '',
+             check_count = 0,
+             error_streak = 0,
+             lease_expires_at = NULL,
+             agent_id = NULL,
+             last_error = '',
+             next_check_at = now(),
+             updated_at = now()
+       RETURNING id`,
+      [claimId, ticket, FOLLOW_UP_INTERVAL_HOURS],
+    )
+    const followUpId = Number(res.rows[0]?.id || 0)
+    await auditClaimChange(client, actor.id, "claim.track_ticket", String(claimId), {
+      marketplaceClaimId: ticket,
+      followUpId,
+      claimStatus: status,
+    })
+    await client.query("COMMIT")
+    return { claimId, followUpId, marketplaceId: Number(claim.marketplace_id), marketplaceClaimId: ticket }
+  } catch (error) {
+    await client.query("ROLLBACK")
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
+export type ClaimFollowUp = {
+  isActive: boolean
+  stage: string
+  stopReason: string
+  marketplaceClaimId: string
+  lastCheckedAt: string | null
+  nextCheckAt: string | null
+  statusAtLastCheck: string
+  lastStatusText: string
+}
+
+/** The ticket follow-up of one claim in the caller's account scope, or null when the claim is not tracked. */
+export async function getClaimFollowUp(db: pg.Pool, scope: AccountScope, claimId: number): Promise<ClaimFollowUp | null> {
+  const params: unknown[] = [claimId]
+  const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
+  const res = await db.query(
+    `SELECT f.is_active, f.stage, f.stop_reason, f.marketplace_claim_id, f.last_checked_at, f.next_check_at,
+            f.status_at_last_check, ${LAST_STATUS_TEXT_SQL} AS last_status_text
+     FROM claim_automation_follow_ups f
+     JOIN claims c ON c.id = f.claim_id
+     WHERE f.claim_id = $1 AND ${scopeCondition}`,
+    params,
+  )
+  const row = res.rows[0]
+  if (!row) return null
+  return {
+    isActive: Boolean(row.is_active),
+    stage: String(row.stage || ""),
+    stopReason: String(row.stop_reason || ""),
+    marketplaceClaimId: String(row.marketplace_claim_id || ""),
+    lastCheckedAt: iso(row.last_checked_at),
+    nextCheckAt: iso(row.next_check_at),
+    statusAtLastCheck: String(row.status_at_last_check || ""),
+    lastStatusText: String(row.last_status_text || ""),
+  }
 }
 
 export type FollowUpLease = {
@@ -781,10 +981,7 @@ export async function listFollowUps(
     `SELECT f.id, f.claim_id, f.job_id, f.marketplace_id, f.marketplace_claim_id, f.account_name, f.stage,
             f.is_active, f.stop_reason, f.status_at_last_check, f.last_checked_at, f.next_check_at,
             f.check_interval_hours, f.check_count, f.error_streak, f.last_error,
-            COALESCE((SELECT h.entry ->> 'statusText'
-                      FROM jsonb_array_elements(f.history) WITH ORDINALITY AS h(entry, n)
-                      WHERE h.entry ->> 'outcome' = 'status_read'
-                      ORDER BY h.n DESC LIMIT 1), '') AS last_status_text,
+            ${LAST_STATUS_TEXT_SQL} AS last_status_text,
             f.created_at, f.updated_at,
             COALESCE(m.name, '') AS marketplace,
             COALESCE(NULLIF(c.sub_order_id_snapshot, ''), er.order_number, '') AS order_number,
