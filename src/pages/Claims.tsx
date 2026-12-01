@@ -21,6 +21,7 @@ import {
 } from "../types"
 import { DataTable, Icon, MarketplaceBadge, Modal, StatCard, Badge } from "../ui"
 import { isSupervisorOrAdminUser } from "../access"
+import { TRACKABLE_CLAIM_STATUSES, trackDisabledReason, trackingStateLabel } from "../claim-tracking"
 import { useWorkspace } from "../workspace"
 import { useLiveChanges } from "../live"
 
@@ -539,6 +540,8 @@ function ClaimDetailModal({
   const [approving, setApproving] = useState(false)
   const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState("")
+  const [ticketInput, setTicketInput] = useState("")
+  const [tracking, setTracking] = useState(false)
 
   const copyText = (val: string, key: string) => {
     if (!val) return
@@ -668,9 +671,31 @@ function ClaimDetailModal({
     }
   }
 
+  const trackTicket = async () => {
+    setTracking(true)
+    setError("")
+    try {
+      await api(`/api/claims/${claimId}/track-ticket`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticketId: ticketInput.trim() }),
+      })
+      setTicketInput("")
+      load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to start ticket tracking.")
+    } finally {
+      setTracking(false)
+    }
+  }
+
   if (error && !claim) return <Modal onClose={onClose}><PageError message={error} /></Modal>
   if (!claim) return <Modal onClose={onClose}><Loading label="Loading claim…" /></Modal>
 
+  const followUp = claim.followUp || null
+  const trackDisabled = trackDisabledReason(canApprove, ticketInput)
+  const whenText = (value: string | null) =>
+    value ? new Date(value).toLocaleString("en-IN", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—"
   const templateFields = (templates.find((t) => t.id === claim.claimTemplateId)?.fields || []).filter((f) => f.active)
 
   return (
@@ -883,6 +908,71 @@ function ClaimDetailModal({
                     📋 {copiedKey === "ticket" ? "Copied!" : "Copy"}
                   </button>
                 </div>
+              )}
+            </div>
+          )}
+
+          {/* Marketplace ticket tracking (claim_automation_follow_ups) */}
+          {(followUp || TRACKABLE_CLAIM_STATUSES.includes(claim.status)) && (
+            <div className="claim-detail-card">
+              <h4>🎫 Ticket tracking</h4>
+              {followUp ? (
+                <>
+                  <div className="claim-detail-row">
+                    <span className="label">Tracking</span>
+                    <span className="val">
+                      <Badge tone={followUp.isActive ? "success" : "neutral"}>
+                        {trackingStateLabel(followUp.isActive, followUp.stopReason)}
+                      </Badge>
+                    </span>
+                  </div>
+                  <div className="claim-detail-row">
+                    <span className="label">Ticket number</span>
+                    <span className="val" style={{ fontFamily: "monospace" }}>{followUp.marketplaceClaimId || "—"}</span>
+                  </div>
+                  <div className="claim-detail-row">
+                    <span className="label">Last checked</span>
+                    <span className="val">{whenText(followUp.lastCheckedAt)}</span>
+                  </div>
+                  {followUp.isActive && (
+                    <div className="claim-detail-row">
+                      <span className="label">Next check</span>
+                      <span className="val">{whenText(followUp.nextCheckAt)}</span>
+                    </div>
+                  )}
+                  {followUp.lastStatusText && (
+                    <div style={{ marginTop: 10 }}>
+                      <span className="label" style={{ display: "block", marginBottom: 4 }}>Last text the bot read:</span>
+                      <div className="claim-desc-block">{followUp.lastStatusText}</div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="claim-detail-row">
+                    <span className="label">Tracking</span>
+                    <span className="val"><Badge tone="warning">Not tracked</Badge></span>
+                  </div>
+                  <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 10 }}>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Marketplace ticket number"
+                      placeholder="Marketplace ticket number"
+                      value={ticketInput}
+                      onChange={(e) => setTicketInput(e.target.value)}
+                      style={{ flex: 1, minWidth: 200 }}
+                    />
+                    <button
+                      className="btn primary"
+                      disabled={Boolean(trackDisabled) || tracking}
+                      title={trackDisabled || "Check this ticket on the marketplace at the next poll, then every two days"}
+                      onClick={() => void trackTicket()}
+                    >
+                      {tracking ? "Starting…" : "Track"}
+                    </button>
+                  </div>
+                </>
               )}
             </div>
           )}
