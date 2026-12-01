@@ -30,12 +30,14 @@ import {
   RETENTION_MONTHS,
   statusReasonError,
   templateNameError,
+  countClaimTabs,
+  listClaims,
 } from "../claims-service.js"
 import { meeshoClaimDescription, meeshoClaimDueDate, normalizeMeeshoPacketState } from "../meesho-claims.js"
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
-import { claimStatusesFor, closedClaimStatuses, loadClaims, presentClaimMarkets } from "../dashboard.js"
+import { claimStatusesFor, closedClaimStatuses, loadClaims, presentClaimMarkets, presentClaimSlices } from "../dashboard.js"
 
 test("the complete claim lifecycle statuses are defined in order", () => {
   assert.deepEqual([...CLAIM_STATUSES], [
@@ -335,5 +337,75 @@ test("PostgreSQL pool catches idle client termination error and avoids unhandled
   })
   fakePool.emit("error", new Error("terminating connection due to administrator command"))
   assert.equal(caught, true, "Pool error handler must capture idle connection disconnects")
+})
+
+test("claim status chart: a register ticket's Approved and a claim's approved are one row, grouped by outcome", () => {
+  const slices = presentClaimSlices(
+    [
+      { status_name: "paid", claim_count: 148 },
+      { status_name: "submitted", claim_count: 38 },
+      { status_name: "rejected", claim_count: 29 },
+      { status_name: "Rejected", claim_count: 12 },
+      { status_name: "approved", claim_count: 14 },
+      { status_name: "Approved", claim_count: 9 },
+      { status_name: "manual_action_required", claim_count: 18 },
+      { status_name: "failed", claim_count: 1 },
+      { status_name: "Raised", claim_count: 11 },
+    ],
+    280,
+  )
+  assert.deepEqual(
+    slices.map((slice) => [slice.name, slice.count, slice.tone]),
+    [
+      ["Submitted", "38", "review"],
+      ["Raised", "11", "review"],
+      ["Manual Action Required", "18", "action"],
+      ["Failed", "1", "action"],
+      ["Paid", "148", "approved"],
+      ["Approved", "23", "approved"],
+      ["Rejected", "41", "rejected"],
+    ],
+  )
+  // The donut is drawn from share, so it adds up to the whole ring.
+  assert.equal(Math.round(slices.reduce((sum, slice) => sum + slice.share, 0)), 100)
+  assert.equal(presentClaimSlices([], 0).length, 0)
+})
+
+test("claim queue tabs: every status counts in exactly one tab", () => {
+  assert.deepEqual(
+    countClaimTabs([
+      { status: "submitted", count: 3 },
+      { status: "escalated", count: "2" },
+      { status: "failed", count: 1 },
+      { status: "manual_action_required", count: 4 },
+      { status: "paid", count: 5 },
+      { status: "approved", count: 1 },
+      { status: "rejected", count: 2 },
+    ]),
+    { all: 18, open: 5, needs_action: 5, approved: 6, rejected: 2 },
+  )
+})
+
+test("claim queue tabs: the tab narrows the list, and the tab counts ignore the tab and status", async () => {
+  const queries: { sql: string; params: unknown[] }[] = []
+  const pool = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      if (sql.includes("GROUP BY c.status")) return { rows: [{ status: "rejected", count: 2 }, { status: "paid", count: 1 }] }
+      if (sql.includes("COUNT(*)::int AS total")) return { rows: [{ total: 2 }] }
+      return { rows: [] }
+    },
+  } as unknown as pg.Pool
+  const result = await listClaims(pool, { all: true }, { tab: "rejected", search: "SYN-AWB", page: 1, pageSize: 25 })
+  assert.deepEqual(result.tabCounts, { all: 3, open: 0, needs_action: 0, approved: 1, rejected: 2 })
+  const counts = queries.find((q) => q.sql.includes("GROUP BY c.status"))
+  assert.ok(counts && !counts.sql.includes("ANY("), "the tab counts must not be narrowed by the tab")
+  const list = queries.find((q) => q.sql.includes("COUNT(*)::int AS total"))
+  assert.ok(list?.sql.includes("c.status = ANY("), "the list is narrowed to the tab's statuses")
+  assert.ok(list?.params.some((p) => Array.isArray(p) && p.length === 1 && p[0] === "rejected"))
+  // An unknown tab is ignored instead of listing nothing.
+  queries.length = 0
+  await listClaims(pool, { all: true }, { tab: "SYN-unknown" })
+  assert.ok(!queries.some((q) => q.sql.includes("ANY(")))
 })
 

@@ -13,6 +13,7 @@ import { accountCondition, allowsAccount, type AccountScope } from "./access.js"
 import { ServiceError, type Actor } from "./register-service.js"
 import { isFirebaseConfigured } from "./firebase-storage.js"
 import { prepareMeeshoClaim } from "./meesho-claims.js"
+import { claimOutcomeOf, claimStatusesFor } from "./dashboard.js"
 
 export const CLAIM_STATUSES = [
   "pending_evidence",
@@ -139,11 +140,34 @@ export type ClaimDetail = ClaimRow & {
   missingEvidence: string[]
 }
 
+// The claim queue's tabs. "open" is the review outcome: still with the bot or the marketplace.
+export const CLAIM_QUEUE_TABS = ["open", "needs_action", "approved", "rejected"] as const
+export type ClaimQueueTab = (typeof CLAIM_QUEUE_TABS)[number]
+export type ClaimTabCounts = Record<ClaimQueueTab | "all", number>
+
 export type ClaimListResult = {
   rows: ClaimRow[]
   total: number
   page: number
   pageSize: number
+  // Per tab, under every filter except the tab and status, so each tab's count matches what it lists.
+  tabCounts: ClaimTabCounts
+}
+
+// Adds each status's count to its tab. Pure, so the split is tested without a database.
+export function countClaimTabs(rows: { status: string; count: number | string }[]): ClaimTabCounts {
+  const counts: ClaimTabCounts = { all: 0, open: 0, needs_action: 0, approved: 0, rejected: 0 }
+  for (const row of rows) {
+    const n = Number(row.count)
+    counts.all += n
+    const outcome = claimOutcomeOf(row.status)
+    if (outcome) counts[outcome === "review" ? "open" : outcome] += n
+  }
+  return counts
+}
+
+function statusesForTab(tab: ClaimQueueTab): string[] {
+  return claimStatusesFor(tab === "open" ? "review" : tab)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -610,6 +634,7 @@ export async function listClaims(
   scope: AccountScope,
   filters: {
     status?: string
+    tab?: string
     marketplaceId?: number | null
     search?: string
     dateFrom?: string
@@ -623,12 +648,6 @@ export async function listClaims(
   const conditions: string[] = []
   conditions.push(accountCondition(scope, "c.marketplace_id", params))
 
-  if (filters.status === "manual_list") {
-    conditions.push(`c.status IN ('manual_action_required', 'failed')`)
-  } else if (filters.status && isValidStatus(filters.status)) {
-    params.push(filters.status)
-    conditions.push(`c.status = $${params.length}`)
-  }
   if (filters.marketplaceId && filters.marketplaceId > 0) {
     params.push(filters.marketplaceId)
     conditions.push(`c.marketplace_id = $${params.length}`)
@@ -645,6 +664,28 @@ export async function listClaims(
   if (filters.dateTo && /^\d{4}-\d{2}-\d{2}$/.test(filters.dateTo)) {
     params.push(filters.dateTo)
     conditions.push(`(c.created_at AT TIME ZONE 'Asia/Kolkata')::date <= $${params.length}::date`)
+  }
+
+  const tabCountResult = await db.query(
+    `SELECT c.status, COUNT(*)::int AS count
+     FROM claims c
+     JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
+     JOIN expected_returns er ON er.id = rs.expected_return_id
+     WHERE ${conditions.join(" AND ")}
+     GROUP BY c.status`,
+    params,
+  )
+  const tabCounts = countClaimTabs(tabCountResult.rows)
+
+  if ((CLAIM_QUEUE_TABS as readonly string[]).includes(filters.tab || "")) {
+    params.push(statusesForTab(filters.tab as ClaimQueueTab))
+    conditions.push(`c.status = ANY($${params.length}::text[])`)
+  }
+  if (filters.status === "manual_list") {
+    conditions.push(`c.status IN ('manual_action_required', 'failed')`)
+  } else if (filters.status && isValidStatus(filters.status)) {
+    params.push(filters.status)
+    conditions.push(`c.status = $${params.length}`)
   }
 
   const where = conditions.join(" AND ")
@@ -746,6 +787,7 @@ export async function listClaims(
     total,
     page,
     pageSize,
+    tabCounts,
   }
 }
 

@@ -1,6 +1,9 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
+import { claimStatusesFor } from "../server/dashboard.js"
 import {
+  CLAIM_QUEUE_TABS,
+  statusesForQueueTab,
   isLearnableText,
   isTicketNumber,
   isUnclearReading,
@@ -52,3 +55,15 @@ test("teaching needs six real words, the right role and a move the claim rules a
   assert.equal(teachDisabledReason(true, text, "under_review", "under_review", ["approved", "rejected"]), "", "the same status only learns the wording")
   assert.equal(teachDisabledReason(true, text, "submitted", "rejected", ["under_review", "approved", "rejected"]), "")
 })
+
+test("the queue tabs list the same statuses as the server's outcomes, and each status sits in one tab", () => {
+  const server = { open: "review", needs_action: "needs_action", approved: "approved", rejected: "rejected" } as const
+  for (const tab of CLAIM_QUEUE_TABS.filter((candidate) => candidate.key !== "all")) {
+    assert.deepEqual([...tab.statuses].sort(), [...claimStatusesFor(server[tab.key as keyof typeof server])].sort(), tab.key)
+  }
+  const placed = CLAIM_QUEUE_TABS.flatMap((tab) => tab.statuses)
+  assert.equal(new Set(placed).size, placed.length, "no status is in two tabs")
+  assert.deepEqual(statusesForQueueTab("rejected", ["a", "b"]), ["rejected"])
+  assert.deepEqual(statusesForQueueTab("all", ["a", "b"]), ["a", "b"])
+})
+

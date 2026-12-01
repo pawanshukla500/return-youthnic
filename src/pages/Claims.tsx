@@ -22,6 +22,9 @@ import {
 import { DataTable, Icon, MarketplaceBadge, Modal, StatCard, Badge } from "../ui"
 import { isSupervisorOrAdminUser } from "../access"
 import {
+  CLAIM_QUEUE_TABS,
+  type ClaimQueueTab,
+  statusesForQueueTab,
   isUnclearReading,
   TEACH_CHOICES,
   teachDisabledReason,
@@ -35,7 +38,8 @@ import { useLiveChanges } from "../live"
 type ClaimsData = {
   stats: Stat[]
   total: string
-  slices: { name: string; count: string; pct: string; tone: string }[]
+  // share (0-100) draws the donut; tone is the slice's outcome (review, action, approved, rejected).
+  slices: { name: string; count: string; pct: string; share: number; tone: string }[]
   // rate is approved / (approved + rejected); null while the marketplace has decided nothing.
   rows: {
     market: string
@@ -47,6 +51,27 @@ type ClaimsData = {
     value: string
     rate: number | null
   }[]
+}
+
+// The same colours as the legend dots (.claim-legend i.<tone> in index.css).
+const TONE_COLORS: Record<string, string> = {
+  review: "#e39a67",
+  action: "#815ea8",
+  approved: "#136c57",
+  rejected: "#ce6262",
+  draft: "#9ba8a4",
+}
+
+// The status donut from the real counts (the slices arrive grouped by outcome, so each colour is one segment).
+function claimDonutBackground(slices: ClaimsData["slices"]): string {
+  if (!slices.length) return "#e7eeeb"
+  let cursor = 0
+  const stops = slices.map((slice) => {
+    const start = cursor
+    cursor += slice.share
+    return `${TONE_COLORS[slice.tone] || TONE_COLORS.draft} ${start}% ${cursor}%`
+  })
+  return `conic-gradient(${stops.join(", ")})`
 }
 
 const STATUS_VALUES: ClaimStatus[] = [
@@ -221,16 +246,16 @@ function Overview({
               <h2>Claim status</h2>
               <p>All active & completed claims</p>
             </div>
-            <span className="filter-button">All time</span>
+            <span className="filter-button" title="Every claim and register ticket, whatever its date">All time</span>
           </div>
           <div className="claim-chart">
-            <div className="claim-donut">
+            <div className="claim-donut" style={{ background: claimDonutBackground(data.slices) }}>
               <div>
                 <strong>{data.total}</strong>
                 <span>Total claims</span>
               </div>
             </div>
-            <div className="claim-legend">
+            <div className="claim-legend" aria-label="Claims by status">
               {data.slices.map((slice) => (
                 <div key={slice.name}>
                   <i className={slice.tone} />
@@ -241,6 +266,12 @@ function Overview({
               ))}
             </div>
           </div>
+          <p className="claim-legend-key">
+            <span><i className="review" /> Open</span>
+            <span><i className="action" /> Needs action</span>
+            <span><i className="approved" /> Approved</span>
+            <span><i className="rejected" /> Rejected</span>
+          </p>
         </article>
       </section>
       <section className="panel claim-table">
@@ -299,6 +330,7 @@ function ClaimQueue() {
   const [accounts, setAccounts] = useState<AccountOption[]>([])
   const [claims, setClaims] = useState<ClaimListResult | null>(null)
   const [templates, setTemplates] = useState<ClaimTemplate[]>([])
+  const [queueTab, setQueueTab] = useState<ClaimQueueTab>("open")
   const [statusFilter, setStatusFilter] = useState("")
   const [marketplaceFilter, setMarketplaceFilter] = useState("")
   const [search, setSearch] = useState("")
@@ -325,6 +357,7 @@ function ClaimQueue() {
   const loadClaims = () => {
     setLoading(true)
     const params = new URLSearchParams()
+    if (queueTab !== "all") params.set("tab", queueTab)
     if (statusFilter) params.set("status", statusFilter)
     if (marketplaceFilter) params.set("marketplaceId", marketplaceFilter)
     if (search) params.set("search", search)
@@ -340,7 +373,7 @@ function ClaimQueue() {
 
   useEffect(() => {
     loadClaims()
-  }, [statusFilter, marketplaceFilter, search, dateFrom, dateTo, page])
+  }, [queueTab, statusFilter, marketplaceFilter, search, dateFrom, dateTo, page])
   useLiveChanges((change) => {
     if (change.kind === "claim.updated") loadClaims()
   }, 800)
@@ -348,6 +381,7 @@ function ClaimQueue() {
   const exportQueue = async (format: "csv" | "xlsx") => {
     try {
       const params = new URLSearchParams({ format })
+      if (queueTab !== "all") params.set("tab", queueTab)
       if (statusFilter) params.set("status", statusFilter)
       if (marketplaceFilter) params.set("marketplaceId", marketplaceFilter)
       if (search) params.set("search", search)
@@ -377,12 +411,50 @@ function ClaimQueue() {
         </div>
         {error && <div className="form-error">{error}</div>}
 
+        {/* Outcome tabs: the counts follow every filter below except the tab and status */}
+        <div
+          className="queue-tabs"
+          role="tablist"
+          aria-label="Claims by outcome"
+          onKeyDown={(e) => {
+            // Left/Right move between tabs, as screen-reader users expect of a tab list.
+            if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return
+            const keys = CLAIM_QUEUE_TABS.map((t) => t.key)
+            const next = keys[(keys.indexOf(queueTab) + (e.key === "ArrowRight" ? 1 : keys.length - 1)) % keys.length]
+            setQueueTab(next)
+            setStatusFilter("")
+            setPage(1)
+            const buttons = e.currentTarget.querySelectorAll<HTMLButtonElement>("[role=tab]")
+            buttons[keys.indexOf(next)]?.focus()
+          }}
+        >
+          {CLAIM_QUEUE_TABS.map((t) => (
+            <button
+              key={t.key}
+              type="button"
+              role="tab"
+              aria-selected={queueTab === t.key}
+              tabIndex={queueTab === t.key ? 0 : -1}
+              className={`queue-tab ${t.key}${queueTab === t.key ? " active" : ""}`}
+              title={t.hint}
+              onClick={() => { setQueueTab(t.key); setStatusFilter(""); setPage(1) }}
+            >
+              {t.label}
+              <span className="queue-tab-count">{claims ? claims.tabCounts[t.key].toLocaleString("en-IN") : "…"}</span>
+            </button>
+          ))}
+        </div>
+
         {/* Filter row */}
         <div className="filter-row" style={{ display: "flex", gap: 12, flexWrap: "wrap", margin: "16px 0" }}>
-          <select value={statusFilter} onChange={(e) => { setStatusFilter(e.target.value); setPage(1) }}>
-            <option value="">All statuses ({STATUS_VALUES.length})</option>
-            {STATUS_VALUES.map((s) => (
-              <option key={s} value={s}>{CLAIM_STATUS_LABELS[s]}</option>
+          <select
+            value={statusFilter}
+            onChange={(e) => { setStatusFilter(e.target.value); setPage(1) }}
+            aria-label="Status within this tab"
+          >
+            <option value="">All statuses</option>
+            {statusesForQueueTab(queueTab, STATUS_VALUES).map((s) => (
+              <option key={s} value={s}>{CLAIM_STATUS_LABELS[s as ClaimStatus]}</option>
             ))}
           </select>
           <select value={marketplaceFilter} onChange={(e) => { setMarketplaceFilter(e.target.value); setPage(1) }}>
@@ -470,6 +542,13 @@ function ClaimQueue() {
           ]}
           rows={claims?.rows || []}
           rowKey={(row) => String(row.id)}
+          empty={
+            statusFilter || search || marketplaceFilter || dateFrom || dateTo
+              ? "No claims match these filters."
+              : queueTab === "all"
+                ? "No claims yet."
+                : `No ${CLAIM_QUEUE_TABS.find((t) => t.key === queueTab)?.label.toLowerCase()} claims.`
+          }
         />
 
         {/* Pagination */}

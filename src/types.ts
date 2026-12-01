@@ -922,6 +922,8 @@ export type ClaimListResult = {
   total: number
   page: number
   pageSize: number
+  // Per queue tab, under every filter except the tab and status.
+  tabCounts: Record<"all" | "open" | "needs_action" | "approved" | "rejected", number>
 }
 
 // ---- Desktop Claim Automation & Agent Sync ----

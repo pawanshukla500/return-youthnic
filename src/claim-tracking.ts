@@ -67,3 +67,26 @@ export function teachDisabledReason(
   }
   return ""
 }
+
+// Claim queue tabs (src/pages/Claims.tsx). The server decides which statuses a tab lists (CLAIM_OUTCOMES in
+// server/dashboard.ts); this copy only narrows the status dropdown to the selected tab.
+export type ClaimQueueTab = "all" | "open" | "needs_action" | "approved" | "rejected"
+
+export const CLAIM_QUEUE_TABS: { key: ClaimQueueTab; label: string; hint: string; statuses: string[] }[] = [
+  { key: "all", label: "All", hint: "Every claim", statuses: [] },
+  {
+    key: "open",
+    label: "Open",
+    hint: "With the bot or waiting on the marketplace",
+    statuses: ["pending_evidence", "ready_for_claim", "waiting_for_approval", "processing", "submitted", "under_review", "reclaim", "escalated"],
+  },
+  { key: "needs_action", label: "Needs action", hint: "Automation failed or a person must file it", statuses: ["failed", "manual_action_required"] },
+  { key: "approved", label: "Approved", hint: "Approved, reconciled or paid", statuses: ["approved", "reconciled", "paid"] },
+  { key: "rejected", label: "Rejected", hint: "Rejected by the marketplace", statuses: ["rejected"] },
+]
+
+/** The statuses the dropdown offers on a tab ("all" offers every status). */
+export function statusesForQueueTab(tab: ClaimQueueTab, allStatuses: readonly string[]): string[] {
+  const entry = CLAIM_QUEUE_TABS.find((candidate) => candidate.key === tab)
+  return entry && entry.statuses.length ? entry.statuses : [...allStatuses]
+}
