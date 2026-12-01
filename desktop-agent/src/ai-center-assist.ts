@@ -382,6 +382,18 @@ export async function proposeSelectorFallback(input: {
 
 export type TicketVerdict = { verdict: "approved" | "rejected"; quote: string }
 
+/**
+ * Whether a ticket check is unsure enough to ask the AI: a Meesho page the bot did read (signed in) gave no
+ * deterministic status, or only waiting wording. A decided reading never reaches a model.
+ */
+export function needsTicketStatusAi(
+  result: { normalizedStatus?: string; loginRequired?: boolean; pageText?: string },
+  marketplace: string,
+): boolean {
+  const unclear = !result.normalizedStatus || result.normalizedStatus === "under_review"
+  return unclear && !result.loginRequired && Boolean(result.pageText?.trim()) && /meesho/i.test(marketplace)
+}
+
 /** Longest quote accepted from the model: one sentence, never a block of the page. */
 const MAX_TICKET_QUOTE_CHARS = 300
 

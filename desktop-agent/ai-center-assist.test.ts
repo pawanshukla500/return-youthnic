@@ -11,6 +11,7 @@ import {
   acceptTicketStatusAnswer,
   buildTicketStatusPrompt,
   honestCost,
+  needsTicketStatusAi,
   proposeTicketStatus,
   runRoutedAssist,
   testProviderConnection,
@@ -223,4 +224,16 @@ test("a spent monthly budget blocks the ticket-status call", async () => {
     assert.equal(result, null)
     assert.equal(calls.count, 0, "no call once the budget is spent")
   })
+})
+
+test("only an unclear Meesho page the bot read, signed in, is sent to the AI", () => {
+  const page = { pageText: UNCLEAR_PAGE }
+  assert.equal(needsTicketStatusAi({ ...page }, "Meesho"), true, "no deterministic status")
+  assert.equal(needsTicketStatusAi({ ...page, normalizedStatus: "under_review" }, "Meesho"), true, "only waiting wording")
+  for (const decided of ["approved", "rejected", "paid", "submitted", "escalated"]) {
+    assert.equal(needsTicketStatusAi({ ...page, normalizedStatus: decided }, "Meesho"), false, decided)
+  }
+  assert.equal(needsTicketStatusAi({ ...page, loginRequired: true }, "Meesho"), false, "a sign-in page is not a ticket")
+  assert.equal(needsTicketStatusAi({ pageText: "  " }, "Meesho"), false, "no page text")
+  assert.equal(needsTicketStatusAi({ ...page }, "Flipkart"), false, "the quote check uses the Meesho rules")
 })
