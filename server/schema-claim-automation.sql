@@ -258,3 +258,17 @@ CREATE INDEX IF NOT EXISTS claim_automation_follow_ups_due_idx ON claim_automati
   WHERE is_active = true;
 CREATE INDEX IF NOT EXISTS claim_automation_follow_ups_lease_idx ON claim_automation_follow_ups (lease_expires_at)
   WHERE lease_expires_at IS NOT NULL;
+
+-- Ticket wording a supervisor taught (POST /api/claims/:id/teach-status). When a check reads text the rules leave
+-- unclear, an active phrase equal to its normalized form (normalizeTicketPhrase) decides it. Rows are switched off
+-- with is_active, never deleted.
+CREATE TABLE IF NOT EXISTS claim_status_phrases (
+  id serial PRIMARY KEY,
+  marketplace_id integer REFERENCES marketplaces(id),
+  phrase text NOT NULL,
+  verdict text NOT NULL CHECK (verdict IN ('approved', 'rejected', 'under_review')),
+  created_by integer REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  is_active boolean NOT NULL DEFAULT true,
+  UNIQUE (marketplace_id, phrase)
+);

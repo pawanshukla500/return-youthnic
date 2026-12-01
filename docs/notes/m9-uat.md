@@ -7,7 +7,7 @@ installed over 1.2.0. Answered by operator, one test at a time.
 - [x] T2 — Sidebar tabs switch sections (screenshots show Status/Setup/Claims/Follow-ups/AI Center/Updates each rendering)
 - [x] T3 — Theme toggle switches to dark and back (operator confirmed 2026-11-03)
 - [x] T4 — Updates tab shows current version + Check now result ('Up to date (this app: 1.2.0)', last checked timestamp shown)
-- [~] T5 — Sign-in works (Pawan Shukla, bot running); queue syncs (1 Meesho prepared claim VLR083002308587); Poll Now/Pause visible. Pause/Resume toggle confirmed working by operator 2026-11-03.
+- [~] T5 — Sign-in works (Pawan Shukla, bot running); queue syncs (1 Meesho prepared claim [redacted]); Poll Now/Pause visible. Pause/Resume toggle confirmed working by operator 2026-11-03.
 
 ## Results (2026-11-03, operator screenshots of installed 1.2.0 rebuild)
 

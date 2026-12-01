@@ -269,7 +269,7 @@ export function evidenceContentError(fieldType: string, content: Uint8Array): st
 // Audit helper (writes to the shared register_audit_log)
 // ---------------------------------------------------------------------------------------------------------------
 
-async function auditClaimChange(
+export async function auditClaimChange(
   client: pg.PoolClient,
   actorId: number,
   action: string,

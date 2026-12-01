@@ -114,7 +114,10 @@ export type FollowUpRow = {
   approvedAmount?: number
   marketplaceClaimId: string
   claimStatus: string
+  /** Normalized key of the last status read (under_review, approved, ...). */
   statusAtLastCheck: string
+  /** The portal's own words from the last status read (what Meesho asks for). */
+  lastStatusText?: string
   lastCheckedAt: string
   nextCheckAt: string
   checkCount: number

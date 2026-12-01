@@ -21,6 +21,14 @@ import {
 } from "../types"
 import { DataTable, Icon, MarketplaceBadge, Modal, StatCard, Badge } from "../ui"
 import { isSupervisorOrAdminUser } from "../access"
+import {
+  isUnclearReading,
+  TEACH_CHOICES,
+  teachDisabledReason,
+  TRACKABLE_CLAIM_STATUSES,
+  trackDisabledReason,
+  trackingStateLabel,
+} from "../claim-tracking"
 import { useWorkspace } from "../workspace"
 import { useLiveChanges } from "../live"
 
@@ -539,6 +547,9 @@ function ClaimDetailModal({
   const [approving, setApproving] = useState(false)
   const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState("")
+  const [ticketInput, setTicketInput] = useState("")
+  const [tracking, setTracking] = useState(false)
+  const [teaching, setTeaching] = useState(false)
 
   const copyText = (val: string, key: string) => {
     if (!val) return
@@ -668,9 +679,53 @@ function ClaimDetailModal({
     }
   }
 
+  const trackTicket = async () => {
+    setTracking(true)
+    setError("")
+    try {
+      await api(`/api/claims/${claimId}/track-ticket`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ticketId: ticketInput.trim() }),
+      })
+      setTicketInput("")
+      load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to start ticket tracking.")
+    } finally {
+      setTracking(false)
+    }
+  }
+
+  const teachStatus = async (verdict: string, label: string) => {
+    const question =
+      verdict === "under_review"
+        ? `Keep claim #${claimId} under review and teach the bot that this ticket text means it is still under review?`
+        : `Mark claim #${claimId} ${label.toLowerCase()} and teach the bot that this ticket text means ${label.toLowerCase()}? This changes the claim status.`
+    if (!window.confirm(question)) return
+    setTeaching(true)
+    setError("")
+    try {
+      await api(`/api/claims/${claimId}/teach-status`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ verdict }),
+      })
+      load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to teach the ticket status.")
+    } finally {
+      setTeaching(false)
+    }
+  }
+
   if (error && !claim) return <Modal onClose={onClose}><PageError message={error} /></Modal>
   if (!claim) return <Modal onClose={onClose}><Loading label="Loading claim…" /></Modal>
 
+  const followUp = claim.followUp || null
+  const trackDisabled = trackDisabledReason(canApprove, ticketInput)
+  const whenText = (value: string | null) =>
+    value ? new Date(value).toLocaleString("en-IN", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—"
   const templateFields = (templates.find((t) => t.id === claim.claimTemplateId)?.fields || []).filter((f) => f.active)
 
   return (
@@ -883,6 +938,101 @@ function ClaimDetailModal({
                     📋 {copiedKey === "ticket" ? "Copied!" : "Copy"}
                   </button>
                 </div>
+              )}
+            </div>
+          )}
+
+          {/* Marketplace ticket tracking (claim_automation_follow_ups) */}
+          {(followUp || TRACKABLE_CLAIM_STATUSES.includes(claim.status)) && (
+            <div className="claim-detail-card">
+              <h4>🎫 Ticket tracking</h4>
+              {followUp ? (
+                <>
+                  <div className="claim-detail-row">
+                    <span className="label">Tracking</span>
+                    <span className="val">
+                      <Badge tone={followUp.isActive ? "success" : "neutral"}>
+                        {trackingStateLabel(followUp.isActive, followUp.stopReason)}
+                      </Badge>
+                    </span>
+                  </div>
+                  <div className="claim-detail-row">
+                    <span className="label">Ticket number</span>
+                    <span className="val" style={{ fontFamily: "monospace" }}>{followUp.marketplaceClaimId || "—"}</span>
+                  </div>
+                  <div className="claim-detail-row">
+                    <span className="label">Last checked</span>
+                    <span className="val">{whenText(followUp.lastCheckedAt)}</span>
+                  </div>
+                  {followUp.isActive && (
+                    <div className="claim-detail-row">
+                      <span className="label">Next check</span>
+                      <span className="val">{whenText(followUp.nextCheckAt)}</span>
+                    </div>
+                  )}
+                  {followUp.lastStatusText && (
+                    <div style={{ marginTop: 10 }}>
+                      <span className="label" style={{ display: "block", marginBottom: 4 }}>Last text the bot read:</span>
+                      <div className="claim-desc-block">{followUp.lastStatusText}</div>
+                    </div>
+                  )}
+                  {followUp.lastStatusText && isUnclearReading(followUp.statusAtLastCheck) && (
+                    <div style={{ marginTop: 10 }}>
+                      <span className="label" style={{ display: "block", marginBottom: 6 }}>
+                        The bot could not tell what this text means. What does it say?
+                      </span>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        {TEACH_CHOICES.map(({ verdict, label }) => {
+                          const blocked = teachDisabledReason(
+                            canApprove,
+                            followUp.lastStatusText,
+                            claim.status,
+                            verdict,
+                            NEXT_STATUSES[claim.status as ClaimStatus] || [],
+                          )
+                          return (
+                            <button
+                              key={verdict}
+                              type="button"
+                              className="btn secondary small"
+                              disabled={Boolean(blocked) || teaching}
+                              title={blocked || `Set the claim to ${label.toLowerCase()} and remember this wording for later checks`}
+                              onClick={() => void teachStatus(verdict, label)}
+                            >
+                              {label}
+                            </button>
+                          )
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="claim-detail-row">
+                    <span className="label">Tracking</span>
+                    <span className="val"><Badge tone="warning">Not tracked</Badge></span>
+                  </div>
+                  <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginTop: 10 }}>
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      aria-label="Marketplace ticket number"
+                      placeholder="Marketplace ticket number"
+                      value={ticketInput}
+                      onChange={(e) => setTicketInput(e.target.value)}
+                      style={{ flex: 1, minWidth: 200 }}
+                    />
+                    <button
+                      className="btn primary"
+                      disabled={Boolean(trackDisabled) || tracking}
+                      title={trackDisabled || "Check this ticket on the marketplace at the next poll, then every two days"}
+                      onClick={() => void trackTicket()}
+                    >
+                      {tracking ? "Starting…" : "Track"}
+                    </button>
+                  </div>
+                </>
               )}
             </div>
           )}
@@ -1786,7 +1936,7 @@ function ManualRequiredTab({ onResolved }: { onResolved: () => void }) {
               <input
                 type="text"
                 autoFocus
-                placeholder="e.g. 795277339384"
+                placeholder="e.g. 790000000001"
                 value={ticketInput}
                 onChange={(e) => setTicketInput(e.target.value)}
                 style={{ width: "100%", marginTop: 6 }}

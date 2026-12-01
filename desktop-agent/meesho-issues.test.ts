@@ -163,10 +163,18 @@ describe("Meesho already-filed check", () => {
   })
 
   it("handles real 18-digit Meesho sub-orders and 12-digit ticket IDs without truncation", () => {
+    // Synthetic values in the real shape: the matcher reads pure digit runs, so no SYN- prefix.
     const rows = [
-      ["Ticket 794219857178", "Sub Order 345847242806503426_1", "Resolved"],
+      ["Ticket 900000000101", "Sub Order 900000000000000001_1", "Resolved"],
     ]
-    assert.equal(findExistingTicketForOrder(rows, ["345847242806503426_1"]), "794219857178")
+    assert.equal(findExistingTicketForOrder(rows, ["900000000000000001_1"]), "900000000101")
+  })
+
+  it("matches whole digit runs, so a short packet ID inside another row's sub-order is not that row's ticket", () => {
+    // Synthetic: the 8-digit packet ID 90000001 sits inside the 18-digit sub-order of an unrelated ticket.
+    const rows = [["Ticket 900000000201", "Sub Order 123490000001567890_1", "Resolved"]]
+    assert.equal(findExistingTicketForOrder(rows, ["SYN-SUB-NEW", "90000001"]), null)
+    assert.equal(findExistingTicketForOrder(rows, ["123490000001567890_1"]), "900000000201")
   })
 })
 
@@ -327,6 +335,49 @@ class TestableMeeshoAutomation extends MeeshoAutomation {
     return this.workDir
   }
 }
+
+describe("Meesho claim on several sub-orders", () => {
+  it("stops for a person before touching the portal instead of filing on the first sub-order", async () => {
+    const touched: string[] = []
+    const mockBrowser: any = new Proxy({}, {
+      get: (_target, prop) => (prop === "then" ? undefined : async () => { touched.push(String(prop)); return false }),
+    })
+    const mockJob: any = {
+      jobId: 1,
+      claimId: 1,
+      portalUrl: "",
+      credentials: { username: "", password: "" },
+      claim: { marketplaceIssueCode: "missing_items", packetState: "Intact", subOrderId: "SYN-SUB-A, SYN-SUB-B" },
+    }
+    const res = await new MeeshoAutomation(mockBrowser, mockJob).execute("submit")
+    assert.equal(res.success, false)
+    assert.equal(res.stage, "manual_intervention_required")
+    assert.equal(res.checkpoint, "multiple_sub_orders")
+    assert.match(res.manualActionReason || "", /SYN-SUB-A, SYN-SUB-B/)
+    assert.deepEqual(touched, [])
+  })
+})
+
+describe("Meesho claim without a stored description", () => {
+  it("stops for a person instead of generating a description with facts nobody observed", async () => {
+    const touched: string[] = []
+    const mockBrowser: any = new Proxy({}, {
+      get: (_target, prop) => (prop === "then" ? undefined : async () => { touched.push(String(prop)); return false }),
+    })
+    const mockJob: any = {
+      jobId: 2,
+      claimId: 2,
+      portalUrl: "",
+      credentials: { username: "", password: "" },
+      claim: { marketplaceIssueCode: "missing_items", packetState: "Intact", subOrderId: "SYN-SUB-A", claimDescription: "", claimContent: "  " },
+    }
+    const res = await new MeeshoAutomation(mockBrowser, mockJob).execute("submit")
+    assert.equal(res.success, false)
+    assert.equal(res.stage, "manual_intervention_required")
+    assert.equal(res.checkpoint, "description_missing")
+    assert.deepEqual(touched, [])
+  })
+})
 
 describe("MeeshoAutomation and BaseMarketplaceAutomation defaults", () => {
   it("initializes with default evidenceFilesMap and workDir when optional arguments are omitted", () => {

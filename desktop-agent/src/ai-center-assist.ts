@@ -379,3 +379,140 @@ export async function proposeSelectorFallback(input: {
     return null
   }
 }
+
+export type TicketVerdict = { verdict: "approved" | "rejected"; quote: string }
+
+/**
+ * Whether a ticket check is unsure enough to ask the AI: a Meesho page the bot did read (signed in) gave no
+ * deterministic status, or only waiting wording. A decided reading never reaches a model.
+ */
+export function needsTicketStatusAi(
+  result: { normalizedStatus?: string; loginRequired?: boolean; pageText?: string },
+  marketplace: string,
+): boolean {
+  const unclear = !result.normalizedStatus || result.normalizedStatus === "under_review"
+  return unclear && !result.loginRequired && Boolean(result.pageText?.trim()) && /meesho/i.test(marketplace)
+}
+
+/** Longest quote accepted from the model: one sentence, never a block of the page. */
+const MAX_TICKET_QUOTE_CHARS = 300
+
+export const TICKET_STATUS_SYSTEM_PROMPT =
+  "You read a marketplace support ticket page for a warehouse claim bot. You never guess. Reply with valid JSON only."
+
+export function buildTicketStatusPrompt(pageText: string): string {
+  return [
+    "Was the compensation claim on this support ticket page approved or rejected?",
+    'Reply ONLY with JSON {"verdict": "approved" | "rejected" | "under_review" | "unknown", "quote": "<one sentence copied exactly from the page>"}.',
+    "The quote must be copied character for character from the page and must itself state the decision.",
+    'If the page states no decision, answer "under_review" or "unknown".',
+    "--- TICKET PAGE ---",
+    pageText,
+  ].join("\n")
+}
+
+/**
+ * The model's answer is used only when it points at a sentence the deterministic rules agree with: it parses, the
+ * verdict is approved or rejected, the quote appears verbatim in the page text, and `classify(quote)` (the
+ * marketplace's own ticket-page rules) returns the same verdict. Anything else is null, and the check falls back to
+ * the operator task exactly as before. So the model can find a decision the line-level rules missed, never invent one.
+ */
+export function acceptTicketStatusAnswer(
+  rawText: string,
+  pageText: string,
+  classify: (text: string) => string | undefined,
+): TicketVerdict | null {
+  try {
+    const match = String(rawText || "").match(/\{[\s\S]*\}/)
+    if (!match) return null
+    const parsed = JSON.parse(match[0]) as { verdict?: unknown; quote?: unknown }
+    const verdict = parsed?.verdict
+    if (verdict !== "approved" && verdict !== "rejected") return null
+    const quote = typeof parsed.quote === "string" ? parsed.quote.trim() : ""
+    if (!quote || quote.length > MAX_TICKET_QUOTE_CHARS || !String(pageText || "").includes(quote)) return null
+    if (classify(quote) !== verdict) return null
+    return { verdict, quote }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * AI only when unsure: one bounded model call on the ticket page text of an unclear reading, through the AI Center's
+ * routing and monthly budget guard (task status_interpretation). Returns null at once when no provider key is stored,
+ * so it stays dormant until the operator configures one, and null whenever the answer fails acceptTicketStatusAnswer.
+ * The page text is the caller's, already capped (TICKET_PAGE_TEXT_MAX_CHARS); no credentials, cookies or HTML.
+ */
+export async function proposeTicketStatus(input: {
+  dir: string
+  pageText: string
+  classify: (text: string) => string | undefined
+  claimId: number
+  marketplace: string
+}): Promise<TicketVerdict | null> {
+  if (!input.pageText.trim()) return null
+  try {
+    const config = loadRoutingConfig(input.dir)
+    const route = config.tasks.status_interpretation
+    const healthy = PROVIDER_CATALOG.map((entry) => {
+      const prefs = readProviderPrefs(input.dir, entry.id)
+      return {
+        provider: entry.id,
+        model: prefs.defaultModel || route.primary.model || entry.defaultModel,
+        hasKey: hasProviderKey(input.dir, entry.id),
+        lastErrorCategory: prefs.lastErrorCategory,
+      }
+    })
+    if (!healthy.some((h) => h.hasKey)) return null
+    const spent = spentThisMonthUsd(readUsage(input.dir, 2000))
+    const decision = decideRoute({ task: "status_interpretation", config, healthy, spentUsdThisMonth: spent, escalate: false })
+    if (decision.kind === "blocked" || !decision.candidates.length) return null
+
+    for (const [index, candidate] of decision.candidates.entries()) {
+      const apiKey = revealProviderKey(input.dir, candidate.provider)
+      if (!apiKey) continue
+      const prefs = readProviderPrefs(input.dir, candidate.provider)
+      const t0 = Date.now()
+      try {
+        const res = await generateWithRetries({
+          provider: candidate.provider,
+          apiKey,
+          model: candidate.model,
+          system: TICKET_STATUS_SYSTEM_PROMPT,
+          prompt: buildTicketStatusPrompt(input.pageText),
+          maxTokens: 200,
+          baseUrl: prefs.baseUrlOverride || undefined,
+        })
+        const cost = honestCost(candidate.provider, candidate.model, res.usage)
+        recordProviderSuccess(input.dir, candidate.provider)
+        recordUsage(input.dir, {
+          at: new Date().toISOString(), provider: candidate.provider, model: candidate.model, task: "status_interpretation",
+          ok: true, errorCategory: null, ...usageRecordFields(res.usage),
+          latencyMs: Date.now() - t0, estimatedUsd: cost.estimatedUsd, pricingProvenance: cost.provenance,
+        })
+        const accepted = acceptTicketStatusAnswer(res.text, input.pageText, input.classify)
+        appendActivity(input.dir, {
+          id: newActivityId(), at: new Date(t0).toISOString(), endAt: new Date().toISOString(),
+          claimId: input.claimId, marketplace: input.marketplace, agentFunction: "ticket-status",
+          provider: candidate.provider, model: candidate.model, stage: "model-invocation", memoryHit: false,
+          result: accepted ? `${accepted.verdict}: ${accepted.quote}`.slice(0, 200) : "Answer not accepted; operator review",
+          errorCategory: null, fallback: index > 0, approval: accepted ? "none-required" : "pending",
+        })
+        // One answer per check: a second model is not asked to overrule the first.
+        return accepted
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        const category = (err as { category?: string })?.category ?? "unknown"
+        recordProviderError(input.dir, candidate.provider, message, category)
+        recordUsage(input.dir, {
+          at: new Date().toISOString(), provider: candidate.provider, model: candidate.model, task: "status_interpretation",
+          ok: false, errorCategory: category, inputTokens: null, outputTokens: null, cachedTokens: null, reasoningTokens: null,
+          latencyMs: Date.now() - t0, estimatedUsd: null, pricingProvenance: "Unknown — failed request",
+        })
+      }
+    }
+    return null
+  } catch {
+    return null
+  }
+}

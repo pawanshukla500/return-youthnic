@@ -54,6 +54,7 @@ import { closePaymentPool, paymentDatabaseUrl } from "./payment/db.js"
 import { mountIronRoutes } from "./iron-routes.js"
 import { mountClaimsRoutes } from "./claims-routes.js"
 import { mountClaimAutomationRoutes } from "./claim-automation-routes.js"
+import { enrollUntrackedClaims } from "./claim-follow-up-service.js"
 import { mountReturnTrackingRoutes } from "./return-tracking-routes.js"
 import { attachLiveServer, closeLiveServer } from "./live.js"
 import type { IncomingMessage } from "node:http"
@@ -1139,6 +1140,11 @@ initDatabase()
     if (result.ok) {
       // Live updates over WebSocket (/api/live). Clients that cannot connect poll /api/sync/state instead.
       attachLiveServer(server, getPool(), authenticateUpgrade)
+
+      // Claims filed by hand or imported never passed a filing job's completion, so they had no ticket follow-up.
+      enrollUntrackedClaims(getPool())
+        .then((count) => console.log(`[Follow-ups] Enrolled ${count} untracked open claim(s) for ticket tracking.`))
+        .catch((err) => console.error("[Follow-up Enrollment Error]", err instanceof Error ? err.message : err))
 
       // Background worker for idempotent Resend email reports, OMSGuru daily updates, and payment sync (checked every 60s)
       schedulerInterval = setInterval(() => {

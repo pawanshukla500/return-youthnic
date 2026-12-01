@@ -6,7 +6,6 @@ import { agentDataDir } from "../paths.js"
 import { proposeSelectorFallback, type VisibleDomCandidate } from "../ai-center-assist.js"
 import { logger } from "../logger.js"
 import {
-  resolveMeeshoScenario,
   analyzeMeeshoFollowUpResponse,
   isMeeshoTicketTerminal,
 } from "./meesho-scenarios.js"
@@ -58,7 +57,8 @@ export function findExistingTicketForOrder(rows: string[][], orderRefs: Array<st
   for (const cells of rows) {
     if (!Array.isArray(cells)) continue
     const text = cells.join(" | ")
-    if (![...needleRuns].some((run) => text.includes(run))) continue
+    // Whole digit runs only: an 8-digit packet ID must not match inside another row's 18-digit sub-order.
+    if (!(text.match(/\d{8,25}/g) || []).some((run) => needleRuns.has(run))) continue
     const ticket = (text.match(/\b\d{9,15}\b/g) || []).find((id) => !needleRuns.has(id))
     if (ticket) return ticket
   }
@@ -103,16 +103,18 @@ export function extractMeeshoResolution(text: string): { rejectionReason?: strin
   const result: { rejectionReason?: string; approvedAmount?: number } = {}
 
   // Approved amount detection
-  const amtMatch = text.match(/(?:approved(?:\s+(?:compensation|for|amount|claim))*|compensation(?:\s+amount)?|settlement(?:\s+amount)?|payout(?:\s+amount)?|refund(?:\s+amount)?|credit(?:ed)?(?:\s+amount)?)\s*(?:is|of|:)?\s*(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)/i)
+  const amtMatch = text.match(/(?:approved(?:\s+(?:compensation|for|amount|claim))*|compensation(?:\s+amount)?|settlement(?:\s+amount)?|payout(?:\s+amount)?|refund\s+amount|credit(?:ed)?(?:\s+amount)?)\s*(?:is|of|:)?\s*(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)/i)
     || text.match(/(?:₹|rs\.?)\s*([\d,]+(?:\.\d+)?)\s*(?:approved|credited|refunded|compensation|settled)/i)
   if (amtMatch) {
     const num = parseFloat(amtMatch[1].replace(/,/g, ""))
     if (!isNaN(num) && num > 0) result.approvedAmount = num
   }
 
-  // Rejection reason patterns from Meesho support
+  // Rejection reason patterns from Meesho support. A bare "Reason:" counts only right after a rejection
+  // status, never anywhere on the page (the page also shows the customer's "Return reason").
   const rejKeywords = [
-    /(?:rejection\s*reason|reason\s*(?:for\s*rejection)?|resolution\s*notes?|agent\s*remarks?|remarks?|resolution)\s*[:\-]\s*([^.\n\r]+)/i,
+    /(?:rejection\s*reason|reason\s*for\s*rejection|resolution\s*notes?|agent\s*remarks?|remarks?|resolution)\s*[:\-]\s*([^.\n\r]+)/i,
+    /\brejected\b[^\n|]*(?:\||\r?\n)\s*reason\s*[:\-]\s*([^.\n\r]+)/i,
     /(?:rejected\s*(?:due\s*to|because|as))\s*[:\-]?\s*([^.\n\r]+)/i,
     /(?:claim\s*(?:is|has\s*been)?\s*rejected\s*[:\-])\s*([^.\n\r]+)/i,
     /(?:not\s*eligible\s*for\s*(?:claim|compensation|refund)\s*[:\-]?)\s*([^.\n\r]+)/i,
@@ -185,9 +187,14 @@ const NEGATED_APPROVAL_RE = /\b(?:not|never|cannot|can't|isn't|wasn't|couldn't|c
 const PENDING_YET_RE = /\byet\b/i
 const NEGATED_PAYOUT_RE = /\b(?:not|never|hasn't|haven't)\b(?:\s+\w+){0,3}\s+\b(?:settled|credited|paid)\b/i
 const STANDALONE_OPEN_RE = /\bstatus\s*:?\s*open\b|^open(?:\s+ticket)?$|\bticket\s+(?:is\s+)?open\b/i
+// A conditional/future clause ("make sure our claim will be approved", "otherwise your
+// claim will be rejected", "if approved") is not a verdict: our own claim description
+// and portal instructions use them on undecided tickets.
+// Greedy to the clause's last verdict word, so "before it is approved or rejected" goes whole.
+const CONDITIONAL_VERDICT_RE = /\b(?:if|once|when|unless|until|till|before|after|otherwise|else|will|would|may|might|make\s+sure)\b[^.;!?\n]*\b(?:approved|accepted|rejected|declined|denied|credited|settled|paid)\b/gi
 
 function classifyTicketPageLine(line: string): MeeshoTicketPageNormalizedStatus {
-  const lowered = line.toLowerCase()
+  const lowered = line.toLowerCase().replace(CONDITIONAL_VERDICT_RE, " ")
   const beforeReason = lowered.split(/\s*\|\s*reason\s*[:\-]|\breason\s*[:\-]/i)[0] || lowered
   const hasUnderReviewOrAction = TICKET_PAGE_STATUS_CLASSES
     .filter((c) => c.normalizedStatus === "under_review")
@@ -444,6 +451,25 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         manualActionReason: `Parcel condition is "${this.job.claim.packetState || "unknown"}", not a verified Intact/Tampered observation. An operator must confirm the shipment condition before Meesho filing.`,
       }
     }
+    const subOrderId = (this.job.claim.subOrderId || this.job.claim.orderNumber || "").trim()
+    if (subOrderId.includes(",")) {
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        checkpoint: "multiple_sub_orders",
+        manualActionReason: `This scan has issues on more than one sub-order (${subOrderId}). Meesho takes one sub-order per ticket, so an operator must file each one by hand; the bot will not pick one.`,
+      }
+    }
+    // Only the description a person wrote or approved is typed; the bot never writes one from a template.
+    const description = (this.job.claim.claimDescription || this.job.claim.claimContent || "").trim()
+    if (!description) {
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        checkpoint: "description_missing",
+        manualActionReason: "This claim has no description. An operator must write what was observed before Meesho filing; the bot will not invent one.",
+      }
+    }
     const portalLoginUrl = resolvePortalLoginUrl("Meesho", this.job.portalUrl)
     logger.info(`Starting Meesho claim automation for Job #${this.job.jobId} (Sub-Order: ${this.job.claim.subOrderId}, Action: ${action})...`)
 
@@ -655,8 +681,6 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     }
 
     // Step 6: Fill the Claim Form
-    const rawSubOrder = (this.job.claim.subOrderId || this.job.claim.orderNumber || "").trim()
-    const subOrderId = rawSubOrder.includes(",") ? rawSubOrder.split(",")[0].trim() : rawSubOrder
     logger.info(`Filling claim details for Sub-Order: ${subOrderId}...`)
 
     // Sub-order ID / Order ID input
@@ -986,19 +1010,6 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
 
     await this.reportCheckpoint("evidence_uploaded", `Verified ${verifications.length} evidence upload(s) on Meesho form.`)
 
-    // Description text (uses verified scenario template as factual non-invented fallback)
-    const scenario = resolveMeeshoScenario(this.job.claim.marketplaceIssueCode, this.job.claim.returnType)
-    const fallbackDescription = scenario
-      ? scenario.descriptionTemplate({
-          subOrderId: this.job.claim.subOrderId,
-          awb: this.job.claim.trackingId,
-          packetState: packetState,
-          packetId: this.job.claim.packetId,
-          expectedItem: this.job.claim.sku,
-          notes: this.job.claim.remarks,
-        })
-      : this.job.claim.remarks
-    const description = this.job.claim.claimDescription || this.job.claim.claimContent || fallbackDescription
     if (description) {
       const descReady = await this.browser.evaluate<boolean>(`
         (() => {
@@ -1283,6 +1294,8 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       // PRIMARY read: the ticket page carries the full timeline, so rejection reasons
       // and approved amounts come from the page text itself — no drawer click needed.
       const page = await this.readTicketPage(ticketId, slug)
+      // Already capped at TICKET_PAGE_TEXT_MAX_CHARS; the engine's AI check reads it only when the reading is unclear.
+      const pageText = page.ok && page.text.length > 30 ? page.text : ""
       if (page.ok && page.text.length > 30) {
         const classification = classifyMeeshoTicketPageText(page.text)
         if (classification.normalizedStatus) {
@@ -1323,6 +1336,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
             normalizedStatus,
             screenshotPath: shot,
             note: resolutionNote,
+            pageText,
           }
         }
         logger.info(`Ticket page for ${ticketId} gave no deterministic status; falling back to the Support table.`)
@@ -1357,7 +1371,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         if (!isPortalLoggedIn("Meesho", postAuth.href, postAuth.text, postAuth.hasPassword)) {
           return { supported: true, statusText: "", loginRequired: true, screenshotPath: shot, note: "Meesho session expired; sign in again to check ticket status." }
         }
-        return { supported: true, statusText: "", screenshotPath: shot, note: `Ticket ${ticketId} was not found on the Meesho Support page.` }
+        return { supported: true, statusText: "", screenshotPath: shot, note: `Ticket ${ticketId} was not found on the Meesho Support page.`, pageText }
       }
 
       let resolutionNote = `Ticket ${ticketId} read from the Meesho Support page.`
@@ -1422,6 +1436,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         normalizedStatus,
         screenshotPath: finalScreenshot,
         note: resolutionNote,
+        pageText,
       }
     } catch (error) {
       return { supported: true, statusText: "", note: `Ticket read failed: ${error instanceof Error ? error.message : String(error)}`.slice(0, 300) }

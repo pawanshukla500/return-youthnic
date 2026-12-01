@@ -4,6 +4,7 @@ import {
   filterFollowUps,
   followUpStateLabel,
   followUpSummaryText,
+  followUpsUrl,
   isResponseNeeded,
   whenText,
 } from './FollowUps.js'
@@ -46,7 +47,8 @@ describe('followUpStateLabel', () => {
         errorStreak: 0,
         checkIntervalHours: 48,
         stopReason: '',
-        statusAtLastCheck: 'Please provide clear unboxing video within 24 hours',
+        statusAtLastCheck: 'under_review',
+        lastStatusText: 'Please provide clear unboxing video within 24 hours',
       }),
       'action required',
     )
@@ -56,7 +58,8 @@ describe('followUpStateLabel', () => {
         errorStreak: 0,
         checkIntervalHours: 48,
         stopReason: '',
-        statusAtLastCheck: 'Action required: waiting for seller response',
+        statusAtLastCheck: 'under_review',
+        lastStatusText: 'Action required: waiting for seller response',
       }),
       'action required',
     )
@@ -105,36 +108,37 @@ describe('followUpSummaryText', () => {
 })
 
 describe('isResponseNeeded', () => {
+  // The server's real shape: statusAtLastCheck is the normalized key, lastStatusText the portal's own words.
   it('identifies action and response request phrases from the marketplace', () => {
     assert.equal(
-      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'Please provide unboxing video' }),
+      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'under_review', lastStatusText: 'Please provide unboxing video' }),
       true,
     )
     assert.equal(
-      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'Action required: share proof' }),
+      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'under_review', lastStatusText: 'Action required: share proof' }),
       true,
     )
     assert.equal(
-      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'Waiting for you to reply' }),
+      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'under_review', lastStatusText: 'Waiting for you to reply' }),
       true,
     )
     assert.equal(
-      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'Upload new label photo' }),
+      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'under_review', lastStatusText: 'Upload new label photo' }),
       true,
     )
   })
 
   it('returns false for regular under review, approved, or rejected tickets', () => {
     assert.equal(
-      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'Ticket under review by Meesho' }),
+      isResponseNeeded({ claimStatus: 'under_review', statusAtLastCheck: 'under_review', lastStatusText: 'Ticket under review by Meesho' }),
       false,
     )
     assert.equal(
-      isResponseNeeded({ claimStatus: 'approved', statusAtLastCheck: 'Claim approved for ₹450' }),
+      isResponseNeeded({ claimStatus: 'approved', statusAtLastCheck: 'approved', lastStatusText: 'Claim approved for ₹450' }),
       false,
     )
     assert.equal(
-      isResponseNeeded({ claimStatus: 'rejected', statusAtLastCheck: 'Rejected: Product arrived intact' }),
+      isResponseNeeded({ claimStatus: 'rejected', statusAtLastCheck: 'rejected', lastStatusText: 'Rejected: Product arrived intact' }),
       false,
     )
   })
@@ -147,11 +151,12 @@ describe('filterFollowUps', () => {
       marketplace: 'meesho',
       accountName: 'Ethnic Junction',
       orderNumber: 'ORD-101',
-      subOrderId: '342207442614944832_1',
-      awb: 'R2744240422FPL',
-      marketplaceClaimId: '794219443852',
+      subOrderId: 'SYN-900000000000000001_1',
+      awb: 'SYN-AWB-0001',
+      marketplaceClaimId: 'SYN-900000000101',
       claimStatus: 'approved',
-      statusAtLastCheck: 'Claim approved for ₹618.24',
+      statusAtLastCheck: 'approved',
+      lastStatusText: 'Claim approved for ₹618.24',
       approvedAmount: 618.24,
       lastCheckedAt: '2026-11-20T10:00:00.000Z',
       nextCheckAt: '',
@@ -167,11 +172,12 @@ describe('filterFollowUps', () => {
       marketplace: 'meesho',
       accountName: 'VB Exports',
       orderNumber: 'ORD-102',
-      subOrderId: '344400518893652096_1',
-      awb: 'R2752538828MEO',
-      marketplaceClaimId: '794219052322',
+      subOrderId: 'SYN-900000000000000002_1',
+      awb: 'SYN-AWB-0002',
+      marketplaceClaimId: 'SYN-900000000102',
       claimStatus: 'in_progress',
-      statusAtLastCheck: 'Please provide clear unboxing video within 24 hours',
+      statusAtLastCheck: 'under_review',
+      lastStatusText: 'Please provide clear unboxing video within 24 hours',
       claimAmount: 499.0,
       lastCheckedAt: '2026-11-22T08:00:00.000Z',
       nextCheckAt: '2026-11-24T08:00:00.000Z',
@@ -191,7 +197,8 @@ describe('filterFollowUps', () => {
       awb: 'FMPC1234567',
       marketplaceClaimId: 'IN261103001',
       claimStatus: 'under_review',
-      statusAtLastCheck: 'Investigating incident with courier partner',
+      statusAtLastCheck: 'under_review',
+      lastStatusText: 'Investigating incident with courier partner',
       claimAmount: 850.0,
       lastCheckedAt: '2026-11-23T00:00:00.000Z',
       nextCheckAt: '2026-11-25T00:00:00.000Z',
@@ -211,7 +218,8 @@ describe('filterFollowUps', () => {
       awb: '13380099',
       marketplaceClaimId: 'TKT-MYN-001',
       claimStatus: 'rejected',
-      statusAtLastCheck: 'Claim rejected: Return window elapsed',
+      statusAtLastCheck: 'rejected',
+      lastStatusText: 'Claim rejected: Return window elapsed',
       claimAmount: 1200.0,
       lastCheckedAt: '2026-11-19T14:00:00.000Z',
       nextCheckAt: '',
@@ -230,13 +238,13 @@ describe('filterFollowUps', () => {
   })
 
   it('filters by search query matching Ticket ID', () => {
-    const result = filterFollowUps(sampleRows, '794219443852', 'all', 'all')
+    const result = filterFollowUps(sampleRows, 'SYN-900000000101', 'all', 'all')
     assert.equal(result.length, 1)
     assert.equal(result[0]?.id, 1)
   })
 
   it('filters by search query matching Sub-Order ID', () => {
-    const result = filterFollowUps(sampleRows, '344400518893652096_1', 'all', 'all')
+    const result = filterFollowUps(sampleRows, 'SYN-900000000000000002_1', 'all', 'all')
     assert.equal(result.length, 1)
     assert.equal(result[0]?.id, 2)
   })
@@ -299,5 +307,13 @@ describe('filterFollowUps', () => {
 
     const noResult = filterFollowUps(sampleRows, '', 'flipkart', 'action_required')
     assert.equal(noResult.length, 0)
+  })
+})
+
+describe('followUpsUrl', () => {
+  it('asks the engine for every follow-up, and sends a search to the server so rows past the first 500 are found', () => {
+    assert.equal(followUpsUrl(''), '/api/follow-ups?pageSize=500')
+    assert.equal(followUpsUrl('  '), '/api/follow-ups?pageSize=500')
+    assert.equal(followUpsUrl(' SYN-TICKET 9&x '), '/api/follow-ups?pageSize=500&search=SYN-TICKET+9%26x')
   })
 })

@@ -9,23 +9,34 @@ import type pg from "pg"
 import type { AccountScope } from "../access.js"
 import {
   agreedFollowUpStatus,
+  CLAIM_TICKET_PATTERNS,
   claimStatusForFollowUp,
   createFollowUpForJob,
   decideFollowUpStep,
+  enrollUntrackedClaims,
   followUpClaimChange,
   FOLLOW_UP_INTERVAL_HOURS,
   FOLLOW_UP_MAX_CHECKS,
   FOLLOW_UP_MAX_ERROR_STREAK,
   FOLLOW_UP_TERMINAL_STATUSES,
+  getClaimFollowUp,
+  isLearnablePhrase,
   isTerminalFollowUpStatus,
+  isTicketNumber,
   leaseNextDueFollowUp,
+  listFollowUps,
   nextCheckAtFrom,
   normalizeFollowUpStatus,
+  normalizeTicketPhrase,
   PAID_WITHOUT_PAYOUT_NOTE,
   recordFollowUpResult,
+  TEACH_VERDICTS,
+  teachClaimStatus,
+  trackClaimTicket,
+  TRACKABLE_CLAIM_STATUSES,
 } from "../claim-follow-up-service.js"
 import { updateClaimStatus } from "../claims-service.js"
-import type { Actor } from "../register-service.js"
+import { ServiceError, type Actor } from "../register-service.js"
 
 test("the cadence is two days and a stopped follow-up is a documented state", () => {
   assert.equal(FOLLOW_UP_INTERVAL_HOURS, 48)
@@ -844,4 +855,407 @@ test("follow-up terminal outcomes sync linked register claim_tickets and backfil
   const ticketAppUpdate = matching(queries, /UPDATE claim_tickets/)
   assert.equal(ticketAppUpdate.length, 1)
   assert.deepEqual(ticketAppUpdate[0].params, [77, "Approved", ""])
+})
+
+function fakeListPool(listRow: Record<string, unknown>) {
+  const queries: Captured[] = []
+  const pool = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      if (/COUNT\(\*\) FILTER/.test(sql)) return { rows: [{ active: 1 }], rowCount: 1 }
+      return { rows: [{ total_count: 1, ...listRow }], rowCount: 1 }
+    },
+  } as unknown as pg.Pool
+  return { pool, queries }
+}
+
+test("the follow-up list carries the last check's own ticket text next to its normalized key", async () => {
+  const { pool, queries } = fakeListPool({
+    id: 5,
+    claim_id: 4,
+    marketplace_claim_id: "SYN-TICKET-5",
+    is_active: true,
+    // recordFollowUpResult stores the normalized key here on every status read...
+    status_at_last_check: "under_review",
+    // ...and the raw portal text only in the history entry, which the list now reads.
+    last_status_text: "Please provide the unboxing video for SYN-ORDER-5",
+  })
+  const { rows } = await listFollowUps(pool, oneAccount, {})
+  assert.equal(rows[0].statusAtLastCheck, "under_review")
+  assert.equal(rows[0].lastStatusText, "Please provide the unboxing video for SYN-ORDER-5")
+  const list = queries[1]
+  assert.match(list.sql, /jsonb_array_elements\(f\.history\)/)
+  assert.match(list.sql, /h\.entry ->> 'outcome' = 'status_read'/)
+  // Account scope stays bound as a parameter on the list query.
+  assert.match(list.sql, /c\.marketplace_id = ANY\(\$1::integer\[\]\)/)
+  assert.deepEqual(list.params[0], [7])
+})
+
+test("an empty claim snapshot falls back to the order number and the scanned AWB", async () => {
+  // sub_order_id_snapshot and awb_snapshot are NOT NULL DEFAULT '' (schema-meesho-claims.sql), so a plain
+  // COALESCE never reaches the fallback and non-Meesho rows showed a blank order number.
+  const { pool, queries } = fakeListPool({ id: 6, claim_id: 5, order_number: "SYN-ORDER-6" })
+  await listFollowUps(pool, allAccounts, {})
+  const list = queries[1].sql
+  assert.match(list, /COALESCE\(NULLIF\(c\.sub_order_id_snapshot, ''\), er\.order_number, ''\) AS order_number/)
+  assert.match(list, /COALESCE\(NULLIF\(c\.awb_snapshot, ''\), rs\.scanned_tracking, ''\) AS awb/)
+})
+
+test("the follow-up list ships no history JSON and searches every row on the server, inside account scope", async () => {
+  const { pool, queries } = fakeListPool({ id: 7, claim_id: 6, history: [{ statusText: "SYN-old" }] })
+  const { rows } = await listFollowUps(pool, oneAccount, { search: "SYN-Account" })
+  // Up to 90 history entries per row were parsed and re-sent every minute; nothing in the list reads them.
+  assert.equal("history" in rows[0], false)
+  const list = queries[1]
+  assert.doesNotMatch(list.sql, /f\.history,/)
+  // The search box promises Account too, so the server search covers the account name.
+  assert.match(list.sql, /f\.account_name ILIKE \$2/)
+  // The local filter also matched the claim status and the last portal text; the server search must too.
+  assert.match(list.sql, /c\.status ILIKE \$2/)
+  assert.match(list.sql, /f\.status_at_last_check ILIKE \$2/)
+  // ticket, order, sub-order, AWB, account, claim status, last status, last portal text
+  assert.equal(list.sql.match(/ILIKE \$2/g)?.length, 8)
+  assert.deepEqual(list.params.slice(0, 2), [[7], "%SYN-Account%"])
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// Ticket tracking for claims filed outside the filing path: start-up enrollment, a supervisor's Track, and the
+// follow-up shown in the claim detail.
+// ---------------------------------------------------------------------------------------------------------------
+
+const syncActor = { id: 3, name: "SYN supervisor" } as Actor
+
+function statusOf(promise: Promise<unknown>): Promise<number> {
+  return promise.then(
+    () => -1,
+    (err) => {
+      assert.ok(err instanceof ServiceError, `expected ServiceError, got ${String(err)}`)
+      return (err as ServiceError).status
+    },
+  )
+}
+
+test("a marketplace ticket number is 9 to 20 digits and nothing else", () => {
+  for (const ok of ["123456789", "12345678901234567890", " 2500000000001 "]) assert.equal(isTicketNumber(ok), true, ok)
+  for (const bad of ["", "12345678", "123456789012345678901", "SYN-123456789", "12345 6789", "1234567890a"]) {
+    assert.equal(isTicketNumber(bad), false, bad)
+  }
+})
+
+test("only claims whose marketplace ticket is still open are tracked", () => {
+  assert.deepEqual([...TRACKABLE_CLAIM_STATUSES], ["submitted", "under_review", "escalated", "reclaim"])
+  for (const final of ["approved", "rejected", "paid", "reconciled"]) assert.equal(TRACKABLE_CLAIM_STATUSES.includes(final), false)
+})
+
+test("a manual import's ticket number is found in its remarks or its description", () => {
+  const remarks = new RegExp(CLAIM_TICKET_PATTERNS.remarks, "i")
+  const description = new RegExp(CLAIM_TICKET_PATTERNS.description, "i")
+  assert.equal("SYN-note | Marketplace Claim ID: 2500000000123".match(remarks)?.[1], "2500000000123")
+  assert.equal("SYN-note marketplace claim id:2500000000123".match(remarks)?.[1], "2500000000123")
+  assert.equal("SYN-Imported from manually filed claim ticket 2500000000456".match(description)?.[1], "2500000000456")
+  // Too short, too long, or not digits: no ticket, so the claim is skipped rather than chased under a wrong number.
+  assert.equal("Marketplace Claim ID: 12345678".match(remarks), null)
+  assert.equal("Marketplace Claim ID: 123456789012345678901".match(remarks), null)
+  assert.equal("Marketplace Claim ID: SYN-TICKET".match(remarks), null)
+})
+
+function fakeEnrollPool(enrolled: number[]) {
+  const queries: Captured[] = []
+  const client = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      if (/INSERT INTO claim_automation_follow_ups/.test(sql)) {
+        return { rows: enrolled.map((claimId) => ({ claim_id: claimId })), rowCount: enrolled.length }
+      }
+      return { rows: [], rowCount: 0 }
+    },
+    release: () => undefined,
+  }
+  return { pool: { connect: async () => client } as unknown as pg.Pool, queries }
+}
+
+test("start-up enrollment adds a due follow-up for open claims with a ticket and never re-arms an existing one", async () => {
+  const { pool, queries } = fakeEnrollPool([41, 42])
+  assert.equal(await enrollUntrackedClaims(pool), 2)
+  const insert = matching(queries, /INSERT INTO claim_automation_follow_ups/)[0]
+  assert.match(insert.sql, /c\.status = ANY\(\$1::text\[\]\)/)
+  assert.match(insert.sql, /NOT EXISTS \(SELECT 1 FROM claim_automation_follow_ups f WHERE f\.claim_id = c\.id\)/)
+  assert.match(insert.sql, /ON CONFLICT \(claim_id\) DO NOTHING/)
+  assert.doesNotMatch(insert.sql, /DO UPDATE/)
+  // Newest non-empty job ticket first, then the remarks, then the description; no ticket means no row.
+  assert.match(insert.sql, /COALESCE\(jt\.marketplace_claim_id,\s+\(regexp_match\(c\.remarks, \$3, 'i'\)\)\[1\],\s+\(regexp_match\(c\.claim_description, \$4, 'i'\)\)\[1\]\)/)
+  assert.match(insert.sql, /WHERE t\.ticket IS NOT NULL/)
+  assert.match(insert.sql, /'scheduled', true, '', now\(\), \$2::int/)
+  assert.deepEqual(insert.params, [
+    TRACKABLE_CLAIM_STATUSES,
+    FOLLOW_UP_INTERVAL_HOURS,
+    CLAIM_TICKET_PATTERNS.remarks,
+    CLAIM_TICKET_PATTERNS.description,
+  ])
+  const audit = matching(queries, /INSERT INTO register_audit_log/)
+  assert.equal(audit.length, 1)
+  assert.match(audit[0].sql, /'claim\.follow_up_enroll'/)
+  assert.deepEqual(JSON.parse(String(audit[0].params[0])), { count: 2, claimIds: [41, 42] })
+  assert.equal(matching(queries, /^COMMIT$/).length, 1)
+})
+
+test("start-up enrollment with nothing to enroll writes no audit row", async () => {
+  const { pool, queries } = fakeEnrollPool([])
+  assert.equal(await enrollUntrackedClaims(pool), 0)
+  assert.equal(matching(queries, /INSERT INTO register_audit_log/).length, 0)
+})
+
+test("Track refuses a ticket number that is not 9 to 20 digits before touching the database", async () => {
+  const db = fakeDb()
+  assert.equal(await statusOf(trackClaimTicket(db.pool, syncActor, allAccounts, 4, "SYN-12345")), 400)
+  assert.equal(await statusOf(trackClaimTicket(db.pool, syncActor, allAccounts, 4, "12345678")), 400)
+  assert.equal(db.queries.length, 0)
+})
+
+test("Track reports a claim outside the caller's accounts as not found, with the scope bound as a parameter", async () => {
+  const db = fakeDb()
+  assert.equal(await statusOf(trackClaimTicket(db.pool, syncActor, oneAccount, 4, "2500000000001")), 404)
+  const read = matching(db.queries, /FROM claims c WHERE c\.id = \$1/)[0]
+  assert.match(read.sql, /c\.marketplace_id = ANY\(\$2::integer\[\]\)/)
+  assert.match(read.sql, /FOR UPDATE/)
+  assert.deepEqual(read.params, [4, [7]])
+  assert.equal(matching(db.queries, /INSERT INTO claim_automation_follow_ups/).length, 0)
+  assert.equal(matching(db.queries, /^ROLLBACK$/).length, 1)
+})
+
+test("Track refuses a claim whose outcome is final or that was never filed", async () => {
+  for (const status of ["approved", "rejected", "paid", "reconciled", "pending_evidence"]) {
+    const db = fakeDb({ claim: { id: 4, status, marketplace_id: 7 } })
+    assert.equal(await statusOf(trackClaimTicket(db.pool, syncActor, allAccounts, 4, "2500000000001")), 409, status)
+    assert.equal(matching(db.queries, /INSERT INTO claim_automation_follow_ups/).length, 0)
+  }
+})
+
+test("Track starts the follow-up now, re-arms a stopped one like a completed filing, and audits the actor", async () => {
+  const db = fakeDb({ claim: { id: 4, status: "submitted", marketplace_id: 7 } })
+  const result = await trackClaimTicket(db.pool, syncActor, allAccounts, 4, " 2500000000001 ")
+  assert.deepEqual(result, { claimId: 4, followUpId: 0, marketplaceId: 7, marketplaceClaimId: "2500000000001" })
+  const upsert = matching(db.queries, /INSERT INTO claim_automation_follow_ups/)[0]
+  assert.deepEqual(upsert.params, [4, "2500000000001", FOLLOW_UP_INTERVAL_HOURS])
+  assert.match(upsert.sql, /ON CONFLICT \(claim_id\) DO UPDATE/)
+  for (const reset of [
+    /stage = 'scheduled'/,
+    /is_active = true/,
+    /stop_reason = ''/,
+    /check_count = 0/,
+    /error_streak = 0/,
+    /agent_id = NULL/,
+    /next_check_at = now\(\)/,
+    /marketplace_claim_id = EXCLUDED\.marketplace_claim_id/,
+  ]) {
+    assert.match(upsert.sql, reset)
+  }
+  const audit = matching(db.queries, /INSERT INTO register_audit_log/)[0]
+  assert.equal(audit.params[0], 3)
+  assert.equal(audit.params[1], "claim.track_ticket")
+  assert.equal(audit.params[2], "4")
+  assert.equal(JSON.parse(String(audit.params[3])).marketplaceClaimId, "2500000000001")
+  assert.equal(matching(db.queries, /^COMMIT$/).length, 1)
+})
+
+test("the claim detail's follow-up is read inside account scope and is null when the claim is not tracked", async () => {
+  const queries: Captured[] = []
+  let row: Record<string, unknown> | null = null
+  const pool = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      return { rows: row ? [row] : [], rowCount: row ? 1 : 0 }
+    },
+  } as unknown as pg.Pool
+  assert.equal(await getClaimFollowUp(pool, oneAccount, 4), null)
+  assert.match(queries[0].sql, /c\.marketplace_id = ANY\(\$2::integer\[\]\)/)
+  assert.match(queries[0].sql, /h\.entry ->> 'outcome' = 'status_read'/)
+  assert.deepEqual(queries[0].params, [4, [7]])
+
+  row = {
+    is_active: false,
+    stage: "stopped",
+    stop_reason: "repeated_errors",
+    marketplace_claim_id: "2500000000001",
+    last_checked_at: new Date("2026-11-30T10:00:00.000Z"),
+    next_check_at: new Date("2026-12-02T10:00:00.000Z"),
+    status_at_last_check: "unknown",
+    last_status_text: "SYN-ticket text the bot read",
+  }
+  assert.deepEqual(await getClaimFollowUp(pool, oneAccount, 4), {
+    isActive: false,
+    stage: "stopped",
+    stopReason: "repeated_errors",
+    marketplaceClaimId: "2500000000001",
+    lastCheckedAt: "2026-11-30T10:00:00.000Z",
+    nextCheckAt: "2026-12-02T10:00:00.000Z",
+    statusAtLastCheck: "unknown",
+    lastStatusText: "SYN-ticket text the bot read",
+  })
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// Teach it: a supervisor says what unclear ticket text means; the phrase then decides later checks.
+// ---------------------------------------------------------------------------------------------------------------
+
+const UNCLEAR_TEXT = "SYN-AB12 Your compensation ticket for order 4455 has been closed by the seller support team"
+
+test("a taught phrase ignores case, numbers and SYN- ids, and is capped", () => {
+  assert.equal(
+    normalizeTicketPhrase("  SYN-AB12   Your Ticket for Order 4455\n was CLOSED on 30/11/2026 "),
+    "# your ticket for order # was closed on #/#/#",
+  )
+  assert.equal(normalizeTicketPhrase(UNCLEAR_TEXT), normalizeTicketPhrase(UNCLEAR_TEXT.replace("4455", "998877")))
+  assert.equal(normalizeTicketPhrase(`word ${"x".repeat(600)}`).length, 400)
+})
+
+test("only text of at least six words can be learned, so a chip like Closed never becomes a rule", () => {
+  assert.equal(isLearnablePhrase(normalizeTicketPhrase("Closed")), false)
+  assert.equal(isLearnablePhrase(normalizeTicketPhrase("ticket closed by support team")), false)
+  assert.equal(isLearnablePhrase(normalizeTicketPhrase("ticket 12 34 56 78 closed")), false, "numbers are not words")
+  assert.equal(isLearnablePhrase(normalizeTicketPhrase("your ticket was closed by support")), true)
+  assert.deepEqual([...TEACH_VERDICTS], ["approved", "rejected", "under_review"])
+})
+
+function fakeTeachDb(options: { found?: Record<string, unknown> | null; claimStatus?: string } = {}) {
+  const queries: Captured[] = []
+  const answer = (sql: string, params: unknown[]) => {
+    queries.push({ sql, params })
+    if (/LEFT JOIN claim_automation_follow_ups f ON f\.claim_id = c\.id/.test(sql)) {
+      const found = options.found === undefined ? null : options.found
+      return { rows: found ? [found] : [], rowCount: found ? 1 : 0 }
+    }
+    if (/FROM claims c WHERE c\.id = \$1/.test(sql)) {
+      return { rows: [{ id: 4, status: options.claimStatus || "submitted", marketplace_id: 7 }], rowCount: 1 }
+    }
+    if (/INSERT INTO claim_status_phrases/.test(sql)) return { rows: [{ id: 21 }], rowCount: 1 }
+    return { rows: [], rowCount: 0 }
+  }
+  const client = { query: async (sql: string, params: unknown[] = []) => answer(sql, params), release: () => undefined }
+  const pool = {
+    query: async (sql: string, params: unknown[] = []) => answer(sql, params),
+    connect: async () => client,
+  } as unknown as pg.Pool
+  return { pool, queries }
+}
+
+const teachRow = (overrides: Record<string, unknown> = {}) => ({
+  status: "submitted",
+  marketplace_id: 7,
+  follow_up_id: 9,
+  last_status_text: UNCLEAR_TEXT,
+  ...overrides,
+})
+
+test("teaching refuses an unknown verdict before touching the database", async () => {
+  const db = fakeTeachDb({ found: teachRow() })
+  assert.equal(await statusOf(teachClaimStatus(db.pool, syncActor, allAccounts, 4, "paid")), 400)
+  assert.equal(db.queries.length, 0)
+})
+
+test("teaching reads the claim inside account scope and reports a hidden claim as not found", async () => {
+  const db = fakeTeachDb({ found: null })
+  assert.equal(await statusOf(teachClaimStatus(db.pool, syncActor, oneAccount, 4, "rejected")), 404)
+  assert.match(db.queries[0].sql, /c\.marketplace_id = ANY\(\$2::integer\[\]\)/)
+  assert.deepEqual(db.queries[0].params, [4, [7]])
+})
+
+test("teaching needs ticket text the bot read, long enough to learn from", async () => {
+  for (const found of [teachRow({ follow_up_id: null, last_status_text: "" }), teachRow({ last_status_text: "" }), teachRow({ last_status_text: "Closed" })]) {
+    const db = fakeTeachDb({ found })
+    assert.equal(await statusOf(teachClaimStatus(db.pool, syncActor, allAccounts, 4, "rejected")), 409)
+    assert.equal(matching(db.queries, /INSERT INTO claim_status_phrases/).length, 0)
+    assert.equal(matching(db.queries, /UPDATE claims/).length, 0)
+  }
+})
+
+test("teaching a rejection moves the claim through the manual status path, learns the phrase and stops the ticket", async () => {
+  const db = fakeTeachDb({ found: teachRow() })
+  const result = await teachClaimStatus(db.pool, syncActor, allAccounts, 4, "rejected")
+  assert.deepEqual(result, {
+    claimId: 4,
+    marketplaceId: 7,
+    verdict: "rejected",
+    phrase: normalizeTicketPhrase(UNCLEAR_TEXT),
+    statusChanged: true,
+  })
+  // updateClaimStatus: the locked scoped read, the move, its history row by the actor, its audit row.
+  assert.equal(matching(db.queries, /FROM claims c WHERE c\.id = \$1 AND .* FOR UPDATE/).length, 1)
+  const history = matching(db.queries, /INSERT INTO claim_status_history/)[0]
+  assert.deepEqual(history.params.slice(0, 3), [4, "submitted", "rejected"])
+  assert.match(String(history.params[3]), /^Taught from the ticket text the bot read: SYN-AB12/)
+  assert.equal(history.params[4], 3)
+  const phrase = matching(db.queries, /INSERT INTO claim_status_phrases/)[0]
+  assert.deepEqual(phrase.params, [7, normalizeTicketPhrase(UNCLEAR_TEXT), "rejected", 3])
+  assert.match(phrase.sql, /ON CONFLICT \(marketplace_id, phrase\) DO UPDATE/)
+  assert.match(phrase.sql, /is_active = true/)
+  const stop = matching(db.queries, /UPDATE claim_automation_follow_ups/)[0]
+  assert.match(stop.sql, /is_active = false, stop_reason = 'ticket_resolved'/)
+  assert.deepEqual(stop.params, [9, "rejected"])
+  const audits = matching(db.queries, /INSERT INTO register_audit_log/)
+  assert.deepEqual(audits.map((a) => a.params[1]), ["claim.status_change", "claim.teach_status"])
+})
+
+test("teaching 'still under review' keeps the ticket scheduled, and a verdict equal to the status only learns", async () => {
+  const review = fakeTeachDb({ found: teachRow({ status: "under_review" }), claimStatus: "under_review" })
+  const result = await teachClaimStatus(review.pool, syncActor, allAccounts, 4, "under_review")
+  assert.equal(result.statusChanged, false)
+  assert.equal(matching(review.queries, /UPDATE claims/).length, 0, "no status change when the claim is already there")
+  assert.equal(matching(review.queries, /UPDATE claim_automation_follow_ups/).length, 0, "the follow-up keeps running")
+  assert.equal(matching(review.queries, /INSERT INTO claim_status_phrases/).length, 1)
+})
+
+test("teaching a move the transition rules refuse changes nothing and learns nothing", async () => {
+  const db = fakeTeachDb({ found: teachRow({ status: "reclaim" }), claimStatus: "reclaim" })
+  assert.equal(await statusOf(teachClaimStatus(db.pool, syncActor, allAccounts, 4, "approved")), 409)
+  assert.equal(matching(db.queries, /INSERT INTO claim_status_phrases/).length, 0)
+  assert.equal(matching(db.queries, /UPDATE claim_automation_follow_ups/).length, 0)
+})
+
+function fakeLearnedDb(lease: Record<string, unknown>, learned: string | null) {
+  const db = fakeDb({ lease })
+  const inner = db.client.query.bind(db.client) as (sql: string, params?: unknown[]) => Promise<unknown>
+  ;(db.client as unknown as { query: unknown }).query = async (sql: string, params: unknown[] = []) => {
+    if (/FROM claim_status_phrases/.test(sql)) {
+      db.queries.push({ sql, params })
+      return { rows: learned ? [{ verdict: learned }] : [], rowCount: learned ? 1 : 0 }
+    }
+    return inner(sql, params)
+  }
+  return db
+}
+
+test("a check that reads unclear text is decided by a taught phrase for that marketplace", async () => {
+  const db = fakeLearnedDb(leaseRow(), "rejected")
+  const result = await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "status_read", statusText: UNCLEAR_TEXT })
+  const lookup = matching(db.queries, /FROM claim_status_phrases/)[0]
+  assert.match(lookup.sql, /is_active = true/)
+  assert.deepEqual(lookup.params, [7, normalizeTicketPhrase(UNCLEAR_TEXT)])
+  assert.equal(result.normalizedStatus, "rejected")
+  assert.equal(result.stopReason, "ticket_resolved")
+  const history = matching(db.queries, /INSERT INTO claim_status_history/)[0]
+  assert.deepEqual(history.params.slice(1, 3), ["submitted", "rejected"])
+  assert.match(String(history.params[3]), /Decided by a phrase a supervisor taught\./)
+  const entry = JSON.parse(String(matching(db.queries, /UPDATE claim_automation_follow_ups/)[0].params[9]))[0]
+  assert.equal(entry.decidedBy, "learned_phrase")
+})
+
+test("a taught verdict still follows the forward-only claim rules", async () => {
+  const db = fakeLearnedDb(leaseRow({ claim_status: "reclaim" }), "approved")
+  const result = await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "status_read", statusText: UNCLEAR_TEXT })
+  assert.equal(result.normalizedStatus, "approved")
+  assert.equal(matching(db.queries, /UPDATE claims/).length, 0, "reclaim cannot move to approved")
+  assert.equal(matching(db.queries, /INSERT INTO claim_status_history/).length, 0)
+})
+
+test("clear readings and text too short to learn never consult the taught phrases", async () => {
+  for (const statusText of ["Claim approved", "Closed", ""]) {
+    const db = fakeLearnedDb(leaseRow(), "rejected")
+    await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "status_read", statusText })
+    assert.equal(matching(db.queries, /FROM claim_status_phrases/).length, 0, statusText)
+  }
+  const none = fakeLearnedDb(leaseRow(), null)
+  const result = await recordFollowUpResult(none.pool, "agent-uuid", 9, { outcome: "status_read", statusText: UNCLEAR_TEXT })
+  assert.equal(result.normalizedStatus, "unknown", "with no taught phrase the reading stays unknown")
+  assert.equal(result.isActive, true)
 })

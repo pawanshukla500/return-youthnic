@@ -131,6 +131,37 @@ describe("classifyMeeshoTicketPageText", () => {
     assert.equal(rej.statusText, "Claim Rejected")
   })
 
+  it("never reads a conditional or future approval/rejection in body text as a verdict", () => {
+    // The claim description the server writes for every claim (server/meesho-claims.ts
+    // meeshoClaimDescription) is shown on the ticket page under the status chip.
+    const ownDescription =
+      "Please Note This Sub Order ID SYN-900000000000000001 Has received Us the wrong please check attached all the proof and video and make sure we claim will be approved"
+    const bodies = [
+      ownDescription,
+      "Please upload the unboxing video for SYN-900000000000000001 within 48 hours otherwise your claim will be rejected",
+      "The compensation for SYN-900000000000000001 will be credited once the claim is approved by the review team",
+      "If approved, the amount will be settled to your account in the next payment cycle for SYN-900000000000000001",
+      "The amount for SYN-900000000000000001 will not be credited until the claim is approved by the team",
+      "Your claim for SYN-900000000000000001 will be reviewed before it is approved or rejected by the team",
+    ]
+    for (const body of bodies) {
+      const result = classifyMeeshoTicketPageText(`Status: In Progress\n${body}`)
+      assert.equal(result.normalizedStatus, "under_review", body)
+      assert.equal(result.statusText, "Status: In Progress", body)
+    }
+  })
+
+  it("still reads a genuine verdict line that also mentions a future payout", () => {
+    assert.equal(
+      classifyMeeshoTicketPageText("In Progress\nYour claim for SYN-900000000000000001 has been approved and will be credited soon").normalizedStatus,
+      "approved",
+    )
+    assert.equal(
+      classifyMeeshoTicketPageText("In Progress\nYour claim for SYN-900000000000000001 was rejected as the video does not show the label").normalizedStatus,
+      "rejected",
+    )
+  })
+
   it("ignores nav 'Open Tickets' and substring 'opening', keeps negated wait under_review, and never lets bare Resolved hide rejection", () => {
     assert.equal(classifyMeeshoTicketPageText("Open Tickets\nClosed Tickets").normalizedStatus, undefined)
     assert.equal(classifyMeeshoTicketPageText("Please attach full opening video").normalizedStatus, undefined)
@@ -197,5 +228,21 @@ describe("extractMeeshoResolution", () => {
   it("returns empty object for unresolved or empty text", () => {
     assert.deepEqual(extractMeeshoResolution(""), {})
     assert.deepEqual(extractMeeshoResolution("Ticket is currently in progress"), {})
+  })
+
+  it("never takes the customer's return reason as the rejection reason", () => {
+    const text = [
+      "Sub Order ID: SYN-900000000000000001_1",
+      "Return reason: Size too small",
+      "Status: Rejected",
+      "Rejection reason: Unboxing video does not show the SYN label",
+    ].join("\n")
+    assert.equal(extractMeeshoResolution(text).rejectionReason, "Unboxing video does not show the SYN label")
+    assert.equal(extractMeeshoResolution("Return reason: Size too small\nStatus: Rejected").rejectionReason, undefined)
+  })
+
+  it("never takes the customer's refund as the approved amount", () => {
+    assert.deepEqual(extractMeeshoResolution("Customer refund: ₹799 processed for SYN-ORDER-1"), {})
+    assert.deepEqual(extractMeeshoResolution("Refund amount: ₹258.33"), { approvedAmount: 258.33 })
   })
 })

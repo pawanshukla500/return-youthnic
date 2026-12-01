@@ -857,11 +857,24 @@ export type ClaimRow = {
   marketplaceClaimId?: string
 }
 
+/** The claim's marketplace ticket follow-up (GET /api/claims/:id), null when the claim is not tracked. */
+export type ClaimFollowUp = {
+  isActive: boolean
+  stage: string
+  stopReason: string
+  marketplaceClaimId: string
+  lastCheckedAt: string | null
+  nextCheckAt: string | null
+  statusAtLastCheck: string
+  lastStatusText: string
+}
+
 export type ClaimDetail = ClaimRow & {
   media: ClaimMediaRow[]
   history: ClaimStatusHistoryRow[]
   evidenceComplete: boolean
   missingEvidence: string[]
+  followUp?: ClaimFollowUp | null
 }
 
 export type ClaimScanSearchRow = {

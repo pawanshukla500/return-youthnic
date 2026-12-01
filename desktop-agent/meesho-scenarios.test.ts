@@ -49,16 +49,16 @@ describe("Meesho Claim Scenarios Registry & Verification Rules", () => {
   it("generates strict factual claim descriptions without inventing details", () => {
     const scenario = MEESHO_SCENARIOS.customer_wrong_return
     const desc = scenario.descriptionTemplate({
-      subOrderId: "345847242806503426_1",
-      awb: "R2775598956MEO",
+      subOrderId: "SYN-900000000000000001_1",
+      awb: "SYN-AWB-0001",
       packetState: "Tampered",
       receivedItem: "Old Cotton Kurti",
       expectedItem: "Silk Embroidered Anarkali",
       notes: "Customer returned worn local dress",
     })
 
-    assert.ok(desc.includes("Sub-Order 345847242806503426_1"))
-    assert.ok(desc.includes("AWB: R2775598956MEO"))
+    assert.ok(desc.includes("Sub-Order SYN-900000000000000001_1"))
+    assert.ok(desc.includes("AWB: SYN-AWB-0001"))
     assert.ok(desc.includes("Tampered"))
     assert.ok(desc.includes('Received item: "Old Cotton Kurti"'))
     assert.ok(desc.includes('Expected item: "Silk Embroidered Anarkali"'))

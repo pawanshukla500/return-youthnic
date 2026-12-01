@@ -211,7 +211,10 @@ test("lookupReturnForClaim promotes wrong_product + RTO returns to wrong_barcode
     }
     if (sql.includes("FROM receipt_scan_items rsi")) {
       return {
-        rows: [{ id: 1, order_item_id: "SYN-SUB-RTO-1", product_name: "SYN Shirt", return_type: "RTO", category_code: "wrong_product" }],
+        rows: [
+          { id: 1, order_item_id: "SYN-SUB-RTO-0", product_name: "SYN Belt", return_type: "RTO", category_code: null },
+          { id: 2, order_item_id: "SYN-SUB-RTO-1", product_name: "SYN Shirt", return_type: "RTO", category_code: "wrong_product" },
+        ],
       }
     }
     return { rows: [] }
@@ -219,6 +222,8 @@ test("lookupReturnForClaim promotes wrong_product + RTO returns to wrong_barcode
 
   const res = await lookupReturnForClaim(pool, scope, "SYN-AWB-RTO-1", 3)
   assert.ok(res)
+  // The prefilled sub-order is the line carrying the issue, not the first scan line.
+  assert.equal(res.subOrderId, "SYN-SUB-RTO-1")
   assert.equal(res.detectedIssueCode, "wrong_barcode_rto")
   assert.equal(res.standardReasons[0]?.code, "wrong_barcode_rto")
 })

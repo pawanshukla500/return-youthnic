@@ -170,6 +170,23 @@ export function meeshoClaimDescription(
   )
 }
 
+/**
+ * The sub-order a Meesho claim is about: the scan line(s) carrying an issue. Several issue
+ * sub-orders stay joined with ", " so the desktop stops for a person instead of filing on
+ * one of them; a scan with no issue rows keeps its first sub-order.
+ */
+export function meeshoClaimSubOrder(rows: Array<{ order_item_id?: unknown; category_code?: unknown }>): string {
+  const all = new Set<string>()
+  const withIssue = new Set<string>()
+  for (const row of rows) {
+    const subOrder = String(row.order_item_id || "").trim()
+    if (!subOrder) continue
+    all.add(subOrder)
+    if (String(row.category_code || "").trim()) withIssue.add(subOrder)
+  }
+  return (withIssue.size ? [...withIssue] : [...all].slice(0, 1)).join(", ")
+}
+
 export async function getMeeshoClaimDraft(
   db: Queryable,
   scope: AccountScope,
@@ -205,14 +222,11 @@ export async function getMeeshoClaimDraft(
     [scanId],
   )
 
-  const subOrders = new Set<string>()
   const productNames = new Set<string>()
   const returnTypes = new Set<string>()
   const categories = new Set<string>()
   const missingItems: MeeshoMissingItem[] = []
   for (const row of itemsResult.rows) {
-    const subOrder = String(row.order_item_id || "").trim()
-    if (subOrder) subOrders.add(subOrder)
     const product = String(row.product_name || "").trim()
     if (product) productNames.add(product)
     const returnType = String(row.return_type || "").trim()
@@ -252,7 +266,7 @@ export async function getMeeshoClaimDraft(
   const daysRemaining = daysBetween(today, dueDate)
   const missingAmount = missingItems.reduce((total, item) => total + item.amount, 0)
   const base = {
-    subOrderId: [...subOrders][0] || String(scan.order_id || ""),
+    subOrderId: meeshoClaimSubOrder(itemsResult.rows) || String(scan.order_id || ""),
     awb: String(scan.awb || ""),
     packetId: String(scan.flyer_id || "NA"),
     missingItems,

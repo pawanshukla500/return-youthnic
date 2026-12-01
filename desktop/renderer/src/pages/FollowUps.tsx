@@ -19,6 +19,12 @@ export function followUpSummaryText(summary: FollowUpsResponse['summary'] | unde
 
 const POLL_MS = 60_000
 
+/** Engine follow-ups URL; a search goes to the server so rows past the first 500 are found too. */
+export function followUpsUrl(search: string): string {
+  const q = search.trim()
+  return `/api/follow-ups?${new URLSearchParams(q ? { pageSize: '500', search: q } : { pageSize: '500' })}`
+}
+
 const STOP_REASON_LABELS: Record<string, string> = {
   ticket_resolved: 'resolved',
   check_not_supported: 'tracking not supported',
@@ -57,8 +63,8 @@ const RESPONSE_TRIGGER_WORDS = [
 /**
  * Detects if a ticket follow-up requires action or response from the seller.
  */
-export function isResponseNeeded(row: Pick<FollowUpRow, 'claimStatus' | 'statusAtLastCheck'>): boolean {
-  const combined = `${row.claimStatus || ''} ${row.statusAtLastCheck || ''}`.toLowerCase()
+export function isResponseNeeded(row: Pick<FollowUpRow, 'claimStatus' | 'lastStatusText'> & { statusAtLastCheck?: string }): boolean {
+  const combined = `${row.claimStatus || ''} ${row.lastStatusText || ''}`.toLowerCase()
   return RESPONSE_TRIGGER_WORDS.some((word) => combined.includes(word))
 }
 
@@ -67,7 +73,7 @@ export function isResponseNeeded(row: Pick<FollowUpRow, 'claimStatus' | 'statusA
  * dashboard: active rows report their check cadence (or an error streak),
  * stopped rows report why they stopped.
  */
-export function followUpStateLabel(row: FollowUpStateInput & { statusAtLastCheck?: string; claimStatus?: string }): string {
+export function followUpStateLabel(row: FollowUpStateInput & { statusAtLastCheck?: string; lastStatusText?: string; claimStatus?: string }): string {
   if (row.isActive) {
     if (isResponseNeeded(row as any)) return 'action required'
     if (row.errorStreak > 0) return `errors ×${row.errorStreak}`
@@ -76,7 +82,7 @@ export function followUpStateLabel(row: FollowUpStateInput & { statusAtLastCheck
   return STOP_REASON_LABELS[row.stopReason ?? ''] ?? 'stopped'
 }
 
-function stateToneClass(row: FollowUpStateInput & { statusAtLastCheck?: string; claimStatus?: string }): string {
+function stateToneClass(row: FollowUpStateInput & { statusAtLastCheck?: string; lastStatusText?: string; claimStatus?: string }): string {
   if (row.isActive) {
     if (isResponseNeeded(row as any)) return 'text-amber font-semibold'
     return row.errorStreak > 0 ? 'text-orange' : 'text-green'
@@ -139,7 +145,7 @@ export function filterFollowUps(
       const subOrder = (row.subOrderId || '').toLowerCase()
       const awb = (row.awb || '').toLowerCase()
       const account = (row.accountName || '').toLowerCase()
-      const lastCheck = (row.statusAtLastCheck || '').toLowerCase()
+      const lastCheck = `${row.statusAtLastCheck || ''} ${row.lastStatusText || ''}`.toLowerCase()
       const status = (row.claimStatus || '').toLowerCase()
 
       const matches =
@@ -257,8 +263,8 @@ const columns: Array<DataTableColumn<FollowUpRow>> = [
               <span className="text-[11px] font-mono text-muted">₹{row.claimAmount.toFixed(2)}</span>
             ) : null}
           </div>
-          {row.statusAtLastCheck ? (
-            <div className="mt-0.5 max-w-[280px] break-words text-[11px] text-muted">{row.statusAtLastCheck}</div>
+          {row.lastStatusText || row.statusAtLastCheck ? (
+            <div className="mt-0.5 max-w-[280px] break-words text-[11px] text-muted">{row.lastStatusText || row.statusAtLastCheck}</div>
           ) : null}
         </div>
       )
@@ -300,20 +306,27 @@ export default function FollowUpsPage() {
   const [error, setError] = useState<EngineApiError | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
   const [searchQuery, setSearchQuery] = useState('')
+  const [serverSearch, setServerSearch] = useState('')
   const [statusTab, setStatusTab] = useState<StatusTab>('all')
   const [marketplaceFilter, setMarketplaceFilter] = useState<MarketplaceFilter>('all')
   const [checkBusy, setCheckBusy] = useState(false)
   const [checkNote, setCheckNote] = useState<{ tone: 'ok' | 'err'; text: string } | null>(null)
   const { handleAuthError } = useSession()
 
-  // Poll the engine directly: fetch with pageSize=500 to cover all tracked claims
+  // Send the search to the server once typing pauses, not on every keystroke.
+  useEffect(() => {
+    const timer = window.setTimeout(() => setServerSearch(searchQuery.trim()), 400)
+    return () => window.clearTimeout(timer)
+  }, [searchQuery])
+
+  // Poll the engine directly: up to 500 rows, narrowed on the server by the search
   useEffect(() => {
     let cancelled = false
     let timer: number | undefined
 
     const tick = async () => {
       try {
-        const result = await apiGet<FollowUpsResponse>('/api/follow-ups?pageSize=500')
+        const result = await apiGet<FollowUpsResponse>(followUpsUrl(serverSearch))
         if (cancelled) return
         setData(result)
         setError(null)
@@ -335,7 +348,7 @@ export default function FollowUpsPage() {
       cancelled = true
       if (timer !== undefined) window.clearTimeout(timer)
     }
-  }, [refreshKey, handleAuthError])
+  }, [refreshKey, handleAuthError, serverSearch])
 
   const retry = useCallback(() => setRefreshKey((key) => key + 1), [])
 

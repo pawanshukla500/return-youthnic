@@ -16,6 +16,11 @@
 //    stays reconciled after an "under review" reading and its follow-up stops, and "Payment processed" without
 //    payout data records the claim as approved, never paid.
 //  - A held desktop panel (skipMarketplaces) leaves its queued job unleased with its attempts intact (checklist 3.1).
+//  - Ticket tracking for claims filed outside the filing path: start-up enrollment finds the ticket number on the
+//    newest job, then in a manual import's remarks or description, and skips final claims, claims with no ticket and
+//    claims whose follow-up was stopped; a supervisor's Track starts or re-arms one open claim inside scope.
+//  - Teach it: a supervisor's verdict on unclear ticket text moves the claim through the manual status path, stops the
+//    ticket, and the learned phrase decides the next check that reads the same wording with other numbers.
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
 import pg from "pg"
@@ -27,7 +32,13 @@ import {
   pollNextAutomationJob,
   retryAutomationJob,
 } from "../claim-automation-service.js"
-import { recordFollowUpResult } from "../claim-follow-up-service.js"
+import {
+  enrollUntrackedClaims,
+  getClaimFollowUp,
+  recordFollowUpResult,
+  teachClaimStatus,
+  trackClaimTicket,
+} from "../claim-follow-up-service.js"
 import { ServiceError, type Actor } from "../register-service.js"
 import type { AccountScope } from "../access.js"
 
@@ -341,4 +352,153 @@ test("db: a held panel's queued job is not leased and keeps its attempts; its ap
   assert.ok(released)
   assert.equal(released.jobId, queuedJob)
   assert.equal(released.stage, "downloading_media")
+})
+
+// Ticket numbers are digits by definition (9 to 20), so they cannot carry the SYN- prefix; each run derives its own
+// from the clock so a rerun never collides. Every text field around them starts with SYN-.
+const ticketBase = String(Date.now()).padStart(13, "0")
+
+async function openClaim(label: string, status: string, text: { remarks?: string; description?: string } = {}): Promise<number> {
+  const claimId = await makeClaim(label)
+  await pool.query(
+    `UPDATE claims SET status = $2, remarks = $3, claim_description = $4 WHERE id = $1`,
+    [claimId, status, text.remarks ?? `SYN-${run}-${label} remarks`, text.description ?? `SYN-${run}-${label} description`],
+  )
+  return claimId
+}
+
+async function followUpOf(claimId: number): Promise<Record<string, unknown> | undefined> {
+  const res = await pool.query(
+    `SELECT is_active, stage, stop_reason, marketplace_claim_id, check_count, job_id, next_check_at <= now() AS due
+     FROM claim_automation_follow_ups WHERE claim_id = $1`,
+    [claimId],
+  )
+  return res.rows[0]
+}
+
+test("db: start-up enrollment tracks open claims filed outside the filing path, and only those", { skip: skip || false }, async () => {
+  const fromJob = await openClaim("ENR-JOB", "submitted")
+  const credId = await makeCredential("ENR-JOB-CRED", false)
+  const ticketJob = await makeJob(fromJob, credId, "completed")
+  await pool.query(`UPDATE claim_automation_jobs SET marketplace_claim_id = $2 WHERE id = $1`, [ticketJob, `${ticketBase}1`])
+  // A newer job without a ticket: its id is linked, but the ticket still comes from the older job.
+  const newerJob = await makeJob(fromJob, credId, "failed")
+  const fromRemarks = await openClaim("ENR-REM", "under_review", { remarks: `SYN-${run} import | Marketplace Claim ID: ${ticketBase}2` })
+  const fromDescription = await openClaim("ENR-DESC", "escalated", {
+    description: `SYN-${run} Imported from manually filed claim ticket ${ticketBase}3`,
+  })
+  const finalClaim = await openClaim("ENR-FINAL", "rejected", { remarks: `SYN-${run} Marketplace Claim ID: ${ticketBase}4` })
+  const noTicket = await openClaim("ENR-NONE", "submitted", { remarks: `SYN-${run} Marketplace Claim ID: 1234` })
+  const stopped = await openClaim("ENR-STOP", "submitted", { remarks: `SYN-${run} Marketplace Claim ID: ${ticketBase}5` })
+  await pool.query(
+    `INSERT INTO claim_automation_follow_ups (claim_id, marketplace_id, marketplace_claim_id, stage, is_active, stop_reason)
+     VALUES ($1, $2, $3, 'stopped', false, 'repeated_errors')`,
+    [stopped, meeshoId, `${ticketBase}5`],
+  )
+
+  const count = await enrollUntrackedClaims(pool)
+  assert.ok(count >= 3, `expected at least the three open claims to enroll, got ${count}`)
+
+  const job = await followUpOf(fromJob)
+  assert.equal(job?.marketplace_claim_id, `${ticketBase}1`)
+  assert.equal(Number(job?.job_id), newerJob, "the claim's newest job is linked")
+  assert.equal(job?.is_active, true)
+  assert.equal(job?.stage, "scheduled")
+  assert.equal(job?.due, true, "a newly tracked ticket is checked at the next poll")
+  assert.equal((await followUpOf(fromRemarks))?.marketplace_claim_id, `${ticketBase}2`)
+  assert.equal((await followUpOf(fromDescription))?.marketplace_claim_id, `${ticketBase}3`)
+  assert.equal(await followUpOf(finalClaim), undefined, "a final claim is never tracked")
+  assert.equal(await followUpOf(noTicket), undefined, "a claim with no ticket number is skipped")
+  const stoppedRow = await followUpOf(stopped)
+  assert.equal(stoppedRow?.is_active, false, "a stopped follow-up is never re-armed by enrollment")
+  assert.equal(stoppedRow?.stop_reason, "repeated_errors")
+
+  const audit = await pool.query(
+    `SELECT details FROM register_audit_log WHERE action = 'claim.follow_up_enroll' ORDER BY id DESC LIMIT 1`,
+  )
+  assert.ok((audit.rows[0].details.claimIds as number[]).includes(fromRemarks), "the run is audited with its claim ids")
+  await enrollUntrackedClaims(pool)
+  assert.equal((await followUpOf(fromRemarks))?.marketplace_claim_id, `${ticketBase}2`, "a second run changes nothing")
+})
+
+test("db: Track starts or re-arms one open claim's ticket inside scope and refuses final or hidden claims", { skip: skip || false }, async () => {
+  const claimId = await openClaim("TRACK", "submitted")
+  const first = await trackClaimTicket(pool, supervisor, scope, claimId, `${ticketBase}6`)
+  assert.equal(first.marketplaceClaimId, `${ticketBase}6`)
+  assert.equal((await followUpOf(claimId))?.is_active, true)
+
+  // A stopped follow-up is re-armed with the new number and fresh counters.
+  await pool.query(
+    `UPDATE claim_automation_follow_ups SET is_active = false, stage = 'stopped', stop_reason = 'repeated_errors', check_count = 5 WHERE claim_id = $1`,
+    [claimId],
+  )
+  const again = await trackClaimTicket(pool, supervisor, scope, claimId, `${ticketBase}7`)
+  assert.equal(again.followUpId, first.followUpId, "one follow-up per claim")
+  const rearmed = await followUpOf(claimId)
+  assert.equal(rearmed?.is_active, true)
+  assert.equal(rearmed?.stop_reason, "")
+  assert.equal(Number(rearmed?.check_count), 0)
+  assert.equal(rearmed?.marketplace_claim_id, `${ticketBase}7`)
+
+  const detail = await getClaimFollowUp(pool, scope, claimId)
+  assert.equal(detail?.marketplaceClaimId, `${ticketBase}7`)
+  assert.equal(detail?.lastStatusText, "")
+
+  const audit = await pool.query(
+    `SELECT actor_user_id, details FROM register_audit_log WHERE action = 'claim.track_ticket' AND entity_id = $1 ORDER BY id`,
+    [String(claimId)],
+  )
+  assert.equal(audit.rows.length, 2)
+  assert.equal(Number(audit.rows[1].actor_user_id), supervisor.id)
+  assert.equal(audit.rows[1].details.marketplaceClaimId, `${ticketBase}7`)
+
+  const approved = await openClaim("TRACK-FINAL", "approved")
+  assert.equal(await errCode(trackClaimTicket(pool, supervisor, scope, approved, `${ticketBase}8`)), 409)
+  const hidden: AccountScope = { all: false, marketplaceIds: [-1] }
+  assert.equal(await errCode(trackClaimTicket(pool, supervisor, hidden, claimId, `${ticketBase}9`)), 404)
+  assert.equal(await getClaimFollowUp(pool, hidden, claimId), null, "the detail read is scoped too")
+})
+
+test("db: a taught phrase moves the claim, stops its ticket, and decides the next unclear check on its own", { skip: skip || false }, async () => {
+  // Unclear to the wording rules, so the bot cannot decide it alone.
+  const text = (order: string) => `SYN-${run} Your compensation ticket for order ${order} has been closed by the seller support team`
+  const taughtClaim = await openClaim("TEACH", "submitted")
+  await pool.query(
+    `INSERT INTO claim_automation_follow_ups (claim_id, marketplace_id, marketplace_claim_id, status_at_last_check, history)
+     VALUES ($1, $2, $3, 'unknown', $4::jsonb)`,
+    [taughtClaim, meeshoId, `${ticketBase}10`, JSON.stringify([{ outcome: "status_read", statusText: text("4455") }])],
+  )
+  assert.equal((await getClaimFollowUp(pool, scope, taughtClaim))?.lastStatusText, text("4455"))
+
+  const taught = await teachClaimStatus(pool, supervisor, scope, taughtClaim, "rejected")
+  assert.equal(taught.statusChanged, true)
+  assert.equal((await claimRow(taughtClaim)).status, "rejected")
+  const history = await statusHistory(taughtClaim)
+  assert.equal(history.at(-1)?.to_status, "rejected")
+  assert.match(String(history.at(-1)?.reason), /^Taught from the ticket text the bot read/)
+  const stoppedRow = await followUpOf(taughtClaim)
+  assert.equal(stoppedRow?.is_active, false)
+  assert.equal(stoppedRow?.stop_reason, "ticket_resolved")
+  const phrase = await pool.query(
+    `SELECT verdict, created_by, is_active FROM claim_status_phrases WHERE marketplace_id = $1 AND phrase = $2`,
+    [meeshoId, taught.phrase],
+  )
+  assert.deepEqual(phrase.rows[0], { verdict: "rejected", created_by: supervisor.id, is_active: true })
+
+  // The same wording on another ticket, with another order number: the phrase decides it.
+  const { claimId, followUpId } = await leasedFollowUp("TAUGHT-NEXT", "submitted")
+  const result = await recordFollowUpResult(pool, agentUuid1, followUpId, { outcome: "status_read", statusText: text("998877") })
+  assert.equal(result.normalizedStatus, "rejected")
+  assert.equal((await claimRow(claimId)).status, "rejected")
+  assert.match(String((await statusHistory(claimId)).at(-1)?.reason), /Decided by a phrase a supervisor taught\./)
+
+  // Text too short to learn from is refused, and nothing changes.
+  const shortClaim = await openClaim("TEACH-SHORT", "submitted")
+  await pool.query(
+    `INSERT INTO claim_automation_follow_ups (claim_id, marketplace_id, marketplace_claim_id, history)
+     VALUES ($1, $2, $3, $4::jsonb)`,
+    [shortClaim, meeshoId, `${ticketBase}11`, JSON.stringify([{ outcome: "status_read", statusText: "Closed" }])],
+  )
+  assert.equal(await errCode(teachClaimStatus(pool, supervisor, scope, shortClaim, "rejected")), 409)
+  assert.equal((await claimRow(shortClaim)).status, "submitted")
 })
