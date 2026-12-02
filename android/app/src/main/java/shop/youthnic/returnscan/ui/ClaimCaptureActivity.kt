@@ -948,14 +948,13 @@ class ClaimCaptureActivity : AppCompatActivity() {
         val card = evidenceCardBindings[fieldKey] ?: return
         val list = capturedFiles[fieldKey].orEmpty()
         val latest = list.lastOrNull()
-        val max = evidenceMaxCounts[fieldKey] ?: 1
         val saved = serverMediaCounts()[fieldKey] ?: 0
-        val countLabel = if (saved > 0) "${list.size} new · $saved saved (max $max)" else "${list.size} / $max"
+        val countSuffix = if (saved > 0) " ($saved saved)" else ""
         if (latest == null) {
             card.layoutEvidencePreview.visibility = View.GONE
             card.scrollEvidenceGallery.visibility = View.GONE
             card.layoutEvidenceGallery.removeAllViews()
-            card.tvEvidenceCount.text = countLabel
+            card.tvEvidenceCount.text = "0 / ${evidenceMaxCounts[fieldKey] ?: 1}$countSuffix"
             return
         }
         val file = latest.file
@@ -963,7 +962,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         card.tvEvidenceFileName.text = file.name
         val sizeMb = file.length().toDouble() / (1024.0 * 1024.0)
         card.tvEvidenceFileSize.text = String.format(Locale.US, "%.2f MB · Ready for upload", sizeMb)
-        card.tvEvidenceCount.text = countLabel
+        card.tvEvidenceCount.text = "${list.size} / ${evidenceMaxCounts[fieldKey] ?: 1}$countSuffix"
 
         if (latest.mimeType.startsWith("image/")) {
             // Placeholder first, so the previous return's photo never shows; a failed decode leaves the placeholder.

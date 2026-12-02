@@ -24,9 +24,9 @@ Run every applicable check for the toolchains detected in this repository. Never
 
 ### TypeScript
 ```bash
-tsc --noEmit                  # type correctness
-eslint . --max-warnings 0     # no lint warnings allowed
-vitest run --reporter=verbose # all tests, verbose output
+npm run typecheck             # or tsc --noEmit across all configured tsconfig*.json files
+npm run lint                  # when a lint script / config is declared
+npm test                      # project-declared test runner (e.g. node --test, vitest, jest)
 ```
 
 ### Python
