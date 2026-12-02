@@ -12,7 +12,7 @@ import type pg from "pg"
 import { accountCondition, allowsAccount, type AccountScope } from "./access.js"
 import { ServiceError, type Actor } from "./register-service.js"
 import { isFirebaseConfigured } from "./firebase-storage.js"
-import { prepareMeeshoClaim } from "./meesho-claims.js"
+import { addDays, istDate, normalizeMeeshoPacketState, prepareMeeshoClaim } from "./meesho-claims.js"
 import { claimOutcomeOf, claimStatusesFor } from "./dashboard.js"
 
 export const CLAIM_STATUSES = [
@@ -168,6 +168,13 @@ export function countClaimTabs(rows: { status: string; count: number | string }[
 
 function statusesForTab(tab: ClaimQueueTab): string[] {
   return claimStatusesFor(tab === "open" ? "review" : tab)
+}
+
+export function marketplaceClaimTatDays(marketplaceName: string): number {
+  const lower = marketplaceName.trim().toLowerCase()
+  if (lower === "flipkart") return 14
+  if (lower === "amazon") return 15
+  return 7
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -365,7 +372,7 @@ export async function listClaimTemplates(db: pg.Pool, scope: AccountScope): Prom
   }))
 }
 
-// The one claim template a marketplace uses, or null when claims for it are not supported yet (Amazon today).
+// The one claim template a marketplace uses, or null when no active template with required evidence fields exists.
 // A template counts only when it is active and has an active required field: evidenceReadiness never marks a claim
 // ready without one, so the claim would wait forever. The requested template wins when it counts; then the
 // marketplace's own template before a global one (marketplace_id NULL), then sort order, then the oldest.
@@ -1006,7 +1013,8 @@ export async function createClaim(
 
     // Find the scan and verify it is in scope. The scan links to an expected_return which has the marketplace_id.
     const scanResult = await client.query(
-      `SELECT rs.id, er.marketplace_id, er.tracking_id, er.order_number, m.name AS marketplace,
+      `SELECT rs.id, rs.scanned_at, er.marketplace_id, er.tracking_id, er.order_number,
+              COALESCE(er.return_type, '') AS return_type, m.name AS marketplace,
               COALESCE((SELECT SUM(eri.sales_amount) FROM expected_return_items eri WHERE eri.expected_return_id = er.id), 0)::numeric AS total_price
        FROM receipt_scans rs
        JOIN expected_returns er ON er.id = rs.expected_return_id
@@ -1033,17 +1041,20 @@ export async function createClaim(
     let claimReason = input.claimReason.trim()
     let claimTitle = input.claimTitle.trim()
     let claimDescription = input.claimDescription.trim()
-    let marketplaceIssueCode = ""
-    let marketplaceIssueLabel = ""
-    let subOrderId = input.subOrderId?.trim() || ""
-    let awb = ""
-    let packetState = ""
+    let marketplaceIssueCode = (input.marketplaceIssueCode || "").trim().slice(0, 80)
+    let marketplaceIssueLabel = claimReason
+    let subOrderId = input.subOrderId?.trim() || String(scan.order_number || "")
+    let awb = String(scan.tracking_id || "")
+    let packetState: string = input.packetState ? normalizeMeeshoPacketState(input.packetState) : "Unknown"
     let packetId = input.packetId?.trim() || ""
-    let returnType = ""
-    let receivedDate: string | null = null
-    let dueDate: string | null = null
+    let returnType = String(scan.return_type || "")
+    const scannedAt = scan.scanned_at ? new Date(scan.scanned_at) : new Date()
+    const mktLower = String(scan.marketplace || "").toLowerCase()
+    const defaultTatDays = marketplaceClaimTatDays(String(scan.marketplace || ""))
+    let receivedDate: string | null = istDate(scannedAt)
+    let dueDate: string | null = addDays(receivedDate, defaultTatDays - 1)
     let missingAmount = input.missingAmount || 0
-    if (String(scan.marketplace || "").toLowerCase() === "meesho") {
+    if (mktLower === "meesho") {
       const prepared = await prepareMeeshoClaim(client, scope, input.receiptScanId, input.marketplaceIssueCode || "", {
         packetState: input.packetState,
         packetId: input.packetId,

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Brandfetch-verified identity for Amazon (amazon.in / amazon.com, brandId: idawOgYOsG). Bundled vector for instant offline rendering. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="44dp"
+    android:height="44dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+
+    <!-- Signature Amazon orange rounded tile -->
+    <path
+        android:fillColor="#FF9900"
+        android:pathData="M22,0 L78,0 C90.15,0 100,9.85 100,22 L100,78 C100,90.15 90.15,100 78,100 L22,100 C9.85,100 0,90.15 0,78 L0,22 C0,9.85 9.85,0 22,0 Z" />
+
+    <!-- Amazon smile curve -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M15,44.5 C26,57 40,63.5 55,63.5 C64.5,63.5 72.5,60.5 78.5,55 C79.8,53.8 78.5,51.8 76.8,52.5 C69.5,55.8 61.5,57.5 53,57.5 C39.5,57.5 27.5,52.5 17.2,43.2 C15.8,42 14,43.3 15,44.5 Z" />
+
+    <!-- Amazon smile arrowhead -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M71.5,45.5 C76,43.2 82.8,42.8 85.2,45.4 C87,47.3 85.5,55 81.2,61.2 C80.3,62.5 78.5,61.6 79,60 C80.6,55.2 81.2,50.5 80,49.2 C78.9,48 75.2,48.2 72.2,48.8 C70.5,49.1 70,46.3 71.5,45.5 Z" />
+</vector>

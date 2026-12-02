@@ -176,10 +176,19 @@
                         android:background="@drawable/bg_marker"
                         android:backgroundTint="@color/colorPrimary" />
 
+                    <ImageView
+                        android:id="@+id/ivLastLogo"
+                        android:layout_width="40dp"
+                        android:layout_height="40dp"
+                        android:layout_marginStart="12dp"
+                        android:contentDescription="Last marketplace logo"
+                        android:scaleType="fitCenter"
+                        tools:src="@drawable/ic_logo_amazon" />
+
                     <LinearLayout
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
-                        android:layout_marginStart="14dp"
+                        android:layout_marginStart="12dp"
                         android:layout_weight="1"
                         android:orientation="vertical">
 
@@ -218,7 +227,7 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Claim Details entry -->
+            <!-- Claim Image Store entry -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardClaims"
                 android:layout_width="match_parent"
@@ -229,8 +238,8 @@
                 app:cardBackgroundColor="@color/surface"
                 app:cardCornerRadius="14dp"
                 app:cardElevation="2dp"
-                app:strokeColor="@color/brand_soft"
-                app:strokeWidth="1dp">
+                app:strokeColor="@color/colorPrimary"
+                app:strokeWidth="1.2dp">
 
                 <LinearLayout
                     android:layout_width="match_parent"
@@ -240,11 +249,11 @@
                     android:paddingHorizontal="16dp"
                     android:paddingVertical="14dp">
 
-                    <View
-                        android:layout_width="6dp"
-                        android:layout_height="40dp"
-                        android:background="@drawable/bg_marker"
-                        android:backgroundTint="@color/colorPrimary" />
+                    <ImageView
+                        android:layout_width="44dp"
+                        android:layout_height="44dp"
+                        android:importantForAccessibility="no"
+                        android:src="@drawable/ic_claim_store" />
 
                     <LinearLayout
                         android:layout_width="0dp"
@@ -256,7 +265,7 @@
                         <TextView
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
-                            android:text="Claims"
+                            android:text="@string/claim_store_card_eyebrow"
                             android:textColor="@color/colorPrimary"
                             android:textSize="11sp"
                             android:textStyle="bold"
@@ -266,19 +275,27 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="2dp"
-                            android:text="Open or create a Meesho claim"
+                            android:text="@string/claim_store_card_title"
                             android:textColor="@color/text_primary"
-                            android:textSize="17sp"
+                            android:textSize="16sp"
                             android:textStyle="bold" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="2dp"
+                            android:text="@string/claim_store_card_subtitle"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp" />
                     </LinearLayout>
 
                     <ImageView
-                        android:layout_width="28dp"
-                        android:layout_height="28dp"
+                        android:layout_width="24dp"
+                        android:layout_height="24dp"
                         android:importantForAccessibility="no"
                         android:src="@drawable/ic_arrow_back"
                         android:rotation="180"
-                        app:tint="@color/text_secondary" />
+                        app:tint="@color/colorPrimary" />
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 

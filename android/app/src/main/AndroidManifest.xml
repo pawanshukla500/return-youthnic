@@ -63,6 +63,11 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode" />
 
         <activity
+            android:name=".ui.ClaimStoreActivity"
+            android:exported="false"
+            android:screenOrientation="portrait" />
+
+        <activity
             android:name=".ui.ClaimCaptureActivity"
             android:exported="false"
             android:screenOrientation="portrait" />

@@ -296,7 +296,15 @@ class ApiClient(private val sessionManager: SessionManager) {
                 val claimObj = json.optJSONObject("claim")
                 val claimId = claimObj?.optInt("id", 0) ?: json.optInt("claimId", 0)
                 val jobId = json.optInt("jobId").takeIf { it > 0 }
-                UnifiedClaimResult(claimId = claimId, jobId = jobId)
+                val claimStatus = claimObj?.optString("status", "").orEmpty()
+                UnifiedClaimResult(
+                    claimId = claimId,
+                    jobId = jobId,
+                    updated = json.optBoolean("updated", false),
+                    updatedIssue = json.optBoolean("updatedIssue", false),
+                    requeued = json.optBoolean("requeued", false),
+                    claimStatus = claimStatus
+                )
             }
         } catch (e: Exception) {
             Result.failure(mapException(e))

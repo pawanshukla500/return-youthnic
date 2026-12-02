@@ -52,22 +52,7 @@ class ChannelActivity : AppCompatActivity() {
         }
 
         binding.cardClaims.setOnClickListener {
-            val sm = (application as ReturnScanApp).sessionManager
-            val intent = Intent(this, ClaimCaptureActivity::class.java).apply {
-                if (sm.lastScannedAwb.isNotBlank()) {
-                    putExtra(ClaimCaptureActivity.EXTRA_TRACKING_AWB, sm.lastScannedAwb)
-                    putExtra(ClaimCaptureActivity.EXTRA_ORDER_ID, sm.lastScannedOrderId)
-                    putExtra(ClaimCaptureActivity.EXTRA_SUB_ORDER_ID, sm.lastScannedSubOrderId)
-                    putExtra(ClaimCaptureActivity.EXTRA_PACKET_ID, sm.lastScannedFlyerId)
-                    putExtra(ClaimCaptureActivity.EXTRA_MARKETPLACE, sm.lastScannedMarketplace)
-                    putExtra(ClaimCaptureActivity.EXTRA_PRODUCT_TITLE, sm.lastScannedProductTitle)
-                    putExtra(ClaimCaptureActivity.EXTRA_PRODUCT_SKU, sm.lastScannedSku)
-                    putExtra(ClaimCaptureActivity.EXTRA_MASTER_SKU, sm.lastScannedMasterSku)
-                    putExtra(ClaimCaptureActivity.EXTRA_IMAGE_URL, sm.lastScannedImageUrl)
-                    putExtra(ClaimCaptureActivity.EXTRA_ISSUE_CODE, sm.lastScannedIssueCode)
-                }
-            }
-            startActivity(intent)
+            startActivity(Intent(this, ClaimStoreActivity::class.java))
         }
 
         binding.cardContinueLast.setOnClickListener {
@@ -156,6 +141,8 @@ class ChannelActivity : AppCompatActivity() {
             }
             val brand = ContextCompat.getColor(this, R.color.colorPrimary)
             Ui.tint(binding.viewLastMarker, Ui.parseColor(sm.lastColor, brand))
+            binding.ivLastLogo.setImageResource(MarketplaceBrandUi.logoResFor(lastName.ifBlank { lastMarketplace }))
+            binding.ivLastLogo.contentDescription = "$lastName logo"
         } else {
             binding.cardContinueLast.visibility = View.GONE
         }
@@ -213,6 +200,15 @@ class ChannelActivity : AppCompatActivity() {
             }
             val color = Ui.parseColor(account.color, brand)
             Ui.tint(item.viewChannelMarker, color)
+            item.ivChannelLogo.setImageResource(MarketplaceBrandUi.logoResFor(account.name.ifBlank { account.marketplace }))
+            item.ivChannelLogo.contentDescription = "${account.name} logo"
+            val tag = MarketplaceBrandUi.accountTagFor(account.name.ifBlank { account.marketplace })
+            if (tag != null) {
+                item.tvAccountTagPill.text = tag
+                item.tvAccountTagPill.visibility = View.VISIBLE
+            } else {
+                item.tvAccountTagPill.visibility = View.GONE
+            }
 
             // GET /api/accounts does not send a scannable count. Show one only when the server does, never a made-up 0.
             if (account.hasScannableCount) {

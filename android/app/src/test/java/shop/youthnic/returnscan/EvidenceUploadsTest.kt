@@ -135,6 +135,21 @@ class EvidenceUploadsTest {
         assertNull(EvidenceUploads.pendingNotice(summary))
         assertNull(EvidenceUploads.pendingNotice(EvidenceUploads.summarize(emptyList())))
         assertEquals("Meesho claim #7 created. All 1 evidence files uploaded.", EvidenceUploads.resultMessage(7, summary))
+        assertEquals("Flipkart claim #8 created. All 1 evidence files uploaded.", EvidenceUploads.resultMessage(8, summary, "Flipkart"))
+        assertEquals("Amazon claim #9 created. All 1 evidence files uploaded.", EvidenceUploads.resultMessage(9, summary, "Amazon"))
+        assertEquals("Myntra VB claim #10 created. All 1 evidence files uploaded.", EvidenceUploads.resultMessage(10, summary, "Myntra VB"))
+        assertEquals("Myntra EJ claim #11 created. All 1 evidence files uploaded.", EvidenceUploads.resultMessage(11, summary, "Myntra EJ"))
+        assertEquals("Ajio claim #12 created. All 1 evidence files uploaded.", EvidenceUploads.resultMessage(12, summary, "Ajio"))
+        assertEquals("Claim #13 created. All 1 evidence files uploaded.", EvidenceUploads.resultMessage(13, summary, ""))
+
+        assertEquals(
+            "Meesho claim #42 updated and queued for submission.",
+            EvidenceUploads.updateResultMessage(42, EvidenceUploads.summarize(emptyList()), "Meesho", requeued = true, claimStatus = "ready_for_claim")
+        )
+        assertEquals(
+            "Amazon claim #43 updated and queued for submission. All 1 new evidence files uploaded.",
+            EvidenceUploads.updateResultMessage(43, summary, "Amazon", requeued = true, claimStatus = "ready_for_claim")
+        )
     }
 
     @Test
