@@ -22,7 +22,11 @@ import pg from "pg"
 import { SCHEMA_FILES, applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
 import { addClaimMedia, createClaim, getClaim, prepareClaimMediaUpload, resolveClaimTemplateId, updateClaimTemplate } from "../claims-service.js"
-import { lookupReturnForClaim } from "../claim-automation-service.js"
+import {
+  createOrQueueAutomationJob,
+  lookupReturnForClaim,
+  updateExistingClaimForSubmission,
+} from "../claim-automation-service.js"
 import { ServiceError, type Actor } from "../register-service.js"
 import type { AccountScope } from "../access.js"
 
@@ -364,4 +368,75 @@ test("db: all 6 Claim Image Store marketplaces accept claim creation and complet
     assert.equal(detail.status, "ready_for_claim", `${name} transitions automatically to ready_for_claim`)
     assert.equal(detail.mediaCount, 3, `${name} stored all 3 required media records`)
   }
+})
+
+test("db: updating an existing claim issue from wrong_return to missing_items updates claim fields, re-queues job, and blocks post-submit edits", { skip: skip || false }, async () => {
+  const meesho = await marketplaceId("Meesho")
+  const scanId = await makeScan("ISSUE-SWITCH", meesho)
+  const initial = await createClaim(pool, admin, scope, {
+    ...claimInput(scanId),
+    marketplaceIssueCode: "wrong_return",
+    packetState: "Intact",
+    packetId: `SYN-PKT-SWITCH-${run}`,
+  })
+  assert.equal(initial.marketplaceIssueCode, "wrong_return")
+
+  for (const u of [
+    { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-sw-img-${run}` },
+    { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-sw-way-${run}` },
+    { key: "unboxing_video", mime: "video/mp4", ext: ".mp4", hash: `syn-sw-vid-${run}` },
+  ]) {
+    const target = await prepareClaimMediaUpload(pool, scope, initial.id, {
+      fieldKey: u.key,
+      contentHash: u.hash,
+      mimeType: u.mime,
+      extension: u.ext,
+      sizeBytes: 1024,
+    })
+    await addClaimMedia(pool, admin, scope, initial.id, {
+      fieldKey: u.key,
+      storageObjectPath: target.objectPath,
+      contentHash: u.hash,
+      sizeBytes: 1024,
+      mimeType: u.mime,
+      originalFilename: `SYN-${u.key}${u.ext}`,
+      capturedAt: new Date().toISOString(),
+    })
+  }
+
+  const jobId = await createOrQueueAutomationJob(pool, initial.id)
+  assert.ok(jobId && jobId > 0, "Meesho claim enters automation queue")
+
+  // Simulate desktop holding claim in prepared / waiting_for_approval before operator notices wrong issue
+  await pool.query(`UPDATE claims SET status = 'waiting_for_approval' WHERE id = $1`, [initial.id])
+  await pool.query(`UPDATE claim_automation_jobs SET stage = 'prepared' WHERE id = $1`, [jobId])
+
+  const updated = await updateExistingClaimForSubmission(pool, admin, scope, initial.id, {
+    marketplaceIssueCode: "missing_items",
+    packetState: "Tampered",
+    packetId: `SYN-PKT-SWITCH-${run}`,
+  })
+  assert.equal(updated.updatedIssue, true)
+  assert.equal(updated.requeued, true)
+  assert.equal(updated.claim.status, "ready_for_claim")
+  assert.equal(updated.claim.marketplaceIssueCode, "missing_items")
+  assert.equal(updated.claim.claimReason, "Item/s are missing in my return")
+  assert.equal(updated.claim.packetState, "Tampered")
+
+  const jobRes = await pool.query(`SELECT stage FROM claim_automation_jobs WHERE id = $1`, [jobId])
+  assert.equal(jobRes.rows[0].stage, "queued")
+
+  // Return lookup reflects enriched existingClaim metadata & per-field media counts
+  const refreshedLookup = await lookupReturnForClaim(pool, scope, `SYN-${run}-ISSUE-SWITCH-AWB`, meesho)
+  assert.ok(refreshedLookup?.existingClaim)
+  assert.equal(refreshedLookup!.existingClaim!.issueCode, "missing_items")
+  assert.equal(refreshedLookup!.existingClaim!.evidenceComplete, true)
+  assert.equal(refreshedLookup!.existingClaim!.mediaCountsByField.unboxing_video, 1)
+
+  // Once submitted on marketplace, automatic issue changes must be blocked with 409
+  await pool.query(`UPDATE claims SET status = 'submitted' WHERE id = $1`, [initial.id])
+  await assert.rejects(
+    updateExistingClaimForSubmission(pool, admin, scope, initial.id, { marketplaceIssueCode: "damaged_return" }),
+    (err: unknown) => err instanceof ServiceError && err.status === 409,
+  )
 })

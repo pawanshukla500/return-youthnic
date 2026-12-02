@@ -201,16 +201,39 @@ data class ExistingClaimSummary(
     val status: String,
     val reason: String,
     val title: String,
-    val mediaCount: Int
+    val mediaCount: Int,
+    val description: String = "",
+    val issueCode: String = "",
+    val packetState: String = "",
+    val packetId: String = "",
+    val mediaCountsByField: Map<String, Int> = emptyMap(),
+    val evidenceComplete: Boolean = false
 ) {
     companion object {
-        fun fromJson(json: JSONObject) = ExistingClaimSummary(
-            id = json.optInt("id"),
-            status = json.optString("status"),
-            reason = json.optString("reason"),
-            title = json.optString("title"),
-            mediaCount = json.optInt("mediaCount")
-        )
+        fun fromJson(json: JSONObject): ExistingClaimSummary {
+            val counts = mutableMapOf<String, Int>()
+            val countsObj = json.optJSONObject("mediaCountsByField")
+            if (countsObj != null) {
+                val keys = countsObj.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    counts[k] = countsObj.optInt(k, 0)
+                }
+            }
+            return ExistingClaimSummary(
+                id = json.optInt("id"),
+                status = json.optString("status"),
+                reason = json.optString("reason"),
+                title = json.optString("title"),
+                mediaCount = json.optInt("mediaCount"),
+                description = json.optString("description"),
+                issueCode = json.optString("issueCode"),
+                packetState = json.optString("packetState"),
+                packetId = json.optString("packetId"),
+                mediaCountsByField = counts,
+                evidenceComplete = json.optBoolean("evidenceComplete", false)
+            )
+        }
     }
 }
 
@@ -322,7 +345,11 @@ data class ClaimReturnLookup(
 
 data class UnifiedClaimResult(
     val claimId: Int,
-    val jobId: Int?
+    val jobId: Int?,
+    val updated: Boolean = false,
+    val updatedIssue: Boolean = false,
+    val requeued: Boolean = false,
+    val claimStatus: String = ""
 )
 
 private fun JSONArray?.strings(): List<String> {

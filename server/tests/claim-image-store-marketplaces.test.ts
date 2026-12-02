@@ -11,6 +11,8 @@ import {
   lookupReturnForClaim,
   marketplaceClaimTatDays,
   normalizeClaimIssueCode,
+  syncClaimTicketToRegister,
+  updateExistingClaimForSubmission,
 } from "../claim-automation-service.js"
 import { createClaim, evidenceContentError } from "../claims-service.js"
 import type pg from "pg"
@@ -314,4 +316,224 @@ test("[synthetic] createClaim stores issue code, AWB, packet state, and TAT date
   assert.equal(inserted[12], "Tampered", "packet_state_snapshot normalized & persisted")
   assert.equal(inserted[15], "2026-12-01", "received_date persisted in IST")
   assert.equal(inserted[16], "2026-12-15", "claim_due_date uses 15-day inclusive Amazon TAT")
+})
+
+test("[synthetic] updateExistingClaimForSubmission updates wrong_return to missing_items or damaged_return and re-queues pre-submission claims", async () => {
+  const actor = { id: 1, name: "SYN Operator", email: "syn@example.test", role: "Admin" }
+  const queries: Array<{ sql: string; params: unknown[] }> = []
+  let claimRow = {
+    id: 951,
+    receipt_scan_id: 851,
+    marketplace_id: 2,
+    claim_template_id: 1,
+    status: "waiting_for_approval",
+    claim_reason: "I have received wrong return",
+    claim_title: "I have received wrong return - Sub Order SYN-SUB-951",
+    claim_description: "SYN initial wrong return notes",
+    claim_content: "SYN initial wrong return notes",
+    marketplace_issue_code: "wrong_return",
+    marketplace_issue_label: "I have received wrong return",
+    packet_state_snapshot: "Tampered",
+    packet_id_snapshot: "SYN-PKT-951",
+    sub_order_id_snapshot: "SYN-SUB-951",
+    awb_snapshot: "SYN-AWB-951",
+    missing_item_amount: 0,
+    total_price_snapshot: 650,
+    claim_amount: 650,
+    marketplace: "Meesho",
+  }
+  let jobRow = {
+    id: 501,
+    stage: "failed",
+    marketplace_claim_id: "",
+    lease_expires_at: null as string | null,
+  }
+
+  const fakeClient = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      if (sql === "BEGIN" || sql === "COMMIT" || sql === "ROLLBACK") return { rows: [] }
+      if (sql.includes("FROM claims c") && sql.includes("FOR UPDATE OF c")) {
+        const requestedMkt = Array.isArray(params[1]) ? (params[1] as number[]) : null
+        if (requestedMkt && !requestedMkt.includes(claimRow.marketplace_id)) return { rows: [] }
+        return { rows: [{ ...claimRow }] }
+      }
+      if (sql.includes("FROM claim_automation_jobs") && sql.includes("FOR UPDATE")) {
+        return { rows: [{ ...jobRow }] }
+      }
+      if (sql.includes("FROM receipt_scans rs")) {
+        return {
+          rows: [{
+            id: 851,
+            marketplace_id: 2,
+            marketplace: "Meesho",
+            order_id: "SYN-ORD-951",
+            awb: "SYN-AWB-951",
+            flyer_id: "SYN-PKT-951",
+            flyer_state: "Tampered",
+            scanned_at: "2026-12-01T10:00:00.000Z",
+          }],
+        }
+      }
+      if (sql.includes("FROM receipt_scan_items rsi")) {
+        return {
+          rows: [{
+            id: 751,
+            order_item_id: "SYN-SUB-951",
+            product_name: "SYN Kurti",
+            return_type: "Customer Return",
+            category_code: "missing_component",
+            sub_issue_label: "SYN Dupatta",
+            qty: 1,
+            claim_amount: 250,
+          }],
+        }
+      }
+      if (sql.includes("FROM claim_template_fields f") && sql.includes("LEFT JOIN claim_media")) {
+        return { rows: [{ min_count: 1, uploaded_count: 2 }] }
+      }
+      if (sql.startsWith("UPDATE claims")) {
+        claimRow = {
+          ...claimRow,
+          claim_reason: String(params[1]),
+          claim_title: String(params[2]),
+          claim_description: String(params[3]),
+          claim_content: String(params[3]),
+          marketplace_issue_code: String(params[4]),
+          marketplace_issue_label: String(params[5]),
+          status: String(params[6]),
+        }
+        return { rows: [] }
+      }
+      if (sql.startsWith("INSERT INTO claim_status_history") || sql.startsWith("INSERT INTO register_audit_log") || sql.startsWith("UPDATE receipt_scans")) {
+        return { rows: [] }
+      }
+      if (sql.startsWith("UPDATE claim_automation_jobs")) {
+        jobRow = { ...jobRow, stage: "queued" }
+        return { rows: [] }
+      }
+      throw new Error(`Unexpected client query: ${sql}`)
+    },
+    release: () => undefined,
+  }
+
+  const fakePool = {
+    connect: async () => fakeClient,
+    query: async (sql: string, params: unknown[] = []) => {
+      if (sql.includes("SELECT id, stage, attempts FROM claim_automation_jobs")) {
+        return { rows: [{ id: jobRow.id, stage: jobRow.stage, attempts: 0 }] }
+      }
+      if (sql.includes("FROM claims c") && sql.includes("JOIN marketplaces m")) {
+        return {
+          rows: [{
+            id: claimRow.id,
+            receipt_scan_id: claimRow.receipt_scan_id,
+            marketplace_id: claimRow.marketplace_id,
+            marketplace: claimRow.marketplace,
+            claim_template_id: claimRow.claim_template_id,
+            template_name: "Meesho Claim",
+            status: claimRow.status,
+            claim_reason: claimRow.claim_reason,
+            claim_title: claimRow.claim_title,
+            claim_description: claimRow.claim_description,
+            claim_content: claimRow.claim_content,
+            remarks: "",
+            awb_snapshot: claimRow.awb_snapshot,
+            order_number: "SYN-ORD-951",
+            marketplace_issue_code: claimRow.marketplace_issue_code,
+            marketplace_issue_label: claimRow.marketplace_issue_label,
+            sub_order_id_snapshot: claimRow.sub_order_id_snapshot,
+            packet_state_snapshot: claimRow.packet_state_snapshot,
+            packet_id_snapshot: claimRow.packet_id_snapshot,
+            return_type_snapshot: "Customer Return",
+            received_date: "2026-12-01",
+            claim_due_date: "2026-12-07",
+            missing_item_amount: 0,
+            total_price: 650,
+            claim_amount: 650,
+            approved_amount: 0,
+            paid_amount: 0,
+            payout_reference: "",
+            payout_date: null,
+            days_remaining: 6,
+          }],
+        }
+      }
+      if (sql.includes("FROM claim_media cm") || sql.includes("FROM claim_status_history h")) return { rows: [] }
+      if (sql.includes("FROM claim_template_fields")) {
+        return { rows: [{ field_key: "product_images", field_label: "Product image", min_count: 1 }] }
+      }
+      throw new Error(`Unexpected pool query: ${sql}`)
+    },
+  } as unknown as pg.Pool
+
+  // Out-of-scope user is rejected with 404
+  await assert.rejects(
+    updateExistingClaimForSubmission(fakePool, actor, { all: false, marketplaceIds: [1] }, 951, {
+      marketplaceIssueCode: "missing_items",
+    }),
+    { status: 404 },
+  )
+
+  // In-scope operator switches wrong_return -> missing_items on a pre-submission claim
+  const updated = await updateExistingClaimForSubmission(fakePool, actor, { all: false, marketplaceIds: [2] }, 951, {
+    marketplaceIssueCode: "missing_items",
+    claimReason: "I have received missing items",
+    claimDescription: "SYN customer returned only 1 of 2 items",
+  })
+  assert.equal(updated.updatedIssue, true)
+  assert.equal(updated.requeued, true)
+  assert.equal(updated.claim.status, "ready_for_claim")
+  assert.equal(updated.claim.marketplaceIssueCode, "missing_items")
+  assert.equal(jobRow.stage, "queued")
+
+  // Portal-submitted claim refuses issue modification with 409 Conflict
+  claimRow.status = "submitted"
+  jobRow.stage = "completed"
+  jobRow.marketplace_claim_id = "SYN-TICKET-951"
+  await assert.rejects(
+    updateExistingClaimForSubmission(fakePool, actor, { all: false, marketplaceIds: [2] }, 951, {
+      marketplaceIssueCode: "damaged_return",
+      claimReason: "I have received damaged return",
+    }),
+    { status: 409 },
+  )
+})
+
+test("[synthetic] syncClaimTicketToRegister updates existing receipt_scan_issues category when issue changes", async () => {
+  let updatedIssueArgs: unknown[] | null = null
+  const fakeDb = {
+    query: async (sql: string, params: unknown[] = []) => {
+      if (sql.includes("FROM claim_tickets WHERE receipt_scan_id")) {
+        return { rows: [{ id: 301, ticket_code: "SYN-TKT-301", status: "Raised" }] }
+      }
+      if (sql.startsWith("UPDATE receipt_scans")) return { rows: [] }
+      if (sql.includes("FROM receipt_scan_items")) return { rows: [{ id: 401 }] }
+      if (sql.includes("FROM receipt_scan_issues WHERE receipt_scan_item_id")) {
+        return { rows: [{ id: 501, claim_ticket_id: 301 }] }
+      }
+      if (sql.includes("FROM receipt_scan_issues WHERE claim_ticket_id")) {
+        return { rows: [{ id: 501 }] }
+      }
+      if (sql.startsWith("UPDATE receipt_scan_issues")) {
+        updatedIssueArgs = params
+        return { rows: [] }
+      }
+      throw new Error(`Unexpected syncClaimTicketToRegister query: ${sql}`)
+    },
+  } as unknown as pg.Pool
+
+  const ticketId = await syncClaimTicketToRegister(fakeDb, {
+    receiptScanId: 851,
+    ticketCode: "SYN-TKT-301",
+    status: "Raised",
+    issueCategoryCode: "damaged_return",
+    issueCategoryLabel: "Damaged Product",
+    notes: "SYN torn fabric discovered after capture",
+  })
+
+  assert.equal(ticketId, 301)
+  assert.ok(updatedIssueArgs, "existing receipt_scan_issues row should be updated")
+  assert.equal(updatedIssueArgs[0], "damaged_product")
+  assert.equal(updatedIssueArgs[1], "Damaged product")
 })

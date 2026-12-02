@@ -124,4 +124,22 @@ class ClaimImageStoreUiTest {
         assertTrue("Switching marketplace must rebuild evidence cards for new marketplace", listenerBlock.contains("rebuildDefaultCards = true"))
         assertTrue("All capture paths must enforce template maxBytesForField", capture.contains("maxBytesForField(fieldKey, isVideo = false)") && capture.contains("maxBytesForField(pendingFieldKey, isVideo = true)") && capture.contains("maxBytesForField(fieldKey, isVideo = ext == \".mp4\")"))
     }
+
+    @Test
+    fun claimScreenMatchesAppEmeraldThemeAndAllowsChangingIssueAfterCapture() {
+        val colors = read("src/main/res/values/colors.xml")
+        assertTrue("claim_primary must inherit @color/colorPrimary", colors.contains("<color name=\"claim_primary\">@color/colorPrimary</color>"))
+        assertTrue("claim_primary_dark must inherit @color/colorPrimaryDark", colors.contains("<color name=\"claim_primary_dark\">@color/colorPrimaryDark</color>"))
+        assertFalse("Old hardcoded blue #0284C7 must not remain in colors.xml", colors.contains("#0284C7"))
+
+        val layout = read("src/main/res/layout/activity_claim_capture.xml")
+        assertTrue("Step 2 card must expose inline issue switcher spinnerStep2Issue", layout.contains("android:id=\"@+id/spinnerStep2Issue\""))
+        assertTrue("Existing claim card must expose quick update & queue button", layout.contains("android:id=\"@+id/btnQuickUpdateQueue\""))
+
+        val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
+        assertTrue("Step 1 and Step 2 issue spinners must share synchronized listener", capture.contains("binding.spinnerStep2Issue.onItemSelectedListener = listener"))
+        assertTrue("Required slot check must count already-saved server media", capture.contains("serverMediaCounts()"))
+        assertTrue("Updating an existing claim with 0 new files must finish cleanly without waiting on WorkManager", capture.contains("if (allFiles.isEmpty())"))
+        assertTrue("ClaimCaptureActivity must display updateResultMessage for existing claim edits", capture.contains("EvidenceUploads.updateResultMessage("))
+    }
 }

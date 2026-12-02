@@ -7,7 +7,7 @@
     android:background="@color/background"
     android:orientation="vertical">
 
-    <!-- Top Action Bar (Blue matching screenshots) -->
+    <!-- Top Action Bar (Youthnic Emerald brand theme) -->
     <LinearLayout
         android:id="@+id/layoutClaimHeader"
         android:layout_width="match_parent"
@@ -179,7 +179,7 @@
                 android:textSize="13sp"
                 android:visibility="gone" />
 
-            <!-- Existing Claim Banner when adding more images to an already created claim -->
+            <!-- Existing Claim Banner when modifying issue / adding images to an already created claim -->
             <com.google.android.material.card.MaterialCardView
                 android:id="@+id/cardExistingClaim"
                 android:layout_width="match_parent"
@@ -192,15 +192,35 @@
                 app:strokeColor="@color/claim_primary"
                 app:strokeWidth="1dp">
 
-                <TextView
-                    android:id="@+id/tvExistingClaimNotice"
+                <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:padding="12dp"
-                    android:textColor="@color/claim_primary_dark"
-                    android:textSize="12sp"
-                    android:textStyle="bold"
-                    tools:text="Existing Claim #42 (pending_evidence) · 2 file(s) already stored. New photos will be added." />
+                    android:orientation="vertical"
+                    android:padding="12dp">
+
+                    <TextView
+                        android:id="@+id/tvExistingClaimNotice"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:textColor="@color/claim_primary_dark"
+                        android:textSize="12sp"
+                        android:textStyle="bold"
+                        tools:text="Existing Claim #42 (ready_for_claim) · 3 file(s) stored. Change issue below if needed and update." />
+
+                    <com.google.android.material.button.MaterialButton
+                        android:id="@+id/btnQuickUpdateQueue"
+                        android:layout_width="match_parent"
+                        android:layout_height="44dp"
+                        android:layout_marginTop="10dp"
+                        android:backgroundTint="@color/claim_primary"
+                        android:text="Update Issue &amp; Queue Claim Now"
+                        android:textAllCaps="false"
+                        android:textColor="#FFFFFF"
+                        android:textSize="13sp"
+                        android:textStyle="bold"
+                        android:visibility="gone"
+                        app:cornerRadius="8dp" />
+                </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
             <!-- ================================================================================= -->
@@ -805,6 +825,22 @@
                             android:textSize="14sp"
                             android:textStyle="bold"
                             tools:text="I have received wrong return" />
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="8dp"
+                            android:text="Change Issue (if Wrong / Missing / Damaged) *"
+                            android:textColor="@color/text_secondary"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+
+                        <Spinner
+                            android:id="@+id/spinnerStep2Issue"
+                            android:layout_width="match_parent"
+                            android:layout_height="44dp"
+                            android:layout_marginTop="4dp"
+                            android:background="@drawable/bg_round_card" />
 
                         <TextView
                             android:id="@+id/tvStep2SubOrderAwb"

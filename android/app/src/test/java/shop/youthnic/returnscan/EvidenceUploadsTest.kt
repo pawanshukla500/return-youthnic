@@ -141,6 +141,15 @@ class EvidenceUploadsTest {
         assertEquals("Myntra EJ claim #11 created. All 1 evidence files uploaded.", EvidenceUploads.resultMessage(11, summary, "Myntra EJ"))
         assertEquals("Ajio claim #12 created. All 1 evidence files uploaded.", EvidenceUploads.resultMessage(12, summary, "Ajio"))
         assertEquals("Claim #13 created. All 1 evidence files uploaded.", EvidenceUploads.resultMessage(13, summary, ""))
+
+        assertEquals(
+            "Meesho claim #42 updated and queued for submission.",
+            EvidenceUploads.updateResultMessage(42, EvidenceUploads.summarize(emptyList()), "Meesho", requeued = true, claimStatus = "ready_for_claim")
+        )
+        assertEquals(
+            "Amazon claim #43 updated and queued for submission. All 1 new evidence files uploaded.",
+            EvidenceUploads.updateResultMessage(43, summary, "Amazon", requeued = true, claimStatus = "ready_for_claim")
+        )
     }
 
     @Test

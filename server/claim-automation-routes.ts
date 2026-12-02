@@ -22,6 +22,7 @@ import {
   saveMarketplaceCredential,
   scopeForAutomationAgent,
   syncClaimTicketToRegister,
+  updateExistingClaimForSubmission,
   updateJobProgress,
 } from "./claim-automation-service.js"
 import { createClaim, getClaim } from "./claims-service.js"
@@ -100,10 +101,43 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
         [receiptScanId],
       )
 
+      // Parse shipped date safely
+      let parsedShippedDate: string | null = null
+      const rawShipped = text(body.shippedDate)
+      if (rawShipped) {
+        const d = new Date(rawShipped)
+        if (!isNaN(d.getTime())) {
+          parsedShippedDate = d.toISOString().split("T")[0]
+        }
+      }
+
       let claim: any
+      let updated = false
+      let updatedIssue = false
+      let requeued = false
+
       if (existingClaim.rows[0]) {
         const claimId = Number(existingClaim.rows[0].id)
-        claim = await getClaim(db, scope, claimId)
+        const result = await updateExistingClaimForSubmission(db, actor, scope, claimId, {
+          claimReason: text(body.claimReason),
+          claimTitle: text(body.claimTitle),
+          claimDescription: text(body.claimDescription || body.claimContent),
+          claimContent: text(body.claimContent || body.claimDescription),
+          marketplaceIssueCode: text(body.marketplaceIssueCode),
+          packetState: text(body.packetState),
+          packetId: text(body.packetId),
+          subOrderId: text(body.subOrderId),
+          awb: text(body.awb),
+          customerName: text(body.customerName),
+          totalPrice: Number(body.totalPrice) || 0,
+          shippedDate: parsedShippedDate,
+          sku: text(body.sku),
+          missingAmount: Number(body.missingAmount) || 0,
+        })
+        claim = result.claim
+        updated = true
+        updatedIssue = result.updatedIssue
+        requeued = result.requeued
       } else {
         // Create claim
         claim = await createClaim(db, actor, scope, {
@@ -119,63 +153,53 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
           missingAmount: Number(body.missingAmount) || 0,
           subOrderId: text(body.subOrderId),
         })
+
+        // Only overwrite packet_state_snapshot when the caller explicitly supplied a
+        // verified Intact/Tampered value; an omitted or "Unknown" value preserves any
+        // existing verified observation on the claim row.
+        const rawPacketState = text(body.packetState)
+        const normalizedPacketState = rawPacketState ? normalizeMeeshoPacketState(rawPacketState) : "Unknown"
+        const packetStateUpdate = normalizedPacketState === "Unknown" ? "" : normalizedPacketState
+
+        // Update snapshots on newly created claim row
+        await db.query(
+          `UPDATE claims
+           SET customer_name_snapshot = COALESCE(NULLIF($2, ''), customer_name_snapshot),
+               total_price_snapshot = COALESCE(NULLIF($3, 0), total_price_snapshot),
+               claim_amount = COALESCE(NULLIF($11, 0), NULLIF($3, 0), claim_amount),
+               shipped_date = COALESCE($4::date, shipped_date),
+               sku_snapshot = COALESCE(NULLIF($5, ''), sku_snapshot),
+               packet_id_snapshot = COALESCE(NULLIF($6, ''), packet_id_snapshot),
+               sub_order_id_snapshot = COALESCE(NULLIF($7, ''), sub_order_id_snapshot),
+               awb_snapshot = COALESCE(NULLIF($8, ''), awb_snapshot),
+               packet_state_snapshot = COALESCE(NULLIF($9, ''), packet_state_snapshot, 'Unknown'),
+               claim_content = COALESCE(NULLIF($10, ''), claim_content)
+           WHERE id = $1`,
+          [
+            claim.id,
+            text(body.customerName),
+            Number(body.totalPrice) || 0,
+            parsedShippedDate,
+            text(body.sku),
+            text(body.packetId),
+            text(body.subOrderId),
+            text(body.awb),
+            packetStateUpdate,
+            text(body.claimContent || body.claimDescription).slice(0, 2000),
+            Number(body.missingAmount) || 0,
+          ],
+        )
       }
-
-      // Parse shipped date safely
-      let parsedShippedDate: string | null = null
-      const rawShipped = text(body.shippedDate)
-      if (rawShipped) {
-        const d = new Date(rawShipped)
-        if (!isNaN(d.getTime())) {
-          parsedShippedDate = d.toISOString().split("T")[0]
-        }
-      }
-
-      // Only overwrite packet_state_snapshot when the caller explicitly supplied a
-      // verified Intact/Tampered value; an omitted or "Unknown" value preserves any
-      // existing verified observation on the claim row.
-      const rawPacketState = text(body.packetState)
-      const normalizedPacketState = rawPacketState ? normalizeMeeshoPacketState(rawPacketState) : "Unknown"
-      const packetStateUpdate = normalizedPacketState === "Unknown" ? "" : normalizedPacketState
-
-      // Update snapshots on claims row
-      await db.query(
-        `UPDATE claims
-         SET customer_name_snapshot = COALESCE(NULLIF($2, ''), customer_name_snapshot),
-             total_price_snapshot = COALESCE(NULLIF($3, 0), total_price_snapshot),
-             claim_amount = COALESCE(NULLIF($11, 0), NULLIF($3, 0), claim_amount),
-             shipped_date = COALESCE($4::date, shipped_date),
-             sku_snapshot = COALESCE(NULLIF($5, ''), sku_snapshot),
-             packet_id_snapshot = COALESCE(NULLIF($6, ''), packet_id_snapshot),
-             sub_order_id_snapshot = COALESCE(NULLIF($7, ''), sub_order_id_snapshot),
-             awb_snapshot = COALESCE(NULLIF($8, ''), awb_snapshot),
-             packet_state_snapshot = COALESCE(NULLIF($9, ''), packet_state_snapshot, 'Unknown'),
-             claim_content = COALESCE(NULLIF($10, ''), claim_content)
-         WHERE id = $1`,
-        [
-          claim.id,
-          text(body.customerName),
-          Number(body.totalPrice) || 0,
-          parsedShippedDate,
-          text(body.sku),
-          text(body.packetId),
-          text(body.subOrderId),
-          text(body.awb),
-          packetStateUpdate,
-          text(body.claimContent || body.claimDescription).slice(0, 2000),
-          Number(body.missingAmount) || 0,
-        ],
-      )
 
       // Queue automation job
       let jobId: number | null = null
       try {
-        jobId = await createOrQueueAutomationJob(db, claim.id)
+        jobId = await createOrQueueAutomationJob(db, claim.id, { requeueReopened: updated })
       } catch (err) {
         console.warn("[unified-create] createOrQueueAutomationJob warning:", err)
       }
 
-      // Sync ticket ID and Draft status to return register
+      // Sync ticket ID and issue category to return register
       const initialTicketCode = text(body.ticketCode) || `CLM-${claim.id}`
       try {
         await syncClaimTicketToRegister(db, {
@@ -183,16 +207,18 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
           ticketCode: initialTicketCode,
           status: "Draft",
           actorId: actor.id,
-          issueCategoryCode: text(body.marketplaceIssueCode) || "wrong_item",
-          issueCategoryLabel: text(body.claimReason) || "Wrong Product",
-          notes: `Claim created: ${initialTicketCode}`,
+          issueCategoryCode: claim.marketplaceIssueCode || text(body.marketplaceIssueCode) || "wrong_item",
+          issueCategoryLabel: claim.claimReason || text(body.claimReason) || "Wrong Product",
+          notes: updatedIssue
+            ? `Claim issue updated (${initialTicketCode}): ${claim.claimReason}`
+            : `Claim created: ${initialTicketCode}`,
         })
       } catch (err) {
         console.warn("[unified-create] syncClaimTicketToRegister warning:", err)
       }
 
       publishChange({ kind: "claim.updated", marketplaceId: claim.marketplaceId, actorId: actor.id })
-      res.status(201).json({ claim, jobId, ticketCode: initialTicketCode })
+      res.status(201).json({ claim, jobId, ticketCode: initialTicketCode, updated, updatedIssue, requeued: requeued || Boolean(jobId) })
     } catch (error) {
       console.error("[unified-create error]", error)
       sendError(res, error, next)

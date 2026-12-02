@@ -7,10 +7,10 @@
     <color name="brand_mint">#34D399</color>
     <color name="brand_soft">#E6F4F0</color>
 
-    <!-- Claim Screen Theme (matching screenshots) -->
-    <color name="claim_primary">#0284C7</color>
-    <color name="claim_primary_dark">#0369A1</color>
-    <color name="claim_primary_soft">#E0F2FE</color>
+    <!-- Claim Screen Theme (aligned with Youthnic Emerald & Mint brand theme) -->
+    <color name="claim_primary">@color/colorPrimary</color>
+    <color name="claim_primary_dark">@color/colorPrimaryDark</color>
+    <color name="claim_primary_soft">@color/brand_soft</color>
     <color name="claim_badge_green">#16A34A</color>
     <color name="claim_badge_green_bg">#DCFCE7</color>
 

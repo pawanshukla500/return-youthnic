@@ -374,19 +374,39 @@ object ClaimMarketplaceConfig {
         )
     }
 
+    private val POST_SUBMISSION_STATUSES: Set<String> = setOf(
+        "submitted",
+        "under_review",
+        "approved",
+        "rejected",
+        "reconciled",
+        "paid"
+    )
+
+    /** True once the marketplace ticket has already been submitted/decided (cannot be silently edited without Reclaim). */
+    fun isPostSubmissionStatus(status: String?): Boolean =
+        status.orEmpty().trim().lowercase(Locale.US) in POST_SUBMISSION_STATUSES
+
     /**
-     * Checks active evidence slots against captured counts. Returns the first missing required slot's label,
-     * or null when every required slot satisfies its minCount.
+     * Checks active evidence slots against captured counts (and optional stored server counts on an existing claim).
+     * Returns the first missing required slot's label, or null when every required slot satisfies its minCount.
      */
     fun missingRequiredFieldLabel(
         fields: List<ClaimFieldTemplate>,
-        capturedCounts: Map<String, Int>
+        capturedCounts: Map<String, Int>,
+        serverCounts: Map<String, Int> = emptyMap()
     ): String? {
         for (field in fields) {
             if (!field.required) continue
             val minNeeded = field.minCount.coerceAtLeast(1)
-            val count = capturedCounts[field.fieldKey] ?: 0
-            if (count < minNeeded) return field.fieldLabel
+            val local = capturedCounts[field.fieldKey] ?: 0
+            val saved = serverCounts[field.fieldKey] ?: 0
+            val effective = if (field.fieldKey in EvidenceUploads.REPLACED_SLOTS) {
+                maxOf(local, saved)
+            } else {
+                local + saved
+            }
+            if (effective < minNeeded) return field.fieldLabel
         }
         return null
     }

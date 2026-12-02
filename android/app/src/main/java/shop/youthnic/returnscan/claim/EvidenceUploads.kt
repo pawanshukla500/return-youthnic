@@ -132,6 +132,32 @@ object EvidenceUploads {
         if (summary.failures.isNotEmpty()) append("\nThe claim waits for evidence until these are added.")
     }
 
+    /** Result dialog copy when an existing claim's issue/details were updated and re-queued for submission. */
+    fun updateResultMessage(
+        claimId: Int,
+        summary: Summary,
+        marketplace: String = "Meesho",
+        requeued: Boolean = true,
+        claimStatus: String = ""
+    ): String = buildString {
+        val prefix = marketplace.trim().let { if (it.isBlank()) "Claim" else "$it claim" }
+        val actionWord = if (requeued || claimStatus == "ready_for_claim") "updated and queued for submission." else "updated."
+        append("$prefix #$claimId $actionWord")
+        if (summary.total > 0) {
+            append(" ")
+            if (summary.waiting == 0 && summary.failures.isEmpty()) {
+                append("All ${summary.uploaded} new evidence files uploaded.")
+            } else {
+                append("${summary.uploaded} of ${summary.total} new evidence files uploaded.")
+            }
+            if (summary.waiting > 0) {
+                append(" ${summary.waiting} still uploading in the background; they finish on their own once the phone is online and signed in.")
+            }
+            appendFailures(summary)
+            if (summary.failures.isNotEmpty()) append("\nThe claim waits for evidence until these are added.")
+        }
+    }
+
     /** What the claim screen shows about uploads still queued or refused, or null when there are none. */
     fun pendingNotice(summary: Summary): String? {
         if (summary.waiting == 0 && summary.failures.isEmpty()) return null

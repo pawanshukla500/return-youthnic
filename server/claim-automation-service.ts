@@ -3,7 +3,15 @@ import type pg from "pg"
 import { accountCondition, scopeFor, type AccountScope } from "./access.js"
 import { ServiceError, savedScansFor, type Actor } from "./register-service.js"
 import { createFollowUpForJob } from "./claim-follow-up-service.js"
-import { getClaimTemplate, marketplaceClaimTatDays, resolveClaimTemplateId } from "./claims-service.js"
+import {
+  claimDescriptionError,
+  claimReasonError,
+  claimTitleError,
+  getClaim,
+  getClaimTemplate,
+  marketplaceClaimTatDays,
+  resolveClaimTemplateId,
+} from "./claims-service.js"
 import {
   MEESHO_TAT_DAYS,
   MEESHO_ISSUES,
@@ -14,6 +22,8 @@ import {
   meeshoClaimDueDate,
   meeshoClaimDescription,
   meeshoClaimSubOrder,
+  normalizeMeeshoPacketState,
+  prepareMeeshoClaim,
 } from "./meesho-claims.js"
 
 // AES-256-GCM encryption for marketplace portal credentials. Production must provide a unique key; there is no
@@ -1342,13 +1352,32 @@ export async function syncClaimTicketToRegister(
 
   if (issueRes.rows[0]) {
     const currentIssueId = Number(issueRes.rows[0].id)
-    if (Number(issueRes.rows[0].claim_ticket_id) !== ticketId) {
-      if (existingLinkedIssueId === null || existingLinkedIssueId === currentIssueId) {
+    const linkTicket =
+      Number(issueRes.rows[0].claim_ticket_id) !== ticketId &&
+      (existingLinkedIssueId === null || existingLinkedIssueId === currentIssueId)
+    const rawIssueInput = (params.issueCategoryCode || params.issueCategoryLabel || "").trim()
+    if (rawIssueInput) {
+      const cat = mapToReceiptIssueCategory(rawIssueInput)
+      if (linkTicket) {
         await dbOrClient.query(
-          `UPDATE receipt_scan_issues SET claim_ticket_id = $1 WHERE id = $2`,
-          [ticketId, currentIssueId],
+          `UPDATE receipt_scan_issues
+           SET category_code = $1, category_label = $2, notes = COALESCE(NULLIF($3, ''), notes), claim_ticket_id = $4
+           WHERE id = $5`,
+          [cat.code, cat.label, params.notes || "", ticketId, currentIssueId],
+        )
+      } else {
+        await dbOrClient.query(
+          `UPDATE receipt_scan_issues
+           SET category_code = $1, category_label = $2, notes = COALESCE(NULLIF($3, ''), notes)
+           WHERE id = $4`,
+          [cat.code, cat.label, params.notes || "", currentIssueId],
         )
       }
+    } else if (linkTicket) {
+      await dbOrClient.query(
+        `UPDATE receipt_scan_issues SET claim_ticket_id = $1 WHERE id = $2`,
+        [ticketId, currentIssueId],
+      )
     }
   } else {
     const targetTicketId = existingLinkedIssueId === null ? ticketId : null
@@ -1948,7 +1977,13 @@ export type ClaimReturnLookupResult = {
     status: string
     reason: string
     title: string
+    description: string
+    issueCode: string
+    packetState: string
+    packetId: string
     mediaCount: number
+    mediaCountsByField: Record<string, number>
+    evidenceComplete: boolean
   } | null
   items: Array<{
     itemId: number
@@ -2243,6 +2278,10 @@ export async function lookupReturnForClaim(
              LIMIT 1
            ) AS detected_issue_code,
            c.id AS claim_id, c.status AS claim_status, c.claim_reason, c.claim_title,
+           COALESCE(c.claim_description, c.claim_content, '') AS claim_description,
+           COALESCE(c.marketplace_issue_code, '') AS claim_issue_code,
+           COALESCE(c.packet_state_snapshot, 'Unknown') AS claim_packet_state,
+           COALESCE(c.packet_id_snapshot, '') AS claim_packet_id,
            (SELECT COUNT(*)::int FROM claim_media cm WHERE cm.claim_id = c.id AND cm.is_active = true) AS media_count,
            mt.exact
     FROM expected_returns er
@@ -2460,6 +2499,24 @@ export async function lookupReturnForClaim(
     })
   }
 
+  let existingClaimMediaByField: Record<string, number> = {}
+  let existingClaimEvidenceComplete = false
+  if (row.claim_id) {
+    const mediaByFieldRes = await db.query(
+      `SELECT field_key, COUNT(*)::int AS n FROM claim_media WHERE claim_id = $1 AND is_active = true GROUP BY field_key`,
+      [Number(row.claim_id)],
+    )
+    for (const mRow of mediaByFieldRes.rows) {
+      existingClaimMediaByField[String(mRow.field_key)] = Number(mRow.n || 0)
+    }
+    const activeFields = mktTemplates[0]?.fields ?? []
+    existingClaimEvidenceComplete =
+      activeFields.length > 0 &&
+      activeFields
+        .filter((f) => f.required)
+        .every((f) => (existingClaimMediaByField[f.fieldKey] || 0) >= Math.max(1, f.minCount))
+  }
+
   return {
     found: true,
     exactMatch: Boolean(row.exact),
@@ -2493,11 +2550,379 @@ export async function lookupReturnForClaim(
           status: String(row.claim_status),
           reason: String(row.claim_reason || ""),
           title: String(row.claim_title || ""),
+          description: String(row.claim_description || ""),
+          issueCode: String(row.claim_issue_code || ""),
+          packetState: String(row.claim_packet_state || "Unknown"),
+          packetId: String(row.claim_packet_id || ""),
           mediaCount: Number(row.media_count || 0),
+          mediaCountsByField: existingClaimMediaByField,
+          evidenceComplete: existingClaimEvidenceComplete,
         }
       : null,
     items,
     templates: mktTemplates,
     standardReasons,
+  }
+}
+
+const POST_SUBMISSION_CLAIM_STATUSES = new Set([
+  "submitted",
+  "under_review",
+  "approved",
+  "rejected",
+  "reconciled",
+  "paid",
+])
+
+const LEASED_JOB_STAGES = new Set([
+  "downloading_media",
+  "opening_portal",
+  "filling_form",
+  "submitting",
+])
+
+/**
+ * Updates an already-captured claim (for example when the warehouse team realizes after capturing photos
+ * or creating a claim that the return issue is Missing or Damaged instead of Wrong Return) and ensures the
+ * updated claim is queued cleanly for submission once required evidence is complete.
+ *
+ * Refuses with 409 if a desktop worker holds an active portal-submission lease or if a real marketplace
+ * ticket has already been submitted on the portal (requiring explicit Reclaim instead).
+ */
+export async function updateExistingClaimForSubmission(
+  db: pg.Pool,
+  actor: Actor,
+  scope: AccountScope,
+  claimId: number,
+  input: {
+    claimReason?: string
+    claimTitle?: string
+    claimDescription?: string
+    claimContent?: string
+    marketplaceIssueCode?: string
+    packetState?: string
+    packetId?: string
+    subOrderId?: string
+    awb?: string
+    customerName?: string
+    totalPrice?: number
+    shippedDate?: string | null
+    sku?: string
+    missingAmount?: number
+  },
+): Promise<{ claim: Awaited<ReturnType<typeof getClaim>>; updatedIssue: boolean; requeued: boolean }> {
+  const client = await db.connect()
+  let updatedIssue = false
+  let requeued = false
+  let marketplaceId = 0
+
+  try {
+    await client.query("BEGIN")
+
+    const lockParams: unknown[] = [claimId]
+    const scopeSql = accountCondition(scope, "c.marketplace_id", lockParams)
+    const claimRes = await client.query(
+      `SELECT c.id, c.receipt_scan_id, c.marketplace_id, c.claim_template_id, c.status,
+              c.claim_reason, c.claim_title, c.claim_description, c.claim_content,
+              c.marketplace_issue_code, c.marketplace_issue_label,
+              c.packet_state_snapshot, c.packet_id_snapshot,
+              c.sub_order_id_snapshot, c.awb_snapshot,
+              c.missing_item_amount, c.total_price_snapshot, c.claim_amount,
+              m.name AS marketplace
+       FROM claims c
+       JOIN marketplaces m ON m.id = c.marketplace_id
+       WHERE c.id = $1 AND ${scopeSql}
+       FOR UPDATE OF c`,
+      lockParams,
+    )
+    const row = claimRes.rows[0]
+    if (!row) throw new ServiceError(404, "Claim not found.")
+
+    marketplaceId = Number(row.marketplace_id)
+    const currentStatus = String(row.status || "")
+    const mktName = String(row.marketplace || "")
+    const mktLower = mktName.trim().toLowerCase()
+    const scanId = Number(row.receipt_scan_id)
+
+    const jobRes = await client.query(
+      `SELECT id, stage, marketplace_claim_id, lease_expires_at
+       FROM claim_automation_jobs
+       WHERE claim_id = $1
+       ORDER BY id DESC
+       LIMIT 1
+       FOR UPDATE`,
+      [claimId],
+    )
+    const latestJob = jobRes.rows[0]
+    const jobStage = String(latestJob?.stage || "")
+    const jobTicket = String(latestJob?.marketplace_claim_id || "").trim()
+    const leaseValid =
+      latestJob?.lease_expires_at != null && new Date(String(latestJob.lease_expires_at)).getTime() > Date.now()
+
+    const reqIssueCode = (input.marketplaceIssueCode || "").trim().slice(0, 80)
+    const reqReason = (input.claimReason || "").trim().slice(0, 200)
+    const reqTitle = (input.claimTitle || "").trim().slice(0, 200)
+    const reqDescription = (input.claimDescription || input.claimContent || "").trim().slice(0, 2000)
+
+    const prevIssueCode = String(row.marketplace_issue_code || "").trim()
+    const prevReason = String(row.claim_reason || "").trim()
+    const prevTitle = String(row.claim_title || "").trim()
+    const prevDescription = String(row.claim_description || row.claim_content || "").trim()
+
+    const issueFieldsChanged =
+      (reqIssueCode !== "" && reqIssueCode !== prevIssueCode) ||
+      (reqReason !== "" && reqReason !== prevReason) ||
+      (reqTitle !== "" && reqTitle !== prevTitle) ||
+      (reqDescription !== "" && reqDescription !== prevDescription)
+
+    const alreadySubmittedPortalTicket =
+      (POST_SUBMISSION_CLAIM_STATUSES.has(currentStatus) && currentStatus !== "reclaim") ||
+      (jobStage === "completed" && jobTicket !== "" && currentStatus !== "reclaim")
+
+    if (alreadySubmittedPortalTicket) {
+      if (issueFieldsChanged) {
+        throw new ServiceError(
+          409,
+          `Claim #${claimId} is already ${currentStatus} on ${mktName}${jobTicket ? ` (Ticket ${jobTicket})` : ""} and cannot change issue automatically. Reopen as Reclaim from the web Claims page if a new ticket is needed.`,
+        )
+      }
+      // Snapshot enrichment only (e.g. adding supplementary evidence before close); preserve status & ticket.
+      const packetStateOnly = input.packetState ? normalizeMeeshoPacketState(input.packetState) : "Unknown"
+      const packetStateSql = packetStateOnly === "Unknown" ? "" : packetStateOnly
+      await client.query(
+        `UPDATE claims
+         SET customer_name_snapshot = COALESCE(NULLIF($2, ''), customer_name_snapshot),
+             total_price_snapshot = COALESCE(NULLIF($3, 0), total_price_snapshot),
+             shipped_date = COALESCE($4::date, shipped_date),
+             sku_snapshot = COALESCE(NULLIF($5, ''), sku_snapshot),
+             packet_id_snapshot = COALESCE(NULLIF($6, ''), packet_id_snapshot),
+             sub_order_id_snapshot = COALESCE(NULLIF($7, ''), sub_order_id_snapshot),
+             awb_snapshot = COALESCE(NULLIF($8, ''), awb_snapshot),
+             packet_state_snapshot = COALESCE(NULLIF($9, ''), packet_state_snapshot, 'Unknown'),
+             updated_at = now()
+         WHERE id = $1`,
+        [
+          claimId,
+          (input.customerName || "").trim(),
+          Number(input.totalPrice) || 0,
+          input.shippedDate || null,
+          (input.sku || "").trim(),
+          (input.packetId || "").trim(),
+          (input.subOrderId || "").trim(),
+          (input.awb || "").trim(),
+          packetStateSql,
+        ],
+      )
+      await client.query("COMMIT")
+      return { claim: await getClaim(db, scope, claimId), updatedIssue: false, requeued: false }
+    }
+
+    if (LEASED_JOB_STAGES.has(jobStage) && leaseValid && issueFieldsChanged) {
+      throw new ServiceError(
+        409,
+        `Desktop automation is currently submitting Claim #${claimId}. Wait for it to settle before changing the issue.`,
+      )
+    }
+
+    let nextReason = reqReason || prevReason
+    let nextTitle = reqTitle || prevTitle
+    let nextDescription = reqDescription || prevDescription
+    let nextIssueCode = reqIssueCode || prevIssueCode
+    let nextIssueLabel = reqReason || String(row.marketplace_issue_label || prevReason)
+    let nextPacketState = input.packetState ? normalizeMeeshoPacketState(input.packetState) : String(row.packet_state_snapshot || "Unknown")
+    if (nextPacketState === "Unknown" && String(row.packet_state_snapshot || "") !== "Unknown" && String(row.packet_state_snapshot || "") !== "") {
+      nextPacketState = String(row.packet_state_snapshot)
+    }
+    let nextPacketId = (input.packetId || "").trim() || String(row.packet_id_snapshot || "")
+    let nextSubOrderId = (input.subOrderId || "").trim() || String(row.sub_order_id_snapshot || "")
+    const nextAwb = (input.awb || "").trim() || String(row.awb_snapshot || "")
+    let nextMissingAmount = Number(input.missingAmount) || Number(row.missing_item_amount || 0)
+
+    if (mktLower === "meesho" && (reqIssueCode || issueFieldsChanged || input.packetState || input.packetId)) {
+      const prepared = await prepareMeeshoClaim(client, scope, scanId, nextIssueCode, {
+        packetState: nextPacketState,
+        packetId: nextPacketId,
+        customDescription: nextDescription,
+        missingAmount: nextMissingAmount,
+        subOrderId: nextSubOrderId,
+      })
+      nextReason = prepared.reason
+      nextTitle = reqTitle || prepared.title
+      nextDescription = prepared.description
+      nextIssueCode = prepared.issueCode
+      nextIssueLabel = prepared.issueLabel
+      nextSubOrderId = prepared.subOrderId
+      nextPacketState = prepared.packetState
+      nextPacketId = prepared.packetId
+      nextMissingAmount = prepared.missingAmount
+    }
+
+    const reasonErr = claimReasonError(nextReason)
+    if (reasonErr) throw new ServiceError(400, reasonErr)
+    const titleErr = claimTitleError(nextTitle)
+    if (titleErr) throw new ServiceError(400, titleErr)
+    const descErr = claimDescriptionError(nextDescription)
+    if (descErr) throw new ServiceError(400, descErr)
+
+    updatedIssue =
+      nextIssueCode !== prevIssueCode ||
+      nextReason !== prevReason ||
+      nextTitle !== prevTitle ||
+      nextDescription !== prevDescription
+
+    // Check active evidence completeness before moving status into ready_for_claim
+    const mediaCheck = await client.query(
+      `SELECT f.min_count, COUNT(cm.id)::int AS uploaded_count
+       FROM claim_template_fields f
+       LEFT JOIN claim_media cm ON cm.claim_id = $1 AND cm.field_key = f.field_key AND cm.is_active = true
+       WHERE f.template_id = $2 AND f.is_active = true AND f.required = true
+       GROUP BY f.id, f.min_count`,
+      [claimId, Number(row.claim_template_id)],
+    )
+    const evidenceComplete =
+      mediaCheck.rows.length > 0 &&
+      mediaCheck.rows.every((m) => Number(m.uploaded_count) >= Math.max(1, Number(m.min_count)))
+
+    const requeueableStatuses = new Set(["waiting_for_approval", "failed", "manual_action_required", "processing"])
+    let nextStatus = currentStatus
+    if (evidenceComplete && (currentStatus === "pending_evidence" || requeueableStatuses.has(currentStatus))) {
+      nextStatus = "ready_for_claim"
+    }
+
+    const packetStateUpdate = nextPacketState === "Unknown" ? "" : nextPacketState
+    const nextClaimAmount =
+      nextMissingAmount > 0 ? nextMissingAmount : Number(input.totalPrice) || Number(row.total_price_snapshot || row.claim_amount || 0)
+
+    await client.query(
+      `UPDATE claims
+       SET claim_reason = $2,
+           claim_title = $3,
+           claim_description = $4,
+           claim_content = $4,
+           marketplace_issue_code = $5,
+           marketplace_issue_label = $6,
+           status = $7,
+           customer_name_snapshot = COALESCE(NULLIF($8, ''), customer_name_snapshot),
+           total_price_snapshot = COALESCE(NULLIF($9, 0), total_price_snapshot),
+           claim_amount = COALESCE(NULLIF($10, 0), claim_amount),
+           shipped_date = COALESCE($11::date, shipped_date),
+           sku_snapshot = COALESCE(NULLIF($12, ''), sku_snapshot),
+           packet_id_snapshot = COALESCE(NULLIF($13, ''), packet_id_snapshot),
+           sub_order_id_snapshot = COALESCE(NULLIF($14, ''), sub_order_id_snapshot),
+           awb_snapshot = COALESCE(NULLIF($15, ''), awb_snapshot),
+           packet_state_snapshot = COALESCE(NULLIF($16, ''), packet_state_snapshot, 'Unknown'),
+           missing_item_amount = $17,
+           updated_at = now()
+       WHERE id = $1`,
+      [
+        claimId,
+        nextReason,
+        nextTitle,
+        nextDescription,
+        nextIssueCode,
+        nextIssueLabel,
+        nextStatus,
+        (input.customerName || "").trim(),
+        Number(input.totalPrice) || 0,
+        nextClaimAmount,
+        input.shippedDate || null,
+        (input.sku || "").trim(),
+        nextPacketId,
+        nextSubOrderId,
+        nextAwb,
+        packetStateUpdate,
+        nextMissingAmount,
+      ],
+    )
+
+    if (nextStatus !== currentStatus) {
+      await client.query(
+        `INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [
+          claimId,
+          currentStatus,
+          nextStatus,
+          updatedIssue
+            ? `Claim issue updated (${prevReason || prevIssueCode} -> ${nextReason}); queued for submission.`
+            : "Claim updated and queued for submission.",
+          actor.id,
+        ],
+      )
+    }
+
+    if (updatedIssue || nextStatus !== currentStatus) {
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES ($1, 'claim.update_issue', 'claim', $2, $3::jsonb)`,
+        [
+          actor.id,
+          String(claimId),
+          JSON.stringify({
+            fromIssueCode: prevIssueCode,
+            toIssueCode: nextIssueCode,
+            fromReason: prevReason,
+            toReason: nextReason,
+            fromStatus: currentStatus,
+            toStatus: nextStatus,
+          }),
+        ],
+      )
+    }
+
+    // Ensure Meesho desktop queue reflects the updated claim cleanly instead of keeping a stale prepared/approved/failed stage
+    if (
+      mktLower === "meesho" &&
+      latestJob &&
+      (updatedIssue || requeueableStatuses.has(currentStatus) || ["prepared", "approved", "failed", "manual_intervention_required", "not_eligible"].includes(jobStage))
+    ) {
+      if (jobStage === "queued" || jobStage === "approved" || jobStage === "prepared" || jobStage === "failed" || jobStage === "manual_intervention_required" || jobStage === "not_eligible" || (LEASED_JOB_STAGES.has(jobStage) && !leaseValid)) {
+        await client.query(
+          `UPDATE claim_automation_jobs
+           SET stage = 'queued',
+               attempts = CASE WHEN stage IN ('failed', 'manual_intervention_required', 'not_eligible') THEN 0 ELSE attempts END,
+               agent_id = NULL,
+               lease_expires_at = NULL,
+               next_retry_at = NULL,
+               checkpoint = '',
+               last_error = '',
+               failure_reason = '',
+               manual_action_reason = '',
+               logs = logs || $2::jsonb,
+               updated_at = now()
+           WHERE id = $1`,
+          [
+            Number(latestJob.id),
+            JSON.stringify([
+              {
+                timestamp: new Date().toISOString(),
+                level: "info",
+                message: updatedIssue
+                  ? `Claim issue updated to "${nextReason}"; queued for desktop submission.`
+                  : "Claim details updated; queued for desktop submission.",
+              },
+            ]),
+          ],
+        )
+        requeued = true
+      }
+    }
+
+    await client.query("COMMIT")
+  } catch (err) {
+    await client.query("ROLLBACK")
+    throw err
+  } finally {
+    client.release()
+  }
+
+  // Ensure a queued job exists when Meesho has no prior job row yet (or was completed under reclaim)
+  const ensuredJobId = await createOrQueueAutomationJob(db, claimId, { requeueReopened: true })
+  if (ensuredJobId) requeued = true
+
+  return {
+    claim: await getClaim(db, scope, claimId),
+    updatedIssue,
+    requeued,
   }
 }

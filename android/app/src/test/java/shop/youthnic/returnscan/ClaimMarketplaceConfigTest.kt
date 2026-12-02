@@ -196,6 +196,29 @@ class ClaimMarketplaceConfigTest {
         assertEquals("Product Photos", ClaimMarketplaceConfig.missingRequiredFieldLabel(custom, mapOf("product_images" to 1, "brand_tag" to 1)))
         assertEquals("Brand Tag Photo", ClaimMarketplaceConfig.missingRequiredFieldLabel(custom, mapOf("product_images" to 2)))
         assertNull(ClaimMarketplaceConfig.missingRequiredFieldLabel(custom, mapOf("product_images" to 2, "brand_tag" to 1)))
+
+        // Saved server media on an existing claim satisfies required slots even with 0 newly captured files
+        assertNull(
+            ClaimMarketplaceConfig.missingRequiredFieldLabel(
+                fields,
+                emptyMap(),
+                mapOf("product_images" to 1, "reverse_waybill" to 1, "unboxing_video" to 1)
+            )
+        )
+        assertEquals(
+            "Unpacking Video",
+            ClaimMarketplaceConfig.missingRequiredFieldLabel(
+                fields,
+                emptyMap(),
+                mapOf("product_images" to 2, "reverse_waybill" to 1)
+            )
+        )
+
+        assertTrue(ClaimMarketplaceConfig.isPostSubmissionStatus("submitted"))
+        assertTrue(ClaimMarketplaceConfig.isPostSubmissionStatus("approved"))
+        assertFalse(ClaimMarketplaceConfig.isPostSubmissionStatus("ready_for_claim"))
+        assertFalse(ClaimMarketplaceConfig.isPostSubmissionStatus("waiting_for_approval"))
+        assertFalse(ClaimMarketplaceConfig.isPostSubmissionStatus("failed"))
     }
 
     @Test

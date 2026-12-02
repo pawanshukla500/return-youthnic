@@ -73,6 +73,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
     private var selectedMarketplace: ClaimMarketplaceConfig.MarketplaceSpec = ClaimMarketplaceConfig.MEESHO
     private var selectedMarketplaceId: Int? = null
     private var suppressMarketplaceSelection = false
+    private var suppressIssueSelection = false
     private var currentIssues: List<ClaimMarketplaceConfig.IssueOption> = ClaimMarketplaceConfig.MEESHO_ISSUES
     private var currentEvidenceFields: List<ClaimFieldTemplate> =
         ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.MEESHO)
@@ -342,6 +343,9 @@ class ClaimCaptureActivity : AppCompatActivity() {
                     evidenceReturnKey = ""
                     val dropped = clearCapturedEvidence()
                     binding.cardExistingClaim.visibility = View.GONE
+                    binding.btnQuickUpdateQueue.visibility = View.GONE
+                    binding.btnProceedToUpload.text = "Proceed to Click Claim Images  →"
+                    binding.btnSubmitClaim.text = "Submit Claim & Upload Images"
                     binding.cardClaimTatBanner.visibility = View.GONE
                     binding.tvOrderNumber.text = "—"
                     binding.tvCustomerName.text = "—"
@@ -384,22 +388,30 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
     private fun bindIssueSpinner(spec: ClaimMarketplaceConfig.MarketplaceSpec) {
         currentIssues = spec.issues
+        val labels = currentIssues.map { it.label }
         binding.spinnerMeeshoIssue.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
-            currentIssues.map { it.label }
+            labels
+        )
+        binding.spinnerStep2Issue.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            labels
         )
         selectedIssueCode = currentIssues[0].code
         selectedIssueLabel = currentIssues[0].label
-        binding.spinnerMeeshoIssue.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+        binding.tvStep2IssueLabel.text = selectedIssueLabel
+        val listener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val item = currentIssues.getOrNull(position) ?: currentIssues[0]
-                selectedIssueCode = item.code
-                selectedIssueLabel = item.label
+                if (suppressIssueSelection) return
+                selectIssueAt(position)
                 updateDescriptionAndTitle(selectedIssueCode)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
+        binding.spinnerMeeshoIssue.onItemSelectedListener = listener
+        binding.spinnerStep2Issue.onItemSelectedListener = listener
     }
 
     private fun selectIssueAt(index: Int) {
@@ -407,7 +419,11 @@ class ClaimCaptureActivity : AppCompatActivity() {
         val item = currentIssues.getOrNull(safeIdx) ?: return
         selectedIssueCode = item.code
         selectedIssueLabel = item.label
+        binding.tvStep2IssueLabel.text = selectedIssueLabel
+        suppressIssueSelection = true
         binding.spinnerMeeshoIssue.setSelection(safeIdx, false)
+        binding.spinnerStep2Issue.setSelection(safeIdx, false)
+        suppressIssueSelection = false
     }
 
     private fun applyMarketplaceUi(
@@ -518,6 +534,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
         binding.btnSubmitClaim.setOnClickListener {
             submitCompleteClaim()
         }
+
+        binding.btnQuickUpdateQueue.setOnClickListener {
+            if (validateStep1()) {
+                submitCompleteClaim()
+            }
+        }
     }
 
     private fun searchReturn(query: String) {
@@ -574,14 +596,32 @@ class ClaimCaptureActivity : AppCompatActivity() {
         suppressMarketplaceSelection = false
         applyMarketplaceUi(resolvedSpec, rebuildDefaultCards = false, rebindIssues = marketplaceChanged)
 
-        // Show existing claim banner when adding more evidence photos to an already created claim
+        // Show existing claim banner & action controls when updating issue / adding evidence to a captured claim
         val existing = data.existingClaim
         if (existing != null) {
-            binding.tvExistingClaimNotice.text =
-                "Existing Claim #${existing.id} (${existing.status}) · ${existing.mediaCount} file(s) already stored. New photos or video will be added to this claim."
+            val postSubmitted = ClaimMarketplaceConfig.isPostSubmissionStatus(existing.status)
+            val savedIssueLabel = existing.reason.ifBlank { existing.issueCode.ifBlank { "Claim recorded" } }
+            binding.tvExistingClaimNotice.text = when {
+                postSubmitted ->
+                    "Existing Claim #${existing.id} (${existing.status}) · $savedIssueLabel · ${existing.mediaCount} file(s) stored. Already submitted on ${resolvedSpec.displayName}; reopen as Reclaim on Web Claims if needed."
+                existing.evidenceComplete ->
+                    "Existing Claim #${existing.id} (${existing.status}) · Issue: $savedIssueLabel · ${existing.mediaCount} required file(s) stored. Wrong issue? Switch to Missing / Damaged below and tap Update & Queue."
+                else ->
+                    "Existing Claim #${existing.id} (${existing.status}) · Issue: $savedIssueLabel · ${existing.mediaCount} file(s) stored. Change issue if needed and upload remaining photos."
+            }
             binding.cardExistingClaim.visibility = View.VISIBLE
+            binding.btnQuickUpdateQueue.visibility = if (!postSubmitted && existing.evidenceComplete) View.VISIBLE else View.GONE
+            binding.btnProceedToUpload.text = if (postSubmitted) {
+                "View / Add Supplementary Photos  →"
+            } else {
+                "Change Issue / Review Photos  →"
+            }
+            binding.btnSubmitClaim.text = if (postSubmitted) "Add Photos to Claim" else "Update & Queue Claim"
         } else {
             binding.cardExistingClaim.visibility = View.GONE
+            binding.btnQuickUpdateQueue.visibility = View.GONE
+            binding.btnProceedToUpload.text = "Proceed to Click Claim Images  →"
+            binding.btnSubmitClaim.text = "Submit Claim & Upload Images"
         }
 
         // Top Order Summary Card
@@ -619,16 +659,28 @@ class ClaimCaptureActivity : AppCompatActivity() {
         // Pre-fill Support Form Inputs (Sub Order / Order Item ID, AWB = Tracking ID, Packet ID = Flyer ID or NA)
         val resolvedSubOrder = data.subOrderId.ifBlank { data.orderId }
         val resolvedAwb = data.awb.ifBlank { data.trackingNumber }
-        val resolvedPacketId = data.packetId.ifBlank { "NA" }
+        val resolvedPacketId = data.packetId.takeIf { it.isNotBlank() && it != "NA" }
+            ?: existing?.packetId?.takeIf { it.isNotBlank() && it != "NA" }
+            ?: "NA"
 
         binding.etSubOrderNumber.setText(resolvedSubOrder)
         binding.etAwbNumber.setText(resolvedAwb)
         binding.etPacketId.setText(resolvedPacketId)
 
-        // Pre-select matching issue if detected in scan (or when loading a new return/marketplace)
+        if (!sameReturn && existing != null) {
+            val savedPacketIdx = packetStates.indexOfFirst { it.first.equals(existing.packetState, ignoreCase = true) }
+            if (savedPacketIdx >= 0) {
+                selectedPacketState = packetStates[savedPacketIdx].first
+                binding.spinnerStateOfPacket.setSelection(savedPacketIdx, false)
+            }
+        }
+
+        // Pre-select existing claim issue (or detected scan issue) when loading a new return/marketplace
         if (!sameReturn || marketplaceChanged) {
-            val detectedIssue = data.detectedIssueCode ?: data.standardReasons.firstOrNull()?.code
-            selectIssueAt(ClaimMarketplaceConfig.mapDetectedIssueIndex(selectedMarketplace, detectedIssue))
+            val preferredIssue = existing?.issueCode?.takeIf { it.isNotBlank() }
+                ?: data.detectedIssueCode
+                ?: data.standardReasons.firstOrNull()?.code
+            selectIssueAt(ClaimMarketplaceConfig.mapDetectedIssueIndex(selectedMarketplace, preferredIssue))
         }
 
         // Display Turnaround Time (TAT) Banner for the active marketplace
@@ -688,6 +740,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
         if (!sameReturn || marketplaceChanged) {
             buildDynamicEvidenceCards(selectedTemplate?.fields ?: defaultFields)
+        } else {
+            for (fieldKey in evidenceCardBindings.keys) renderEvidenceCard(fieldKey)
         }
         showStep(1)
         if (droppedEvidence > 0) {
@@ -886,16 +940,22 @@ class ClaimCaptureActivity : AppCompatActivity() {
         showMessage("Saved ${file.name}")
     }
 
+    private fun serverMediaCounts(): Map<String, Int> =
+        lookupData?.existingClaim?.mediaCountsByField ?: emptyMap()
+
     /** Shows the slot's latest captured file on its card plus a thumbnail strip for multi-image slots. */
     private fun renderEvidenceCard(fieldKey: String) {
         val card = evidenceCardBindings[fieldKey] ?: return
         val list = capturedFiles[fieldKey].orEmpty()
         val latest = list.lastOrNull()
+        val max = evidenceMaxCounts[fieldKey] ?: 1
+        val saved = serverMediaCounts()[fieldKey] ?: 0
+        val countLabel = if (saved > 0) "${list.size} new · $saved saved (max $max)" else "${list.size} / $max"
         if (latest == null) {
             card.layoutEvidencePreview.visibility = View.GONE
             card.scrollEvidenceGallery.visibility = View.GONE
             card.layoutEvidenceGallery.removeAllViews()
-            card.tvEvidenceCount.text = "0 / ${evidenceMaxCounts[fieldKey] ?: 1}"
+            card.tvEvidenceCount.text = countLabel
             return
         }
         val file = latest.file
@@ -903,7 +963,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         card.tvEvidenceFileName.text = file.name
         val sizeMb = file.length().toDouble() / (1024.0 * 1024.0)
         card.tvEvidenceFileSize.text = String.format(Locale.US, "%.2f MB · Ready for upload", sizeMb)
-        card.tvEvidenceCount.text = "${list.size} / ${evidenceMaxCounts[fieldKey] ?: 1}"
+        card.tvEvidenceCount.text = countLabel
 
         if (latest.mimeType.startsWith("image/")) {
             // Placeholder first, so the previous return's photo never shows; a failed decode leaves the placeholder.
@@ -1180,10 +1240,11 @@ class ClaimCaptureActivity : AppCompatActivity() {
             return
         }
 
-        // Validate required evidence fields from the active marketplace template
+        // Validate required evidence fields from the active marketplace template (including already-saved server media)
         val missingRequired = ClaimMarketplaceConfig.missingRequiredFieldLabel(
             currentEvidenceFields,
-            capturedFiles.mapValues { it.value.size }
+            capturedFiles.mapValues { it.value.size },
+            serverMediaCounts()
         )
         if (missingRequired != null) {
             showMessage("Please provide required evidence: $missingRequired")
@@ -1202,6 +1263,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
         binding.progressClaim.visibility = View.VISIBLE
         binding.btnSubmitClaim.isEnabled = false
+        binding.btnQuickUpdateQueue.isEnabled = false
 
         lifecycleScope.launch {
             val createResult = api.unifiedCreateClaim(body)
@@ -1221,9 +1283,27 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 capturedFiles.clear()
                 pendingFieldKey = ""
                 saveEvidenceDraft()
-                showUploadProgress(claimId, allFiles.size, totalBytes)
+                if (allFiles.isEmpty()) {
+                    showClaimSubmitted(
+                        claimId,
+                        EvidenceUploads.Summary(uploaded = 0, waiting = 0, failures = emptyList()),
+                        updatedExisting = result.updated,
+                        requeued = result.requeued,
+                        claimStatus = result.claimStatus
+                    )
+                } else {
+                    showUploadProgress(
+                        claimId,
+                        allFiles.size,
+                        totalBytes,
+                        updatedExisting = result.updated,
+                        requeued = result.requeued,
+                        claimStatus = result.claimStatus
+                    )
+                }
             }.onFailure { err ->
                 binding.btnSubmitClaim.isEnabled = true
+                binding.btnQuickUpdateQueue.isEnabled = true
                 showMessage(err.message ?: "Failed to submit claim.")
             }
         }
@@ -1233,7 +1313,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
      * Shows the claim's upload jobs as they run, by bytes sent out of [expectedBytes]. Closing it leaves them running;
      * the result dialog follows either way.
      */
-    private fun showUploadProgress(claimId: Int, expected: Int, expectedBytes: Long) {
+    private fun showUploadProgress(
+        claimId: Int,
+        expected: Int,
+        expectedBytes: Long,
+        updatedExisting: Boolean = false,
+        requeued: Boolean = false,
+        claimStatus: String = ""
+    ) {
         val container = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding(60, 40, 60, 40)
@@ -1274,7 +1361,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 if (EvidenceUploads.isDone(latest, expected)) {
                     uploads.removeObserver(this)
                     try { progressDialog.dismiss() } catch (_: Exception) {}
-                    showClaimSubmitted(claimId, latest)
+                    showClaimSubmitted(claimId, latest, updatedExisting, requeued, claimStatus)
                 }
             }
         }
@@ -1284,17 +1371,39 @@ class ClaimCaptureActivity : AppCompatActivity() {
             .setCancelable(false)
             .setNeutralButton("Continue in background") { _, _ ->
                 uploads.removeObserver(observer)
-                showClaimSubmitted(claimId, latest)
+                showClaimSubmitted(claimId, latest, updatedExisting, requeued, claimStatus)
             }
             .create()
         progressDialog.show()
         uploads.observe(this, observer)
     }
 
-    private fun showClaimSubmitted(claimId: Int, summary: EvidenceUploads.Summary) {
+    private fun showClaimSubmitted(
+        claimId: Int,
+        summary: EvidenceUploads.Summary,
+        updatedExisting: Boolean = false,
+        requeued: Boolean = false,
+        claimStatus: String = ""
+    ) {
+        val title = when {
+            summary.failures.isNotEmpty() -> "Claim Saved: Evidence Refused"
+            updatedExisting -> "Claim Updated & Queued"
+            else -> "Claim Submitted Successfully"
+        }
+        val message = if (updatedExisting) {
+            EvidenceUploads.updateResultMessage(
+                claimId,
+                summary,
+                selectedMarketplace.displayName,
+                requeued = requeued,
+                claimStatus = claimStatus
+            )
+        } else {
+            EvidenceUploads.resultMessage(claimId, summary, selectedMarketplace.displayName)
+        }
         MaterialAlertDialogBuilder(this)
-            .setTitle(if (summary.failures.isEmpty()) "Claim Submitted Successfully" else "Claim Submitted: Evidence Refused")
-            .setMessage(EvidenceUploads.resultMessage(claimId, summary, selectedMarketplace.displayName))
+            .setTitle(title)
+            .setMessage(message)
             .setPositiveButton("File Next Return (Start Again)") { _, _ ->
                 resetFormForNextClaim()
             }
