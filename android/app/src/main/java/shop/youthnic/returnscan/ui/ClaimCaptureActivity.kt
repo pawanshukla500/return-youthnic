@@ -349,11 +349,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         val marketplaces = ClaimMarketplaceConfig.ALL.map { spec ->
             if (spec.supportsAutoFiling) "${spec.displayName} (Auto & Image Store)" else "${spec.displayName} (Image Store)"
         }
-        binding.spinnerMarketplace.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            marketplaces
-        )
+        binding.spinnerMarketplace.adapter = MarketplaceBrandUi.logoSpinnerAdapter(this, marketplaces)
         suppressMarketplaceSelection = true
         binding.spinnerMarketplace.setSelection(ClaimMarketplaceConfig.indexOf(selectedMarketplace), false)
         suppressMarketplaceSelection = false

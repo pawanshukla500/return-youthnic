@@ -1,5 +1,10 @@
 package shop.youthnic.returnscan.ui
 
+import android.content.Context
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ArrayAdapter
+import android.widget.ImageView
 import androidx.annotation.DrawableRes
 import shop.youthnic.returnscan.R
 import java.util.Locale
@@ -24,6 +29,23 @@ object MarketplaceBrandUi {
             else -> R.drawable.ic_logo_marketplace_default
         }
     }
+
+    /**
+     * Spinner adapter whose closed view and dropdown rows show each label's bundled vector logo beside it,
+     * so operators pick the right marketplace at a glance. Each label must name its marketplace ([logoResFor]).
+     */
+    fun logoSpinnerAdapter(context: Context, labels: List<String>): ArrayAdapter<String> =
+        object : ArrayAdapter<String>(context, R.layout.item_marketplace_option, R.id.tvMarketplaceOptionName, labels) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View =
+                withLogo(super.getView(position, convertView, parent), position)
+
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View =
+                withLogo(super.getDropDownView(position, convertView, parent), position)
+
+            private fun withLogo(row: View, position: Int): View = row.apply {
+                findViewById<ImageView>(R.id.ivMarketplaceOptionLogo).setImageResource(logoResFor(getItem(position)))
+            }
+        }
 
     /** Short pill distinguishing Myntra VB vs Myntra EJ at a glance; null for single-account channels. */
     fun accountTagFor(marketplaceName: String?): String? {

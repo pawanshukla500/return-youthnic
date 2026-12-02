@@ -166,7 +166,7 @@ object ClaimMarketplaceConfig {
             orderFieldHint = "Amazon Order ID",
             packetIdHelp = "Enter the Amazon LPN / return parcel ID if present on the label, or leave NA.",
             brandfetchDomain = "amazon.in",
-            brandfetchId = "idawOgYOsG",
+            brandfetchId = "idomDO5Jzv",
             supportsAutoFiling = false,
             issues = AMAZON_ISSUES
         ),
