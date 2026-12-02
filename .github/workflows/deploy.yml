@@ -157,6 +157,11 @@ jobs:
           fi
           if ( [ -n "$PAYMENT_SSL_CA" ] ); then
             printf '%s\n' "$PAYMENT_SSL_CA" > /tmp/certs/payment-ca.pem
+          elif [ -n "$SHOPIFY_SSL_CA" ] && [ -n "$PAYMENT_DATABASE_URL" ] && [ -n "$SHOPIFY_DATABASE_URL" ]; then
+            SAME_HOST="$(node -e 'try{const p=new URL(process.env.PAYMENT_DATABASE_URL).hostname.toLowerCase();const s=new URL(process.env.SHOPIFY_DATABASE_URL).hostname.toLowerCase();console.log(p&&p===s?"1":"0")}catch{console.log("0")}')"
+            if [ "$SAME_HOST" = "1" ]; then
+              printf '%s\n' "$SHOPIFY_SSL_CA" > /tmp/certs/payment-ca.pem
+            fi
           fi
 
           tar --warning=no-file-changed \
