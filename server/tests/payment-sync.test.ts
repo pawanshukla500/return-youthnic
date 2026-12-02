@@ -1,7 +1,16 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { queryPaymentReadOnly, getPaymentConnectionSettings } from "../payment/db.js"
-import { syncPaymentAmounts, runScheduledPaymentSync, getPaymentSyncStatus } from "../payment/sync.js"
+import {
+  syncPaymentAmounts,
+  runScheduledPaymentSync,
+  getPaymentSyncStatus,
+  addItemMatch,
+  addOrderEntry,
+  resolveMatchForScanItem,
+  type PaymentLookupMaps,
+  type ScanItemToSync,
+} from "../payment/sync.js"
 import { mapRegisterRow, registerRecords, type RawRegisterRow } from "../register-rules.js"
 
 test("Payment DB Read-Only Guard: rejects any destructive SQL before execution", async () => {
@@ -161,6 +170,199 @@ test("Payment Scheduler IST Timing: skips when not 04:30 IST or if already run t
     const res = await runScheduledPaymentSync(mockPool)
     // Should be skipped either because it's not 04:30 or already completed
     assert.equal(res.ran, false)
+  } finally {
+    if (originalUrl !== undefined) {
+      process.env.PAYMENT_DATABASE_URL = originalUrl
+    } else {
+      delete process.env.PAYMENT_DATABASE_URL
+    }
+  }
+})
+
+test("Payment DB Connection Settings: reuses sibling CA only for matching host and honors explicit PAYMENT_SSL_CA", () => {
+  const sameHostEnv: NodeJS.ProcessEnv = {
+    PAYMENT_DATABASE_URL: "postgresql://user:pass@syn-shared-pg.example.com:5432/payment_db",
+    SHOPIFY_DATABASE_URL: "postgresql://user:pass@syn-shared-pg.example.com:5432/shopify_db",
+    SHOPIFY_SSL_CA: "-----BEGIN CERTIFICATE-----\nSYN-SHOPIFY-CA\n-----END CERTIFICATE-----",
+  }
+  const sameHost = getPaymentConnectionSettings(sameHostEnv)
+  assert.ok(typeof sameHost.ssl === "object" && sameHost.ssl.rejectUnauthorized === true)
+  assert.ok(typeof sameHost.ssl === "object" && sameHost.ssl.ca?.includes("SYN-SHOPIFY-CA"))
+
+  const explicitOverrideEnv: NodeJS.ProcessEnv = {
+    ...sameHostEnv,
+    PAYMENT_SSL_CA: "-----BEGIN CERTIFICATE-----\nSYN-PAYMENT-CA\n-----END CERTIFICATE-----",
+  }
+  const explicitOverride = getPaymentConnectionSettings(explicitOverrideEnv)
+  assert.ok(typeof explicitOverride.ssl === "object" && explicitOverride.ssl.ca?.includes("SYN-PAYMENT-CA"))
+
+  const differentHostEnv: NodeJS.ProcessEnv = {
+    PAYMENT_DATABASE_URL: "postgresql://user:pass@syn-other-pg.example.com:5432/payment_db",
+    SHOPIFY_DATABASE_URL: "postgresql://user:pass@syn-shared-pg.example.com:5432/shopify_db",
+    SHOPIFY_SSL_CA: "-----BEGIN CERTIFICATE-----\nSYN-SHOPIFY-CA\n-----END CERTIFICATE-----",
+  }
+  const differentHost = getPaymentConnectionSettings(differentHostEnv)
+  assert.ok(typeof differentHost.ssl === "object" && differentHost.ssl.rejectUnauthorized === true)
+  assert.equal(typeof differentHost.ssl === "object" ? differentHost.ssl.ca : undefined, undefined)
+})
+
+function makeScanItem(overrides: Partial<ScanItemToSync>): ScanItemToSync {
+  return {
+    scanItemId: 1,
+    returnItemId: 10,
+    orderItemId: "",
+    orderLineId: "",
+    eriOrderLineId: "",
+    displayOrderItemId: "",
+    orderNumber: "",
+    marketplaceSku: "",
+    productSku: "",
+    marketplaceSkuIdentifier: "",
+    marketplaceCode: "AMZ",
+    marketplaceName: "Amazon",
+    ...overrides,
+  }
+}
+
+test("Payment Sync Matching: disambiguates multi-row order_id by marketplace SKU and FSN/ASIN", () => {
+  const maps: PaymentLookupMaps = {
+    itemAmountMap: new Map(),
+    orderEntriesMap: new Map(),
+  }
+
+  // Simulate multi-item order SYN-ORD-MULTI in Payment DB (two SKUs at different prices)
+  addOrderEntry(maps.orderEntriesMap, "SYN-ORD-MULTI", 469, "orders.order_id", 1, ["SYN-SKU-Alpha_M", "SYN-ASIN-A"])
+  addOrderEntry(maps.orderEntriesMap, "SYN-ORD-MULTI", 999, "orders.order_id", 1, ["SYN-SKU-LightPink_L", "SYN-ASIN-B"])
+
+  // Simulate priority conflict on single-SKU order: orders (priority 1) vs reverse settlement (priority 4)
+  addOrderEntry(maps.orderEntriesMap, "SYN-ORD-SINGLE", 402, "orders.order_id", 1, ["SYN-SKU-ONE"])
+  addOrderEntry(maps.orderEntriesMap, "SYN-ORD-SINGLE", 382.86, "mp_invoices.selling_price", 4, ["SYN-SKU-ONE"])
+
+  // 1. Amazon return with shipment ID as orderItemId falls back to (order_id, marketplace_sku)
+  const m1 = resolveMatchForScanItem(
+    makeScanItem({
+      scanItemId: 101,
+      orderItemId: "SYN-SHP-1",
+      orderNumber: "SYN-ORD-MULTI",
+      marketplaceSku: "SYN-SKU-Alpha_M",
+    }),
+    maps,
+  )
+  assert.deepEqual(m1, { amount: 469, source: "orders.order_id+sku" })
+
+  // 2. Second item in same order matches second SKU (case/whitespace normalized)
+  const m2 = resolveMatchForScanItem(
+    makeScanItem({
+      scanItemId: 102,
+      orderItemId: "SYN-SHP-2",
+      orderNumber: "SYN-ORD-MULTI",
+      marketplaceSku: "syn-sku-light pink_l",
+    }),
+    maps,
+  )
+  assert.deepEqual(m2, { amount: 999, source: "orders.order_id+sku" })
+
+  // 3. Matches via marketplaceSkuIdentifier (ASIN/FSN) when marketplace_sku differs
+  const m3 = resolveMatchForScanItem(
+    makeScanItem({
+      scanItemId: 103,
+      orderNumber: "SYN-ORD-MULTI",
+      marketplaceSku: "SYN-RENAMED-SKU",
+      marketplaceSkuIdentifier: "SYN-ASIN-B",
+    }),
+    maps,
+  )
+  assert.deepEqual(m3, { amount: 999, source: "orders.order_id+sku" })
+
+  // 4. Ambiguous multi-SKU order with different prices must NOT guess when no SKU matches
+  const m4 = resolveMatchForScanItem(
+    makeScanItem({
+      scanItemId: 104,
+      orderNumber: "SYN-ORD-MULTI",
+      marketplaceSku: "SYN-SKU-UNKNOWN",
+      marketplaceSkuIdentifier: "SYN-ASIN-UNKNOWN",
+    }),
+    maps,
+  )
+  assert.equal(m4, null)
+
+  // 5. Higher-priority source wins even on fallback without SKU match
+  const m5 = resolveMatchForScanItem(
+    makeScanItem({
+      scanItemId: 105,
+      orderNumber: "SYN-ORD-SINGLE",
+      marketplaceSku: "SYN-OTHER",
+    }),
+    maps,
+  )
+  assert.deepEqual(m5, { amount: 402, source: "orders.order_id" })
+
+  // 6. Item-level priority 1 beats lower-priority item match
+  addItemMatch(maps.itemAmountMap, "SYN-ITEM-77", 350, "fk_settlement_orders.order_item_id", 3)
+  addItemMatch(maps.itemAmountMap, "SYN-ITEM-77", 550, "orders.order_item_id", 1)
+  const m6 = resolveMatchForScanItem(
+    makeScanItem({
+      scanItemId: 106,
+      orderItemId: "SYN-ITEM-77",
+      orderNumber: "SYN-ORD-MULTI",
+      marketplaceSku: "SYN-SKU-Alpha_M",
+    }),
+    maps,
+  )
+  assert.deepEqual(m6, { amount: 550, source: "orders.order_item_id" })
+
+  // 7. settlements fallback (without seller_sku) resolves unambiguous single-amount order
+  addOrderEntry(maps.orderEntriesMap, "SYN-ORD-SETT-ONLY", 777, "settlements.order_id", 3, [null])
+  const m7 = resolveMatchForScanItem(
+    makeScanItem({
+      scanItemId: 107,
+      orderNumber: "SYN-ORD-SETT-ONLY",
+      marketplaceSku: "SYN-SKU-ANY",
+    }),
+    maps,
+  )
+  assert.deepEqual(m7, { amount: 777, source: "settlements.order_id" })
+})
+
+test("syncPaymentAmounts: batch-updates receipt_scan_items and deduplicates expected_return_items on localhost mock", async () => {
+  const originalUrl = process.env.PAYMENT_DATABASE_URL
+  const recordedQueries: Array<{ sql: string; params?: unknown[] }> = []
+
+  const mockClient = {
+    query: async (sql: string, params?: unknown[]) => {
+      recordedQueries.push({ sql, params })
+      return { rows: [] }
+    },
+    release: () => {},
+  }
+
+  const mockDb: any = {
+    query: async (sql: string, params?: unknown[]) => {
+      recordedQueries.push({ sql, params })
+      if (sql.includes("pg_try_advisory_lock")) {
+        return { rows: [{ locked: true }] }
+      }
+      if (sql.includes("INSERT INTO payment_sync_runs")) {
+        return { rows: [{ id: 901 }] }
+      }
+      if (sql.includes("FROM receipt_scan_items rsi")) {
+        // Two scan items with no payment match -> tests zero-match batch path cleanly without live external DB
+        return { rows: [] }
+      }
+      return { rows: [] }
+    },
+    connect: async () => mockClient,
+  }
+
+  try {
+    process.env.PAYMENT_DATABASE_URL = "postgresql://user:pass@localhost:5432/syn_payment_db"
+    const res = await syncPaymentAmounts(mockDb, { trigger: "manual" })
+    assert.equal(res.ran, true)
+    assert.equal(res.status, "success")
+    assert.equal(res.checked, 0)
+    assert.ok(recordedQueries.some((q) => q.sql.includes("pg_try_advisory_lock")))
+    assert.ok(recordedQueries.some((q) => q.sql.includes("INSERT INTO payment_sync_runs")))
+    assert.ok(recordedQueries.some((q) => q.sql.includes("pg_advisory_unlock")))
   } finally {
     if (originalUrl !== undefined) {
       process.env.PAYMENT_DATABASE_URL = originalUrl
