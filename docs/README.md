@@ -2,6 +2,9 @@
 
 Start at [AGENTS.md](../AGENTS.md), then [notes/agent-handoff.md](notes/agent-handoff.md) (current state, verification, handoff protocol).
 
+## Branches
+Four permanent branches only, never a new one (AGENTS.md rule 22): `main` (protected, PR only), `mobile-app` (`android/`), `desktop-app` (`desktop/`, `desktop-agent/`, installer), `web-app` (`src/`, `server/`, CI, docs). Workflow: [DEVELOPMENT.md](DEVELOPMENT.md#branch-and-pull-request-conventions); per-area flow in [MOBILE-APP.md §5](MOBILE-APP.md#5-branch-pull-request--release-flow), [DESKTOP-APP.md](DESKTOP-APP.md#how-releases-are-made-why-an-update-always-exists) and [DEPLOYMENT_DOCKER_HOSTINGER.md §5](DEPLOYMENT_DOCKER_HOSTINGER.md#5-ongoing-updates-via-github-pr-and-actions).
+
 ## System
 - [ARCHITECTURE.md](ARCHITECTURE.md) — modules, routes, schema, schedulers, mobile/desktop clients.
 - [API.md](API.md) — route contract, auth, automation agent routes, error shapes.
@@ -15,7 +18,7 @@ Start at [AGENTS.md](../AGENTS.md), then [notes/agent-handoff.md](notes/agent-ha
 - [MEESHO_CLAIM_AUTOMATION.md](MEESHO_CLAIM_AUTOMATION.md) — Meesho filing flow, evidence, ticket sync.
 
 ## Mobile (Android)
-- [MOBILE-APP.md](MOBILE-APP.md) — Claim Image Store, Brandfetch vector logos, CameraX Guided Photo Studio, quality checks, post-capture issue switching, and APK OTA updates.
+- [MOBILE-APP.md](MOBILE-APP.md) — Claim Image Store, Brandfetch vector logos, CameraX Guided Photo Studio, quality checks, post-capture issue switching, APK OTA updates, and the `mobile-app` branch → PR → release flow.
 
 ## Operations
 - [DEPLOYMENT_DOCKER_HOSTINGER.md](DEPLOYMENT_DOCKER_HOSTINGER.md), [PRODUCTION-DEPLOYMENT.md](PRODUCTION-DEPLOYMENT.md) — production deploys.

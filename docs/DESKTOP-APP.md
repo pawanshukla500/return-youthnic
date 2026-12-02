@@ -113,6 +113,11 @@ running in the tray.
 
 ### How releases are made (why an update always exists)
 
+- All desktop app, engine, and installer work happens on the single permanent
+  **`desktop-app`** branch — never create a new ad-hoc branch (replaces legacy
+  `desktop` and typo `destop-app`, AGENTS.md rule 22). Sync `desktop-app` from
+  `origin/main`, push commits to `desktop-app`, open a Pull Request into
+  protected `main`, and merge with a standard merge commit.
 - Every change that touches the desktop app, the engine, or the installer must
   bump `package.json`'s version — the CI on the PR fails without it
   ("Require a version bump for desktop changes"). A same-version rebuild is

@@ -130,16 +130,19 @@ certbot --nginx -d return.youthnic.shop
 
 ## 5. Ongoing Updates via GitHub PR and Actions
 
-Whenever you want to add a feature or fix a bug:
-1. Create a feature branch: `git checkout -b feature/my-update`.
-2. Commit your changes and push: `git push origin feature/my-update`.
-3. Open a **Pull Request (PR)** to `main`.
-4. **Automated CI Validation**:
-   - TypeScript Typecheck
-   - Production Vite Bundle
-   - Automated Test Suite (303 tests)
+This repository uses **four permanent branches** (`main`, `web-app`, `desktop-app`, `mobile-app`) — **never create a new ad-hoc branch** (AGENTS.md rule 22). Whenever you want to add a web/server feature or fix a bug:
+1. Sync the permanent `web-app` branch from `main`:
+   ```bash
+   git fetch origin && git checkout web-app && git merge --ff-only origin/web-app && git merge origin/main
+   ```
+2. Commit your changes and push: `git push origin web-app`.
+3. Open a **Pull Request (PR)** from `web-app` to `main`.
+4. **Automated CI Validation** (enforced by `main` branch protection):
+   - TypeScript Typecheck (all 4 tsconfig projects)
+   - Production Vite & Server Bundle
+   - Automated Test Suite (including PostgreSQL 16 database checks)
    - Docker Container Build verification
-5. Once approved, **Merge PR to `main`**.
+5. Once checks pass and conversations are resolved, **Merge PR to `main`** with a standard merge commit (never squash/rebase), then fast-forward `web-app` from `origin/main`.
 6. The `Deploy Return APP to Production VPS` workflow triggers automatically:
    - Transmits package to VPS
    - Executes `docker compose up -d --build`

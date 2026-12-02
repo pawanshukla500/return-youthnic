@@ -1,13 +1,24 @@
-<!-- Updated 2026-11-14. Desktop app 1.3.5 ships the bundled React renderer (returnapp://desktop). Android latest tag v1.0.63. -->
+<!-- Updated 2026-12-02. Desktop app 1.3.30 ships the bundled React renderer (returnapp://desktop). Android latest tag v1.0.80. Fixed 4-branch model: main (protected), mobile-app, desktop-app, web-app. -->
 # return-scanning-app
 
 A return scanning app for VB Exports. Marketplace return reports (Myntra VB and Myntra EJ, Flipkart, Meesho, Amazon, and Ajio) are loaded as lookup data, one account at a time. A scan then records what physically arrived in the return scan register, which is the permanent record. The app also stores channel listings and master SKUs from the OMSGuru API, for product titles and images.
 
-**Status (2026-11-20):** CI runs all 1,063 tests green, including the database checks (run 44709178257 at `6e78165`); locally the database checks skip without `TEST_DATABASE_URL`. Deployed to production VPS (`https://return.youthnic.shop`). Native Android app latest tag `v1.0.80` (the server fallback manifest follows it). Windows desktop app at `1.3.10`: a bundled React renderer (the app window never loads the engine dashboard page), Meesho fully automatic filing with per-ticket follow-up tracking, an in-app update download with a confirmed **Run installer**, DPAPI-encrypted local key storage, and a graphify code knowledge map; unsigned NSIS installers publish as GitHub Release `desktop-v1.3.5.*`. GitHub keeps only the newest two releases of each family (`v1.0.*` Android, `desktop-v*` desktop). See [docs/notes/agent-handoff.md](docs/notes/agent-handoff.md).
+**Status (2026-12-02):** Local verification passes `npm run typecheck` (4 projects), `npm run build`, and `npm test` (1,295 tests across 106 suites: 1,222 pass, 0 fail, 73 skipped locally without `TEST_DATABASE_URL`); GitHub Actions CI (`Verify Web & API`) runs all checks including PostgreSQL 16 database tests. Deployed to production VPS (`https://return.youthnic.shop`). Native Android app latest tag `v1.0.80` (the server fallback manifest follows it; release APK publishing on `push: main` awaits the remaining GitHub signing secrets). Windows desktop app at `1.3.30` (`desktop-v1.3.30.213`, previous rollback `desktop-v1.3.29.206`): bundled React renderer (the app window never loads the engine dashboard page), Meesho fully automatic filing with per-ticket follow-up tracking, in-app update download with confirmed **Run installer**, DPAPI-encrypted local key storage, and a graphify code knowledge map. GitHub keeps only the newest two releases of each family (`v1.0.*` Android, `desktop-v*` desktop). See [docs/notes/agent-handoff.md](docs/notes/agent-handoff.md).
 
 ## For agents
 
 Start at [AGENTS.md](AGENTS.md). It lists the documents to read, in order, and the rules that must not be broken. The full handoff, with the current state and how to verify it, is in [docs/notes/agent-handoff.md](docs/notes/agent-handoff.md).
+
+## Git branches & pull requests
+
+This repository enforces **exactly four permanent branches** locally and on GitHub (**never create new ad-hoc branches**):
+
+- **`main`** — Protected production branch (PR required, green `Verify Web & API` CI required, no direct push, no force-push, no deletion).
+- **`mobile-app`** — Native Android scanner (`android/`, `data/return-scan-release.json`, `server/mobile-release.ts`).
+- **`desktop-app`** — Windows Desktop app & automation engine (`desktop/`, `desktop-agent/`, `deploy/engine/`, `build/`).
+- **`web-app`** — Web Console (`src/`), Backend API/Server (`server/`), DB schemas, scripts, CI, and docs.
+
+Sync your area branch from `main`, push commits there, open a PR to `main`, and merge with a standard merge commit. See [AGENTS.md](AGENTS.md#git-branch-policy-mandatory--no-new-branches) and [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#branch-and-pull-request-conventions).
 
 ## Installation
 
@@ -68,7 +79,7 @@ The web app has six pages. The Admin page is shown to administrators only.
 ## Native Mobile & Desktop Clients
 
 - **Native Android Scanner (`android/`)**: Built in Kotlin with CameraX for rapid hardware-grade barcode scanning, runtime camera permissions, photo & 480p SD unboxing video evidence capture, visual upload progress dialogs, instant "Start Again with Zero" form reset, and automated in-app updates (latest tag `v1.0.80`, fallback manifest `v1.0.80`, `versionCode: 10080`) synchronized with GitHub Releases. Only the newest two `v1.0.*` releases are kept.
-- **Windows Desktop Application (`desktop/` & `desktop-agent/`)**, source `1.3.5`. Full install/operate/troubleshoot guide: [docs/DESKTOP-APP.md](docs/DESKTOP-APP.md); renderer architecture: [docs/DESKTOP-RENDERER.md](docs/DESKTOP-RENDERER.md):
+- **Windows Desktop Application (`desktop/` & `desktop-agent/`, branch `desktop-app`)**, source `1.3.30`. Full install/operate/troubleshoot guide: [docs/DESKTOP-APP.md](docs/DESKTOP-APP.md); renderer architecture: [docs/DESKTOP-RENDERER.md](docs/DESKTOP-RENDERER.md):
   - **Bundled React desktop UI**: the app window loads a genuine packaged renderer — React 19 + TypeScript (strict) + Vite + Tailwind in `desktop/renderer/`, served by the Electron main process at the privileged `returnapp://desktop` scheme with its own offline/connecting state — never the engine's server-rendered dashboard page (that HTML stays only for headless Linux browsers). Build it with `npm run desktop:renderer:build` (dev server: `npm run desktop:renderer:dev`, port 5180); `npm run desktop:dist` builds the renderer first, then the NSIS installer.
   - **Windows setup file**: Windows NSIS (`Return.App.Setup.<version>.exe`, per-machine, Desktop + Start Menu shortcuts). Built by `.github/workflows/desktop-release.yml` (Windows runner) and published as one `desktop-v*` release. No Chrome or Edge install is needed — the supplier browser ships inside the app. Only the newest two `desktop-v*` releases are kept, and they are never marked "Latest" so the Android APK keeps that badge for in-app updates.
   - **Panel-wise continuous filing**: six isolated supplier panels (Meesho, Flipkart, Amazon, Myntra VB, Myntra EJ, Ajio), each with its own login cookies and queue. The worker rotates round-robin, so a panel waiting on OTP/CAPTCHA or cooling down never blocks the others; held panels rejoin from the dashboard (`GET /api/panels`). Meesho is fully automated; other panels run assisted (prepare + evidence, operator confirms submit).

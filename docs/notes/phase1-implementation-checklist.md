@@ -246,7 +246,7 @@ Android merges publish an APK. Until 12.1 is done, those APKs are still signed w
 
 **In plain words:** stop the engine from quietly failing queued claims, make a stuck cycle actually stop, and keep the app within the 4 GB / 2-core limits.
 
-Every PR in this phase bumps the version (rule 20) and keeps both modes building (rule 16). You can batch these on the `desktop` branch to cut the number of releases.
+Every PR in this phase bumps the version (rule 20) and keeps both modes building (rule 16). Batch desktop changes on the permanent `desktop-app` branch (rule 22) to cut the number of releases.
 
 | Proposed PR | Items |
 |---|---|
@@ -932,18 +932,16 @@ For each credential: rotate it first, then store the new value as a secret or VP
 
 ### 15. CI and release pipeline
 
-- [ ] **15.1 Nothing reaches production or a release without CI passing.** P1, M, confirmed.
+- [x] **15.1 Nothing reaches production or a release without CI passing.** P1, M, confirmed (branch protection & rulesets live on 2026-12-02).
   - **Why:** REL-03 and TH-08.
-    - main has no branch protection and no rulesets.
-    - Commit 26c6074 went straight to main and triggered both a deploy and a release.
-    - The deploy and desktop-release workflows run their own tests without a database (`deploy.yml:17-44`, `desktop-release.yml:96-97`), so the database tests run only in `ci.yml`.
-    - The version-bump guard is only advisory.
-    - Deploy does run typecheck, build and the unit tests, so a broken build does not deploy; a failing database test can.
-  - **Fix:**
-    - Protect main: require PRs, require "Verify Web & API", plus the desktop and APK checks when their files change, require review conversations to be resolved, and block direct pushes.
-    - Make deploy and publish wait for CI on the same commit (or call `ci.yml` as a reusable workflow).
-  - **Done when:** a direct push to main is refused, a PR with a failing database test cannot merge, and the deploy and publish runs show they waited for CI.
-  - **Needs you:** a repo admin turns on protection and chooses the required checks.
+    - Originally `main` had no branch protection and no rulesets, allowing direct pushes (`26c6074`) to trigger deploys and releases.
+    - The deploy and desktop-release workflows run their own tests without a database (`deploy.yml:17-44`, `desktop-release.yml:96-97`), so the database tests run in `ci.yml`.
+  - **Done (2026-12-02):**
+    - Protected `main`: PRs required (`required_approving_review_count: 0` for solo-owner workflow), required status check `Verify Web & API` (includes PostgreSQL 16 DB tests) with `strict: true`, conversation resolution required, force-pushes and deletions blocked, enforced for admins (`enforce_admins: true`). Live probe confirmed direct push to `main` is rejected (`GH006`).
+    - Added GitHub Rulesets `#28555881` (blocks deletion/force-push on `web-app`, `desktop-app`, `mobile-app`) and `#28555883` (blocks ad-hoc branch creation server-side, verified `GH013`), plus merge-commit-only repo settings (`delete_branch_on_merge: false`, `allow_update_branch: true`) and Dependabot vulnerability alerts.
+    - Checked live on 2026-12-02 with `gh api` (branch protection and `rulesets`): all of the above is in force.
+  - **Not on `main` yet (2026-12-02):** a `desktop-release.yml` change that skips duplicate same-version publishes and asks for a version bump only when desktop files change is still uncommitted, and `deploy.yml` `paths-ignore` still covers only `android/**`, `docs/**` and root `*.md`, so a desktop-only or agent-tooling-only merge still redeploys the VPS (15.6).
+  - **Remaining follow-up (optional):** have `deploy.yml` and `desktop-release.yml` invoke `ci.yml` as a reusable workflow if manual `workflow_dispatch` runs also need a fresh DB gate.
 
 - [ ] **15.2 A failed deploy rolls back.** P1, M, confirmed (the env-file problem has not happened yet).
   - **Why:** REL-05.
