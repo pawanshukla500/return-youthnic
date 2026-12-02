@@ -32,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import shop.youthnic.returnscan.R
+import shop.youthnic.returnscan.ReturnScanApp
 import shop.youthnic.returnscan.claim.EvidenceUploads
 import shop.youthnic.returnscan.data.ImageCache
 import shop.youthnic.returnscan.databinding.ActivityClaimPhotoBinding
@@ -416,7 +417,7 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
             ContextCompat.getMainExecutor(this),
             object : ImageCapture.OnImageSavedCallback {
                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    Cue.beepAndVibrate(this@ClaimPhotoCaptureActivity, isSuccess = true)
+                    (application as ReturnScanApp).soundManager.play(Cue.OK)
                     processCapturedFile(slot, file)
                 }
 

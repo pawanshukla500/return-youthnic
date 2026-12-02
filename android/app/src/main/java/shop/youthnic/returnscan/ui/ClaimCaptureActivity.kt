@@ -934,7 +934,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             }
             return
         }
-        // Optional extra photos or one-tap submit when all required slots are ready
+        // Optional extra photos only when a slot still has capacity; claim submission stays exclusively on Submit
         val firstPhoto = slots.firstOrNull { it.canAddMore }
         if (firstPhoto != null) {
             if (!startCaptureFor(firstPhoto.fieldKey)) return
@@ -942,7 +942,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 launchGuidedPhotoStudio(firstPhoto.fieldKey, guidedMode = true)
             }
         } else {
-            submitCompleteClaim()
+            showMessage("All evidence slots are filled. Tap Submit Claim below.")
         }
     }
 
@@ -954,7 +954,9 @@ class ClaimCaptureActivity : AppCompatActivity() {
             have >= maxOf(1, f.minCount)
         }
         val requiredTotal = requiredFields.size
-        val nextPhoto = ClaimPhotoQuality.nextPendingPhotoSlot(photoSlotSpecsForStudio())
+        val studioSlots = photoSlotSpecsForStudio()
+        val nextPhoto = ClaimPhotoQuality.nextPendingPhotoSlot(studioSlots)
+        val canCaptureExtraPhoto = studioSlots.any { it.canAddMore }
         val missingVideo = currentEvidenceFields.firstOrNull { f ->
             f.fieldType == "video" && f.required &&
                 ((capturedFiles[f.fieldKey]?.size ?: 0) + (saved[f.fieldKey] ?: 0)) < maxOf(1, f.minCount)
@@ -972,14 +974,17 @@ class ClaimCaptureActivity : AppCompatActivity() {
         val totalCaptured = capturedFiles.values.sumOf { it.size }
         when {
             nextPhoto != null -> {
+                binding.btnStartGuidedCapture.visibility = View.VISIBLE
                 binding.btnStartGuidedCapture.text = "Auto-Capture Next: ${nextPhoto.fieldLabel}  →"
                 binding.btnSubmitClaim.text = "Submit Claim & Upload Images"
             }
             missingVideo != null -> {
+                binding.btnStartGuidedCapture.visibility = View.VISIBLE
                 binding.btnStartGuidedCapture.text = "Record Required Video: ${missingVideo.fieldLabel}  →"
                 binding.btnSubmitClaim.text = "Submit Claim & Upload Images"
             }
             else -> {
+                binding.btnStartGuidedCapture.visibility = if (canCaptureExtraPhoto) View.VISIBLE else View.GONE
                 binding.btnStartGuidedCapture.text = "Capture Extra Photo (Optional)"
                 binding.btnSubmitClaim.text = if (totalCaptured > 0) {
                     "✓ All Ready — Submit Claim ($totalCaptured file${if (totalCaptured == 1) "" else "s"})"
