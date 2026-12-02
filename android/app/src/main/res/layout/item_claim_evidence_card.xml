@@ -103,6 +103,22 @@
                 app:tint="@color/verdict_stop" />
         </LinearLayout>
 
+        <!-- Multi-photo thumbnail strip when multiple images are captured for a slot -->
+        <HorizontalScrollView
+            android:id="@+id/scrollEvidenceGallery"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:scrollbars="none"
+            android:visibility="gone">
+
+            <LinearLayout
+                android:id="@+id/layoutEvidenceGallery"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal" />
+        </HorizontalScrollView>
+
         <!-- Capture / Select Buttons -->
         <LinearLayout
             android:id="@+id/layoutEvidenceActions"
@@ -118,7 +134,7 @@
                 android:layout_height="48dp"
                 android:layout_marginEnd="8dp"
                 android:layout_weight="1"
-                android:text="Take Photo"
+                android:text="Click Photo"
                 android:textAllCaps="false"
                 android:textColor="@color/claim_primary"
                 app:cornerRadius="8dp"

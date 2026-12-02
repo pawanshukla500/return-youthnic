@@ -1,0 +1,543 @@
+package shop.youthnic.returnscan.claim
+
+import shop.youthnic.returnscan.data.ClaimFieldTemplate
+import shop.youthnic.returnscan.data.ClaimPayload
+import shop.youthnic.returnscan.data.ClaimReturnLookup
+import shop.youthnic.returnscan.data.MarketplaceAccount
+import java.util.Locale
+
+/**
+ * Single source of truth for the six marketplaces in the Mobile Claim Image Store:
+ * Meesho, Myntra VB, Myntra EJ, Amazon, Ajio, and Flipkart.
+ *
+ * Pure Kotlin with no Android UI classes so JVM unit tests cover every rule, label,
+ * issue mapping, default slot template, required-evidence check, and account filter.
+ */
+object ClaimMarketplaceConfig {
+
+    enum class Key {
+        MEESHO,
+        MYNTRA_VB,
+        MYNTRA_EJ,
+        AMAZON,
+        AJIO,
+        FLIPKART
+    }
+
+    data class IssueOption(
+        val code: String,
+        val label: String
+    )
+
+    data class MarketplaceSpec(
+        val key: Key,
+        val displayName: String,
+        val accountBadge: String,
+        val subtitle: String,
+        val storeBadge: String,
+        val accentHex: String,
+        val softBgHex: String,
+        val tatDays: Int,
+        val orderFieldLabel: String,
+        val orderFieldHint: String,
+        val packetIdHelp: String,
+        val brandfetchDomain: String,
+        val brandfetchId: String,
+        val supportsAutoFiling: Boolean,
+        val issues: List<IssueOption>
+    )
+
+    /** One marketplace card rendered inside the Claim Image Store, bound to the user's scoped account. */
+    data class StoreEntry(
+        val spec: MarketplaceSpec,
+        val accountId: Int,
+        val accountName: String,
+        val accentHex: String
+    )
+
+    data class TitleAndDescription(
+        val title: String,
+        val description: String
+    )
+
+    val MEESHO_ISSUES: List<IssueOption> = listOf(
+        IssueOption("wrong_return", "I have received wrong return"),
+        IssueOption("missing_items", "Item/s are missing in my return"),
+        IssueOption("wrong_barcode_rto", "I have received a wrong barcoded package in RTO"),
+        IssueOption("damaged_return", "I have received damaged return"),
+        IssueOption("used_product", "I have received used product as return")
+    )
+
+    val MYNTRA_ISSUES: List<IssueOption> = listOf(
+        IssueOption("wrong_return", "Wrong Customer Return"),
+        IssueOption("missing_items", "Missing Item / Components"),
+        IssueOption("wrong_barcode_rto", "Wrong-Barcoded RTO"),
+        IssueOption("non_barcode_rto", "Non-Barcoded RTO"),
+        IssueOption("damaged_return", "Damaged Return"),
+        IssueOption("used_product", "Used Product / Tag Loop Broken")
+    )
+
+    val FLIPKART_ISSUES: List<IssueOption> = listOf(
+        IssueOption("wrong_return", "Wrong Item Received"),
+        IssueOption("missing_items", "Item Missing / Partial Item Received"),
+        IssueOption("damaged_return", "Damaged Product Received"),
+        IssueOption("used_product", "Used / Old Product Received"),
+        IssueOption("wrong_barcode_rto", "Wrong Item in RTO / Courier Label Tampered")
+    )
+
+    val AMAZON_ISSUES: List<IssueOption> = listOf(
+        IssueOption("wrong_return", "Wrong / Different Item Returned"),
+        IssueOption("missing_items", "Missing Item / Empty Package"),
+        IssueOption("damaged_return", "Damaged / Defective Return"),
+        IssueOption("used_product", "Used / Unsellable Item Returned"),
+        IssueOption("wrong_barcode_rto", "Wrong Barcode / LPN Mismatch")
+    )
+
+    val AJIO_ISSUES: List<IssueOption> = listOf(
+        IssueOption("wrong_return", "Wrong Product Received"),
+        IssueOption("missing_items", "Missing Item / Empty Packet"),
+        IssueOption("damaged_return", "Damaged / Defective Product"),
+        IssueOption("used_product", "Used / Worn Product Received"),
+        IssueOption("wrong_barcode_rto", "Wrong Barcode / RTO Mismatch")
+    )
+
+    val ALL: List<MarketplaceSpec> = listOf(
+        MarketplaceSpec(
+            key = Key.MEESHO,
+            displayName = "Meesho",
+            accountBadge = "",
+            subtitle = "Auto Claim Filing & Image Store",
+            storeBadge = "Auto + Store",
+            accentHex = "#E01A59",
+            softBgHex = "#FDF2F8",
+            tatDays = 7,
+            orderFieldLabel = "Sub Order Number *",
+            orderFieldHint = "Sub Order Number",
+            packetIdHelp = "Correct Packet ID entry is mandatory for accurate claims resolution. If you don't have Packet ID then enter NA in the above field.",
+            brandfetchDomain = "meesho.com",
+            brandfetchId = "idyeTDctmi",
+            supportsAutoFiling = true,
+            issues = MEESHO_ISSUES
+        ),
+        MarketplaceSpec(
+            key = Key.MYNTRA_VB,
+            displayName = "Myntra VB",
+            accountBadge = "VB",
+            subtitle = "VB Exports · SPF Claim Image Store",
+            storeBadge = "Image Store",
+            accentHex = "#F13AB1",
+            softBgHex = "#FDF2F8",
+            tatDays = 7,
+            orderFieldLabel = "Order / Packet ID *",
+            orderFieldHint = "Myntra VB Order or Item ID",
+            packetIdHelp = "Enter the outer Myntra bag / packet barcode if visible, or leave NA.",
+            brandfetchDomain = "myntra.com",
+            brandfetchId = "idDW82Qwj2",
+            supportsAutoFiling = false,
+            issues = MYNTRA_ISSUES
+        ),
+        MarketplaceSpec(
+            key = Key.MYNTRA_EJ,
+            displayName = "Myntra EJ",
+            accountBadge = "EJ",
+            subtitle = "Ethnic Junction · SPF Claim Image Store",
+            storeBadge = "Image Store",
+            accentHex = "#C026D3",
+            softBgHex = "#FAF5FF",
+            tatDays = 7,
+            orderFieldLabel = "Order / Packet ID *",
+            orderFieldHint = "Myntra EJ Order or Item ID",
+            packetIdHelp = "Enter the outer Myntra bag / packet barcode if visible, or leave NA.",
+            brandfetchDomain = "myntra.com",
+            brandfetchId = "idDW82Qwj2",
+            supportsAutoFiling = false,
+            issues = MYNTRA_ISSUES
+        ),
+        MarketplaceSpec(
+            key = Key.AMAZON,
+            displayName = "Amazon",
+            accountBadge = "",
+            subtitle = "SAFE-T Claim Image Store",
+            storeBadge = "Image Store",
+            accentHex = "#FF9900",
+            softBgHex = "#FFF7ED",
+            tatDays = 15,
+            orderFieldLabel = "Amazon Order ID *",
+            orderFieldHint = "Amazon Order ID",
+            packetIdHelp = "Enter the Amazon LPN / return parcel ID if present on the label, or leave NA.",
+            brandfetchDomain = "amazon.in",
+            brandfetchId = "idawOgYOsG",
+            supportsAutoFiling = false,
+            issues = AMAZON_ISSUES
+        ),
+        MarketplaceSpec(
+            key = Key.AJIO,
+            displayName = "Ajio",
+            accountBadge = "",
+            subtitle = "Ajio Return Claim Image Store",
+            storeBadge = "Image Store",
+            accentHex = "#2C4152",
+            softBgHex = "#F1F5F9",
+            tatDays = 7,
+            orderFieldLabel = "Ajio Order / Return ID *",
+            orderFieldHint = "Ajio Order or Return ID",
+            packetIdHelp = "Enter the outer Ajio package barcode if present, or leave NA.",
+            brandfetchDomain = "ajio.com",
+            brandfetchId = "idr5xgDFc2",
+            supportsAutoFiling = false,
+            issues = AJIO_ISSUES
+        ),
+        MarketplaceSpec(
+            key = Key.FLIPKART,
+            displayName = "Flipkart",
+            accountBadge = "",
+            subtitle = "Flipkart SPF Claim Image Store",
+            storeBadge = "Image Store",
+            accentHex = "#2874F0",
+            softBgHex = "#EFF6FF",
+            tatDays = 14,
+            orderFieldLabel = "Order Item ID *",
+            orderFieldHint = "Flipkart Order Item ID",
+            packetIdHelp = "Enter the Flipkart return packet / security bag ID if present, or leave NA.",
+            brandfetchDomain = "flipkart.com",
+            brandfetchId = "idWdImNSUt",
+            supportsAutoFiling = false,
+            issues = FLIPKART_ISSUES
+        )
+    )
+
+    val MEESHO: MarketplaceSpec = ALL.first { it.key == Key.MEESHO }
+
+    /** Resolves a marketplace name to one of the 6 Claim Image Store entries, or null for unsupported channels (e.g. Shopify). */
+    fun resolveOrNull(raw: String?): MarketplaceSpec? {
+        val norm = raw.orEmpty().trim().lowercase(Locale.US)
+        if (norm.isBlank()) return null
+        return when {
+            norm.contains("meesho") -> ALL.first { it.key == Key.MEESHO }
+            norm.contains("myntra") && (norm.contains("ej") || norm.contains("ethnic")) -> ALL.first { it.key == Key.MYNTRA_EJ }
+            norm.contains("myntra") -> ALL.first { it.key == Key.MYNTRA_VB }
+            norm.contains("amazon") -> ALL.first { it.key == Key.AMAZON }
+            norm.contains("ajio") -> ALL.first { it.key == Key.AJIO }
+            norm.contains("flipkart") -> ALL.first { it.key == Key.FLIPKART }
+            else -> null
+        }
+    }
+
+    /** Resolves a marketplace name, defaulting to Meesho when blank or unrecognized so legacy intents never break. */
+    fun fromName(raw: String?): MarketplaceSpec = resolveOrNull(raw) ?: MEESHO
+
+    fun indexOf(spec: MarketplaceSpec): Int = ALL.indexOfFirst { it.key == spec.key }.coerceAtLeast(0)
+
+    /**
+     * Builds the ordered Claim Image Store list restricted strictly to the signed-in user's scoped accounts
+     * from GET /api/accounts (Rule 1: account scope). Non-claim marketplaces (e.g. Shopify) are excluded.
+     */
+    fun storeEntriesForAccounts(accounts: List<MarketplaceAccount>): List<StoreEntry> {
+        val byKey = LinkedHashMap<Key, StoreEntry>()
+        for (account in accounts) {
+            val spec = resolveOrNull(account.name) ?: resolveOrNull(account.marketplace) ?: continue
+            if (byKey.containsKey(spec.key)) continue
+            byKey[spec.key] = StoreEntry(
+                spec = spec,
+                accountId = account.id,
+                accountName = account.name.ifBlank { spec.displayName },
+                accentHex = account.color.ifBlank { spec.accentHex }
+            )
+        }
+        return ALL.mapNotNull { byKey[it.key] }
+    }
+
+    /** True when the remembered last scanned return belongs to the tapped marketplace card. */
+    fun matchesMarketplace(savedMarketplace: String?, target: MarketplaceSpec): Boolean {
+        val resolved = resolveOrNull(savedMarketplace) ?: return false
+        return resolved.key == target.key
+    }
+
+    /** Maps a bench-scan or server-detected issue code to the best dropdown index for [spec]. */
+    fun mapDetectedIssueIndex(spec: MarketplaceSpec, issueCode: String?): Int {
+        val raw = issueCode.orEmpty().trim().lowercase(Locale.US)
+        if (raw.isBlank()) return 0
+        val canonical = when (raw) {
+            "missing", "missing_items", "missing_component", "missing_product" -> "missing_items"
+            "wrong", "wrong_return", "wrong_product" -> "wrong_return"
+            "damaged", "damaged_return", "damaged_product" -> "damaged_return"
+            "used", "used_product" -> "used_product"
+            "sku_change", "wrong_barcode_rto" -> "wrong_barcode_rto"
+            "non_barcode_rto" -> "non_barcode_rto"
+            else -> raw
+        }
+        val idx = spec.issues.indexOfFirst { it.code == canonical }
+        return if (idx >= 0) idx else 0
+    }
+
+    /**
+     * Standard 5-slot evidence fields matching the server's seeded templates:
+     *  - Meesho: schema-meesho-claims.sql (25 MB video limit)
+     *  - Myntra VB, Myntra EJ, Amazon, Ajio, Flipkart: schema-claim-automation.sql (100 MB video limit; mobile records 480p SD <= 25 MB)
+     */
+    fun defaultEvidenceFieldsFor(spec: MarketplaceSpec): List<ClaimFieldTemplate> {
+        if (spec.key == Key.MEESHO) {
+            return listOf(
+                ClaimFieldTemplate(
+                    fieldKey = "barcode_image",
+                    fieldLabel = "Barcode Image",
+                    fieldType = "image",
+                    required = false,
+                    minCount = 0,
+                    maxCount = 1,
+                    maxFileSizeMb = 25
+                ),
+                ClaimFieldTemplate(
+                    fieldKey = "product_images",
+                    fieldLabel = "Image of product received",
+                    fieldType = "image",
+                    required = true,
+                    minCount = 1,
+                    maxCount = 10,
+                    maxFileSizeMb = 25
+                ),
+                ClaimFieldTemplate(
+                    fieldKey = "reverse_waybill",
+                    fieldLabel = "Reverse Waybill",
+                    fieldType = "image",
+                    required = true,
+                    minCount = 1,
+                    maxCount = 1,
+                    maxFileSizeMb = 25
+                ),
+                ClaimFieldTemplate(
+                    fieldKey = "unboxing_video",
+                    fieldLabel = "Unpacking Video",
+                    fieldType = "video",
+                    required = true,
+                    minCount = 1,
+                    maxCount = 1,
+                    maxFileSizeMb = 25
+                ),
+                ClaimFieldTemplate(
+                    fieldKey = "attachments",
+                    fieldLabel = "Attachments",
+                    fieldType = "document",
+                    required = false,
+                    minCount = 0,
+                    maxCount = 5,
+                    maxFileSizeMb = 25
+                )
+            )
+        }
+        return listOf(
+            ClaimFieldTemplate(
+                fieldKey = "product_images",
+                fieldLabel = "Image of product received",
+                fieldType = "image",
+                required = true,
+                minCount = 1,
+                maxCount = 10,
+                maxFileSizeMb = 25
+            ),
+            ClaimFieldTemplate(
+                fieldKey = "barcode_image",
+                fieldLabel = "Barcode Image",
+                fieldType = "image",
+                required = false,
+                minCount = 0,
+                maxCount = 1,
+                maxFileSizeMb = 25
+            ),
+            ClaimFieldTemplate(
+                fieldKey = "reverse_waybill",
+                fieldLabel = "Reverse Waybill",
+                fieldType = "image",
+                required = true,
+                minCount = 1,
+                maxCount = 1,
+                maxFileSizeMb = 25
+            ),
+            ClaimFieldTemplate(
+                fieldKey = "unboxing_video",
+                fieldLabel = "Unpacking Video",
+                fieldType = "video",
+                required = true,
+                minCount = 1,
+                maxCount = 1,
+                maxFileSizeMb = 100
+            ),
+            ClaimFieldTemplate(
+                fieldKey = "attachments",
+                fieldLabel = "Attachments",
+                fieldType = "document",
+                required = false,
+                minCount = 0,
+                maxCount = 5,
+                maxFileSizeMb = 25
+            )
+        )
+    }
+
+    /**
+     * Checks active evidence slots against captured counts. Returns the first missing required slot's label,
+     * or null when every required slot satisfies its minCount.
+     */
+    fun missingRequiredFieldLabel(
+        fields: List<ClaimFieldTemplate>,
+        capturedCounts: Map<String, Int>
+    ): String? {
+        for (field in fields) {
+            if (!field.required) continue
+            val minNeeded = field.minCount.coerceAtLeast(1)
+            val count = capturedCounts[field.fieldKey] ?: 0
+            if (count < minNeeded) return field.fieldLabel
+        }
+        return null
+    }
+
+    /** Builds the claim title and description for [spec]. Meesho wording is preserved verbatim. */
+    fun buildTitleAndDescription(
+        spec: MarketplaceSpec,
+        issueCode: String,
+        issueLabel: String,
+        subOrder: String,
+        awb: String,
+        packetId: String,
+        packetState: String,
+        lookup: ClaimReturnLookup?
+    ): TitleAndDescription {
+        val cleanPacketId = packetId.ifBlank { "NA" }
+        val masterSku = ClaimPayload.sku(lookup)
+
+        if (spec.key == Key.MEESHO) {
+            val title = if (subOrder.isNotBlank()) "$issueLabel - Sub Order $subOrder" else issueLabel
+            val desc = when (issueCode) {
+                "missing_items" -> {
+                    val missingDetails = if (lookup != null && lookup.missingItems.isNotEmpty()) {
+                        ": " + lookup.missingItems.joinToString(", ") {
+                            "${it.label} (${it.quantity} × ₹${String.format(Locale.US, "%.2f", it.amountEach)} = ₹${String.format(Locale.US, "%.2f", it.amount)})"
+                        }
+                    } else {
+                        ""
+                    }
+                    val amountStr = if (lookup != null && lookup.missingAmount > 0) {
+                        "Total claim amount: ₹${String.format(Locale.US, "%.2f", lookup.missingAmount)}.\n"
+                    } else {
+                        ""
+                    }
+                    "Team,\n\n" +
+                        "Please Note This Sub Order ID $subOrder has item/s missing in the return package$missingDetails.\n" +
+                        amountStr +
+                        "Please check attached all proof and video and make sure our claim will be approved.\n\n" +
+                        "Sub Order ID: $subOrder\n" +
+                        "AWB Number: $awb\n" +
+                        "State of the packet: $packetState\n" +
+                        "Packet ID: $cleanPacketId\n\n" +
+                        "Regards,\n" +
+                        "Return Team Tullipprints"
+                }
+                "wrong_barcode_rto" -> {
+                    val itemStr = if (masterSku.isNotBlank()) " ($masterSku)" else ""
+                    "Team,\n\n" +
+                        "Please Note This Sub Order ID $subOrder has received a wrong barcoded package in RTO instead of ordered item$itemStr. Outer package barcode label does not match our return manifest. Please check attached proof and video and make sure our claim will be approved.\n\n" +
+                        "Sub Order ID: $subOrder\n" +
+                        "AWB Number: $awb\n" +
+                        "State of the packet: $packetState\n" +
+                        "Packet ID: $cleanPacketId\n\n" +
+                        "Regards,\n" +
+                        "Return Team Tullipprints"
+                }
+                "damaged_return" -> {
+                    "Team,\n\n" +
+                        "Please Note This Sub Order ID $subOrder has received damaged return product. Product arrived in physically torn / damaged condition. Please check attached proof and video and make sure our claim will be approved.\n\n" +
+                        "Sub Order ID: $subOrder\n" +
+                        "AWB Number: $awb\n" +
+                        "State of the packet: $packetState\n" +
+                        "Packet ID: $cleanPacketId\n\n" +
+                        "Regards,\n" +
+                        "Return Team Tullipprints"
+                }
+                "used_product" -> {
+                    "Team,\n\n" +
+                        "Please Note This Sub Order ID $subOrder has received used/soiled product as return instead of fresh product. Please check attached proof and video and make sure our claim will be approved.\n\n" +
+                        "Sub Order ID: $subOrder\n" +
+                        "AWB Number: $awb\n" +
+                        "State of the packet: $packetState\n" +
+                        "Packet ID: $cleanPacketId\n\n" +
+                        "Regards,\n" +
+                        "Return Team Tullipprints"
+                }
+                else -> {
+                    "Team,\n\n" +
+                        "Please Note This Sub Order ID $subOrder Has received Us the wrong please check attached all the prrof and video and and make sure we claim will be approved )\n\n" +
+                        "Sub Order ID: $subOrder\n" +
+                        "AWB Number: $awb\n" +
+                        "State of the packet: $packetState\n" +
+                        "Packet ID: $cleanPacketId\n\n" +
+                        "Regards,\n" +
+                        "Return Team Tullipprints"
+                }
+            }
+            return TitleAndDescription(title, desc)
+        }
+
+        val serverReason = lookup?.standardReasons?.firstOrNull { it.code.equals(issueCode, ignoreCase = true) }
+        val title = serverReason?.suggestedTitle?.takeIf { it.isNotBlank() }
+            ?: if (subOrder.isNotBlank()) "${spec.displayName}: $issueLabel - Order $subOrder" else "${spec.displayName}: $issueLabel"
+
+        val skuStr = if (masterSku.isNotBlank()) " (SKU: $masterSku)" else ""
+        val serverBody = serverReason?.suggestedContent?.takeIf { it.isNotBlank() }
+        val desc = if (serverBody != null) {
+            if (serverBody.contains("State of the packet:", ignoreCase = true)) {
+                serverBody
+            } else {
+                "$serverBody\nState of the packet: $packetState"
+            }
+        } else {
+            "Team,\n\n" +
+                "${spec.displayName} return claim for Order $subOrder$skuStr: $issueLabel. " +
+                "Please review the attached product images, reverse waybill, and unpacking video.\n\n" +
+                "Order ID: $subOrder\n" +
+                "AWB Number: $awb\n" +
+                "State of the packet: $packetState\n" +
+                "Packet ID: $cleanPacketId\n\n" +
+                "Regards,\n" +
+                "Return Team"
+        }
+        return TitleAndDescription(title, desc)
+    }
+
+    fun tatBannerTitle(spec: MarketplaceSpec, tatDays: Int, overdue: Boolean): String {
+        val effectiveTat = if (tatDays > 0) tatDays else spec.tatDays
+        return if (overdue) {
+            "⚠️ ${spec.displayName} Claim TAT Overdue"
+        } else {
+            "⏱️ ${spec.displayName} Claim TAT: $effectiveTat Days Inclusive"
+        }
+    }
+
+    fun guidelinesTitle(spec: MarketplaceSpec): String = "${spec.displayName} Claim Guidelines"
+
+    fun guidelinesBody(spec: MarketplaceSpec): String = when (spec.key) {
+        Key.MEESHO ->
+            "For Meesho Support tickets:\n" +
+                "• Observe and select the actual State of the packet. Unknown blocks automatic submission and needs operator review.\n" +
+                "• Turnaround time (TAT) is 7 calendar days inclusive.\n" +
+                "• Unpacking video must be recorded in 480p SD MP4 and under 25 MB.\n" +
+                "• Images of received product and reverse waybill are mandatory."
+        Key.MYNTRA_VB, Key.MYNTRA_EJ ->
+            "For ${spec.displayName} SPF Claims:\n" +
+                "• Capture clear photos of the received product, brand tag/VMS loop, outer package, and reverse waybill.\n" +
+                "• Record the 480p SD unpacking video showing the sealed parcel before opening.\n" +
+                "• Standard TAT is 7 calendar days from return receipt."
+        Key.AMAZON ->
+            "For Amazon SAFE-T Claims:\n" +
+                "• Capture the return shipping label / LPN barcode, returned item photos, and unpacking video.\n" +
+                "• Select the actual outer packet state (Intact or Tampered) before uploading evidence.\n" +
+                "• Standard SAFE-T claim window is 15 calendar days."
+        Key.AJIO ->
+            "For Ajio Return Claims:\n" +
+                "• Capture clear photos of the received item, hang tag, reverse waybill, and unpacking video.\n" +
+                "• Standard TAT is 7 calendar days from return receipt."
+        Key.FLIPKART ->
+            "For Flipkart SPF Claims:\n" +
+                "• Capture outer packaging, shipping label / reverse waybill, received product photos, and unpacking video.\n" +
+                "• Standard Flipkart SPF window is 14 calendar days from return delivery."
+    }
+}

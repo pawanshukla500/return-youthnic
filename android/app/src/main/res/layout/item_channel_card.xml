@@ -26,25 +26,58 @@
         <View
             android:id="@+id/viewChannelMarker"
             android:layout_width="5dp"
-            android:layout_height="36dp"
+            android:layout_height="38dp"
             android:background="@drawable/bg_marker"
             android:backgroundTint="@color/colorPrimary" />
+
+        <!-- Fast-load Bundled SVG Vector Brand Logo -->
+        <ImageView
+            android:id="@+id/ivChannelLogo"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:layout_marginStart="12dp"
+            android:contentDescription="Marketplace logo"
+            android:scaleType="fitCenter"
+            tools:src="@drawable/ic_logo_meesho" />
 
         <LinearLayout
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="14dp"
+            android:layout_marginStart="12dp"
             android:layout_weight="1"
             android:orientation="vertical">
 
-            <TextView
-                android:id="@+id/tvMarketplaceName"
+            <LinearLayout
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:textColor="@color/text_primary"
-                android:textSize="16sp"
-                android:textStyle="bold"
-                tools:text="Meesho" />
+                android:gravity="center_vertical"
+                android:orientation="horizontal">
+
+                <TextView
+                    android:id="@+id/tvMarketplaceName"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:textColor="@color/text_primary"
+                    android:textSize="16sp"
+                    android:textStyle="bold"
+                    tools:text="Meesho" />
+
+                <TextView
+                    android:id="@+id/tvAccountTagPill"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="6dp"
+                    android:background="@drawable/bg_pill"
+                    android:backgroundTint="#FCE7F3"
+                    android:paddingHorizontal="7dp"
+                    android:paddingVertical="2dp"
+                    android:textColor="#BE185D"
+                    android:textSize="10sp"
+                    android:textStyle="bold"
+                    android:visibility="gone"
+                    tools:text="VB"
+                    tools:visibility="visible" />
+            </LinearLayout>
 
             <TextView
                 android:id="@+id/tvAccountSubtitle"

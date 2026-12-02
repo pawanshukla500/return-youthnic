@@ -117,8 +117,9 @@ object EvidenceUploads {
     /** "12.3 MB", with a dot whatever the phone's language, in the same 1024-based MB as the evidence cards. */
     fun megabytes(bytes: Long): String = String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 
-    fun resultMessage(claimId: Int, summary: Summary): String = buildString {
-        append("Meesho claim #$claimId created. ")
+    fun resultMessage(claimId: Int, summary: Summary, marketplace: String = "Meesho"): String = buildString {
+        val prefix = marketplace.trim().let { if (it.isBlank()) "Claim" else "$it claim" }
+        append("$prefix #$claimId created. ")
         if (summary.waiting == 0 && summary.failures.isEmpty()) {
             append("All ${summary.uploaded} evidence files uploaded.")
         } else {

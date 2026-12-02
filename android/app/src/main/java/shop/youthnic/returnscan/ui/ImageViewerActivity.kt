@@ -8,9 +8,13 @@ import android.view.ScaleGestureDetector
 import android.view.View
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import shop.youthnic.returnscan.ReturnScanApp
+import shop.youthnic.returnscan.data.ImageCache
 import shop.youthnic.returnscan.databinding.ActivityImageViewerBinding
+import java.io.File
 
 class ImageViewerActivity : AppCompatActivity() {
 
@@ -31,6 +35,7 @@ class ImageViewerActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         val imageUrl = intent.getStringExtra(EXTRA_IMAGE_URL).orEmpty()
+        val localPath = intent.getStringExtra(EXTRA_LOCAL_PATH).orEmpty()
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty()
 
         binding.tvImageTitle.text = title.ifBlank { "Product Image" }
@@ -47,11 +52,43 @@ class ImageViewerActivity : AppCompatActivity() {
 
         setupTouchListener()
 
-        if (imageUrl.isBlank()) {
+        if (localPath.isNotBlank()) {
+            loadLocalImage(localPath)
+        } else if (imageUrl.isBlank()) {
             binding.progressImageLoading.visibility = View.GONE
             binding.tvImageError.visibility = View.VISIBLE
         } else {
             loadImage(imageUrl)
+        }
+    }
+
+    private fun loadLocalImage(path: String) {
+        binding.progressImageLoading.visibility = View.VISIBLE
+        binding.tvImageError.visibility = View.GONE
+
+        lifecycleScope.launch {
+            val bitmap = withContext(Dispatchers.IO) {
+                val file = File(path)
+                val canonical = try { file.canonicalPath } catch (_: Exception) { "" }
+                val allowedRoot = try { filesDir.canonicalPath } catch (_: Exception) { "" }
+                val inAppFiles = canonical.isNotBlank() && allowedRoot.isNotBlank() &&
+                    (canonical == allowedRoot || canonical.startsWith(allowedRoot + File.separator))
+                if (!inAppFiles || !file.isFile || file.length() == 0L) null
+                else try {
+                    ImageCache.decodeSampledBitmap(file.absolutePath, 1600, 1600)
+                } catch (_: Exception) {
+                    null
+                } catch (_: OutOfMemoryError) {
+                    null
+                }
+            }
+            binding.progressImageLoading.visibility = View.GONE
+            if (bitmap != null) {
+                binding.ivZoomableImage.setImageBitmap(bitmap)
+                fitCenter(bitmap.width, bitmap.height)
+            } else {
+                binding.tvImageError.visibility = View.VISIBLE
+            }
         }
     }
 
@@ -136,6 +173,7 @@ class ImageViewerActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_IMAGE_URL = "extra_image_url"
+        const val EXTRA_LOCAL_PATH = "extra_local_path"
         const val EXTRA_TITLE = "extra_title"
 
         private const val NONE = 0

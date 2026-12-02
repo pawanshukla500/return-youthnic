@@ -1,0 +1,293 @@
+package shop.youthnic.returnscan
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import shop.youthnic.returnscan.claim.ClaimMarketplaceConfig
+import shop.youthnic.returnscan.claim.ClaimMarketplaceConfig.Key
+import shop.youthnic.returnscan.data.ClaimFieldTemplate
+import shop.youthnic.returnscan.data.ClaimProductItem
+import shop.youthnic.returnscan.data.ClaimReturnLookup
+import shop.youthnic.returnscan.data.ClaimStandardReason
+import shop.youthnic.returnscan.data.MarketplaceAccount
+import shop.youthnic.returnscan.data.MeeshoMissingItem
+
+/**
+ * Complete unit coverage for the 6-marketplace Claim Image Store configuration:
+ * Meesho, Myntra VB, Myntra EJ, Amazon, Ajio, and Flipkart.
+ * All test data is synthetic and prefixed with SYN-.
+ */
+class ClaimMarketplaceConfigTest {
+
+    @Test
+    fun allSixClaimMarketplacesExistInExpectedOrderWithBrandfetchMetadata() {
+        assertEquals(
+            listOf("Meesho", "Myntra VB", "Myntra EJ", "Amazon", "Ajio", "Flipkart"),
+            ClaimMarketplaceConfig.ALL.map { it.displayName }
+        )
+        for (spec in ClaimMarketplaceConfig.ALL) {
+            assertTrue("${spec.displayName} accent hex", spec.accentHex.matches(Regex("^#[0-9A-Fa-f]{6}$")))
+            assertTrue("${spec.displayName} soft bg hex", spec.softBgHex.matches(Regex("^#[0-9A-Fa-f]{6}$")))
+            assertTrue("${spec.displayName} brandfetch domain", spec.brandfetchDomain.contains("."))
+            assertTrue("${spec.displayName} brandfetch id", spec.brandfetchId.isNotBlank())
+            assertTrue("${spec.displayName} issues", spec.issues.size >= 5)
+            assertTrue("${spec.displayName} tatDays", spec.tatDays in 7..15)
+        }
+        assertEquals(7, ClaimMarketplaceConfig.fromName("Meesho").tatDays)
+        assertEquals(7, ClaimMarketplaceConfig.fromName("Myntra VB").tatDays)
+        assertEquals(7, ClaimMarketplaceConfig.fromName("Myntra EJ").tatDays)
+        assertEquals(15, ClaimMarketplaceConfig.fromName("Amazon").tatDays)
+        assertEquals(7, ClaimMarketplaceConfig.fromName("Ajio").tatDays)
+        assertEquals(14, ClaimMarketplaceConfig.fromName("Flipkart").tatDays)
+        assertEquals("VB", ClaimMarketplaceConfig.fromName("Myntra VB").accountBadge)
+        assertEquals("EJ", ClaimMarketplaceConfig.fromName("Myntra EJ").accountBadge)
+    }
+
+    @Test
+    fun resolvesEveryMarketplaceNameCaseInsensitivelyAndRejectsNonClaimChannels() {
+        assertEquals(Key.MEESHO, ClaimMarketplaceConfig.resolveOrNull(" meesho ")?.key)
+        assertEquals(Key.MYNTRA_VB, ClaimMarketplaceConfig.resolveOrNull("Myntra VB")?.key)
+        assertEquals(Key.MYNTRA_VB, ClaimMarketplaceConfig.resolveOrNull("MYNTRA")?.key)
+        assertEquals(Key.MYNTRA_EJ, ClaimMarketplaceConfig.resolveOrNull("Myntra EJ")?.key)
+        assertEquals(Key.MYNTRA_EJ, ClaimMarketplaceConfig.resolveOrNull("Myntra Ethnic Junction")?.key)
+        assertEquals(Key.AMAZON, ClaimMarketplaceConfig.resolveOrNull("Amazon")?.key)
+        assertEquals(Key.AJIO, ClaimMarketplaceConfig.resolveOrNull("AJIO")?.key)
+        assertEquals(Key.FLIPKART, ClaimMarketplaceConfig.resolveOrNull("flipkart")?.key)
+
+        assertNull(ClaimMarketplaceConfig.resolveOrNull("Shopify"))
+        assertNull(ClaimMarketplaceConfig.resolveOrNull("SYN-Unknown-Channel"))
+        assertNull(ClaimMarketplaceConfig.resolveOrNull(""))
+        assertNull(ClaimMarketplaceConfig.resolveOrNull(null))
+
+        // fromName defaults to Meesho for legacy intents with no marketplace extra
+        assertEquals(Key.MEESHO, ClaimMarketplaceConfig.fromName(null).key)
+        assertEquals(Key.MEESHO, ClaimMarketplaceConfig.fromName("").key)
+        assertEquals(Key.MEESHO, ClaimMarketplaceConfig.fromName("Shopify").key)
+    }
+
+    @Test
+    fun storeEntriesEnforceUserAccountScopeAndExcludeNonClaimChannels() {
+        val allAccounts = listOf(
+            MarketplaceAccount(id = 10, name = "Amazon", color = "#FF9900", activeRows = -1, status = "Active", marketplace = "Amazon"),
+            MarketplaceAccount(id = 11, name = "Flipkart", color = "#2874F0", activeRows = -1, status = "Active", marketplace = "Flipkart"),
+            MarketplaceAccount(id = 12, name = "Meesho", color = "#E01A59", activeRows = -1, status = "Active", marketplace = "Meesho"),
+            MarketplaceAccount(id = 13, name = "Myntra VB", color = "#F13AB1", activeRows = -1, status = "Active", marketplace = "Myntra VB"),
+            MarketplaceAccount(id = 14, name = "Myntra EJ", color = "#F13AB1", activeRows = -1, status = "Active", marketplace = "Myntra EJ"),
+            MarketplaceAccount(id = 15, name = "Ajio", color = "#2C4152", activeRows = -1, status = "Active", marketplace = "Ajio"),
+            MarketplaceAccount(id = 16, name = "Shopify", color = "#0E5847", activeRows = -1, status = "Active", marketplace = "Shopify")
+        )
+        val entries = ClaimMarketplaceConfig.storeEntriesForAccounts(allAccounts)
+        assertEquals(
+            listOf("Meesho", "Myntra VB", "Myntra EJ", "Amazon", "Ajio", "Flipkart"),
+            entries.map { it.accountName }
+        )
+        assertEquals(listOf(12, 13, 14, 10, 15, 11), entries.map { it.accountId })
+
+        // Restricted operator with only Amazon and Flipkart sees only those two
+        val restricted = ClaimMarketplaceConfig.storeEntriesForAccounts(listOf(allAccounts[1], allAccounts[0]))
+        assertEquals(listOf("Amazon", "Flipkart"), restricted.map { it.accountName })
+        assertEquals(listOf(10, 11), restricted.map { it.accountId })
+
+        // Empty or Shopify-only operator sees no claim store entries
+        assertEquals(emptyList<ClaimMarketplaceConfig.StoreEntry>(), ClaimMarketplaceConfig.storeEntriesForAccounts(listOf(allAccounts[6])))
+        assertEquals(emptyList<ClaimMarketplaceConfig.StoreEntry>(), ClaimMarketplaceConfig.storeEntriesForAccounts(emptyList()))
+    }
+
+    @Test
+    fun matchesMarketplacePreventsCrossMarketplaceLastScanLeakage() {
+        val meesho = ClaimMarketplaceConfig.fromName("Meesho")
+        val myntraVb = ClaimMarketplaceConfig.fromName("Myntra VB")
+        val myntraEj = ClaimMarketplaceConfig.fromName("Myntra EJ")
+        val amazon = ClaimMarketplaceConfig.fromName("Amazon")
+
+        assertTrue(ClaimMarketplaceConfig.matchesMarketplace("Meesho", meesho))
+        assertTrue(ClaimMarketplaceConfig.matchesMarketplace("Myntra VB", myntraVb))
+        assertTrue(ClaimMarketplaceConfig.matchesMarketplace("Myntra EJ", myntraEj))
+        assertFalse("Myntra VB must never pre-fill Myntra EJ", ClaimMarketplaceConfig.matchesMarketplace("Myntra VB", myntraEj))
+        assertFalse("Amazon must never pre-fill Meesho", ClaimMarketplaceConfig.matchesMarketplace("Amazon", meesho))
+        assertFalse(ClaimMarketplaceConfig.matchesMarketplace("Shopify", amazon))
+        assertFalse(ClaimMarketplaceConfig.matchesMarketplace("", amazon))
+    }
+
+    @Test
+    fun detectedIssueCodesMapAccuratelyAcrossAllSixMarketplaces() {
+        for (spec in ClaimMarketplaceConfig.ALL) {
+            val missingIdx = ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "missing_component")
+            assertEquals("${spec.displayName} missing_component", "missing_items", spec.issues[missingIdx].code)
+
+            val wrongIdx = ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "wrong_product")
+            assertEquals("${spec.displayName} wrong_product", "wrong_return", spec.issues[wrongIdx].code)
+
+            val damagedIdx = ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "damaged_product")
+            assertEquals("${spec.displayName} damaged_product", "damaged_return", spec.issues[damagedIdx].code)
+
+            val rtoIdx = ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "sku_change")
+            assertEquals("${spec.displayName} sku_change", "wrong_barcode_rto", spec.issues[rtoIdx].code)
+
+            val usedIdx = ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "used_product")
+            assertEquals("${spec.displayName} used_product", "used_product", spec.issues[usedIdx].code)
+
+            assertEquals(0, ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "SYN-unknown-code"))
+            assertEquals(0, ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, null))
+        }
+
+        // Myntra-specific non_barcode_rto code maps cleanly on both VB and EJ
+        val vb = ClaimMarketplaceConfig.fromName("Myntra VB")
+        val ej = ClaimMarketplaceConfig.fromName("Myntra EJ")
+        assertEquals("non_barcode_rto", vb.issues[ClaimMarketplaceConfig.mapDetectedIssueIndex(vb, "non_barcode_rto")].code)
+        assertEquals("non_barcode_rto", ej.issues[ClaimMarketplaceConfig.mapDetectedIssueIndex(ej, "non_barcode_rto")].code)
+    }
+
+    @Test
+    fun defaultEvidenceFieldsPreserveMeeshoAndProvideFiveSlotsForAllOthers() {
+        val meeshoFields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.MEESHO)
+        assertEquals(
+            listOf("barcode_image", "product_images", "reverse_waybill", "unboxing_video", "attachments"),
+            meeshoFields.map { it.fieldKey }
+        )
+        assertEquals(25, meeshoFields.first { it.fieldKey == "unboxing_video" }.maxFileSizeMb)
+
+        for (name in listOf("Myntra VB", "Myntra EJ", "Amazon", "Ajio", "Flipkart")) {
+            val fields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName(name))
+            assertEquals(
+                "$name standard 5 slots",
+                listOf("product_images", "barcode_image", "reverse_waybill", "unboxing_video", "attachments"),
+                fields.map { it.fieldKey }
+            )
+            assertTrue(fields.first { it.fieldKey == "product_images" }.required)
+            assertTrue(fields.first { it.fieldKey == "reverse_waybill" }.required)
+            assertTrue(fields.first { it.fieldKey == "unboxing_video" }.required)
+            assertFalse(fields.first { it.fieldKey == "barcode_image" }.required)
+            assertFalse(fields.first { it.fieldKey == "attachments" }.required)
+        }
+    }
+
+    @Test
+    fun dynamicRequiredEvidenceValidationChecksActiveTemplateFields() {
+        val fields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName("Amazon"))
+
+        assertEquals(
+            "Image of product received",
+            ClaimMarketplaceConfig.missingRequiredFieldLabel(fields, emptyMap())
+        )
+        assertEquals(
+            "Reverse Waybill",
+            ClaimMarketplaceConfig.missingRequiredFieldLabel(fields, mapOf("product_images" to 2))
+        )
+        assertEquals(
+            "Unpacking Video",
+            ClaimMarketplaceConfig.missingRequiredFieldLabel(fields, mapOf("product_images" to 2, "reverse_waybill" to 1))
+        )
+        assertNull(
+            ClaimMarketplaceConfig.missingRequiredFieldLabel(
+                fields,
+                mapOf("product_images" to 1, "reverse_waybill" to 1, "unboxing_video" to 1)
+            )
+        )
+
+        // Custom Admin template requiring 2 product photos and a custom tag photo
+        val custom = listOf(
+            ClaimFieldTemplate("product_images", "Product Photos", "image", true, 2, 10, 25),
+            ClaimFieldTemplate("brand_tag", "Brand Tag Photo", "image", true, 1, 1, 25)
+        )
+        assertEquals("Product Photos", ClaimMarketplaceConfig.missingRequiredFieldLabel(custom, mapOf("product_images" to 1, "brand_tag" to 1)))
+        assertEquals("Brand Tag Photo", ClaimMarketplaceConfig.missingRequiredFieldLabel(custom, mapOf("product_images" to 2)))
+        assertNull(ClaimMarketplaceConfig.missingRequiredFieldLabel(custom, mapOf("product_images" to 2, "brand_tag" to 1)))
+    }
+
+    @Test
+    fun meeshoTitleAndDescriptionStayUnchangedWhileOtherMarketplacesUseTailoredText() {
+        val meeshoLookup = ClaimReturnLookup(
+            found = true,
+            scanId = 100,
+            marketplace = "Meesho",
+            subOrderId = "SYN-SUB-1",
+            awb = "SYN-AWB-1",
+            trackingNumber = "SYN-AWB-1",
+            missingAmount = 150.0,
+            missingItems = listOf(MeeshoMissingItem("SYN Dupatta", 1, 150.0, 150.0)),
+            items = listOf(ClaimProductItem(1, "SYN-SKU-1", "SYN-MASTER-1", "SYN Kurta", 1, ""))
+        )
+        val meeshoMissing = ClaimMarketplaceConfig.buildTitleAndDescription(
+            spec = ClaimMarketplaceConfig.MEESHO,
+            issueCode = "missing_items",
+            issueLabel = "Item/s are missing in my return",
+            subOrder = "SYN-SUB-1",
+            awb = "SYN-AWB-1",
+            packetId = "SYN-FLY-1",
+            packetState = "Tampered",
+            lookup = meeshoLookup
+        )
+        assertEquals("Item/s are missing in my return - Sub Order SYN-SUB-1", meeshoMissing.title)
+        assertTrue(meeshoMissing.description.contains("Return Team Tullipprints"))
+        assertTrue(meeshoMissing.description.contains("SYN Dupatta"))
+        assertTrue(meeshoMissing.description.contains("Total claim amount: ₹150.00"))
+        assertTrue(meeshoMissing.description.contains("State of the packet: Tampered"))
+
+        // Server-supplied standardReason wins for Amazon while still attaching packet state
+        val amazonLookup = ClaimReturnLookup(
+            found = true,
+            scanId = 200,
+            marketplace = "Amazon",
+            subOrderId = "SYN-AMZ-1",
+            orderId = "SYN-AMZ-1",
+            awb = "SYN-AMZ-AWB-1",
+            trackingNumber = "SYN-AMZ-AWB-1",
+            standardReasons = listOf(
+                ClaimStandardReason(
+                    code = "wrong_return",
+                    label = "Wrong / Different Item Returned",
+                    suggestedTitle = "Amazon SAFE-T: Wrong Item Returned - Order SYN-AMZ-1",
+                    suggestedContent = "SYN server SAFE-T body for Order SYN-AMZ-1"
+                )
+            )
+        )
+        val amazonText = ClaimMarketplaceConfig.buildTitleAndDescription(
+            spec = ClaimMarketplaceConfig.fromName("Amazon"),
+            issueCode = "wrong_return",
+            issueLabel = "Wrong / Different Item Returned",
+            subOrder = "SYN-AMZ-1",
+            awb = "SYN-AMZ-AWB-1",
+            packetId = "NA",
+            packetState = "Intact",
+            lookup = amazonLookup
+        )
+        assertEquals("Amazon SAFE-T: Wrong Item Returned - Order SYN-AMZ-1", amazonText.title)
+        assertTrue(amazonText.description.contains("SYN server SAFE-T body"))
+        assertTrue(amazonText.description.contains("State of the packet: Intact"))
+
+        // Offline local fallback for Flipkart without server lookup
+        val flipkartFallback = ClaimMarketplaceConfig.buildTitleAndDescription(
+            spec = ClaimMarketplaceConfig.fromName("Flipkart"),
+            issueCode = "damaged_return",
+            issueLabel = "Damaged Product Received",
+            subOrder = "SYN-FK-1",
+            awb = "SYN-FK-AWB-1",
+            packetId = "SYN-PKT-1",
+            packetState = "Tampered",
+            lookup = null
+        )
+        assertEquals("Flipkart: Damaged Product Received - Order SYN-FK-1", flipkartFallback.title)
+        assertTrue(flipkartFallback.description.contains("Flipkart return claim"))
+        assertTrue(flipkartFallback.description.contains("Order ID: SYN-FK-1"))
+        assertTrue(flipkartFallback.description.contains("State of the packet: Tampered"))
+    }
+
+    @Test
+    fun tatBannerAndGuidelinesNameEachMarketplaceAccurately() {
+        for (spec in ClaimMarketplaceConfig.ALL) {
+            val onTime = ClaimMarketplaceConfig.tatBannerTitle(spec, spec.tatDays, overdue = false)
+            val overdue = ClaimMarketplaceConfig.tatBannerTitle(spec, spec.tatDays, overdue = true)
+            assertTrue(onTime.contains(spec.displayName))
+            assertTrue(onTime.contains("${spec.tatDays} Days Inclusive"))
+            assertTrue(overdue.contains(spec.displayName))
+            assertTrue(overdue.contains("Overdue"))
+
+            assertEquals("${spec.displayName} Claim Guidelines", ClaimMarketplaceConfig.guidelinesTitle(spec))
+            assertNotNull(ClaimMarketplaceConfig.guidelinesBody(spec).takeIf { it.contains(spec.displayName) })
+        }
+    }
+}

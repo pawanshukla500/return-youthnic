@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Fallback rounded marketplace vector icon for any custom account added by Admin. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="44dp"
+    android:height="44dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+
+    <path
+        android:fillColor="#0E5847"
+        android:pathData="M22,0 L78,0 C90.15,0 100,9.85 100,22 L100,78 C100,90.15 90.15,100 78,100 L22,100 C9.85,100 0,90.15 0,78 L0,22 C0,9.85 9.85,0 22,0 Z" />
+
+    <!-- Minimal package cube -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M50,24 L74,37 L74,63 L50,76 L26,63 L26,37 Z M26,37 L50,50 L74,37 M50,50 L50,76"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="5.5" />
+</vector>

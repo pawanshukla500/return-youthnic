@@ -1,0 +1,111 @@
+package shop.youthnic.returnscan
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+import javax.xml.parsers.DocumentBuilderFactory
+
+/**
+ * Verifies the Claim Image Store UI wiring, Brandfetch-grounded SVG VectorDrawables,
+ * manifest registration, and multi-marketplace capture flow without needing an Android device.
+ */
+class ClaimImageStoreUiTest {
+
+    private val appDir: File = listOf(File("."), File("app"), File("android/app"))
+        .first { File(it, "src/main/res/values/strings.xml").isFile }
+
+    private fun read(relativePath: String): String = File(appDir, relativePath).readText()
+
+    @Test
+    fun allBrandVectorLogosAreValidApi23SafeVectorsUnder20KbTotal() {
+        val requiredDrawables = listOf(
+            "ic_logo_meesho.xml",
+            "ic_logo_myntra.xml",
+            "ic_logo_amazon.xml",
+            "ic_logo_ajio.xml",
+            "ic_logo_flipkart.xml",
+            "ic_logo_shopify.xml",
+            "ic_logo_marketplace_default.xml",
+            "ic_claim_store.xml"
+        )
+        val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+        var totalBytes = 0L
+
+        for (name in requiredDrawables) {
+            val file = File(appDir, "src/main/res/drawable/$name")
+            assertTrue("Missing vector drawable: $name", file.isFile)
+            totalBytes += file.length()
+            val raw = file.readText()
+            assertFalse("$name must avoid API-24-only <gradient> tags for minSdk 23 safety", raw.contains("<gradient"))
+            val doc = factory.newDocumentBuilder().parse(file)
+            val root = doc.documentElement
+            assertEquals("$name root tag", "vector", root.tagName)
+            assertTrue("$name must contain vector paths", root.getElementsByTagName("path").length >= 2)
+        }
+        assertTrue("All 8 brand vector drawables should stay lightweight (< 20 KB), was $totalBytes bytes", totalBytes < 20_480)
+    }
+
+    @Test
+    fun marketplaceBrandUiMapsEveryChannelAndDistinguishesMyntraVbAndEj() {
+        val brandUi = read("src/main/java/shop/youthnic/returnscan/ui/MarketplaceBrandUi.kt")
+        for (drawable in listOf(
+            "R.drawable.ic_logo_meesho",
+            "R.drawable.ic_logo_myntra",
+            "R.drawable.ic_logo_amazon",
+            "R.drawable.ic_logo_ajio",
+            "R.drawable.ic_logo_flipkart",
+            "R.drawable.ic_logo_shopify",
+            "R.drawable.ic_logo_marketplace_default"
+        )) {
+            assertTrue("MarketplaceBrandUi must reference $drawable", brandUi.contains(drawable))
+        }
+        assertTrue(brandUi.contains("\"VB\""))
+        assertTrue(brandUi.contains("\"EJ\""))
+    }
+
+    @Test
+    fun homeScreenOpensClaimStoreAndShowsBrandVectorLogos() {
+        val manifest = read("src/main/AndroidManifest.xml")
+        assertTrue("ClaimStoreActivity must be registered in AndroidManifest", manifest.contains(".ui.ClaimStoreActivity"))
+
+        val channel = read("src/main/java/shop/youthnic/returnscan/ui/ChannelActivity.kt")
+        assertTrue("Claims card must open ClaimStoreActivity", channel.contains("Intent(this, ClaimStoreActivity::class.java)"))
+        assertTrue("Channel cards must bind fast-load brand logos", channel.contains("MarketplaceBrandUi.logoResFor("))
+        assertTrue("Myntra VB/EJ tag pill must be bound", channel.contains("MarketplaceBrandUi.accountTagFor("))
+
+        val channelXml = read("src/main/res/layout/activity_channel.xml")
+        assertTrue(channelXml.contains("@drawable/ic_claim_store"))
+        assertTrue(channelXml.contains("@string/claim_store_card_title"))
+        assertFalse("Home card must not claim Meesho-only anymore", channelXml.contains("Open or create a Meesho claim"))
+    }
+
+    @Test
+    fun claimStoreEnforcesAccountScopeAndPassesMarketplaceContextToCapture() {
+        val store = read("src/main/java/shop/youthnic/returnscan/ui/ClaimStoreActivity.kt")
+        assertTrue("ClaimStoreActivity must load scoped accounts", store.contains("apiClient.getAccounts()"))
+        assertTrue("ClaimStoreActivity must filter through ClaimMarketplaceConfig", store.contains("ClaimMarketplaceConfig.storeEntriesForAccounts("))
+        assertTrue("ClaimStoreActivity must check marketplace match before prefilling last scan", store.contains("ClaimMarketplaceConfig.matchesMarketplace("))
+        assertTrue("ClaimStoreActivity must pass EXTRA_MARKETPLACE", store.contains("ClaimCaptureActivity.EXTRA_MARKETPLACE"))
+        assertTrue("ClaimStoreActivity must pass EXTRA_MARKETPLACE_ID", store.contains("ClaimCaptureActivity.EXTRA_MARKETPLACE_ID"))
+        assertTrue("ClaimStoreActivity must render brand logos", store.contains("MarketplaceBrandUi.logoResFor("))
+    }
+
+    @Test
+    fun claimCaptureSupportsAllSixMarketplacesWithoutBlockingNonMeesho() {
+        val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
+        assertFalse("ClaimCaptureActivity must no longer mark marketplaces Upcoming", capture.contains("(Upcoming)"))
+        assertFalse("ClaimCaptureActivity must no longer reject non-Meesho selection", capture.contains("Only Meesho claims filing is currently active"))
+        assertTrue("ClaimCaptureActivity must read EXTRA_MARKETPLACE", capture.contains("intent.getStringExtra(EXTRA_MARKETPLACE)"))
+        assertTrue("ClaimCaptureActivity must read EXTRA_MARKETPLACE_ID", capture.contains("intent.getIntExtra(EXTRA_MARKETPLACE_ID, 0)"))
+        assertTrue("ClaimCaptureActivity must validate required slots dynamically", capture.contains("ClaimMarketplaceConfig.missingRequiredFieldLabel("))
+        assertTrue("ClaimCaptureActivity must pass marketplace name to resultMessage", capture.contains("EvidenceUploads.resultMessage(claimId, summary, selectedMarketplace.displayName)"))
+        assertTrue("ClaimCaptureActivity must support tapping thumbnails to zoom locally", capture.contains("ImageViewerActivity.EXTRA_LOCAL_PATH"))
+        assertTrue("ClaimCaptureActivity must render multi-photo thumbnail gallery", capture.contains("card.scrollEvidenceGallery"))
+
+        val viewer = read("src/main/java/shop/youthnic/returnscan/ui/ImageViewerActivity.kt")
+        assertTrue("ImageViewerActivity must accept EXTRA_LOCAL_PATH", viewer.contains("const val EXTRA_LOCAL_PATH"))
+        assertTrue("ImageViewerActivity must use sampled decode for local files", viewer.contains("ImageCache.decodeSampledBitmap("))
+    }
+}

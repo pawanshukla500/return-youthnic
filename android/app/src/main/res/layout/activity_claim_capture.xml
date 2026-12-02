@@ -27,15 +27,26 @@
             android:src="@drawable/ic_arrow_back"
             app:tint="#FFFFFF" />
 
+        <ImageView
+            android:id="@+id/ivClaimMarketplaceLogo"
+            android:layout_width="32dp"
+            android:layout_height="32dp"
+            android:layout_marginStart="2dp"
+            android:layout_marginEnd="8dp"
+            android:contentDescription="Selected marketplace logo"
+            android:scaleType="fitCenter"
+            android:src="@drawable/ic_logo_meesho" />
+
         <TextView
             android:id="@+id/tvClaimScreenTitle"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
-            android:layout_marginStart="4dp"
             android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
             android:text="Return Details"
             android:textColor="#FFFFFF"
-            android:textSize="18sp"
+            android:textSize="17sp"
             android:textStyle="bold" />
 
         <ImageButton
@@ -167,6 +178,30 @@
                 android:textColor="@color/text_secondary"
                 android:textSize="13sp"
                 android:visibility="gone" />
+
+            <!-- Existing Claim Banner when adding more images to an already created claim -->
+            <com.google.android.material.card.MaterialCardView
+                android:id="@+id/cardExistingClaim"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                android:visibility="gone"
+                app:cardBackgroundColor="@color/claim_primary_soft"
+                app:cardCornerRadius="10dp"
+                app:cardElevation="0dp"
+                app:strokeColor="@color/claim_primary"
+                app:strokeWidth="1dp">
+
+                <TextView
+                    android:id="@+id/tvExistingClaimNotice"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:padding="12dp"
+                    android:textColor="@color/claim_primary_dark"
+                    android:textSize="12sp"
+                    android:textStyle="bold"
+                    tools:text="Existing Claim #42 (pending_evidence) · 2 file(s) already stored. New photos will be added." />
+            </com.google.android.material.card.MaterialCardView>
 
             <!-- ================================================================================= -->
             <!-- STEP 1: RETURN DETAILS CONTAINER (Matching Screenshot 1)                           -->
@@ -701,7 +736,7 @@
                     android:layout_height="52dp"
                     android:layout_marginTop="20dp"
                     android:backgroundTint="@color/claim_primary"
-                    android:text="Proceed to Upload Evidence  →"
+                    android:text="Proceed to Click Claim Images  →"
                     android:textAllCaps="false"
                     android:textSize="15sp"
                     android:textStyle="bold"
@@ -709,7 +744,7 @@
             </LinearLayout>
 
             <!-- ================================================================================= -->
-            <!-- STEP 2: UPLOAD IMAGES & EVIDENCE CONTAINER (Exact Meesho Evidence Schema)          -->
+            <!-- STEP 2: CLAIM IMAGE STORE / UPLOAD EVIDENCE CONTAINER                             -->
             <!-- ================================================================================= -->
             <LinearLayout
                 android:id="@+id/layoutStepUploadImages"
@@ -735,6 +770,32 @@
                         android:layout_height="wrap_content"
                         android:orientation="vertical"
                         android:padding="12dp">
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginBottom="6dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <ImageView
+                                android:id="@+id/ivStep2MarketplaceLogo"
+                                android:layout_width="28dp"
+                                android:layout_height="28dp"
+                                android:contentDescription="Marketplace logo"
+                                android:scaleType="fitCenter"
+                                android:src="@drawable/ic_logo_meesho" />
+
+                            <TextView
+                                android:id="@+id/tvStep2MarketplaceName"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginStart="8dp"
+                                android:textColor="@color/text_primary"
+                                android:textSize="13sp"
+                                android:textStyle="bold"
+                                tools:text="Meesho · Claim Image Store" />
+                        </LinearLayout>
 
                         <TextView
                             android:id="@+id/tvStep2IssueLabel"
@@ -772,7 +833,7 @@
                     android:layout_height="wrap_content"
                     android:orientation="vertical" />
 
-                <!-- Submit Button matching Screenshot 2 -->
+                <!-- Submit Button -->
                 <com.google.android.material.button.MaterialButton
                     android:id="@+id/btnSubmitClaim"
                     android:layout_width="match_parent"
@@ -780,7 +841,7 @@
                     android:layout_marginTop="20dp"
                     android:layout_marginBottom="24dp"
                     android:backgroundTint="@color/claim_primary"
-                    android:text="Submit"
+                    android:text="Submit Claim &amp; Upload Images"
                     android:textAllCaps="false"
                     android:textSize="16sp"
                     android:textStyle="bold"

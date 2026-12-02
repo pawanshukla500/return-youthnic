@@ -13,6 +13,8 @@ import android.view.LayoutInflater
 import android.view.View
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.ImageView
+import android.widget.LinearLayout
 import androidx.activity.addCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
@@ -31,6 +33,7 @@ import kotlinx.coroutines.withContext
 import shop.youthnic.returnscan.R
 import shop.youthnic.returnscan.ReturnScanApp
 import shop.youthnic.returnscan.claim.ClaimEvidenceUploadWorker
+import shop.youthnic.returnscan.claim.ClaimMarketplaceConfig
 import shop.youthnic.returnscan.claim.DraftFile
 import shop.youthnic.returnscan.claim.EvidenceDraft
 import shop.youthnic.returnscan.claim.EvidenceDraftStore
@@ -39,7 +42,6 @@ import shop.youthnic.returnscan.data.BenchScan
 import shop.youthnic.returnscan.data.ClaimFieldTemplate
 import shop.youthnic.returnscan.data.ClaimFormInput
 import shop.youthnic.returnscan.data.ClaimPayload
-import shop.youthnic.returnscan.data.ClaimProductItem
 import shop.youthnic.returnscan.data.ClaimReturnLookup
 import shop.youthnic.returnscan.data.ClaimTemplate
 import shop.youthnic.returnscan.data.ImageCache
@@ -49,6 +51,7 @@ import shop.youthnic.returnscan.util.EvidencePhoto
 import shop.youthnic.returnscan.util.EvidencePhotoSizing
 import shop.youthnic.returnscan.util.NewestWins
 import java.io.File
+import java.util.Locale
 import java.util.UUID
 
 class ClaimCaptureActivity : AppCompatActivity() {
@@ -65,18 +68,17 @@ class ClaimCaptureActivity : AppCompatActivity() {
      */
     private var benchScan: BenchScan? = null
     private var selectedTemplate: ClaimTemplate? = null
-    private var currentStep = 1 // 1: Return Details, 2: Upload Images
+    private var currentStep = 1 // 1: Return Details, 2: Click Claim Images
 
-    // Meesho Issue Options
-    private val meeshoIssues = listOf(
-        Pair("wrong_return", "I have received wrong return"),
-        Pair("missing_items", "Item/s are missing in my return"),
-        Pair("wrong_barcode_rto", "I have received a wrong barcoded package in RTO"),
-        Pair("damaged_return", "I have received damaged return"),
-        Pair("used_product", "I have received used product as return")
-    )
-    private var selectedIssueCode = "wrong_return"
-    private var selectedIssueLabel = "I have received wrong return"
+    private var selectedMarketplace: ClaimMarketplaceConfig.MarketplaceSpec = ClaimMarketplaceConfig.MEESHO
+    private var selectedMarketplaceId: Int? = null
+    private var suppressMarketplaceSelection = false
+    private var currentIssues: List<ClaimMarketplaceConfig.IssueOption> = ClaimMarketplaceConfig.MEESHO_ISSUES
+    private var currentEvidenceFields: List<ClaimFieldTemplate> =
+        ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.MEESHO)
+
+    private var selectedIssueCode = ClaimMarketplaceConfig.MEESHO_ISSUES[0].code
+    private var selectedIssueLabel = ClaimMarketplaceConfig.MEESHO_ISSUES[0].label
     // Parcel condition options: operator-observed shipment state, never assumed.
     // Unknown blocks automatic submission and routes the claim to operator review.
     private val packetStates = listOf(
@@ -98,6 +100,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
     private val evidenceMaxCounts = mutableMapOf<String, Int>()
     /** Each slot's label, for the message that refuses a capture past its maximum. */
     private val evidenceLabels = mutableMapOf<String, String>()
+    /** Each slot's max file size in MB from the active template. */
+    private val evidenceMaxSizeMb = mutableMapOf<String, Int>()
 
     private var pendingFieldKey = ""
     private var pendingPhotoFile: File? = null
@@ -231,11 +235,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
         binding = ActivityClaimCaptureBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        val extraMarketplace = intent.getStringExtra(EXTRA_MARKETPLACE).orEmpty().trim()
+        selectedMarketplace = ClaimMarketplaceConfig.fromName(extraMarketplace)
+        selectedMarketplaceId = intent.getIntExtra(EXTRA_MARKETPLACE_ID, 0).takeIf { it > 0 }
+
         setupMarketplaceDropdown()
         setupListeners()
+        applyMarketplaceUi(selectedMarketplace, rebuildDefaultCards = true)
 
-        // Initialize evidence cards immediately with standard Meesho evidence slots
-        buildDynamicEvidenceCards(getMeeshoStandardEvidenceFields())
         restoreEvidenceDraft()
         observeQueuedUploads()
 
@@ -282,20 +289,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
             }
         }
 
-        // Match issue dropdown if issueCode is known
-        val mappedIssueIdx = when (issueCode.lowercase()) {
-            "missing", "missing_items", "missing_component" -> meeshoIssues.indexOfFirst { it.first == "missing_items" }
-            "wrong", "wrong_return", "wrong_product" -> meeshoIssues.indexOfFirst { it.first == "wrong_return" }
-            "damaged", "damaged_return", "damaged_product" -> meeshoIssues.indexOfFirst { it.first == "damaged_return" }
-            "used", "used_product" -> meeshoIssues.indexOfFirst { it.first == "used_product" }
-            "sku_change", "wrong_barcode_rto" -> meeshoIssues.indexOfFirst { it.first == "wrong_barcode_rto" }
-            else -> 0
-        }
-        if (mappedIssueIdx >= 0) {
-            binding.spinnerMeeshoIssue.setSelection(mappedIssueIdx)
-            selectedIssueCode = meeshoIssues[mappedIssueIdx].first
-            selectedIssueLabel = meeshoIssues[mappedIssueIdx].second
-        }
+        // Match issue dropdown for the selected marketplace if issueCode is known
+        selectIssueAt(ClaimMarketplaceConfig.mapDetectedIssueIndex(selectedMarketplace, issueCode))
 
         // 3. Immediately prefill Description and Claim Title from local data
         updateDescriptionAndTitle(selectedIssueCode)
@@ -309,25 +304,26 @@ class ClaimCaptureActivity : AppCompatActivity() {
     }
 
     private fun setupMarketplaceDropdown() {
-        val marketplaces = listOf(
-            "Meesho (Active & Configured)",
-            "Flipkart (Upcoming)",
-            "Myntra (Upcoming)",
-            "Amazon (Upcoming)",
-            "Ajio (Upcoming)"
-        )
+        val marketplaces = ClaimMarketplaceConfig.ALL.map { spec ->
+            if (spec.supportsAutoFiling) "${spec.displayName} (Auto & Image Store)" else "${spec.displayName} (Image Store)"
+        }
         binding.spinnerMarketplace.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
             marketplaces
         )
-        binding.spinnerMarketplace.setSelection(0)
+        suppressMarketplaceSelection = true
+        binding.spinnerMarketplace.setSelection(ClaimMarketplaceConfig.indexOf(selectedMarketplace), false)
+        suppressMarketplaceSelection = false
         binding.spinnerMarketplace.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (position != 0) {
-                    showMessage("Only Meesho claims filing is currently active.")
-                    binding.spinnerMarketplace.setSelection(0)
-                }
+                if (suppressMarketplaceSelection) return
+                val picked = ClaimMarketplaceConfig.ALL.getOrNull(position) ?: return
+                if (picked.key == selectedMarketplace.key) return
+                selectedMarketplace = picked
+                selectedMarketplaceId = null
+                applyMarketplaceUi(picked, rebuildDefaultCards = lookupData == null)
+                updateDescriptionAndTitle(selectedIssueCode)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
@@ -347,21 +343,61 @@ class ClaimCaptureActivity : AppCompatActivity() {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        // Setup Issue Dropdown
-        val issueLabels = meeshoIssues.map { it.second }
+        // Setup Issue Dropdown for the active marketplace
+        bindIssueSpinner(selectedMarketplace)
+    }
+
+    private fun bindIssueSpinner(spec: ClaimMarketplaceConfig.MarketplaceSpec) {
+        currentIssues = spec.issues
         binding.spinnerMeeshoIssue.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
-            issueLabels
+            currentIssues.map { it.label }
         )
+        selectedIssueCode = currentIssues[0].code
+        selectedIssueLabel = currentIssues[0].label
         binding.spinnerMeeshoIssue.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                val pair = meeshoIssues.getOrNull(position) ?: meeshoIssues[0]
-                selectedIssueCode = pair.first
-                selectedIssueLabel = pair.second
+                val item = currentIssues.getOrNull(position) ?: currentIssues[0]
+                selectedIssueCode = item.code
+                selectedIssueLabel = item.label
                 updateDescriptionAndTitle(selectedIssueCode)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+
+    private fun selectIssueAt(index: Int) {
+        val safeIdx = index.coerceIn(0, (currentIssues.size - 1).coerceAtLeast(0))
+        val item = currentIssues.getOrNull(safeIdx) ?: return
+        selectedIssueCode = item.code
+        selectedIssueLabel = item.label
+        binding.spinnerMeeshoIssue.setSelection(safeIdx, false)
+    }
+
+    private fun applyMarketplaceUi(
+        spec: ClaimMarketplaceConfig.MarketplaceSpec,
+        rebuildDefaultCards: Boolean,
+        rebindIssues: Boolean = true
+    ) {
+        binding.ivClaimMarketplaceLogo.setImageResource(MarketplaceBrandUi.logoResFor(spec.displayName))
+        binding.ivClaimMarketplaceLogo.contentDescription = "${spec.displayName} logo"
+        binding.ivStep2MarketplaceLogo.setImageResource(MarketplaceBrandUi.logoResFor(spec.displayName))
+        binding.tvStep2MarketplaceName.text = "${spec.displayName} · Claim Image Store"
+        binding.tvLabelSubOrder.text = spec.orderFieldLabel
+        binding.etSubOrderNumber.hint = spec.orderFieldHint
+        binding.tvPacketIdHelp.text = spec.packetIdHelp
+        binding.tvClaimScreenTitle.text = if (currentStep == 2) {
+            "${spec.displayName} · Click Images"
+        } else {
+            "${spec.displayName} · Return Details"
+        }
+        binding.tvTatTitle.text = ClaimMarketplaceConfig.tatBannerTitle(spec, spec.tatDays, overdue = false)
+        if (rebindIssues) {
+            bindIssueSpinner(spec)
+        }
+        if (rebuildDefaultCards) {
+            buildDynamicEvidenceCards(ClaimMarketplaceConfig.defaultEvidenceFieldsFor(spec))
         }
     }
 
@@ -457,7 +493,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
         binding.btnClaimSearch.isEnabled = false
 
         lifecycleScope.launch {
-            val result = api.lookupClaimReturn(query)
+            var result = api.lookupClaimReturn(query, selectedMarketplaceId)
+            val fallbackNeeded = selectedMarketplaceId != null && (
+                (result.isSuccess && result.getOrNull() == null) ||
+                    (result.exceptionOrNull() as? shop.youthnic.returnscan.data.ApiException)?.code == 404
+                )
+            if (fallbackNeeded) {
+                result = api.lookupClaimReturn(query, null)
+            }
             if (!lookupOrder.isNewest(LOOKUP, ticket)) return@launch
             binding.progressClaim.visibility = View.GONE
             binding.btnClaimSearch.isEnabled = true
@@ -486,12 +529,32 @@ class ClaimCaptureActivity : AppCompatActivity() {
         evidenceReturnKey = ClaimPayload.returnKey(data)
         binding.layoutStepReturnDetails.visibility = View.VISIBLE
 
+        // Sync UI to the return's authoritative marketplace from the server
+        val resolvedSpec = ClaimMarketplaceConfig.fromName(data.marketplace)
+        val marketplaceChanged = resolvedSpec.key != selectedMarketplace.key
+        selectedMarketplace = resolvedSpec
+        if (data.marketplaceId > 0) selectedMarketplaceId = data.marketplaceId
+        suppressMarketplaceSelection = true
+        binding.spinnerMarketplace.setSelection(ClaimMarketplaceConfig.indexOf(resolvedSpec), false)
+        suppressMarketplaceSelection = false
+        applyMarketplaceUi(resolvedSpec, rebuildDefaultCards = false, rebindIssues = marketplaceChanged)
+
+        // Show existing claim banner when adding more evidence photos to an already created claim
+        val existing = data.existingClaim
+        if (existing != null) {
+            binding.tvExistingClaimNotice.text =
+                "Existing Claim #${existing.id} (${existing.status}) · ${existing.mediaCount} file(s) already stored. New photos or video will be added to this claim."
+            binding.cardExistingClaim.visibility = View.VISIBLE
+        } else {
+            binding.cardExistingClaim.visibility = View.GONE
+        }
+
         // Top Order Summary Card
         val displayOrder = data.orderId.ifBlank { data.subOrderId.ifBlank { data.trackingNumber } }
         binding.tvOrderNumber.text = displayOrder
         binding.tvCustomerName.text = data.customerName
         val totalQty = data.items.sumOf { it.quantity }.coerceAtLeast(1)
-        binding.tvOrderTotalAndQty.text = String.format("₹ %.2f · Qty: %d", data.totalPrice, totalQty)
+        binding.tvOrderTotalAndQty.text = String.format(Locale.US, "₹ %.2f · Qty: %d", data.totalPrice, totalQty)
         binding.tvReturnInitBadge.text = data.returnStatus.ifBlank { "Return Init" }
         binding.tvDaysSinceShipped.text = "${data.daysSinceShipped} days since shipped"
 
@@ -518,7 +581,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             }
         }
 
-        // Pre-fill Meesho Support Form Inputs (Sub Order Number = Order Item ID, AWB = Tracking ID, Packet ID = Flyer ID or NA)
+        // Pre-fill Support Form Inputs (Sub Order / Order Item ID, AWB = Tracking ID, Packet ID = Flyer ID or NA)
         val resolvedSubOrder = data.subOrderId.ifBlank { data.orderId }
         val resolvedAwb = data.awb.ifBlank { data.trackingNumber }
         val resolvedPacketId = data.packetId.ifBlank { "NA" }
@@ -527,30 +590,21 @@ class ClaimCaptureActivity : AppCompatActivity() {
         binding.etAwbNumber.setText(resolvedAwb)
         binding.etPacketId.setText(resolvedPacketId)
 
-        // Pre-select matching issue if detected in scan
-        val detectedIssue = data.detectedIssueCode ?: data.standardReasons.firstOrNull()?.code
-        val mappedIssueIdx = when (detectedIssue?.lowercase()) {
-            "missing", "missing_items", "missing_component" -> meeshoIssues.indexOfFirst { it.first == "missing_items" }
-            "wrong", "wrong_return", "wrong_product" -> meeshoIssues.indexOfFirst { it.first == "wrong_return" }
-            "damaged", "damaged_return", "damaged_product" -> meeshoIssues.indexOfFirst { it.first == "damaged_return" }
-            "used", "used_product" -> meeshoIssues.indexOfFirst { it.first == "used_product" }
-            "sku_change", "wrong_barcode_rto" -> meeshoIssues.indexOfFirst { it.first == "wrong_barcode_rto" }
-            else -> meeshoIssues.indexOfFirst { it.first == detectedIssue }
-        }
-        if (mappedIssueIdx >= 0) {
-            binding.spinnerMeeshoIssue.setSelection(mappedIssueIdx)
-            selectedIssueCode = meeshoIssues[mappedIssueIdx].first
-            selectedIssueLabel = meeshoIssues[mappedIssueIdx].second
+        // Pre-select matching issue if detected in scan (or when loading a new return/marketplace)
+        if (!sameReturn || marketplaceChanged) {
+            val detectedIssue = data.detectedIssueCode ?: data.standardReasons.firstOrNull()?.code
+            selectIssueAt(ClaimMarketplaceConfig.mapDetectedIssueIndex(selectedMarketplace, detectedIssue))
         }
 
-        // Display Turnaround Time (TAT) Banner (7 Calendar Days Inclusive for Meesho)
+        // Display Turnaround Time (TAT) Banner for the active marketplace
         binding.cardClaimTatBanner.visibility = View.VISIBLE
         val daysRem = data.daysRemaining
         val recDate = data.receivedDate ?: "Today"
-        val dueDate = data.dueDate ?: "In 7 days"
+        val effectiveTat = if (data.tatDays > 0) data.tatDays else selectedMarketplace.tatDays
+        val dueDate = data.dueDate ?: "In $effectiveTat days"
         if (data.overdue || (daysRem != null && daysRem < 0)) {
             val overdueBy = if (daysRem != null) -daysRem else 1
-            binding.tvTatTitle.text = "⚠️ Meesho Claim TAT Overdue"
+            binding.tvTatTitle.text = ClaimMarketplaceConfig.tatBannerTitle(selectedMarketplace, effectiveTat, overdue = true)
             binding.tvTatBadge.text = "Overdue"
             binding.tvTatSubtitle.text = "Received: $recDate · Claim Due: $dueDate · Expired by $overdueBy day(s)"
             binding.cardClaimTatBanner.setCardBackgroundColor(0xFFFEF2F2.toInt())
@@ -559,8 +613,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
             binding.tvTatTitle.setTextColor(0xFF991B1B.toInt())
             binding.tvTatSubtitle.setTextColor(0xFFB91C1C.toInt())
         } else {
-            val remaining = daysRem ?: 7
-            binding.tvTatTitle.text = "⏱️ Meesho Claim TAT: 7 Days Inclusive"
+            val remaining = daysRem ?: effectiveTat
+            binding.tvTatTitle.text = ClaimMarketplaceConfig.tatBannerTitle(selectedMarketplace, effectiveTat, overdue = false)
             binding.tvTatBadge.text = "$remaining days left"
             binding.tvTatSubtitle.text = "Received: $recDate · File by: $dueDate · $remaining day(s) remaining"
             binding.cardClaimTatBanner.setCardBackgroundColor(0xFFF0FDF4.toInt())
@@ -587,20 +641,24 @@ class ClaimCaptureActivity : AppCompatActivity() {
             issueCode = data.detectedIssueCode.orEmpty()
         )
 
-        // Select or create Meesho Evidence Template
-        selectedTemplate = data.templates.firstOrNull { it.name.contains("Meesho", ignoreCase = true) }
-            ?: data.templates.firstOrNull()
+        // Select server's active template for this marketplace, or fall back to its standard 5 slots
+        val defaultFields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(selectedMarketplace)
+        selectedTemplate = data.templates.firstOrNull()
             ?: ClaimTemplate(
                 id = 0,
-                name = "Meesho Claim Evidence",
-                description = "Standard 5-slot evidence for Meesho Support tickets",
-                fields = getMeeshoStandardEvidenceFields()
+                name = "${selectedMarketplace.displayName} Claim Evidence",
+                description = "Standard evidence slots for ${selectedMarketplace.displayName}",
+                fields = defaultFields
             )
 
-        if (!sameReturn) buildDynamicEvidenceCards(selectedTemplate?.fields ?: getMeeshoStandardEvidenceFields())
+        if (!sameReturn || marketplaceChanged) {
+            buildDynamicEvidenceCards(selectedTemplate?.fields ?: defaultFields)
+        }
         showStep(1)
         if (droppedEvidence > 0) {
-            showMessage("$droppedEvidence evidence file(s) from the previous return were removed. Capture evidence again for Sub Order $resolvedSubOrder.")
+            showMessage("$droppedEvidence evidence file(s) from the previous return were removed. Capture evidence again for $resolvedSubOrder.")
+        } else if (marketplaceChanged) {
+            showMessage("Switched to ${selectedMarketplace.displayName} for this return.")
         }
         // Said as soon as the return loads, before any evidence is captured; Proceed and Submit refuse it too.
         benchScanBlockMessage(resolvedSubOrder, resolvedAwb)?.let { showMessage(it) }
@@ -619,128 +677,18 @@ class ClaimCaptureActivity : AppCompatActivity() {
             .ifBlank { data?.packetId ?: "" }
             .ifBlank { "NA" }
 
-        val packetState = selectedPacketState
-
-        val masterSku = ClaimPayload.sku(data)
-
-        if (subOrder.isNotBlank()) {
-            binding.etClaimTitle.setText("$selectedIssueLabel - Sub Order $subOrder")
-        } else {
-            binding.etClaimTitle.setText(selectedIssueLabel)
-        }
-
-        val desc = when (code) {
-            "missing_items" -> {
-                val missingDetails = if (data != null && data.missingItems.isNotEmpty()) {
-                    ": " + data.missingItems.joinToString(", ") { "${it.label} (${it.quantity} × ₹${String.format("%.2f", it.amountEach)} = ₹${String.format("%.2f", it.amount)})" }
-                } else {
-                    ""
-                }
-                val amountStr = if (data != null && data.missingAmount > 0) "Total claim amount: ₹${String.format("%.2f", data.missingAmount)}.\n" else ""
-                "Team,\n\n" +
-                "Please Note This Sub Order ID $subOrder has item/s missing in the return package$missingDetails.\n" +
-                amountStr +
-                "Please check attached all proof and video and make sure our claim will be approved.\n\n" +
-                "Sub Order ID: $subOrder\n" +
-                "AWB Number: $awb\n" +
-                "State of the packet: $packetState\n" +
-                "Packet ID: $packetId\n\n" +
-                "Regards,\n" +
-                "Return Team Tullipprints"
-            }
-            "wrong_barcode_rto" -> {
-                val itemStr = if (masterSku.isNotBlank()) " ($masterSku)" else ""
-                "Team,\n\n" +
-                "Please Note This Sub Order ID $subOrder has received a wrong barcoded package in RTO instead of ordered item$itemStr. Outer package barcode label does not match our return manifest. Please check attached proof and video and make sure our claim will be approved.\n\n" +
-                "Sub Order ID: $subOrder\n" +
-                "AWB Number: $awb\n" +
-                "State of the packet: $packetState\n" +
-                "Packet ID: $packetId\n\n" +
-                "Regards,\n" +
-                "Return Team Tullipprints"
-            }
-            "damaged_return" -> {
-                "Team,\n\n" +
-                "Please Note This Sub Order ID $subOrder has received damaged return product. Product arrived in physically torn / damaged condition. Please check attached proof and video and make sure our claim will be approved.\n\n" +
-                "Sub Order ID: $subOrder\n" +
-                "AWB Number: $awb\n" +
-                "State of the packet: $packetState\n" +
-                "Packet ID: $packetId\n\n" +
-                "Regards,\n" +
-                "Return Team Tullipprints"
-            }
-            "used_product" -> {
-                "Team,\n\n" +
-                "Please Note This Sub Order ID $subOrder has received used/soiled product as return instead of fresh product. Please check attached proof and video and make sure our claim will be approved.\n\n" +
-                "Sub Order ID: $subOrder\n" +
-                "AWB Number: $awb\n" +
-                "State of the packet: $packetState\n" +
-                "Packet ID: $packetId\n\n" +
-                "Regards,\n" +
-                "Return Team Tullipprints"
-            }
-            else -> {
-                "Team,\n\n" +
-                "Please Note This Sub Order ID $subOrder Has received Us the wrong please check attached all the prrof and video and and make sure we claim will be approved )\n\n" +
-                "Sub Order ID: $subOrder\n" +
-                "AWB Number: $awb\n" +
-                "State of the packet: $packetState\n" +
-                "Packet ID: $packetId\n\n" +
-                "Regards,\n" +
-                "Return Team Tullipprints"
-            }
-        }
-        binding.etClaimContent.setText(desc)
-    }
-
-    private fun getMeeshoStandardEvidenceFields(): List<ClaimFieldTemplate> {
-        return listOf(
-            ClaimFieldTemplate(
-                fieldKey = "barcode_image",
-                fieldLabel = "Barcode Image",
-                fieldType = "image",
-                required = false,
-                minCount = 0,
-                maxCount = 1,
-                maxFileSizeMb = 25
-            ),
-            ClaimFieldTemplate(
-                fieldKey = "product_images",
-                fieldLabel = "Image of product received",
-                fieldType = "image",
-                required = true,
-                minCount = 1,
-                maxCount = 10,
-                maxFileSizeMb = 25
-            ),
-            ClaimFieldTemplate(
-                fieldKey = "reverse_waybill",
-                fieldLabel = "Reverse Waybill",
-                fieldType = "image",
-                required = true,
-                minCount = 1,
-                maxCount = 1,
-                maxFileSizeMb = 25
-            ),
-            ClaimFieldTemplate(
-                fieldKey = "unboxing_video",
-                fieldLabel = "Unpacking Video",
-                fieldType = "video",
-                required = true,
-                minCount = 1,
-                maxCount = 1,
-                maxFileSizeMb = 25
-            ),
-            ClaimFieldTemplate(
-                fieldKey = "attachments",
-                fieldLabel = "Attachments",
-                fieldType = "document",
-                required = false,
-                minCount = 0,
-                maxCount = 5,
-                maxFileSizeMb = 25
-            )
+        val text = ClaimMarketplaceConfig.buildTitleAndDescription(
+            spec = selectedMarketplace,
+            issueCode = code,
+            issueLabel = selectedIssueLabel,
+            subOrder = subOrder,
+            awb = awb,
+            packetId = packetId,
+            packetState = selectedPacketState,
+            lookup = data
         )
+        binding.etClaimTitle.setText(text.title)
+        binding.etClaimContent.setText(text.description)
     }
 
     private fun buildDynamicEvidenceCards(fields: List<ClaimFieldTemplate>) {
@@ -748,9 +696,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
         evidenceCardBindings.clear()
         evidenceMaxCounts.clear()
         evidenceLabels.clear()
+        evidenceMaxSizeMb.clear()
 
-        // Ensure all 5 standard Meesho slots exist if template is generic
-        val effectiveFields = if (fields.size < 4) getMeeshoStandardEvidenceFields() else fields
+        val effectiveFields = if (fields.isEmpty()) {
+            ClaimMarketplaceConfig.defaultEvidenceFieldsFor(selectedMarketplace)
+        } else {
+            fields
+        }
+        currentEvidenceFields = effectiveFields
 
         val inflater = LayoutInflater.from(this)
         for (field in effectiveFields) {
@@ -760,6 +713,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             card.tvEvidenceLabel.text = "${field.fieldLabel}$reqSuffix"
             evidenceMaxCounts[field.fieldKey] = field.maxCount
             evidenceLabels[field.fieldKey] = field.fieldLabel
+            evidenceMaxSizeMb[field.fieldKey] = field.maxFileSizeMb.coerceIn(1, 100)
 
             val isVideo = field.fieldType == "video"
             if (isVideo) {
@@ -783,7 +737,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
                     }
                 }
             } else {
-                card.btnCapturePrimary.text = "Take Photo"
+                card.btnCapturePrimary.text = "Click Photo"
                 card.btnCapturePrimary.setOnClickListener {
                     if (!startCaptureFor(field.fieldKey)) return@setOnClickListener
                     checkAndRun(arrayOf(android.Manifest.permission.CAMERA)) {
@@ -857,7 +811,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 file.outputStream().use { outStream -> inStream.copyTo(outStream) }
             } ?: throw IllegalStateException("Cannot open input stream.")
 
-            val maxBytes = if (ext == ".mp4") MAX_VIDEO_BYTES else MAX_IMAGE_BYTES
+            val slotLimitMb = evidenceMaxSizeMb[fieldKey] ?: 25
+            val maxBytes = minOf(slotLimitMb.toLong() * 1024L * 1024L, if (ext == ".mp4") MAX_VIDEO_BYTES else MAX_IMAGE_BYTES)
             if (file.length() > maxBytes) {
                 file.delete()
                 showMessage("Selected file exceeds size limit (${maxBytes / (1024 * 1024)} MB).")
@@ -891,13 +846,15 @@ class ClaimCaptureActivity : AppCompatActivity() {
         showMessage("Saved ${file.name}")
     }
 
-    /** Shows the slot's latest captured file on its card, or an empty card when it has none. */
+    /** Shows the slot's latest captured file on its card plus a thumbnail strip for multi-image slots. */
     private fun renderEvidenceCard(fieldKey: String) {
         val card = evidenceCardBindings[fieldKey] ?: return
         val list = capturedFiles[fieldKey].orEmpty()
         val latest = list.lastOrNull()
         if (latest == null) {
             card.layoutEvidencePreview.visibility = View.GONE
+            card.scrollEvidenceGallery.visibility = View.GONE
+            card.layoutEvidenceGallery.removeAllViews()
             card.tvEvidenceCount.text = "0 / ${evidenceMaxCounts[fieldKey] ?: 1}"
             return
         }
@@ -905,12 +862,13 @@ class ClaimCaptureActivity : AppCompatActivity() {
         card.layoutEvidencePreview.visibility = View.VISIBLE
         card.tvEvidenceFileName.text = file.name
         val sizeMb = file.length().toDouble() / (1024.0 * 1024.0)
-        card.tvEvidenceFileSize.text = String.format("%.2f MB · Ready for upload", sizeMb)
+        card.tvEvidenceFileSize.text = String.format(Locale.US, "%.2f MB · Ready for upload", sizeMb)
         card.tvEvidenceCount.text = "${list.size} / ${evidenceMaxCounts[fieldKey] ?: 1}"
 
         if (latest.mimeType.startsWith("image/")) {
             // Placeholder first, so the previous return's photo never shows; a failed decode leaves the placeholder.
             card.ivEvidenceThumb.setImageResource(R.drawable.ic_camera)
+            card.ivEvidenceThumb.setOnClickListener { openLocalImagePreview(file, evidenceLabels[fieldKey] ?: fieldKey) }
             // Sampled decode off the main thread: a full-size decode here froze the screen and could run out of memory.
             lifecycleScope.launch {
                 val thumb = withContext(Dispatchers.IO) {
@@ -931,7 +889,59 @@ class ClaimCaptureActivity : AppCompatActivity() {
             }
         } else {
             card.ivEvidenceThumb.setImageResource(android.R.drawable.ic_media_play)
+            card.ivEvidenceThumb.setOnClickListener(null)
         }
+
+        // Render scrollable thumbnail strip whenever a multi-photo slot has 2+ captured images
+        val imageItems = list.filter { it.mimeType.startsWith("image/") }
+        if (imageItems.size > 1) {
+            card.scrollEvidenceGallery.visibility = View.VISIBLE
+            card.layoutEvidenceGallery.removeAllViews()
+            val thumbPx = (56 * resources.displayMetrics.density).toInt()
+            val gapPx = (8 * resources.displayMetrics.density).toInt()
+            for ((idx, item) in imageItems.withIndex()) {
+                val iv = ImageView(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(thumbPx, thumbPx).apply {
+                        marginEnd = gapPx
+                    }
+                    scaleType = ImageView.ScaleType.CENTER_CROP
+                    setBackgroundResource(R.drawable.bg_round_card)
+                    setImageResource(R.drawable.ic_camera)
+                    contentDescription = "${evidenceLabels[fieldKey] ?: fieldKey} photo ${idx + 1}"
+                    setOnClickListener {
+                        openLocalImagePreview(item.file, "${evidenceLabels[fieldKey] ?: fieldKey} #${idx + 1}")
+                    }
+                }
+                card.layoutEvidenceGallery.addView(iv)
+                val targetFile = item.file
+                lifecycleScope.launch {
+                    val bmp = withContext(Dispatchers.IO) {
+                        try {
+                            ImageCache.decodeSampledBitmap(
+                                targetFile.absolutePath, EvidencePhotoSizing.THUMBNAIL_PX, EvidencePhotoSizing.THUMBNAIL_PX
+                            )
+                        } catch (_: Exception) {
+                            null
+                        } catch (_: OutOfMemoryError) {
+                            null
+                        }
+                    }
+                    if (bmp != null && capturedFiles[fieldKey]?.any { it.file == targetFile } == true) {
+                        iv.setImageBitmap(bmp)
+                    }
+                }
+            }
+        } else {
+            card.scrollEvidenceGallery.visibility = View.GONE
+            card.layoutEvidenceGallery.removeAllViews()
+        }
+    }
+
+    private fun openLocalImagePreview(file: File, title: String) {
+        startActivity(Intent(this, ImageViewerActivity::class.java).apply {
+            putExtra(ImageViewerActivity.EXTRA_LOCAL_PATH, file.absolutePath)
+            putExtra(ImageViewerActivity.EXTRA_TITLE, title)
+        })
     }
 
     private fun removeEvidence(fieldKey: String) {
@@ -1078,11 +1088,11 @@ class ClaimCaptureActivity : AppCompatActivity() {
     private fun showStep(step: Int) {
         currentStep = step
         if (step == 1) {
-            binding.tvClaimScreenTitle.text = "Return Details"
+            binding.tvClaimScreenTitle.text = "${selectedMarketplace.displayName} · Return Details"
             binding.layoutStepReturnDetails.visibility = View.VISIBLE
             binding.layoutStepUploadImages.visibility = View.GONE
         } else {
-            binding.tvClaimScreenTitle.text = "Upload Images"
+            binding.tvClaimScreenTitle.text = "${selectedMarketplace.displayName} · Click Images"
             binding.layoutStepReturnDetails.visibility = View.GONE
             binding.layoutStepUploadImages.visibility = View.VISIBLE
 
@@ -1091,8 +1101,11 @@ class ClaimCaptureActivity : AppCompatActivity() {
             val awb = binding.etAwbNumber.text?.toString()?.trim().orEmpty()
             val packetId = binding.etPacketId.text?.toString()?.trim().orEmpty().ifBlank { "NA" }
 
+            binding.ivStep2MarketplaceLogo.setImageResource(MarketplaceBrandUi.logoResFor(selectedMarketplace.displayName))
+            binding.tvStep2MarketplaceName.text = "${selectedMarketplace.displayName} · Claim Image Store"
             binding.tvStep2IssueLabel.text = selectedIssueLabel
-            binding.tvStep2SubOrderAwb.text = "Sub Order: $subOrder · AWB: $awb"
+            val orderTag = if (selectedMarketplace.key == ClaimMarketplaceConfig.Key.MEESHO) "Sub Order" else "Order"
+            binding.tvStep2SubOrderAwb.text = "$orderTag: $subOrder · AWB: $awb"
             binding.tvStep2PacketInfo.text = "State: $selectedPacketState · Packet ID: $packetId"
         }
     }
@@ -1127,18 +1140,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
             return
         }
 
-        // Validate required evidence fields (Product images, Reverse Waybill, Unpacking Video)
-        val requiredKeys = listOf(
-            Pair("product_images", "Image of product received"),
-            Pair("reverse_waybill", "Reverse Waybill"),
-            Pair("unboxing_video", "Unpacking Video")
+        // Validate required evidence fields from the active marketplace template
+        val missingRequired = ClaimMarketplaceConfig.missingRequiredFieldLabel(
+            currentEvidenceFields,
+            capturedFiles.mapValues { it.value.size }
         )
-        for ((key, label) in requiredKeys) {
-            val files = capturedFiles[key]
-            if (files.isNullOrEmpty()) {
-                showMessage("Please provide required evidence: $label")
-                return
-            }
+        if (missingRequired != null) {
+            showMessage("Please provide required evidence: $missingRequired")
+            return
         }
         // A last check before anything is sent: restored evidence can exceed the maximum of the template the lookup
         // loaded, and the server would refuse the extra file, so nothing is sent until the slot is back within it.
@@ -1245,7 +1254,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
     private fun showClaimSubmitted(claimId: Int, summary: EvidenceUploads.Summary) {
         MaterialAlertDialogBuilder(this)
             .setTitle(if (summary.failures.isEmpty()) "Claim Submitted Successfully" else "Claim Submitted: Evidence Refused")
-            .setMessage(EvidenceUploads.resultMessage(claimId, summary))
+            .setMessage(EvidenceUploads.resultMessage(claimId, summary, selectedMarketplace.displayName))
             .setPositiveButton("File Next Return (Start Again)") { _, _ ->
                 resetFormForNextClaim()
             }
@@ -1272,8 +1281,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
     private fun showInfoDialog() {
         MaterialAlertDialogBuilder(this)
-            .setTitle("Meesho Claim Guidelines")
-            .setMessage("For Meesho Support tickets:\n• Observe and select the actual State of the packet. Unknown blocks automatic submission and needs operator review.\n• Turnaround time (TAT) is 7 calendar days inclusive.\n• Unpacking video must be recorded in 480p SD MP4 and under 25 MB.\n• Images of received product and reverse waybill are mandatory.")
+            .setTitle(ClaimMarketplaceConfig.guidelinesTitle(selectedMarketplace))
+            .setMessage(ClaimMarketplaceConfig.guidelinesBody(selectedMarketplace))
             .setPositiveButton("OK", null)
             .show()
     }
