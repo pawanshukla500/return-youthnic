@@ -141,7 +141,7 @@ FROM marketplaces m
 WHERE m.name IN ('Myntra VB', 'Myntra EJ', 'Meesho', 'Ajio', 'Flipkart', 'Amazon')
 ON CONFLICT DO NOTHING;
 
--- Standard evidence field slots for Myntra VB, Myntra EJ, Meesho, Ajio (Images + Unpacking Video)
+-- Standard evidence field slots for Myntra VB, Myntra EJ, Ajio, Amazon (Images + Unpacking Video)
 INSERT INTO claim_template_fields (template_id, field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
 SELECT t.id, v.field_key, v.field_label, v.field_type, v.required, v.min_count, v.max_count, v.max_file_size_mb, v.sort_order
 FROM claim_templates t
@@ -153,7 +153,7 @@ CROSS JOIN (VALUES
   ('unboxing_video', 'Unpacking Video', 'video', true, 1, 1, 100, 4),
   ('attachments', 'Attachments', 'document', false, 0, 5, 25, 5)
 ) AS v(field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
-WHERE m.name IN ('Myntra VB', 'Myntra EJ', 'Ajio')
+WHERE m.name IN ('Myntra VB', 'Myntra EJ', 'Ajio', 'Amazon')
 ON CONFLICT (template_id, field_key) DO NOTHING;
 
 -- Standard evidence field slots for Flipkart (Images Only - No Unpacking Video)
@@ -179,14 +179,14 @@ JOIN marketplaces m ON m.id = t.marketplace_id
 WHERE m.name = 'Flipkart' AND t.name = 'Standard Claim Template'
 ON CONFLICT (template_id, field_key) DO NOTHING;
 
--- One claim template per marketplace (owner decision 2026-11-20). Switched off, never deleted; fields are not touched.
+-- One claim template per marketplace (owner decision 2026-11-20; Amazon enabled for Claim Image Store 2026-12-02).
+-- Switched off, never deleted; fields are not touched.
 --  - Myntra VB, Myntra EJ, Ajio, Flipkart: the older 'Default claim template' (schema-claims.sql) is switched off so the
 --    'Standard Claim Template' above is the one they use, but only while that Standard template is active and has an
 --    active required field.
---  - Amazon: Amazon claims are out of scope for now, so its empty 'Standard Claim Template' is switched off.
+--  - Amazon: populated with the 5 standard evidence fields above and enabled once (unless an Admin explicitly edited it).
 --  - Meesho is not touched.
--- Only seeded rows are switched off (created_by NULL), and only once: a template with any audit row of its own or
--- of its fields (an Admin edit, or this switch-off) is left as it is, so an Admin who turns one back on keeps it on.
+-- Only seeded rows are touched (created_by NULL), and only once: a template with any Admin edit audit row is left as it is.
 WITH switched AS (
   UPDATE claim_templates t
   SET is_active = false, updated_at = now()
@@ -201,16 +201,13 @@ WITH switched AS (
              AND a.entity_id IN (SELECT f.id::text FROM claim_template_fields f WHERE f.template_id = t.id))
     )
     AND (
-      (m.name IN ('Myntra VB', 'Myntra EJ', 'Ajio', 'Flipkart')
-        AND t.name = 'Default claim template'
-        AND EXISTS (
-          SELECT 1 FROM claim_templates s
-          JOIN claim_template_fields sf ON sf.template_id = s.id AND sf.is_active = true AND sf.required = true
-          WHERE s.marketplace_id = t.marketplace_id AND s.name = 'Standard Claim Template' AND s.is_active = true
-        ))
-      OR (m.name = 'Amazon'
-        AND t.name = 'Standard Claim Template'
-        AND NOT EXISTS (SELECT 1 FROM claim_template_fields f WHERE f.template_id = t.id))
+      m.name IN ('Myntra VB', 'Myntra EJ', 'Ajio', 'Flipkart')
+      AND t.name = 'Default claim template'
+      AND EXISTS (
+        SELECT 1 FROM claim_templates s
+        JOIN claim_template_fields sf ON sf.template_id = s.id AND sf.is_active = true AND sf.required = true
+        WHERE s.marketplace_id = t.marketplace_id AND s.name = 'Standard Claim Template' AND s.is_active = true
+      )
     )
   RETURNING t.id, t.name, m.name AS marketplace_name
 )
@@ -221,6 +218,37 @@ SELECT NULL, 'claim_template.seed_switch_off', 'claim_template', s.id::text,
          'reason', 'One claim template per marketplace (owner decision 2026-11-20). The template and its fields are kept.'
        )
 FROM switched s;
+
+-- Re-enable Amazon's seeded Standard Claim Template once on databases where an earlier migration switched it off
+-- while it had no fields. Never overrides an explicit Admin update (claim_template.update) and runs at most once.
+WITH amazon_enabled AS (
+  UPDATE claim_templates t
+  SET is_active = true, updated_at = now()
+  FROM marketplaces m
+  WHERE m.id = t.marketplace_id
+    AND m.name = 'Amazon'
+    AND t.name = 'Standard Claim Template'
+    AND t.is_active = false
+    AND t.created_by IS NULL
+    AND EXISTS (
+      SELECT 1 FROM claim_template_fields sf
+      WHERE sf.template_id = t.id AND sf.is_active = true AND sf.required = true
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM register_audit_log a
+      WHERE a.entity_type = 'claim_template'
+        AND a.entity_id = t.id::text
+        AND a.action IN ('claim_template.update', 'claim_template.amazon_image_store_enable')
+    )
+  RETURNING t.id, t.name, m.name AS marketplace_name
+)
+INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+SELECT NULL, 'claim_template.amazon_image_store_enable', 'claim_template', e.id::text,
+       jsonb_build_object(
+         'template', e.name, 'marketplace', e.marketplace_name, 'isActive', true,
+         'reason', 'Enable Amazon Standard Claim Template with 5 evidence slots for Mobile Claim Image Store (2026-12-02).'
+       )
+FROM amazon_enabled e;
 
 -- 7. Claim follow-ups (ticket tracking)
 -- After a claim is filed the marketplace ticket is not final. A follow-up row is created when the filing job

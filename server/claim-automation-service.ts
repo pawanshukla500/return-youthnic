@@ -3,7 +3,7 @@ import type pg from "pg"
 import { accountCondition, scopeFor, type AccountScope } from "./access.js"
 import { ServiceError, savedScansFor, type Actor } from "./register-service.js"
 import { createFollowUpForJob } from "./claim-follow-up-service.js"
-import { getClaimTemplate, resolveClaimTemplateId } from "./claims-service.js"
+import { getClaimTemplate, marketplaceClaimTatDays, resolveClaimTemplateId } from "./claims-service.js"
 import {
   MEESHO_TAT_DAYS,
   MEESHO_ISSUES,
@@ -2012,6 +2012,198 @@ export async function resolveClaimScanId(
   })
 }
 
+export { marketplaceClaimTatDays }
+
+export type MarketplaceStandardReason = {
+  code: string
+  label: string
+  suggestedTitle: string
+  suggestedContent: string
+}
+
+export function normalizeClaimIssueCode(raw: string | null | undefined, isRto: boolean): string | null {
+  const detectedRaw = raw ? String(raw).trim().toLowerCase() : null
+  if (!detectedRaw) return isRto ? "wrong_barcode_rto" : null
+  if (detectedRaw === "wrong_product" || detectedRaw === "wrong_return") return isRto ? "wrong_barcode_rto" : "wrong_return"
+  if (detectedRaw === "missing_component" || detectedRaw === "missing_items" || detectedRaw === "missing_product") return "missing_items"
+  if (detectedRaw === "damaged_product" || detectedRaw === "damaged_return") return "damaged_return"
+  if (detectedRaw === "used_product") return "used_product"
+  if (detectedRaw === "wrong_barcode_rto" || detectedRaw === "sku_change") return "wrong_barcode_rto"
+  if (detectedRaw === "non_barcode_rto") return "non_barcode_rto"
+  return null
+}
+
+export function buildMarketplaceStandardReasons(
+  marketplaceName: string,
+  input: {
+    orderId: string
+    subOrderId: string
+    awb: string
+    packetId: string
+    masterSku: string
+    quantity: number
+    detectedCode: string | null
+  },
+): MarketplaceStandardReason[] {
+  const lower = marketplaceName.trim().toLowerCase()
+  const refOrder = input.subOrderId || input.orderId
+  const skuNote = input.masterSku ? ` (SKU: ${input.masterSku})` : ""
+  const tail = `\n\nOrder ID: ${refOrder}\nAWB Number: ${input.awb}\nPacket ID: ${input.packetId || "NA"}\n\nRegards,\nReturn Team`
+
+  const catalog: Array<{ code: string; label: string; title: string; body: string }> =
+    lower.startsWith("myntra")
+      ? [
+          {
+            code: "wrong_return",
+            label: "Wrong Customer Return",
+            title: `Wrong Customer Return - Order ${refOrder}`,
+            body: `Received wrong item in ${marketplaceName} return package${skuNote}. Attached product photos, reverse waybill, and unpacking video confirm the mismatch.`,
+          },
+          {
+            code: "missing_items",
+            label: "Missing Item / Components",
+            title: `Missing Item / Components - Order ${refOrder}`,
+            body: `Return package arrived empty or missing item/components for ${marketplaceName}${skuNote} (Expected qty: ${input.quantity}). Attached evidence shows opening condition.`,
+          },
+          {
+            code: "wrong_barcode_rto",
+            label: "Wrong-Barcoded RTO",
+            title: `Wrong-Barcoded RTO - Order ${refOrder}`,
+            body: `Received wrong-barcoded RTO package for ${marketplaceName}${skuNote}. Barcode label does not match our return manifest.`,
+          },
+          {
+            code: "non_barcode_rto",
+            label: "Non-Barcoded RTO",
+            title: `Non-Barcoded RTO - Order ${refOrder}`,
+            body: `Received non-barcoded RTO package for ${marketplaceName}${skuNote}. Attached outer package and unpacking proof.`,
+          },
+          {
+            code: "damaged_return",
+            label: "Damaged Return",
+            title: `Damaged Return - Order ${refOrder}`,
+            body: `Returned item arrived physically damaged / torn for ${marketplaceName}${skuNote}. Evidence images and unpacking video attached.`,
+          },
+          {
+            code: "used_product",
+            label: "Used Product / Tag Loop Broken",
+            title: `Used Product / Tag Missing - Order ${refOrder}`,
+            body: `Returned item shows signs of use, wear, or broken/missing brand tag loop for ${marketplaceName}${skuNote}. Evidence attached.`,
+          },
+        ]
+      : lower === "flipkart"
+        ? [
+            {
+              code: "wrong_return",
+              label: "Wrong Item Received",
+              title: `Flipkart SPF: Wrong Item Received - Order ${refOrder}`,
+              body: `Received a different/wrong product in Flipkart return${skuNote}. Please review the attached product images, shipping label, and unpacking video for SPF approval.`,
+            },
+            {
+              code: "missing_items",
+              label: "Item Missing / Partial Item Received",
+              title: `Flipkart SPF: Missing Item - Order ${refOrder}`,
+              body: `Flipkart return arrived empty or with missing/partial items${skuNote} (Expected qty: ${input.quantity}). Attached unpacking video and photos verify the shortage.`,
+            },
+            {
+              code: "damaged_return",
+              label: "Damaged Product Received",
+              title: `Flipkart SPF: Damaged Product - Order ${refOrder}`,
+              body: `Flipkart return product arrived physically damaged / unsellable${skuNote}. Attached photos of damage, reverse waybill, and unpacking video.`,
+            },
+            {
+              code: "used_product",
+              label: "Used / Old Product Received",
+              title: `Flipkart SPF: Used Product - Order ${refOrder}`,
+              body: `Flipkart return item is used/soiled with missing tags${skuNote}. Attached product photos and unpacking video.`,
+            },
+            {
+              code: "wrong_barcode_rto",
+              label: "Wrong Item in RTO / Courier Label Tampered",
+              title: `Flipkart SPF: Wrong RTO / Label Tampered - Order ${refOrder}`,
+              body: `Flipkart RTO package carries a mismatched or tampered courier label${skuNote}. Attached barcode, waybill, and unpacking video.`,
+            },
+          ]
+        : lower === "amazon"
+          ? [
+              {
+                code: "wrong_return",
+                label: "Wrong / Different Item Returned",
+                title: `Amazon SAFE-T: Wrong Item Returned - Order ${refOrder}`,
+                body: `Customer return contained a materially different item than shipped for Amazon Order ${refOrder}${skuNote}. Attached photos of returned item, shipping label, and unpacking video.`,
+              },
+              {
+                code: "missing_items",
+                label: "Missing Item / Empty Package",
+                title: `Amazon SAFE-T: Missing Item / Empty Box - Order ${refOrder}`,
+                body: `Amazon return package arrived empty or missing parts${skuNote} (Expected qty: ${input.quantity}). Attached unpacking video and label proof for SAFE-T reimbursement.`,
+              },
+              {
+                code: "damaged_return",
+                label: "Damaged / Defective Return",
+                title: `Amazon SAFE-T: Damaged Return - Order ${refOrder}`,
+                body: `Amazon return arrived damaged in unsellable condition${skuNote}. Attached close-up damage photos, waybill, and unpacking video.`,
+              },
+              {
+                code: "used_product",
+                label: "Used / Unsellable Item Returned",
+                title: `Amazon SAFE-T: Used / Unsellable Return - Order ${refOrder}`,
+                body: `Amazon return was received used/soiled/without original tags${skuNote}. Evidence images and unpacking video attached.`,
+              },
+              {
+                code: "wrong_barcode_rto",
+                label: "Wrong Barcode / LPN Mismatch",
+                title: `Amazon SAFE-T: LPN / Barcode Mismatch - Order ${refOrder}`,
+                body: `Returned parcel barcode/LPN does not match Amazon Order ${refOrder}${skuNote}. Attached label and unpacking evidence.`,
+              },
+            ]
+          : [
+              {
+                code: "wrong_return",
+                label: "Wrong Product Received",
+                title: `${marketplaceName}: Wrong Product Received - Order ${refOrder}`,
+                body: `Received a different/wrong product in ${marketplaceName} return package${skuNote}. Attached product photos, reverse waybill, and unpacking video.`,
+              },
+              {
+                code: "missing_items",
+                label: "Missing Item / Empty Packet",
+                title: `${marketplaceName}: Missing Item - Order ${refOrder}`,
+                body: `Return package arrived empty or with missing items for ${marketplaceName}${skuNote} (Expected qty: ${input.quantity}). Attached unpacking video and proof.`,
+              },
+              {
+                code: "damaged_return",
+                label: "Damaged / Defective Product",
+                title: `${marketplaceName}: Damaged Product - Order ${refOrder}`,
+                body: `Product arrived physically damaged / torn for ${marketplaceName}${skuNote}. Attached damage photos, waybill, and unpacking video.`,
+              },
+              {
+                code: "used_product",
+                label: "Used / Worn Product Received",
+                title: `${marketplaceName}: Used Product - Order ${refOrder}`,
+                body: `Returned item shows signs of use / wear / missing tags for ${marketplaceName}${skuNote}. Evidence attached.`,
+              },
+              {
+                code: "wrong_barcode_rto",
+                label: "Wrong Barcode / RTO Mismatch",
+                title: `${marketplaceName}: Barcode / RTO Mismatch - Order ${refOrder}`,
+                body: `Barcode or tracking label on package does not match our return manifest for ${marketplaceName}${skuNote}. Evidence attached.`,
+              },
+            ]
+
+  const reasons = catalog.map((item) => ({
+    code: item.code,
+    label: item.label,
+    suggestedTitle: item.title,
+    suggestedContent: `${item.body}${tail}`,
+  }))
+
+  if (!input.detectedCode) return reasons
+  return reasons.slice().sort((a, b) => {
+    if (a.code === input.detectedCode) return -1
+    if (b.code === input.detectedCode) return 1
+    return 0
+  })
+}
+
 export async function lookupReturnForClaim(
   db: pg.Pool,
   scope: AccountScope,
@@ -2178,17 +2370,17 @@ export async function lookupReturnForClaim(
   const packetId = String(row.flyer_id || "NA")
   const missingAmount = missingItems.reduce((acc, it) => acc + it.amount, 0)
 
-  // Turnaround Time (TAT) Calculation: 7 calendar days inclusive for Meesho
+  // Turnaround Time (TAT) Calculation per marketplace (Meesho/Myntra/Ajio: 7 days, Flipkart: 14 days, Amazon: 15 days)
   const receivedAtVal = row.scanned_at || new Date()
   const receivedDate = istDate(receivedAtVal)
-  const tatDays = isMeesho ? MEESHO_TAT_DAYS : 7
+  const tatDays = isMeesho ? MEESHO_TAT_DAYS : marketplaceClaimTatDays(marketplaceName)
   const dueDate = isMeesho ? meeshoClaimDueDate(receivedAtVal) : addDays(receivedDate, tatDays - 1)
   const today = istDate(new Date())
   const daysRemaining = daysBetween(today, dueDate)
   const overdue = daysRemaining < 0
 
-  // The one template a claim for this marketplace uses, with its active fields only. Empty when claims for this
-  // marketplace are not supported yet (Amazon today), so a client never shows switched-off slots.
+  // The one template a claim for this marketplace uses, with its active fields only. Empty only when no active
+  // template with required evidence fields exists for that marketplace, so a client never shows switched-off slots.
   const templateId = await resolveClaimTemplateId(db, resolvedMktId)
   const templates = templateId === null ? [] : [await getClaimTemplate(db, scope, templateId)]
   const mktTemplates = templates
@@ -2215,13 +2407,8 @@ export async function lookupReturnForClaim(
     daysSinceShipped = Math.max(0, Math.floor(diffMs / (24 * 60 * 60 * 1000)))
   }
 
-  // Standard claim reasons & pre-filled content (Marketplace-specific for Meesho)
-  let standardReasons: Array<{
-    code: string
-    label: string
-    suggestedTitle: string
-    suggestedContent: string
-  }> = []
+  // Standard claim reasons & pre-filled content (Marketplace-specific across all 6 marketplaces)
+  let standardReasons: MarketplaceStandardReason[] = []
 
   const combinedReturnType = [...scanReturnTypes, String(row.expected_return_type || "")].filter(Boolean).join(", ")
   const isRto = /\brto\b/i.test(combinedReturnType)
@@ -2261,50 +2448,16 @@ export async function lookupReturnForClaim(
       suggestedContent: meeshoClaimDescription(code, meeshoBase),
     }))
   } else {
-    standardReasons = [
-      {
-        code: "wrong_product",
-        label: "Wrong Product Received",
-        suggestedTitle: `Wrong Item Received - Order ${orderId}`,
-        suggestedContent: `Received completely different product in return package for Order ${orderId} (AWB: ${trackingNumber}). The received item does not match the ordered master SKU ${items[0]?.masterSku || ""}. Please refer to the attached unboxing evidence and photos.`,
-      },
-      {
-        code: "missing_product",
-        label: "Missing Product / Empty Packet",
-        suggestedTitle: `Missing / Empty Package - Order ${orderId}`,
-        suggestedContent: `Return package was received empty or with missing items for Order ${orderId}. Expected ${items[0]?.quantity || 1} units of SKU ${items[0]?.masterSku || ""}. Outer packet ID is ${packetId}. Attached unboxing video shows condition upon opening.`,
-      },
-      {
-        code: "damaged_product",
-        label: "Damaged / Defective Product",
-        suggestedTitle: `Damaged Return Item - Order ${orderId}`,
-        suggestedContent: `Product arrived in damaged / broken condition for Order ${orderId}. See attached photos of product condition and shipping reverse waybill.`,
-      },
-      {
-        code: "used_product",
-        label: "Used / Worn Product Received",
-        suggestedTitle: `Used / Soiled Item - Order ${orderId}`,
-        suggestedContent: `Returned item shows clear signs of prior use / wear / odor / missing tags for Order ${orderId}. Not in resalable condition. Evidence attached.`,
-      },
-      {
-        code: "quantity_mismatch",
-        label: "Quantity Mismatch",
-        suggestedTitle: `Quantity Shortage - Order ${orderId}`,
-        suggestedContent: `Short shipment received in return for Order ${orderId}. Expected quantity does not match physically received quantity.`,
-      },
-      {
-        code: "wrong_barcode_rto",
-        label: "Wrong Barcode / RTO Mismatch",
-        suggestedTitle: `Barcode Mismatch RTO - Order ${orderId}`,
-        suggestedContent: `Barcode or tracking label on package does not match our return manifest. Packet ID: ${packetId}. Reverse Waybill: ${trackingNumber}.`,
-      },
-      {
-        code: "other",
-        label: "Other Return Issue",
-        suggestedTitle: `Return Issue - Order ${orderId}`,
-        suggestedContent: `Issue observed on returned shipment for Order ${orderId}. Evidence attached.`,
-      },
-    ]
+    normalizedDetected = normalizeClaimIssueCode(row.detected_issue_code ? String(row.detected_issue_code) : null, isRto)
+    standardReasons = buildMarketplaceStandardReasons(marketplaceName, {
+      orderId,
+      subOrderId,
+      awb: trackingNumber,
+      packetId,
+      masterSku: items[0]?.masterSku || items[0]?.sku || "",
+      quantity: items[0]?.quantity || 1,
+      detectedCode: normalizedDetected,
+    })
   }
 
   return {
