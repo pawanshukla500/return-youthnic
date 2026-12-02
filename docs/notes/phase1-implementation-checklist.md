@@ -932,7 +932,7 @@ For each credential: rotate it first, then store the new value as a secret or VP
 
 ### 15. CI and release pipeline
 
-- [x] **15.1 Nothing reaches production or a release without CI passing.** P1, M, confirmed (branch protection & rulesets live on 2026-12-02).
+- [ ] **15.1 Nothing reaches production or a release without CI passing.** P1, M, confirmed. Partly done: pushes to `main` are gated (branch protection & rulesets live on 2026-12-02); manual runs are not (see "Still open").
   - **Why:** REL-03 and TH-08.
     - Originally `main` had no branch protection and no rulesets, allowing direct pushes (`26c6074`) to trigger deploys and releases.
     - The deploy and desktop-release workflows run their own tests without a database (`deploy.yml:17-44`, `desktop-release.yml:96-97`), so the database tests run in `ci.yml`.
@@ -941,7 +941,7 @@ For each credential: rotate it first, then store the new value as a secret or VP
     - Added GitHub Rulesets `#28555881` (blocks deletion/force-push on `web-app`, `desktop-app`, `mobile-app`) and `#28555883` (blocks ad-hoc branch creation server-side, verified `GH013`), plus merge-commit-only repo settings (`delete_branch_on_merge: false`, `allow_update_branch: true`) and Dependabot vulnerability alerts.
     - Checked live on 2026-12-02 with `gh api` (branch protection and `rulesets`): all of the above is in force.
   - **Not on `main` yet (2026-12-02):** a `desktop-release.yml` change that skips duplicate same-version publishes and asks for a version bump only when desktop files change is still uncommitted, and `deploy.yml` `paths-ignore` still covers only `android/**`, `docs/**` and root `*.md`, so a desktop-only or agent-tooling-only merge still redeploys the VPS (15.6).
-  - **Remaining follow-up (optional):** have `deploy.yml` and `desktop-release.yml` invoke `ci.yml` as a reusable workflow if manual `workflow_dispatch` runs also need a fresh DB gate.
+  - **Still open:** `workflow_dispatch` lets anyone with write access run `deploy.yml` on any branch, or `desktop-release.yml` with `publish`, and both then deploy or publish after their own tests, which skip the database; `Verify Web & API` is not a prerequisite of either manual run. **Fix:** have both workflows call `ci.yml` as a reusable workflow (or refuse a manual run off `main`). **Done when:** a manual run on a branch without a green `Verify Web & API` neither deploys nor publishes.
 
 - [ ] **15.2 A failed deploy rolls back.** P1, M, confirmed (the env-file problem has not happened yet).
   - **Why:** REL-05.
