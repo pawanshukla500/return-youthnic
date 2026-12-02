@@ -14,6 +14,9 @@ Start at [AGENTS.md](../AGENTS.md), then [notes/agent-handoff.md](notes/agent-ha
 - [LINUX-SERVER.md](LINUX-SERVER.md) — headless engine modes, deploy, operations.
 - [MEESHO_CLAIM_AUTOMATION.md](MEESHO_CLAIM_AUTOMATION.md) — Meesho filing flow, evidence, ticket sync.
 
+## Mobile (Android)
+- [MOBILE-APP.md](MOBILE-APP.md) — Claim Image Store, Brandfetch vector logos, CameraX Guided Photo Studio, quality checks, post-capture issue switching, and APK OTA updates.
+
 ## Operations
 - [DEPLOYMENT_DOCKER_HOSTINGER.md](DEPLOYMENT_DOCKER_HOSTINGER.md), [PRODUCTION-DEPLOYMENT.md](PRODUCTION-DEPLOYMENT.md) — production deploys.
 - [DEVELOPMENT.md](DEVELOPMENT.md), [GETTING-STARTED.md](GETTING-STARTED.md) — local setup.

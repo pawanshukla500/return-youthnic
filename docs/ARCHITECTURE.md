@@ -175,12 +175,13 @@ Every file is additive and runs on every start. A change to the schema goes into
 
 ### Native Android warehouse client (`android/`)
 
-The native Android app is written in Kotlin for fast, ergonomics-focused warehouse scanning:
-- **Barcode & Label Scanning**: CameraX integration with automatic continuous autofocus and barcode decoding.
-- **Claim Capture (`ClaimCaptureActivity`)**: Multi-step photographic and video evidence capture. Records 480p SD unboxing video (no minimum, 150 s maximum, 24 MB stop / 25 MB hard reject). Claim templates cap each evidence file at 25 MB.
-- **Upload Progress & Reset**: Visual determinate upload dialog showing file-by-file progress (`Uploading evidence files (x of y)...`). On submit completion, prompts "File Next Return (Start Again)", resetting all photo/video slots and claim state back to zero and focusing the search bar for the next order.
-- **Resilient Uploads**: Evidence uploads go to the server media endpoint (`POST /api/claims/:id/media/upload`); the server archives to Firebase Storage. Android `WorkManager` retries only failed files. The app never talks to Firebase directly (declared Firebase client deps are unused).
-- **In-App Auto-Updates (`AppUpdater.kt`)**: Checks `/api/app/latest` on start and prompts the operator to update when a new version is published.
+The native Android app is written in Kotlin for fast, ergonomics-focused warehouse scanning and claim capture ([MOBILE-APP.md](MOBILE-APP.md)):
+- **Claim Image Store & Marketplace Routing (`ClaimStoreActivity`, `MarketplaceBrandUi`, `ClaimMarketplaceConfig`)**: Account-scoped card directory covering all 6 active channels (**Meesho, Myntra VB, Myntra EJ, Amazon, Ajio, Flipkart**) with lightweight API-23-safe `<vector>` brand logos, marketplace-specific TAT rules, and tailored claim reasons.
+- **Barcode & Label Scanning (`ScannerActivity`, `BarcodeScanCaptureActivity`)**: CameraX integration with continuous autofocus (`CONTROL_AF_MODE_CONTINUOUS_PICTURE`) and ML Kit barcode decoding.
+- **Automated Guided Claim Photo Studio (`ClaimPhotoCaptureActivity`, `EvidencePhotoQualityCheck`, `ClaimPhotoQuality`)**: In-app CameraX photo capture with live center-ROI sharpness/brightness/glare analysis, tap-to-focus metering, torch, `1x/1.6x` zoom, optional hands-free `Auto-Snap`, post-capture JPEG verification before saving, sequential next-slot stepping, and Emerald Youthnic theme parity (with OEM camera `Sys` fallback).
+- **Claim Capture & Issue Switching (`ClaimCaptureActivity`)**: Step 1 return lookup & TAT card, Step 2 guided readiness bar (`cardGuidedCaptureBanner`), multi-file evidence gallery with `ImageViewerActivity` zoom, `ClaimVideoCaptureActivity` 480p SD MP4 recording (max 150 s, 24 MB stop / 25 MB hard cap), and inline Step 1 / Step 2 issue switching (`wrong_return` / `missing_items` / `damaged_return`) for pre-submission claims.
+- **Upload Progress & Crash Recovery (`EvidenceDraftStore`, `ClaimEvidenceUploadWorker`)**: Deterministic progress dialog (`Uploading evidence files (x of y)...`) backed by WorkManager (`PARALLEL_UPLOADS = 2`, foreground `dataSync` notification for files `>= 2 MB`) uploading to `POST /api/claims/:id/media/upload`. On completion, "File Next Return (Start Again)" resets capture state cleanly for the next scan.
+- **In-App Auto-Updates (`AppUpdater.kt`)**: Checks `GET /api/app/latest` (SHA-256 verified) on start and prompts warehouse devices to install newly signed `v1.0.*` APK releases.
 
 ### Windows Desktop Application & Claim Bot (`desktop/` & `desktop-agent/`)
 
@@ -249,8 +250,8 @@ desktop-agent/                Marketplace claim automation engine (the portable 
   src/marketplaces/meesho.ts  Meesho supplier panel claim filing flow (fully automatic)
   src/marketplaces/*.ts       Assisted engines (Flipkart, Amazon, Myntra, Ajio)
 deploy/engine/                Headless Linux server deployment (Dockerfile, compose, systemd, env template)
-android/                      Native Kotlin Android return scanner
-  app/src/main/               CameraX scanning, photo/video evidence, AppUpdater
+android/                      Native Kotlin Android return scanner & Guided Claim Studio
+  app/src/main/               CameraX scanning, Guided Photo Studio + quality checks, 6-marketplace Claim Store, 480p SD video, AppUpdater
 server/                       Express API, database setup, file parsers, the register, OMSGuru integration
   index.ts                    Startup, sign-in, overview, claims, Admin pages, static files
   http.ts                     Signed-in user, scope, Admin check, error mapping

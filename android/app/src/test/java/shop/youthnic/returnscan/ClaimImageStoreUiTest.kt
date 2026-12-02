@@ -142,4 +142,25 @@ class ClaimImageStoreUiTest {
         assertTrue("Updating an existing claim with 0 new files must finish cleanly without waiting on WorkManager", capture.contains("if (allFiles.isEmpty())"))
         assertTrue("ClaimCaptureActivity must display updateResultMessage for existing claim edits", capture.contains("EvidenceUploads.updateResultMessage("))
     }
+
+    @Test
+    fun guidedPhotoStudioAutomatesAccurateCaptureAndManifestRegistration() {
+        val manifest = read("src/main/AndroidManifest.xml")
+        assertTrue("ClaimPhotoCaptureActivity must be registered in AndroidManifest", manifest.contains(".ui.ClaimPhotoCaptureActivity"))
+
+        val studio = read("src/main/java/shop/youthnic/returnscan/ui/ClaimPhotoCaptureActivity.kt")
+        assertTrue("Studio must evaluate live camera frames", studio.contains("EvidencePhotoQualityCheck.evaluateImageProxy"))
+        assertTrue("Studio must evaluate captured JPEG accuracy", studio.contains("EvidencePhotoQualityCheck.evaluateJpegFile"))
+        assertTrue("Studio must support tap-to-focus metering", studio.contains("FocusMeteringAction.Builder"))
+        assertTrue("Studio must support auto-snap on steady sharp frames", studio.contains("AUTO_CAPTURE_STEADY_FRAMES"))
+        assertTrue("Studio must support advancing to next missing required slot", studio.contains("ClaimPhotoQuality.nextPendingPhotoSlot("))
+
+        val layout = read("src/main/res/layout/activity_claim_capture.xml")
+        assertTrue("Step 2 must expose guided readiness banner", layout.contains("android:id=\"@+id/cardGuidedCaptureBanner\""))
+        assertTrue("Step 2 must expose one-tap guided capture trigger", layout.contains("android:id=\"@+id/btnStartGuidedCapture\""))
+
+        val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
+        assertTrue("Click Photo must launch ClaimPhotoCaptureActivity", capture.contains("ClaimPhotoCaptureActivity::class.java"))
+        assertTrue("ClaimCaptureActivity must compute live readiness state", capture.contains("updateGuidedReadinessCard()"))
+    }
 }
