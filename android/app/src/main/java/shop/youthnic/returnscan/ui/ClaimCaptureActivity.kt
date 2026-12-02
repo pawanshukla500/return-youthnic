@@ -322,7 +322,32 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 if (picked.key == selectedMarketplace.key) return
                 selectedMarketplace = picked
                 selectedMarketplaceId = null
-                applyMarketplaceUi(picked, rebuildDefaultCards = lookupData == null)
+                // Cancel any in-flight lookup and invalidate stale return data, template, and evidence from the
+                // previous marketplace so a claim can never be submitted against the wrong return or template.
+                lookupOrder.next(LOOKUP)
+                val hadLookup = lookupData != null
+                if (hadLookup) {
+                    lookupData = null
+                    selectedTemplate = null
+                    evidenceReturnKey = ""
+                    val dropped = clearCapturedEvidence()
+                    binding.cardExistingClaim.visibility = View.GONE
+                    binding.cardClaimTatBanner.visibility = View.GONE
+                    binding.tvOrderNumber.text = "—"
+                    binding.tvCustomerName.text = "—"
+                    binding.tvOrderTotalAndQty.text = "₹ 0.00 · Qty: 1"
+                    binding.tvProductTitle.text = "Search a ${picked.displayName} return to load details"
+                    binding.tvProductSku.text = ""
+                    binding.ivProductThumb.setImageResource(android.R.drawable.ic_menu_gallery)
+                    binding.ivProductThumb.setOnClickListener(null)
+                    binding.etSubOrderNumber.setText("")
+                    binding.etAwbNumber.setText("")
+                    binding.etPacketId.setText("NA")
+                    if (currentStep == 2) showStep(1)
+                    val droppedNote = if (dropped > 0) " ($dropped evidence file(s) cleared)" else ""
+                    showMessage("Switched to ${picked.displayName}. Search a ${picked.displayName} return before proceeding$droppedNote.")
+                }
+                applyMarketplaceUi(picked, rebuildDefaultCards = true)
                 updateDescriptionAndTitle(selectedIssueCode)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}

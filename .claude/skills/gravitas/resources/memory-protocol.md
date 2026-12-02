@@ -141,18 +141,18 @@ Never put full memory content here.
 # GRAVITAS Memory Index
 
 ## User
-- [user-preferences](memory/user-preferences.md) — dev preferences, commit style, verify commands
+- [user-preferences](.gravitas/memory/user-preferences.md) — dev preferences, commit style, verify commands
 
 ## Feedback
-- [test-runner-preference](memory/test-runner-preference.md) — vitest run, not npm test
-- [import-style](memory/import-style.md) — named exports only, never default
+- [test-runner-preference](.gravitas/memory/test-runner-preference.md) — vitest run, not npm test
+- [import-style](.gravitas/memory/import-style.md) — named exports only, never default
 
 ## Project
-- [auth-rewrite-context](memory/auth-rewrite-context.md) — legacy and new auth co-exist
-- [db-schema](memory/db-schema.md) — schema location and migration approach
+- [auth-rewrite-context](.gravitas/memory/auth-rewrite-context.md) — legacy and new auth co-exist
+- [db-schema](.gravitas/memory/db-schema.md) — schema location and migration approach
 
 ## Reference
-- [stripe-webhook-docs](memory/stripe-webhook-docs.md) — webhook signature verification
+- [stripe-webhook-docs](.gravitas/memory/stripe-webhook-docs.md) — webhook signature verification
 ```
 
 ---

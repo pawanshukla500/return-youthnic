@@ -16,14 +16,14 @@ system before planning.
 Before doing anything else, run this in **one parallel batch**:
 
 ```bash
-# Batch 1 — Project structure (all parallel)
-find . -type f -name "*.ts" | head -60          # full file tree
-find . -type f -name "*.py" | head -60
-cat package.json                                 # or pyproject.toml / Cargo.toml / go.mod
-cat tsconfig.json
-cat .eslintrc* 2>/dev/null || cat eslint.config*
-find . -name "*.test.*" -o -name "*.spec.*" | head -30
-find . -name "*.config.*" | head -20
+# Batch 1 — Project structure (all parallel; ignore missing stack manifests)
+find . -maxdepth 4 -type f \( -name "*.ts" -o -name "*.tsx" -o -name "*.kt" -o -name "*.java" -o -name "*.py" \) -not -path "*/node_modules/*" -not -path "*/.git/*" -not -path "*/build/*" | head -80
+cat package.json 2>/dev/null || true             # Node/TS (or pyproject.toml / Cargo.toml / go.mod)
+cat tsconfig.json 2>/dev/null || true
+find . -maxdepth 3 \( -name "build.gradle*" -o -name "settings.gradle*" -o -name "AndroidManifest.xml" \) -not -path "*/build/*" 2>/dev/null | head -20
+cat .eslintrc* eslint.config* 2>/dev/null || true
+find . -type f \( -name "*.test.*" -o -name "*.spec.*" -o -name "*Test.kt" -o -name "*Test.java" \) -not -path "*/node_modules/*" -not -path "*/build/*" | head -40
+find . -maxdepth 3 -name "*.config.*" -not -path "*/node_modules/*" | head -20
 git log --oneline -15                            # recent history
 git status                                       # uncommitted state
 ```

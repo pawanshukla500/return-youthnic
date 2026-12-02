@@ -108,4 +108,17 @@ class ClaimImageStoreUiTest {
         assertTrue("ImageViewerActivity must accept EXTRA_LOCAL_PATH", viewer.contains("const val EXTRA_LOCAL_PATH"))
         assertTrue("ImageViewerActivity must use sampled decode for local files", viewer.contains("ImageCache.decodeSampledBitmap("))
     }
+
+    @Test
+    fun switchingMarketplaceInvalidatesStaleLookupTemplateAndEvidence() {
+        val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
+        val listenerStart = capture.indexOf("binding.spinnerMarketplace.onItemSelectedListener")
+        assertTrue("spinnerMarketplace listener must exist", listenerStart > 0)
+        val listenerBlock = capture.substring(listenerStart, capture.indexOf("binding.spinnerStateOfPacket.adapter", listenerStart))
+        assertTrue("Switching marketplace must cancel in-flight lookups", listenerBlock.contains("lookupOrder.next(LOOKUP)"))
+        assertTrue("Switching marketplace must clear stale lookupData", listenerBlock.contains("lookupData = null"))
+        assertTrue("Switching marketplace must clear stale selectedTemplate", listenerBlock.contains("selectedTemplate = null"))
+        assertTrue("Switching marketplace must drop captured evidence from previous marketplace", listenerBlock.contains("clearCapturedEvidence()"))
+        assertTrue("Switching marketplace must rebuild evidence cards for new marketplace", listenerBlock.contains("rebuildDefaultCards = true"))
+    }
 }

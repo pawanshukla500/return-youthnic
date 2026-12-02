@@ -19,18 +19,20 @@ except ModuleNotFoundError:
 
 
 LANGUAGE_MARKERS = {
-    "typescript": ["tsconfig.json", "package.json"],
+    "typescript": ["tsconfig.json"],
+    "javascript": ["package.json"],
     "python": ["pyproject.toml", "setup.py", "requirements.txt", "poetry.lock"],
     "rust": ["Cargo.toml"],
     "go": ["go.mod"],
-    "java": ["pom.xml", "build.gradle"],
-    "csharp": [".csproj", ".sln"],
+    "java": ["pom.xml", "build.gradle", "build.gradle.kts"],
+    "csharp": ["*.csproj", "*.sln"],
     "ruby": ["Gemfile"],
     "php": ["composer.json"],
 }
 
 TEST_MARKERS = {
     "typescript": ["vitest.config", "jest.config", "*.test.ts", "*.spec.ts"],
+    "javascript": ["vitest.config", "jest.config", "*.test.js", "*.spec.js"],
     "python": ["pytest.ini", "conftest.py", "tests/"],
     "rust": ["tests/"],
     "go": ["*_test.go"],
@@ -54,10 +56,11 @@ def detect_language(root: Path) -> str:
 def count_source_files(root: Path, language: str) -> int:
     extensions = {
         "typescript": [".ts", ".tsx"],
+        "javascript": [".js", ".jsx", ".mjs", ".cjs"],
         "python": [".py"],
         "rust": [".rs"],
         "go": [".go"],
-        "java": [".java"],
+        "java": [".java", ".kt"],
         "csharp": [".cs"],
         "ruby": [".rb"],
         "php": [".php"],
@@ -67,7 +70,8 @@ def count_source_files(root: Path, language: str) -> int:
     exclude = {"node_modules", ".git", "__pycache__", "target", "dist", "build"}
     for ext in extensions:
         for path in root.rglob(f"*{ext}"):
-            if not any(ex in path.parts for ex in exclude):
+            rel_parts = path.relative_to(root).parts
+            if not any(ex in rel_parts for ex in exclude):
                 count += 1
     return count
 

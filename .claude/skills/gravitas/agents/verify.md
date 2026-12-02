@@ -20,7 +20,7 @@ worse than a false FAIL — it ships bugs to production.
 
 ## Full Verification Chain
 
-Run everything. Never skip.
+Run every applicable check for the toolchains detected in this repository. Never skip a configured check for an active stack; skip unrelated languages/toolchains that are not present in the project.
 
 ### TypeScript
 ```bash

@@ -177,8 +177,11 @@ test("db: Amazon resolves to its 5-slot Standard Claim Template and an unsupport
 
   // A marketplace without any active claim template (e.g. Shopify) is still refused with 422.
   const shopifyRes = await pool.query(
-    `INSERT INTO marketplaces (name) VALUES ($1) ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id`,
-    [`SYN-${run}-NoTemplate`],
+    `INSERT INTO marketplaces (code, name, status, last_synced_label, sort_order)
+     VALUES ($1, $2, 'Active', 'SYN', 999)
+     ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+     RETURNING id`,
+    [`SYN-${run}-NOTPL`, `SYN-${run}-NoTemplate`],
   )
   const noTemplateMkt = Number(shopifyRes.rows[0].id)
   assert.equal(await resolveClaimTemplateId(pool, noTemplateMkt), null)

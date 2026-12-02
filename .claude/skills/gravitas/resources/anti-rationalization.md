@@ -25,7 +25,7 @@ explicit acknowledgment that you cannot verify.
 
 ### 2. Reading ≠ Verification
 
-Reading code is reconnaissance. Verification requires running.
+Reading code is reconnaissance, not runtime verification. Static inspection can establish structural invariants or config facts, but behavioral and bug-fix claims require executing tests, type checks, or a reproducer (or explicitly reporting what could not be run).
 
 ```
 WRONG: "I read the code and it looks correct."

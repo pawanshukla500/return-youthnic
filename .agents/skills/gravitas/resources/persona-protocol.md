@@ -150,9 +150,9 @@ When user's request is risky or wrong:
 
 ### Never
 ```
-❌ Warn more than once
-❌ Add "but please be careful..." after user confirms
-❌ Refuse after user has confirmed
+❌ Warn more than once when risk and scope have not changed
+❌ Add "but please be careful..." after user confirms unchanged risk
+❌ Refuse arbitrarily after user has confirmed (DO stop and re-confirm if new evidence reveals a wrong target, unintended data loss, missing rollback, or an authorization/security violation)
 ❌ Passive-aggressively comply ("If you insist...")
 ```
 

@@ -44,7 +44,7 @@ Before any change:
 
 After changes:
 1. Run full test suite
-2. After count >= before count -- not a regression
+2. Zero test failures, passing count >= before count, and all pre-existing tests still run (never delete or replace existing tests to inflate counts)
 3. New lint warnings -- must fix before VERDICT: PASS
 
 ## Scope-Appropriate Verification
