@@ -95,7 +95,26 @@ The full steps, with the checks each one must pass, are in [notes/agent-handoff.
 
 ## Branch and pull request conventions
 
-No branch naming convention is documented in the repository. The repository has no pull request template and no contributing guide. Run `npm run typecheck`, `npm run build` and `npm test` before you open a pull request.
+This repository enforces a **fixed four-branch model** both locally and on GitHub (AGENTS.md rule 22). **Never create ad-hoc branches** (`feat/*`, `fix/*`, `feature/*`, `perf/*`, `docs/*`, `chore/*`, `desktop`, or `destop-app`) — GitHub rejects new branch creation server-side (`GH013`).
+
+| Branch | Area | Direct push |
+|---|---|---|
+| `main` | Protected production branch (VPS deploy, Desktop `desktop-v*`, Android `v1.0.*`) | Blocked (PR + green `Verify Web & API` required) |
+| `mobile-app` | Native Android client (`android/`, `data/return-scan-release.json`, `server/mobile-release.ts`) | Allowed (no force-push, no delete) |
+| `desktop-app` | Windows Desktop app & automation engine (`desktop/`, `desktop-agent/`, `deploy/engine/`, `build/`) | Allowed (no force-push, no delete) |
+| `web-app` | Web console (`src/`), backend API/server (`server/`), DB schemas, scripts, CI, docs | Allowed (no force-push, no delete) |
+
+Workflow:
+1. Sync your area branch from `main` before editing:
+   ```powershell
+   git fetch origin
+   git checkout <mobile-app|desktop-app|web-app>
+   git merge --ff-only origin/<mobile-app|desktop-app|web-app>
+   git merge origin/main
+   ```
+2. Run `npm run typecheck`, `npm run build`, and `npm test` before opening a Pull Request. (Bump `package.json` version when touching desktop/engine/installer files.)
+3. Open a PR into `main` using `.github/PULL_REQUEST_TEMPLATE.md` and wait for **`Verify Web & API`** (and any path-triggered Desktop/Android checks) to pass.
+4. Merge with a standard **merge commit** (never squash or rebase; `delete_branch_on_merge` is `false`), then fast-forward the working branch from `origin/main` so it stays cleanly in sync.
 
 ## Project memory and agent guides
 

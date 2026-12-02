@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import shop.youthnic.returnscan.claim.ClaimMarketplaceConfig
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -63,6 +64,45 @@ class ClaimImageStoreUiTest {
         }
         assertTrue(brandUi.contains("\"VB\""))
         assertTrue(brandUi.contains("\"EJ\""))
+    }
+
+    @Test
+    fun eachLogoVectorNamesTheSameBrandfetchIdentityAsItsMarketplaceConfig() {
+        val drawableFor = mapOf(
+            ClaimMarketplaceConfig.Key.MEESHO to "ic_logo_meesho.xml",
+            ClaimMarketplaceConfig.Key.MYNTRA_VB to "ic_logo_myntra.xml",
+            ClaimMarketplaceConfig.Key.MYNTRA_EJ to "ic_logo_myntra.xml",
+            ClaimMarketplaceConfig.Key.AMAZON to "ic_logo_amazon.xml",
+            ClaimMarketplaceConfig.Key.AJIO to "ic_logo_ajio.xml",
+            ClaimMarketplaceConfig.Key.FLIPKART to "ic_logo_flipkart.xml"
+        )
+        for (spec in ClaimMarketplaceConfig.ALL) {
+            val vector = read("src/main/res/drawable/${drawableFor.getValue(spec.key)}")
+            assertTrue("${spec.displayName} logo must name brandId ${spec.brandfetchId}", vector.contains("brandId: ${spec.brandfetchId}"))
+            assertTrue("${spec.displayName} logo must name ${spec.brandfetchDomain}", vector.contains(spec.brandfetchDomain))
+        }
+    }
+
+    @Test
+    fun claimScreenMarketplacePickerShowsBrandLogoOnEveryRow() {
+        val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
+        assertTrue(
+            "Select Marketplace spinner must use the logo adapter",
+            capture.contains("binding.spinnerMarketplace.adapter = MarketplaceBrandUi.logoSpinnerAdapter(this, marketplaces)")
+        )
+        val brandUi = read("src/main/java/shop/youthnic/returnscan/ui/MarketplaceBrandUi.kt")
+        assertTrue("Closed spinner view must show the logo", brandUi.contains("override fun getView("))
+        assertTrue("Dropdown rows must show the logo", brandUi.contains("override fun getDropDownView("))
+        assertTrue("Rows must resolve the logo from their label", brandUi.contains("setImageResource(logoResFor(getItem(position)))"))
+
+        val factory = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+        val row = factory.newDocumentBuilder().parse(File(appDir, "src/main/res/layout/item_marketplace_option.xml"))
+        val elements = row.getElementsByTagName("*")
+        val ids = (0 until elements.length).mapNotNull {
+            elements.item(it).attributes.getNamedItemNS("http://schemas.android.com/apk/res/android", "id")?.nodeValue
+        }
+        assertTrue("Row must have the logo ImageView", "@+id/ivMarketplaceOptionLogo" in ids)
+        assertTrue("Row must have the name TextView", "@+id/tvMarketplaceOptionName" in ids)
     }
 
     @Test

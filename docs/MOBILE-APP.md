@@ -22,6 +22,18 @@ flowchart LR
 
 - **Marketplace Directory ([ClaimStoreActivity](file:///d:/Return%20APP%20-%20New/android/app/src/main/java/shop/youthnic/returnscan/ui/ClaimStoreActivity.kt)):** Opened from the Home `Claims` card (`ChannelActivity`). Queries `GET /api/accounts`, filters channels through [ClaimMarketplaceConfig.storeEntriesForAccounts](file:///d:/Return%20APP%20-%20New/android/app/src/main/java/shop/youthnic/returnscan/claim/ClaimMarketplaceConfig.kt), and renders card-based access for all 6 active marketplaces: **Meesho**, **Myntra VB**, **Myntra EJ**, **Amazon**, **Ajio**, and **Flipkart**.
 - **Zero-Network-Flash SVG Vector Logos ([MarketplaceBrandUi](file:///d:/Return%20APP%20-%20New/android/app/src/main/java/shop/youthnic/returnscan/ui/MarketplaceBrandUi.kt)):** Uses 8 API-23-compatible `<vector>` drawables (`ic_logo_meesho.xml`, `ic_logo_myntra.xml`, `ic_logo_amazon.xml`, `ic_logo_ajio.xml`, `ic_logo_flipkart.xml`, `ic_logo_shopify.xml`, `ic_logo_marketplace_default.xml`, `ic_claim_store.xml`, verified `< 20 KB` combined) with explicit `VB` / `EJ` account badge pills so warehouse operators identify accounts immediately offline.
+- **Logo picker on the claim screen:** `ClaimCaptureActivity`'s **Select Marketplace** spinner uses `MarketplaceBrandUi.logoSpinnerAdapter` with the `item_marketplace_option.xml` row, so the closed spinner and every dropdown row show the same bundled vector logo beside the marketplace name.
+- **Brandfetch identities (checked with Brandfetch `brand_search`, 2026-12-02):**
+
+  | Marketplace | Domain | Brandfetch brand ID |
+  |---|---|---|
+  | Meesho | meesho.com | `idyeTDctmi` |
+  | Myntra VB, Myntra EJ | myntra.com | `idDW82Qwj2` |
+  | Amazon | amazon.in | `idomDO5Jzv` (was `idawOgYOsG`, which is amazon.com) |
+  | Ajio | ajio.com | `idr5xgDFc2` |
+  | Flipkart | flipkart.com | `idWdImNSUt` |
+
+  `ClaimMarketplaceConfigTest.brandfetchIdentitiesMatchTheirVerifiedDomains` pins these, and `ClaimImageStoreUiTest` checks each `ic_logo_*.xml` names the same ID and domain. The vectors ship inside the APK and never load over the network. This project's Brandfetch key has no API credits, so `get_brand_data` cannot return Brandfetch's own SVG files to re-check the artwork against.
 - **Marketplace Context Safety:** Selecting or switching a marketplace in `ClaimCaptureActivity` cancels any in-flight `lookupOrder` request, clears stale `lookupData` and `selectedTemplate`, drops prior marketplace draft captures, and rebuilds the active template slots before allowing submission.
 
 ## 2. Automated CameraX Guided Claim Photo Studio
@@ -67,3 +79,23 @@ If the operator discovers after capturing photos or creating a pre-submission cl
 - **480p SD Video (`ClaimVideoCaptureActivity`):** Records MP4 up to `150 s`, auto-stops at `24 MB`, and rejects files over `25 MB`.
 - **Crash-Safe Drafts & Foreground Upload Queue (`EvidenceDraftStore`, `ClaimEvidenceUploadWorker`):** Persists pending/shrunk files across process death, caps concurrent uploads at `PARALLEL_UPLOADS = 2`, promotes files `>= 2 MB` to a foreground `dataSync` service, retries transient errors with exponential backoff, and cleans local files only after server confirmation.
 - **OTA Release Sync (`AppUpdater.kt`, `.github/workflows/return-scan-apk.yml`):** Release APKs are published exclusively from `main` using GitHub repository secrets (`ANDROID_KEYSTORE_B64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) and served to devices via `GET /api/app/latest`.
+
+## 5. Branch, Pull Request & Release Flow
+
+Android work happens only on the permanent **`mobile-app`** branch (AGENTS.md rule 22). Never create another branch: GitHub ruleset `#28555883` rejects it (`GH013`).
+
+1. Sync `mobile-app` from `main` before editing:
+   ```powershell
+   git fetch origin
+   git checkout mobile-app
+   git merge --ff-only origin/mobile-app
+   git merge origin/main
+   ```
+2. Commit, push `mobile-app`, and open a Pull Request into `main`:
+   ```powershell
+   git push origin mobile-app
+   gh pr create --base main --head mobile-app
+   ```
+3. The PR runs `Build Native Android Return Scanner APK` (`testDebugUnitTest`, `lintDebug`, `assembleRelease`, APK uploaded as a workflow artifact, never published) and `Verify Web & API`, which `main` requires.
+4. Merge with a standard merge commit (never squash or rebase), then fast-forward `mobile-app` from `origin/main`.
+5. The `push: main` run signs and publishes `v1.0.<run>` (`versionCode` `10000 + run`). It needs all four signing secrets. **As of 2026-12-02 only `ANDROID_KEYSTORE_B64` is set**, so the publish step fails and phones stay on `v1.0.80`. A repo admin adds `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` under Settings → Secrets and variables → Actions, then re-runs the latest `main` APK workflow.

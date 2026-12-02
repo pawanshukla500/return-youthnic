@@ -47,6 +47,24 @@ class ClaimMarketplaceConfigTest {
     }
 
     @Test
+    fun brandfetchIdentitiesMatchTheirVerifiedDomains() {
+        // Checked one by one with Brandfetch brand_search on 2026-12-02: each id belongs to the domain beside it.
+        // Amazon used amazon.com's id (idawOgYOsG) next to amazon.in; amazon.in's own id is idomDO5Jzv.
+        val verified = mapOf(
+            Key.MEESHO to ("meesho.com" to "idyeTDctmi"),
+            Key.MYNTRA_VB to ("myntra.com" to "idDW82Qwj2"),
+            Key.MYNTRA_EJ to ("myntra.com" to "idDW82Qwj2"),
+            Key.AMAZON to ("amazon.in" to "idomDO5Jzv"),
+            Key.AJIO to ("ajio.com" to "idr5xgDFc2"),
+            Key.FLIPKART to ("flipkart.com" to "idWdImNSUt")
+        )
+        assertEquals(Key.values().toSet(), verified.keys)
+        for (spec in ClaimMarketplaceConfig.ALL) {
+            assertEquals("${spec.displayName} Brandfetch identity", verified[spec.key], spec.brandfetchDomain to spec.brandfetchId)
+        }
+    }
+
+    @Test
     fun resolvesEveryMarketplaceNameCaseInsensitivelyAndRejectsNonClaimChannels() {
         assertEquals(Key.MEESHO, ClaimMarketplaceConfig.resolveOrNull(" meesho ")?.key)
         assertEquals(Key.MYNTRA_VB, ClaimMarketplaceConfig.resolveOrNull("Myntra VB")?.key)
