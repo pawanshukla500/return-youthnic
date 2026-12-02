@@ -3,15 +3,16 @@
 // test database whose name contains "test"; otherwise they are skipped. Every value this file creates starts with SYN.
 //
 // What the database checks cover, against a real PostgreSQL:
-//  - Myntra VB, Myntra EJ, Ajio and Flipkart resolve to the one 'Standard Claim Template' with the same five slots
+//  - Myntra VB, Myntra EJ, Ajio, Amazon and Flipkart resolve to the one 'Standard Claim Template' with the five slots
 //    (Flipkart's Unpacking Video is added last, after Attachments). The older 'Default claim template' is switched off
 //    and kept with its fields.
-//  - Amazon resolves to no template, and creating an Amazon claim is refused with 422 "not supported yet".
+//  - Amazon is enabled for Claim Image Store (2026-12-02), with its five active evidence slots; a marketplace with no
+//    active template (e.g. Shopify) still resolves to null and is refused with 422 "not supported yet".
 //  - A requested switched-off template falls back to the marketplace's one template.
-//  - The claim return-lookup offers only that one template (active fields only), and none for Amazon.
+//  - The claim return-lookup offers only that one template (active fields only) across all 6 Claim Image Store marketplaces.
 //  - Meesho is unchanged: its 'Default claim template' with the five portal slots, and no Meesho template switched off.
 //  - The switch-off only touches seeded rows: an Admin-edited template stays on and field rows are never changed.
-//  - Re-applying the schema changes nothing, and a template an Admin turns back on stays on.
+//  - Re-applying the schema changes nothing, and a template an Admin turns back on or switches off stays that way.
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
@@ -20,8 +21,12 @@ import { fileURLToPath } from "node:url"
 import pg from "pg"
 import { SCHEMA_FILES, applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
-import { createClaim, resolveClaimTemplateId, updateClaimTemplate } from "../claims-service.js"
-import { lookupReturnForClaim } from "../claim-automation-service.js"
+import { addClaimMedia, createClaim, getClaim, prepareClaimMediaUpload, resolveClaimTemplateId, updateClaimTemplate } from "../claims-service.js"
+import {
+  createOrQueueAutomationJob,
+  lookupReturnForClaim,
+  updateExistingClaimForSubmission,
+} from "../claim-automation-service.js"
 import { ServiceError, type Actor } from "../register-service.js"
 import type { AccountScope } from "../access.js"
 
@@ -162,20 +167,36 @@ test("db: Myntra VB, Myntra EJ, Ajio and Flipkart each resolve to one template w
   }
 })
 
-test("db: Amazon resolves to no template and an Amazon claim is refused as not supported yet", { skip: skip || false }, async () => {
+test("db: Amazon resolves to its 5-slot Standard Claim Template and an unsupported marketplace is refused with 422", { skip: skip || false }, async () => {
   const amazon = await marketplaceId("Amazon")
-  assert.equal(await resolveClaimTemplateId(pool, amazon), null)
-  const empty = await templateId(pool, amazon, "Standard Claim Template")
-  assert.equal(await isActive(pool, empty), false, "the empty Amazon template is switched off, not deleted")
+  const amazonTemplate = await templateId(pool, amazon, "Standard Claim Template")
+  assert.equal(await resolveClaimTemplateId(pool, amazon), amazonTemplate)
+  assert.equal(await isActive(pool, amazonTemplate), true, "Amazon Standard Claim Template is active")
+  assert.deepEqual(await activeFieldKeys(amazonTemplate), FIVE_SLOTS, "Amazon has all five evidence slots")
 
-  const scanId = await makeScan("AMZ", amazon)
-  await assert.rejects(createClaim(pool, admin, scope, claimInput(scanId)), (err: unknown) => {
+  const amazonScanId = await makeScan("AMZ", amazon)
+  const amazonClaim = await createClaim(pool, admin, scope, claimInput(amazonScanId))
+  assert.equal(amazonClaim.claimTemplateId, amazonTemplate)
+  assert.equal(amazonClaim.status, "pending_evidence")
+
+  // A marketplace without any active claim template (e.g. Shopify) is still refused with 422.
+  const shopifyRes = await pool.query(
+    `INSERT INTO marketplaces (code, name, status, last_synced_label, sort_order)
+     VALUES ($1, $2, 'Active', 'SYN', 999)
+     ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+     RETURNING id`,
+    [`SYN-${run}-NOTPL`, `SYN-${run}-NoTemplate`],
+  )
+  const noTemplateMkt = Number(shopifyRes.rows[0].id)
+  assert.equal(await resolveClaimTemplateId(pool, noTemplateMkt), null)
+  const unsupportedScanId = await makeScan("NOTPL", noTemplateMkt)
+  await assert.rejects(createClaim(pool, admin, scope, claimInput(unsupportedScanId)), (err: unknown) => {
     assert.ok(err instanceof ServiceError)
     assert.equal(err.status, 422)
-    assert.match(err.message, /Amazon are not supported yet/)
+    assert.match(err.message, /are not supported yet/)
     return true
   })
-  const claims = await pool.query(`SELECT 1 FROM claims WHERE receipt_scan_id = $1`, [scanId])
+  const claims = await pool.query(`SELECT 1 FROM claims WHERE receipt_scan_id = $1`, [unsupportedScanId])
   assert.equal(claims.rows.length, 0, "no claim is left waiting for evidence that cannot be uploaded")
 })
 
@@ -199,7 +220,9 @@ test("db: the claim return-lookup offers exactly the one template a claim will u
   await makeScan("AMZ-LOOKUP", amazon)
   const amazonFound = await lookupReturnForClaim(pool, scope, `SYN-${run}-AMZ-LOOKUP-AWB`, amazon)
   assert.ok(amazonFound)
-  assert.deepEqual(amazonFound.templates, [], "no slots are offered for Amazon")
+  assert.deepEqual(amazonFound.templates.map((t) => t.id), [await templateId(pool, amazon, "Standard Claim Template")])
+  assert.deepEqual(amazonFound.templates[0].fields.map((f) => f.fieldKey), FIVE_SLOTS)
+  assert.equal(amazonFound.tatDays, 15)
 })
 
 test("db: Meesho is unchanged", { skip: skip || false }, async () => {
@@ -256,7 +279,8 @@ test("db: the switch-off touches only seeded, unedited templates and never chang
        VALUES ($1, 'claim_template_field.deactivate', 'claim_template_field', $2, '{}'::jsonb)`,
       [admin.id, String(fieldId)],
     )
-    const emptyAmazon = await fresh("Amazon", "Standard Claim Template", [])
+    const inactiveAmazon = await fresh("Amazon", "Standard Claim Template", [])
+    await client.query(`UPDATE claim_templates SET is_active = false WHERE id = $1`, [inactiveAmazon])
     const fieldsBefore = await client.query(`SELECT * FROM claim_template_fields WHERE template_id = $1 ORDER BY id`, [seeded])
 
     await client.query(sql)
@@ -264,7 +288,7 @@ test("db: the switch-off touches only seeded, unedited templates and never chang
 
     assert.equal(await isActive(client, seeded), false, "a seeded Default is switched off")
     assert.equal(await switchOffAudits(client, seeded), 1, "once, with one audit row")
-    assert.equal(await isActive(client, emptyAmazon), false, "the empty Amazon template is switched off")
+    assert.equal(await isActive(client, inactiveAmazon), true, "an unedited inactive Amazon Standard template is enabled with its 5 slots")
     assert.equal(await isActive(client, adminAddedField), true, "a template whose fields an Admin changed stays on")
     assert.equal(await isActive(client, adminDeactivatedField), true, "a template with an Admin field change stays on")
     // The seeds may add missing slots to any template; the rows that were there are never changed.
@@ -293,4 +317,126 @@ test("db: re-applying the schema changes nothing, and an Admin can turn a switch
   } finally {
     await updateClaimTemplate(pool, admin, oldDefault, { isActive: false })
   }
+})
+
+test("db: all 6 Claim Image Store marketplaces accept claim creation and complete required evidence uploads", { skip: skip || false }, async () => {
+  const allSix = ["Meesho", "Myntra VB", "Myntra EJ", "Amazon", "Ajio", "Flipkart"] as const
+  for (const name of allSix) {
+    const mkt = await marketplaceId(name)
+    const label = name.replace(/\s+/g, "").toUpperCase()
+    const scanId = await makeScan(`E2E-${label}`, mkt)
+
+    const lookup = await lookupReturnForClaim(pool, scope, `SYN-${run}-E2E-${label}-AWB`, mkt)
+    assert.ok(lookup, `${name} return-lookup found`)
+    assert.equal(lookup.templates.length, 1, `${name} has exactly one active template`)
+
+    const claim = await createClaim(pool, admin, scope, {
+      ...claimInput(scanId, lookup.templates[0].id),
+      marketplaceIssueCode: "wrong_return",
+      packetState: "Tampered",
+      packetId: `SYN-PKT-${label}`,
+    })
+    assert.equal(claim.status, "pending_evidence", `${name} starts pending_evidence`)
+
+    const uploads = [
+      { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img-${run}-${label}` },
+      { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-way-${run}-${label}` },
+      { key: "unboxing_video", mime: "video/mp4", ext: ".mp4", hash: `syn-vid-${run}-${label}` },
+    ]
+    for (const u of uploads) {
+      const target = await prepareClaimMediaUpload(pool, scope, claim.id, {
+        fieldKey: u.key,
+        contentHash: u.hash,
+        mimeType: u.mime,
+        extension: u.ext,
+        sizeBytes: 1024,
+      })
+      assert.ok(target.objectPath.includes(`claim-${claim.id}`), `${name} ${u.key} storage path`)
+      await addClaimMedia(pool, admin, scope, claim.id, {
+        fieldKey: u.key,
+        storageObjectPath: target.objectPath,
+        contentHash: u.hash,
+        sizeBytes: 1024,
+        mimeType: u.mime,
+        originalFilename: `SYN-${u.key}${u.ext}`,
+        capturedAt: new Date().toISOString(),
+      })
+    }
+
+    const detail = await getClaim(pool, scope, claim.id)
+    assert.equal(detail.evidenceComplete, true, `${name} evidence complete after required uploads`)
+    assert.equal(detail.status, "ready_for_claim", `${name} transitions automatically to ready_for_claim`)
+    assert.equal(detail.mediaCount, 3, `${name} stored all 3 required media records`)
+  }
+})
+
+test("db: updating an existing claim issue from wrong_return to missing_items updates claim fields, re-queues job, and blocks post-submit edits", { skip: skip || false }, async () => {
+  const meesho = await marketplaceId("Meesho")
+  const scanId = await makeScan("ISSUE-SWITCH", meesho)
+  const initial = await createClaim(pool, admin, scope, {
+    ...claimInput(scanId),
+    marketplaceIssueCode: "wrong_return",
+    packetState: "Intact",
+    packetId: `SYN-PKT-SWITCH-${run}`,
+  })
+  assert.equal(initial.marketplaceIssueCode, "wrong_return")
+
+  for (const u of [
+    { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-sw-img-${run}` },
+    { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-sw-way-${run}` },
+    { key: "unboxing_video", mime: "video/mp4", ext: ".mp4", hash: `syn-sw-vid-${run}` },
+  ]) {
+    const target = await prepareClaimMediaUpload(pool, scope, initial.id, {
+      fieldKey: u.key,
+      contentHash: u.hash,
+      mimeType: u.mime,
+      extension: u.ext,
+      sizeBytes: 1024,
+    })
+    await addClaimMedia(pool, admin, scope, initial.id, {
+      fieldKey: u.key,
+      storageObjectPath: target.objectPath,
+      contentHash: u.hash,
+      sizeBytes: 1024,
+      mimeType: u.mime,
+      originalFilename: `SYN-${u.key}${u.ext}`,
+      capturedAt: new Date().toISOString(),
+    })
+  }
+
+  const jobId = await createOrQueueAutomationJob(pool, initial.id)
+  assert.ok(jobId && jobId > 0, "Meesho claim enters automation queue")
+
+  // Simulate desktop holding claim in prepared / waiting_for_approval before operator notices wrong issue
+  await pool.query(`UPDATE claims SET status = 'waiting_for_approval' WHERE id = $1`, [initial.id])
+  await pool.query(`UPDATE claim_automation_jobs SET stage = 'prepared' WHERE id = $1`, [jobId])
+
+  const updated = await updateExistingClaimForSubmission(pool, admin, scope, initial.id, {
+    marketplaceIssueCode: "missing_items",
+    packetState: "Tampered",
+    packetId: `SYN-PKT-SWITCH-${run}`,
+  })
+  assert.equal(updated.updatedIssue, true)
+  assert.equal(updated.requeued, true)
+  assert.equal(updated.claim.status, "ready_for_claim")
+  assert.equal(updated.claim.marketplaceIssueCode, "missing_items")
+  assert.equal(updated.claim.claimReason, "Item/s are missing in my return")
+  assert.equal(updated.claim.packetState, "Tampered")
+
+  const jobRes = await pool.query(`SELECT stage FROM claim_automation_jobs WHERE id = $1`, [jobId])
+  assert.equal(jobRes.rows[0].stage, "queued")
+
+  // Return lookup reflects enriched existingClaim metadata & per-field media counts
+  const refreshedLookup = await lookupReturnForClaim(pool, scope, `SYN-${run}-ISSUE-SWITCH-AWB`, meesho)
+  assert.ok(refreshedLookup?.existingClaim)
+  assert.equal(refreshedLookup!.existingClaim!.issueCode, "missing_items")
+  assert.equal(refreshedLookup!.existingClaim!.evidenceComplete, true)
+  assert.equal(refreshedLookup!.existingClaim!.mediaCountsByField.unboxing_video, 1)
+
+  // Once submitted on marketplace, automatic issue changes must be blocked with 409
+  await pool.query(`UPDATE claims SET status = 'submitted' WHERE id = $1`, [initial.id])
+  await assert.rejects(
+    updateExistingClaimForSubmission(pool, admin, scope, initial.id, { marketplaceIssueCode: "damaged_return" }),
+    (err: unknown) => err instanceof ServiceError && err.status === 409,
+  )
 })

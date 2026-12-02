@@ -117,8 +117,9 @@ object EvidenceUploads {
     /** "12.3 MB", with a dot whatever the phone's language, in the same 1024-based MB as the evidence cards. */
     fun megabytes(bytes: Long): String = String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 
-    fun resultMessage(claimId: Int, summary: Summary): String = buildString {
-        append("Meesho claim #$claimId created. ")
+    fun resultMessage(claimId: Int, summary: Summary, marketplace: String = "Meesho"): String = buildString {
+        val prefix = marketplace.trim().let { if (it.isBlank()) "Claim" else "$it claim" }
+        append("$prefix #$claimId created. ")
         if (summary.waiting == 0 && summary.failures.isEmpty()) {
             append("All ${summary.uploaded} evidence files uploaded.")
         } else {
@@ -129,6 +130,32 @@ object EvidenceUploads {
         }
         appendFailures(summary)
         if (summary.failures.isNotEmpty()) append("\nThe claim waits for evidence until these are added.")
+    }
+
+    /** Result dialog copy when an existing claim's issue/details were updated and re-queued for submission. */
+    fun updateResultMessage(
+        claimId: Int,
+        summary: Summary,
+        marketplace: String = "Meesho",
+        requeued: Boolean = true,
+        claimStatus: String = ""
+    ): String = buildString {
+        val prefix = marketplace.trim().let { if (it.isBlank()) "Claim" else "$it claim" }
+        val actionWord = if (requeued || claimStatus == "ready_for_claim") "updated and queued for submission." else "updated."
+        append("$prefix #$claimId $actionWord")
+        if (summary.total > 0) {
+            append(" ")
+            if (summary.waiting == 0 && summary.failures.isEmpty()) {
+                append("All ${summary.uploaded} new evidence files uploaded.")
+            } else {
+                append("${summary.uploaded} of ${summary.total} new evidence files uploaded.")
+            }
+            if (summary.waiting > 0) {
+                append(" ${summary.waiting} still uploading in the background; they finish on their own once the phone is online and signed in.")
+            }
+            appendFailures(summary)
+            if (summary.failures.isNotEmpty()) append("\nThe claim waits for evidence until these are added.")
+        }
     }
 
     /** What the claim screen shows about uploads still queued or refused, or null when there are none. */

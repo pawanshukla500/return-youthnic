@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Brandfetch-verified identity for Meesho (meesho.com, brandId: idyeTDctmi). Bundled vector for instant offline rendering. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="44dp"
+    android:height="44dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+
+    <!-- Rounded brand tile -->
+    <path
+        android:fillColor="#E8226E"
+        android:pathData="M22,0 L78,0 C90.15,0 100,9.85 100,22 L100,78 C100,90.15 90.15,100 78,100 L22,100 C9.85,100 0,90.15 0,78 L0,22 C0,9.85 9.85,0 22,0 Z" />
+
+    <!-- Soft top-right brand sheen -->
+    <path
+        android:fillAlpha="0.38"
+        android:fillColor="#FF79C1"
+        android:pathData="M42,0 L78,0 C90.15,0 100,9.85 100,22 L100,68 C78,60 54,36 42,0 Z" />
+
+    <!-- Signature rounded lowercase 'm' mark -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M21,67 L21,47 C21,39 27.5,32.5 35.5,32.5 C43.5,32.5 50,39 50,47 L50,67 M50,47 C50,39 56.5,32.5 64.5,32.5 C72.5,32.5 79,39 79,47 L79,67"
+        android:strokeColor="#FFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="10.5" />
+</vector>

@@ -3,7 +3,15 @@ import type pg from "pg"
 import { accountCondition, scopeFor, type AccountScope } from "./access.js"
 import { ServiceError, savedScansFor, type Actor } from "./register-service.js"
 import { createFollowUpForJob } from "./claim-follow-up-service.js"
-import { getClaimTemplate, resolveClaimTemplateId } from "./claims-service.js"
+import {
+  claimDescriptionError,
+  claimReasonError,
+  claimTitleError,
+  getClaim,
+  getClaimTemplate,
+  marketplaceClaimTatDays,
+  resolveClaimTemplateId,
+} from "./claims-service.js"
 import {
   MEESHO_TAT_DAYS,
   MEESHO_ISSUES,
@@ -14,6 +22,8 @@ import {
   meeshoClaimDueDate,
   meeshoClaimDescription,
   meeshoClaimSubOrder,
+  normalizeMeeshoPacketState,
+  prepareMeeshoClaim,
 } from "./meesho-claims.js"
 
 // AES-256-GCM encryption for marketplace portal credentials. Production must provide a unique key; there is no
@@ -1342,13 +1352,32 @@ export async function syncClaimTicketToRegister(
 
   if (issueRes.rows[0]) {
     const currentIssueId = Number(issueRes.rows[0].id)
-    if (Number(issueRes.rows[0].claim_ticket_id) !== ticketId) {
-      if (existingLinkedIssueId === null || existingLinkedIssueId === currentIssueId) {
+    const linkTicket =
+      Number(issueRes.rows[0].claim_ticket_id) !== ticketId &&
+      (existingLinkedIssueId === null || existingLinkedIssueId === currentIssueId)
+    const rawIssueInput = (params.issueCategoryCode || params.issueCategoryLabel || "").trim()
+    if (rawIssueInput) {
+      const cat = mapToReceiptIssueCategory(rawIssueInput)
+      if (linkTicket) {
         await dbOrClient.query(
-          `UPDATE receipt_scan_issues SET claim_ticket_id = $1 WHERE id = $2`,
-          [ticketId, currentIssueId],
+          `UPDATE receipt_scan_issues
+           SET category_code = $1, category_label = $2, notes = COALESCE(NULLIF($3, ''), notes), claim_ticket_id = $4
+           WHERE id = $5`,
+          [cat.code, cat.label, params.notes || "", ticketId, currentIssueId],
+        )
+      } else {
+        await dbOrClient.query(
+          `UPDATE receipt_scan_issues
+           SET category_code = $1, category_label = $2, notes = COALESCE(NULLIF($3, ''), notes)
+           WHERE id = $4`,
+          [cat.code, cat.label, params.notes || "", currentIssueId],
         )
       }
+    } else if (linkTicket) {
+      await dbOrClient.query(
+        `UPDATE receipt_scan_issues SET claim_ticket_id = $1 WHERE id = $2`,
+        [ticketId, currentIssueId],
+      )
     }
   } else {
     const targetTicketId = existingLinkedIssueId === null ? ticketId : null
@@ -1948,7 +1977,13 @@ export type ClaimReturnLookupResult = {
     status: string
     reason: string
     title: string
+    description: string
+    issueCode: string
+    packetState: string
+    packetId: string
     mediaCount: number
+    mediaCountsByField: Record<string, number>
+    evidenceComplete: boolean
   } | null
   items: Array<{
     itemId: number
@@ -2012,6 +2047,198 @@ export async function resolveClaimScanId(
   })
 }
 
+export { marketplaceClaimTatDays }
+
+export type MarketplaceStandardReason = {
+  code: string
+  label: string
+  suggestedTitle: string
+  suggestedContent: string
+}
+
+export function normalizeClaimIssueCode(raw: string | null | undefined, isRto: boolean): string | null {
+  const detectedRaw = raw ? String(raw).trim().toLowerCase() : null
+  if (!detectedRaw) return isRto ? "wrong_barcode_rto" : null
+  if (detectedRaw === "wrong_product" || detectedRaw === "wrong_return") return isRto ? "wrong_barcode_rto" : "wrong_return"
+  if (detectedRaw === "missing_component" || detectedRaw === "missing_items" || detectedRaw === "missing_product") return "missing_items"
+  if (detectedRaw === "damaged_product" || detectedRaw === "damaged_return") return "damaged_return"
+  if (detectedRaw === "used_product") return "used_product"
+  if (detectedRaw === "wrong_barcode_rto" || detectedRaw === "sku_change") return "wrong_barcode_rto"
+  if (detectedRaw === "non_barcode_rto") return "non_barcode_rto"
+  return null
+}
+
+export function buildMarketplaceStandardReasons(
+  marketplaceName: string,
+  input: {
+    orderId: string
+    subOrderId: string
+    awb: string
+    packetId: string
+    masterSku: string
+    quantity: number
+    detectedCode: string | null
+  },
+): MarketplaceStandardReason[] {
+  const lower = marketplaceName.trim().toLowerCase()
+  const refOrder = input.subOrderId || input.orderId
+  const skuNote = input.masterSku ? ` (SKU: ${input.masterSku})` : ""
+  const tail = `\n\nOrder ID: ${refOrder}\nAWB Number: ${input.awb}\nPacket ID: ${input.packetId || "NA"}\n\nRegards,\nReturn Team`
+
+  const catalog: Array<{ code: string; label: string; title: string; body: string }> =
+    lower.startsWith("myntra")
+      ? [
+          {
+            code: "wrong_return",
+            label: "Wrong Customer Return",
+            title: `Wrong Customer Return - Order ${refOrder}`,
+            body: `Received wrong item in ${marketplaceName} return package${skuNote}. Attached product photos, reverse waybill, and unpacking video confirm the mismatch.`,
+          },
+          {
+            code: "missing_items",
+            label: "Missing Item / Components",
+            title: `Missing Item / Components - Order ${refOrder}`,
+            body: `Return package arrived empty or missing item/components for ${marketplaceName}${skuNote} (Expected qty: ${input.quantity}). Attached evidence shows opening condition.`,
+          },
+          {
+            code: "wrong_barcode_rto",
+            label: "Wrong-Barcoded RTO",
+            title: `Wrong-Barcoded RTO - Order ${refOrder}`,
+            body: `Received wrong-barcoded RTO package for ${marketplaceName}${skuNote}. Barcode label does not match our return manifest.`,
+          },
+          {
+            code: "non_barcode_rto",
+            label: "Non-Barcoded RTO",
+            title: `Non-Barcoded RTO - Order ${refOrder}`,
+            body: `Received non-barcoded RTO package for ${marketplaceName}${skuNote}. Attached outer package and unpacking proof.`,
+          },
+          {
+            code: "damaged_return",
+            label: "Damaged Return",
+            title: `Damaged Return - Order ${refOrder}`,
+            body: `Returned item arrived physically damaged / torn for ${marketplaceName}${skuNote}. Evidence images and unpacking video attached.`,
+          },
+          {
+            code: "used_product",
+            label: "Used Product / Tag Loop Broken",
+            title: `Used Product / Tag Missing - Order ${refOrder}`,
+            body: `Returned item shows signs of use, wear, or broken/missing brand tag loop for ${marketplaceName}${skuNote}. Evidence attached.`,
+          },
+        ]
+      : lower === "flipkart"
+        ? [
+            {
+              code: "wrong_return",
+              label: "Wrong Item Received",
+              title: `Flipkart SPF: Wrong Item Received - Order ${refOrder}`,
+              body: `Received a different/wrong product in Flipkart return${skuNote}. Please review the attached product images, shipping label, and unpacking video for SPF approval.`,
+            },
+            {
+              code: "missing_items",
+              label: "Item Missing / Partial Item Received",
+              title: `Flipkart SPF: Missing Item - Order ${refOrder}`,
+              body: `Flipkart return arrived empty or with missing/partial items${skuNote} (Expected qty: ${input.quantity}). Attached unpacking video and photos verify the shortage.`,
+            },
+            {
+              code: "damaged_return",
+              label: "Damaged Product Received",
+              title: `Flipkart SPF: Damaged Product - Order ${refOrder}`,
+              body: `Flipkart return product arrived physically damaged / unsellable${skuNote}. Attached photos of damage, reverse waybill, and unpacking video.`,
+            },
+            {
+              code: "used_product",
+              label: "Used / Old Product Received",
+              title: `Flipkart SPF: Used Product - Order ${refOrder}`,
+              body: `Flipkart return item is used/soiled with missing tags${skuNote}. Attached product photos and unpacking video.`,
+            },
+            {
+              code: "wrong_barcode_rto",
+              label: "Wrong Item in RTO / Courier Label Tampered",
+              title: `Flipkart SPF: Wrong RTO / Label Tampered - Order ${refOrder}`,
+              body: `Flipkart RTO package carries a mismatched or tampered courier label${skuNote}. Attached barcode, waybill, and unpacking video.`,
+            },
+          ]
+        : lower === "amazon"
+          ? [
+              {
+                code: "wrong_return",
+                label: "Wrong / Different Item Returned",
+                title: `Amazon SAFE-T: Wrong Item Returned - Order ${refOrder}`,
+                body: `Customer return contained a materially different item than shipped for Amazon Order ${refOrder}${skuNote}. Attached photos of returned item, shipping label, and unpacking video.`,
+              },
+              {
+                code: "missing_items",
+                label: "Missing Item / Empty Package",
+                title: `Amazon SAFE-T: Missing Item / Empty Box - Order ${refOrder}`,
+                body: `Amazon return package arrived empty or missing parts${skuNote} (Expected qty: ${input.quantity}). Attached unpacking video and label proof for SAFE-T reimbursement.`,
+              },
+              {
+                code: "damaged_return",
+                label: "Damaged / Defective Return",
+                title: `Amazon SAFE-T: Damaged Return - Order ${refOrder}`,
+                body: `Amazon return arrived damaged in unsellable condition${skuNote}. Attached close-up damage photos, waybill, and unpacking video.`,
+              },
+              {
+                code: "used_product",
+                label: "Used / Unsellable Item Returned",
+                title: `Amazon SAFE-T: Used / Unsellable Return - Order ${refOrder}`,
+                body: `Amazon return was received used/soiled/without original tags${skuNote}. Evidence images and unpacking video attached.`,
+              },
+              {
+                code: "wrong_barcode_rto",
+                label: "Wrong Barcode / LPN Mismatch",
+                title: `Amazon SAFE-T: LPN / Barcode Mismatch - Order ${refOrder}`,
+                body: `Returned parcel barcode/LPN does not match Amazon Order ${refOrder}${skuNote}. Attached label and unpacking evidence.`,
+              },
+            ]
+          : [
+              {
+                code: "wrong_return",
+                label: "Wrong Product Received",
+                title: `${marketplaceName}: Wrong Product Received - Order ${refOrder}`,
+                body: `Received a different/wrong product in ${marketplaceName} return package${skuNote}. Attached product photos, reverse waybill, and unpacking video.`,
+              },
+              {
+                code: "missing_items",
+                label: "Missing Item / Empty Packet",
+                title: `${marketplaceName}: Missing Item - Order ${refOrder}`,
+                body: `Return package arrived empty or with missing items for ${marketplaceName}${skuNote} (Expected qty: ${input.quantity}). Attached unpacking video and proof.`,
+              },
+              {
+                code: "damaged_return",
+                label: "Damaged / Defective Product",
+                title: `${marketplaceName}: Damaged Product - Order ${refOrder}`,
+                body: `Product arrived physically damaged / torn for ${marketplaceName}${skuNote}. Attached damage photos, waybill, and unpacking video.`,
+              },
+              {
+                code: "used_product",
+                label: "Used / Worn Product Received",
+                title: `${marketplaceName}: Used Product - Order ${refOrder}`,
+                body: `Returned item shows signs of use / wear / missing tags for ${marketplaceName}${skuNote}. Evidence attached.`,
+              },
+              {
+                code: "wrong_barcode_rto",
+                label: "Wrong Barcode / RTO Mismatch",
+                title: `${marketplaceName}: Barcode / RTO Mismatch - Order ${refOrder}`,
+                body: `Barcode or tracking label on package does not match our return manifest for ${marketplaceName}${skuNote}. Evidence attached.`,
+              },
+            ]
+
+  const reasons = catalog.map((item) => ({
+    code: item.code,
+    label: item.label,
+    suggestedTitle: item.title,
+    suggestedContent: `${item.body}${tail}`,
+  }))
+
+  if (!input.detectedCode) return reasons
+  return reasons.slice().sort((a, b) => {
+    if (a.code === input.detectedCode) return -1
+    if (b.code === input.detectedCode) return 1
+    return 0
+  })
+}
+
 export async function lookupReturnForClaim(
   db: pg.Pool,
   scope: AccountScope,
@@ -2051,6 +2278,10 @@ export async function lookupReturnForClaim(
              LIMIT 1
            ) AS detected_issue_code,
            c.id AS claim_id, c.status AS claim_status, c.claim_reason, c.claim_title,
+           COALESCE(c.claim_description, c.claim_content, '') AS claim_description,
+           COALESCE(c.marketplace_issue_code, '') AS claim_issue_code,
+           COALESCE(c.packet_state_snapshot, 'Unknown') AS claim_packet_state,
+           COALESCE(c.packet_id_snapshot, '') AS claim_packet_id,
            (SELECT COUNT(*)::int FROM claim_media cm WHERE cm.claim_id = c.id AND cm.is_active = true) AS media_count,
            mt.exact
     FROM expected_returns er
@@ -2178,17 +2409,17 @@ export async function lookupReturnForClaim(
   const packetId = String(row.flyer_id || "NA")
   const missingAmount = missingItems.reduce((acc, it) => acc + it.amount, 0)
 
-  // Turnaround Time (TAT) Calculation: 7 calendar days inclusive for Meesho
+  // Turnaround Time (TAT) Calculation per marketplace (Meesho/Myntra/Ajio: 7 days, Flipkart: 14 days, Amazon: 15 days)
   const receivedAtVal = row.scanned_at || new Date()
   const receivedDate = istDate(receivedAtVal)
-  const tatDays = isMeesho ? MEESHO_TAT_DAYS : 7
+  const tatDays = isMeesho ? MEESHO_TAT_DAYS : marketplaceClaimTatDays(marketplaceName)
   const dueDate = isMeesho ? meeshoClaimDueDate(receivedAtVal) : addDays(receivedDate, tatDays - 1)
   const today = istDate(new Date())
   const daysRemaining = daysBetween(today, dueDate)
   const overdue = daysRemaining < 0
 
-  // The one template a claim for this marketplace uses, with its active fields only. Empty when claims for this
-  // marketplace are not supported yet (Amazon today), so a client never shows switched-off slots.
+  // The one template a claim for this marketplace uses, with its active fields only. Empty only when no active
+  // template with required evidence fields exists for that marketplace, so a client never shows switched-off slots.
   const templateId = await resolveClaimTemplateId(db, resolvedMktId)
   const templates = templateId === null ? [] : [await getClaimTemplate(db, scope, templateId)]
   const mktTemplates = templates
@@ -2215,13 +2446,8 @@ export async function lookupReturnForClaim(
     daysSinceShipped = Math.max(0, Math.floor(diffMs / (24 * 60 * 60 * 1000)))
   }
 
-  // Standard claim reasons & pre-filled content (Marketplace-specific for Meesho)
-  let standardReasons: Array<{
-    code: string
-    label: string
-    suggestedTitle: string
-    suggestedContent: string
-  }> = []
+  // Standard claim reasons & pre-filled content (Marketplace-specific across all 6 marketplaces)
+  let standardReasons: MarketplaceStandardReason[] = []
 
   const combinedReturnType = [...scanReturnTypes, String(row.expected_return_type || "")].filter(Boolean).join(", ")
   const isRto = /\brto\b/i.test(combinedReturnType)
@@ -2261,50 +2487,34 @@ export async function lookupReturnForClaim(
       suggestedContent: meeshoClaimDescription(code, meeshoBase),
     }))
   } else {
-    standardReasons = [
-      {
-        code: "wrong_product",
-        label: "Wrong Product Received",
-        suggestedTitle: `Wrong Item Received - Order ${orderId}`,
-        suggestedContent: `Received completely different product in return package for Order ${orderId} (AWB: ${trackingNumber}). The received item does not match the ordered master SKU ${items[0]?.masterSku || ""}. Please refer to the attached unboxing evidence and photos.`,
-      },
-      {
-        code: "missing_product",
-        label: "Missing Product / Empty Packet",
-        suggestedTitle: `Missing / Empty Package - Order ${orderId}`,
-        suggestedContent: `Return package was received empty or with missing items for Order ${orderId}. Expected ${items[0]?.quantity || 1} units of SKU ${items[0]?.masterSku || ""}. Outer packet ID is ${packetId}. Attached unboxing video shows condition upon opening.`,
-      },
-      {
-        code: "damaged_product",
-        label: "Damaged / Defective Product",
-        suggestedTitle: `Damaged Return Item - Order ${orderId}`,
-        suggestedContent: `Product arrived in damaged / broken condition for Order ${orderId}. See attached photos of product condition and shipping reverse waybill.`,
-      },
-      {
-        code: "used_product",
-        label: "Used / Worn Product Received",
-        suggestedTitle: `Used / Soiled Item - Order ${orderId}`,
-        suggestedContent: `Returned item shows clear signs of prior use / wear / odor / missing tags for Order ${orderId}. Not in resalable condition. Evidence attached.`,
-      },
-      {
-        code: "quantity_mismatch",
-        label: "Quantity Mismatch",
-        suggestedTitle: `Quantity Shortage - Order ${orderId}`,
-        suggestedContent: `Short shipment received in return for Order ${orderId}. Expected quantity does not match physically received quantity.`,
-      },
-      {
-        code: "wrong_barcode_rto",
-        label: "Wrong Barcode / RTO Mismatch",
-        suggestedTitle: `Barcode Mismatch RTO - Order ${orderId}`,
-        suggestedContent: `Barcode or tracking label on package does not match our return manifest. Packet ID: ${packetId}. Reverse Waybill: ${trackingNumber}.`,
-      },
-      {
-        code: "other",
-        label: "Other Return Issue",
-        suggestedTitle: `Return Issue - Order ${orderId}`,
-        suggestedContent: `Issue observed on returned shipment for Order ${orderId}. Evidence attached.`,
-      },
-    ]
+    normalizedDetected = normalizeClaimIssueCode(row.detected_issue_code ? String(row.detected_issue_code) : null, isRto)
+    standardReasons = buildMarketplaceStandardReasons(marketplaceName, {
+      orderId,
+      subOrderId,
+      awb: trackingNumber,
+      packetId,
+      masterSku: items[0]?.masterSku || items[0]?.sku || "",
+      quantity: items[0]?.quantity || 1,
+      detectedCode: normalizedDetected,
+    })
+  }
+
+  let existingClaimMediaByField: Record<string, number> = {}
+  let existingClaimEvidenceComplete = false
+  if (row.claim_id) {
+    const mediaByFieldRes = await db.query(
+      `SELECT field_key, COUNT(*)::int AS n FROM claim_media WHERE claim_id = $1 AND is_active = true GROUP BY field_key`,
+      [Number(row.claim_id)],
+    )
+    for (const mRow of mediaByFieldRes.rows) {
+      existingClaimMediaByField[String(mRow.field_key)] = Number(mRow.n || 0)
+    }
+    const activeFields = mktTemplates[0]?.fields ?? []
+    existingClaimEvidenceComplete =
+      activeFields.length > 0 &&
+      activeFields
+        .filter((f) => f.required)
+        .every((f) => (existingClaimMediaByField[f.fieldKey] || 0) >= Math.max(1, f.minCount))
   }
 
   return {
@@ -2340,11 +2550,379 @@ export async function lookupReturnForClaim(
           status: String(row.claim_status),
           reason: String(row.claim_reason || ""),
           title: String(row.claim_title || ""),
+          description: String(row.claim_description || ""),
+          issueCode: String(row.claim_issue_code || ""),
+          packetState: String(row.claim_packet_state || "Unknown"),
+          packetId: String(row.claim_packet_id || ""),
           mediaCount: Number(row.media_count || 0),
+          mediaCountsByField: existingClaimMediaByField,
+          evidenceComplete: existingClaimEvidenceComplete,
         }
       : null,
     items,
     templates: mktTemplates,
     standardReasons,
+  }
+}
+
+const POST_SUBMISSION_CLAIM_STATUSES = new Set([
+  "submitted",
+  "under_review",
+  "approved",
+  "rejected",
+  "reconciled",
+  "paid",
+])
+
+const LEASED_JOB_STAGES = new Set([
+  "downloading_media",
+  "opening_portal",
+  "filling_form",
+  "submitting",
+])
+
+/**
+ * Updates an already-captured claim (for example when the warehouse team realizes after capturing photos
+ * or creating a claim that the return issue is Missing or Damaged instead of Wrong Return) and ensures the
+ * updated claim is queued cleanly for submission once required evidence is complete.
+ *
+ * Refuses with 409 if a desktop worker holds an active portal-submission lease or if a real marketplace
+ * ticket has already been submitted on the portal (requiring explicit Reclaim instead).
+ */
+export async function updateExistingClaimForSubmission(
+  db: pg.Pool,
+  actor: Actor,
+  scope: AccountScope,
+  claimId: number,
+  input: {
+    claimReason?: string
+    claimTitle?: string
+    claimDescription?: string
+    claimContent?: string
+    marketplaceIssueCode?: string
+    packetState?: string
+    packetId?: string
+    subOrderId?: string
+    awb?: string
+    customerName?: string
+    totalPrice?: number
+    shippedDate?: string | null
+    sku?: string
+    missingAmount?: number
+  },
+): Promise<{ claim: Awaited<ReturnType<typeof getClaim>>; updatedIssue: boolean; requeued: boolean }> {
+  const client = await db.connect()
+  let updatedIssue = false
+  let requeued = false
+  let marketplaceId = 0
+
+  try {
+    await client.query("BEGIN")
+
+    const lockParams: unknown[] = [claimId]
+    const scopeSql = accountCondition(scope, "c.marketplace_id", lockParams)
+    const claimRes = await client.query(
+      `SELECT c.id, c.receipt_scan_id, c.marketplace_id, c.claim_template_id, c.status,
+              c.claim_reason, c.claim_title, c.claim_description, c.claim_content,
+              c.marketplace_issue_code, c.marketplace_issue_label,
+              c.packet_state_snapshot, c.packet_id_snapshot,
+              c.sub_order_id_snapshot, c.awb_snapshot,
+              c.missing_item_amount, c.total_price_snapshot, c.claim_amount,
+              m.name AS marketplace
+       FROM claims c
+       JOIN marketplaces m ON m.id = c.marketplace_id
+       WHERE c.id = $1 AND ${scopeSql}
+       FOR UPDATE OF c`,
+      lockParams,
+    )
+    const row = claimRes.rows[0]
+    if (!row) throw new ServiceError(404, "Claim not found.")
+
+    marketplaceId = Number(row.marketplace_id)
+    const currentStatus = String(row.status || "")
+    const mktName = String(row.marketplace || "")
+    const mktLower = mktName.trim().toLowerCase()
+    const scanId = Number(row.receipt_scan_id)
+
+    const jobRes = await client.query(
+      `SELECT id, stage, marketplace_claim_id, lease_expires_at
+       FROM claim_automation_jobs
+       WHERE claim_id = $1
+       ORDER BY id DESC
+       LIMIT 1
+       FOR UPDATE`,
+      [claimId],
+    )
+    const latestJob = jobRes.rows[0]
+    const jobStage = String(latestJob?.stage || "")
+    const jobTicket = String(latestJob?.marketplace_claim_id || "").trim()
+    const leaseValid =
+      latestJob?.lease_expires_at != null && new Date(String(latestJob.lease_expires_at)).getTime() > Date.now()
+
+    const reqIssueCode = (input.marketplaceIssueCode || "").trim().slice(0, 80)
+    const reqReason = (input.claimReason || "").trim().slice(0, 200)
+    const reqTitle = (input.claimTitle || "").trim().slice(0, 200)
+    const reqDescription = (input.claimDescription || input.claimContent || "").trim().slice(0, 2000)
+
+    const prevIssueCode = String(row.marketplace_issue_code || "").trim()
+    const prevReason = String(row.claim_reason || "").trim()
+    const prevTitle = String(row.claim_title || "").trim()
+    const prevDescription = String(row.claim_description || row.claim_content || "").trim()
+
+    const issueFieldsChanged =
+      (reqIssueCode !== "" && reqIssueCode !== prevIssueCode) ||
+      (reqReason !== "" && reqReason !== prevReason) ||
+      (reqTitle !== "" && reqTitle !== prevTitle) ||
+      (reqDescription !== "" && reqDescription !== prevDescription)
+
+    const alreadySubmittedPortalTicket =
+      (POST_SUBMISSION_CLAIM_STATUSES.has(currentStatus) && currentStatus !== "reclaim") ||
+      (jobStage === "completed" && jobTicket !== "" && currentStatus !== "reclaim")
+
+    if (alreadySubmittedPortalTicket) {
+      if (issueFieldsChanged) {
+        throw new ServiceError(
+          409,
+          `Claim #${claimId} is already ${currentStatus} on ${mktName}${jobTicket ? ` (Ticket ${jobTicket})` : ""} and cannot change issue automatically. Reopen as Reclaim from the web Claims page if a new ticket is needed.`,
+        )
+      }
+      // Snapshot enrichment only (e.g. adding supplementary evidence before close); preserve status & ticket.
+      const packetStateOnly = input.packetState ? normalizeMeeshoPacketState(input.packetState) : "Unknown"
+      const packetStateSql = packetStateOnly === "Unknown" ? "" : packetStateOnly
+      await client.query(
+        `UPDATE claims
+         SET customer_name_snapshot = COALESCE(NULLIF($2, ''), customer_name_snapshot),
+             total_price_snapshot = COALESCE(NULLIF($3, 0), total_price_snapshot),
+             shipped_date = COALESCE($4::date, shipped_date),
+             sku_snapshot = COALESCE(NULLIF($5, ''), sku_snapshot),
+             packet_id_snapshot = COALESCE(NULLIF($6, ''), packet_id_snapshot),
+             sub_order_id_snapshot = COALESCE(NULLIF($7, ''), sub_order_id_snapshot),
+             awb_snapshot = COALESCE(NULLIF($8, ''), awb_snapshot),
+             packet_state_snapshot = COALESCE(NULLIF($9, ''), packet_state_snapshot, 'Unknown'),
+             updated_at = now()
+         WHERE id = $1`,
+        [
+          claimId,
+          (input.customerName || "").trim(),
+          Number(input.totalPrice) || 0,
+          input.shippedDate || null,
+          (input.sku || "").trim(),
+          (input.packetId || "").trim(),
+          (input.subOrderId || "").trim(),
+          (input.awb || "").trim(),
+          packetStateSql,
+        ],
+      )
+      await client.query("COMMIT")
+      return { claim: await getClaim(db, scope, claimId), updatedIssue: false, requeued: false }
+    }
+
+    if (LEASED_JOB_STAGES.has(jobStage) && leaseValid && issueFieldsChanged) {
+      throw new ServiceError(
+        409,
+        `Desktop automation is currently submitting Claim #${claimId}. Wait for it to settle before changing the issue.`,
+      )
+    }
+
+    let nextReason = reqReason || prevReason
+    let nextTitle = reqTitle || prevTitle
+    let nextDescription = reqDescription || prevDescription
+    let nextIssueCode = reqIssueCode || prevIssueCode
+    let nextIssueLabel = reqReason || String(row.marketplace_issue_label || prevReason)
+    let nextPacketState = input.packetState ? normalizeMeeshoPacketState(input.packetState) : String(row.packet_state_snapshot || "Unknown")
+    if (nextPacketState === "Unknown" && String(row.packet_state_snapshot || "") !== "Unknown" && String(row.packet_state_snapshot || "") !== "") {
+      nextPacketState = String(row.packet_state_snapshot)
+    }
+    let nextPacketId = (input.packetId || "").trim() || String(row.packet_id_snapshot || "")
+    let nextSubOrderId = (input.subOrderId || "").trim() || String(row.sub_order_id_snapshot || "")
+    const nextAwb = (input.awb || "").trim() || String(row.awb_snapshot || "")
+    let nextMissingAmount = Number(input.missingAmount) || Number(row.missing_item_amount || 0)
+
+    if (mktLower === "meesho" && (reqIssueCode || issueFieldsChanged || input.packetState || input.packetId)) {
+      const prepared = await prepareMeeshoClaim(client, scope, scanId, nextIssueCode, {
+        packetState: nextPacketState,
+        packetId: nextPacketId,
+        customDescription: nextDescription,
+        missingAmount: nextMissingAmount,
+        subOrderId: nextSubOrderId,
+      })
+      nextReason = prepared.reason
+      nextTitle = reqTitle || prepared.title
+      nextDescription = prepared.description
+      nextIssueCode = prepared.issueCode
+      nextIssueLabel = prepared.issueLabel
+      nextSubOrderId = prepared.subOrderId
+      nextPacketState = prepared.packetState
+      nextPacketId = prepared.packetId
+      nextMissingAmount = prepared.missingAmount
+    }
+
+    const reasonErr = claimReasonError(nextReason)
+    if (reasonErr) throw new ServiceError(400, reasonErr)
+    const titleErr = claimTitleError(nextTitle)
+    if (titleErr) throw new ServiceError(400, titleErr)
+    const descErr = claimDescriptionError(nextDescription)
+    if (descErr) throw new ServiceError(400, descErr)
+
+    updatedIssue =
+      nextIssueCode !== prevIssueCode ||
+      nextReason !== prevReason ||
+      nextTitle !== prevTitle ||
+      nextDescription !== prevDescription
+
+    // Check active evidence completeness before moving status into ready_for_claim
+    const mediaCheck = await client.query(
+      `SELECT f.min_count, COUNT(cm.id)::int AS uploaded_count
+       FROM claim_template_fields f
+       LEFT JOIN claim_media cm ON cm.claim_id = $1 AND cm.field_key = f.field_key AND cm.is_active = true
+       WHERE f.template_id = $2 AND f.is_active = true AND f.required = true
+       GROUP BY f.id, f.min_count`,
+      [claimId, Number(row.claim_template_id)],
+    )
+    const evidenceComplete =
+      mediaCheck.rows.length > 0 &&
+      mediaCheck.rows.every((m) => Number(m.uploaded_count) >= Math.max(1, Number(m.min_count)))
+
+    const requeueableStatuses = new Set(["waiting_for_approval", "failed", "manual_action_required", "processing"])
+    let nextStatus = currentStatus
+    if (evidenceComplete && (currentStatus === "pending_evidence" || requeueableStatuses.has(currentStatus))) {
+      nextStatus = "ready_for_claim"
+    }
+
+    const packetStateUpdate = nextPacketState === "Unknown" ? "" : nextPacketState
+    const nextClaimAmount =
+      nextMissingAmount > 0 ? nextMissingAmount : Number(input.totalPrice) || Number(row.total_price_snapshot || row.claim_amount || 0)
+
+    await client.query(
+      `UPDATE claims
+       SET claim_reason = $2,
+           claim_title = $3,
+           claim_description = $4,
+           claim_content = $4,
+           marketplace_issue_code = $5,
+           marketplace_issue_label = $6,
+           status = $7,
+           customer_name_snapshot = COALESCE(NULLIF($8, ''), customer_name_snapshot),
+           total_price_snapshot = COALESCE(NULLIF($9, 0), total_price_snapshot),
+           claim_amount = COALESCE(NULLIF($10, 0), claim_amount),
+           shipped_date = COALESCE($11::date, shipped_date),
+           sku_snapshot = COALESCE(NULLIF($12, ''), sku_snapshot),
+           packet_id_snapshot = COALESCE(NULLIF($13, ''), packet_id_snapshot),
+           sub_order_id_snapshot = COALESCE(NULLIF($14, ''), sub_order_id_snapshot),
+           awb_snapshot = COALESCE(NULLIF($15, ''), awb_snapshot),
+           packet_state_snapshot = COALESCE(NULLIF($16, ''), packet_state_snapshot, 'Unknown'),
+           missing_item_amount = $17,
+           updated_at = now()
+       WHERE id = $1`,
+      [
+        claimId,
+        nextReason,
+        nextTitle,
+        nextDescription,
+        nextIssueCode,
+        nextIssueLabel,
+        nextStatus,
+        (input.customerName || "").trim(),
+        Number(input.totalPrice) || 0,
+        nextClaimAmount,
+        input.shippedDate || null,
+        (input.sku || "").trim(),
+        nextPacketId,
+        nextSubOrderId,
+        nextAwb,
+        packetStateUpdate,
+        nextMissingAmount,
+      ],
+    )
+
+    if (nextStatus !== currentStatus) {
+      await client.query(
+        `INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [
+          claimId,
+          currentStatus,
+          nextStatus,
+          updatedIssue
+            ? `Claim issue updated (${prevReason || prevIssueCode} -> ${nextReason}); queued for submission.`
+            : "Claim updated and queued for submission.",
+          actor.id,
+        ],
+      )
+    }
+
+    if (updatedIssue || nextStatus !== currentStatus) {
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES ($1, 'claim.update_issue', 'claim', $2, $3::jsonb)`,
+        [
+          actor.id,
+          String(claimId),
+          JSON.stringify({
+            fromIssueCode: prevIssueCode,
+            toIssueCode: nextIssueCode,
+            fromReason: prevReason,
+            toReason: nextReason,
+            fromStatus: currentStatus,
+            toStatus: nextStatus,
+          }),
+        ],
+      )
+    }
+
+    // Ensure Meesho desktop queue reflects the updated claim cleanly instead of keeping a stale prepared/approved/failed stage
+    if (
+      mktLower === "meesho" &&
+      latestJob &&
+      (updatedIssue || requeueableStatuses.has(currentStatus) || ["prepared", "approved", "failed", "manual_intervention_required", "not_eligible"].includes(jobStage))
+    ) {
+      if (jobStage === "queued" || jobStage === "approved" || jobStage === "prepared" || jobStage === "failed" || jobStage === "manual_intervention_required" || jobStage === "not_eligible" || (LEASED_JOB_STAGES.has(jobStage) && !leaseValid)) {
+        await client.query(
+          `UPDATE claim_automation_jobs
+           SET stage = 'queued',
+               attempts = CASE WHEN stage IN ('failed', 'manual_intervention_required', 'not_eligible') THEN 0 ELSE attempts END,
+               agent_id = NULL,
+               lease_expires_at = NULL,
+               next_retry_at = NULL,
+               checkpoint = '',
+               last_error = '',
+               failure_reason = '',
+               manual_action_reason = '',
+               logs = logs || $2::jsonb,
+               updated_at = now()
+           WHERE id = $1`,
+          [
+            Number(latestJob.id),
+            JSON.stringify([
+              {
+                timestamp: new Date().toISOString(),
+                level: "info",
+                message: updatedIssue
+                  ? `Claim issue updated to "${nextReason}"; queued for desktop submission.`
+                  : "Claim details updated; queued for desktop submission.",
+              },
+            ]),
+          ],
+        )
+        requeued = true
+      }
+    }
+
+    await client.query("COMMIT")
+  } catch (err) {
+    await client.query("ROLLBACK")
+    throw err
+  } finally {
+    client.release()
+  }
+
+  // Ensure a queued job exists when Meesho has no prior job row yet (or was completed under reclaim)
+  const ensuredJobId = await createOrQueueAutomationJob(db, claimId, { requeueReopened: true })
+  if (ensuredJobId) requeued = true
+
+  return {
+    claim: await getClaim(db, scope, claimId),
+    updatedIssue,
+    requeued,
   }
 }

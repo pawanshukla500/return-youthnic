@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Brandfetch-verified identity for Myntra (myntra.com, brandId: idDW82Qwj2). Bundled vector for instant offline rendering. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="44dp"
+    android:height="44dp"
+    android:viewportWidth="100"
+    android:viewportHeight="100">
+
+    <!-- Clean white rounded tile with subtle border -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M22,1 L78,1 C89.6,1 99,10.4 99,22 L99,78 C99,89.6 89.6,99 78,99 L22,99 C10.4,99 1,89.6 1,78 L1,22 C1,10.4 10.4,1 22,1 Z"
+        android:strokeColor="#E5E7EB"
+        android:strokeWidth="2" />
+
+    <!-- Outer-left magenta ribbon -->
+    <path
+        android:fillColor="#FF2A85"
+        android:pathData="M31,21 C20,33 13,56 15,74 C16,80 23,82 28,76 C35,66 39,45 36,24 C35.5,20 33,19 31,21 Z" />
+
+    <!-- Inner-left warm orange ribbon -->
+    <path
+        android:fillColor="#FF8A1F"
+        android:pathData="M32,21 C30,24 34,53 45,76 C48,81 53,80 54,74 C55,58 46,35 37,22 C35,19 33,19.5 32,21 Z" />
+
+    <!-- Inner-right flame orange ribbon -->
+    <path
+        android:fillColor="#F04E1F"
+        android:pathData="M68,21 C67,19.5 65,19 63,22 C54,35 45,58 46,74 C47,80 52,81 55,76 C66,53 70,24 68,21 Z" />
+
+    <!-- Outer-right pink-magenta ribbon -->
+    <path
+        android:fillColor="#EE1C86"
+        android:pathData="M69,21 C67,19 64.5,20 64,24 C61,45 65,66 72,76 C77,82 84,80 85,74 C87,56 80,33 69,21 Z" />
+
+    <!-- Deep crimson arch highlights -->
+    <path
+        android:fillColor="#A31538"
+        android:pathData="M29,24 C32,18 36,18 38,24 C36,21 32,21 29,24 Z M62,24 C64,18 68,18 71,24 C68,21 64,21 62,24 Z" />
+</vector>
