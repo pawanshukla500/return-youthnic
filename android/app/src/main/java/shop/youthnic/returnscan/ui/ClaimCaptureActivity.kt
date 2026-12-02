@@ -47,6 +47,7 @@ import shop.youthnic.returnscan.data.ClaimTemplate
 import shop.youthnic.returnscan.data.ImageCache
 import shop.youthnic.returnscan.databinding.ActivityClaimCaptureBinding
 import shop.youthnic.returnscan.databinding.ItemClaimEvidenceCardBinding
+import shop.youthnic.returnscan.util.ClaimPhotoQuality
 import shop.youthnic.returnscan.util.EvidencePhoto
 import shop.youthnic.returnscan.util.EvidencePhotoSizing
 import shop.youthnic.returnscan.util.NewestWins
@@ -96,6 +97,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         val fieldKey: String
     )
     private val capturedFiles = mutableMapOf<String, MutableList<CapturedFile>>()
+    private val photoQualityScores = mutableMapOf<String, Int>()
     private val evidenceCardBindings = mutableMapOf<String, ItemClaimEvidenceCardBinding>()
     /** Each slot's maxCount, so a Product images card shows 0 / 10 (or 3 / 10) and Attachments 0 / 5. */
     private val evidenceMaxCounts = mutableMapOf<String, Int>()
@@ -213,6 +215,37 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 showMessage("Video exceeds maximum permitted size (${maxBytes / (1024 * 1024)} MB). Please record again.")
             }
         }
+    }
+
+    private val guidedPhotoLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
+        val data = result.data ?: return@registerForActivityResult
+        val encodedItems = data.getStringArrayListExtra(ClaimPhotoCaptureActivity.EXTRA_CAPTURED_ITEMS).orEmpty()
+        for (raw in encodedItems) {
+            val parts = raw.split("|", limit = 3)
+            val key = parts.getOrNull(0).orEmpty().trim()
+            val path = parts.getOrNull(1).orEmpty().trim()
+            val score = parts.getOrNull(2)?.toIntOrNull() ?: 0
+            if (key.isBlank() || path.isBlank()) continue
+            val file = File(path)
+            if (!file.exists() || file.length() <= 0L) continue
+            val max = evidenceMaxCounts[key] ?: 1
+            val saving = photosBeingSaved.count { it.fieldKey == key }
+            if (!EvidenceUploads.canCapture(key, capturedFiles[key]?.size ?: 0, max, saving)) {
+                file.delete()
+                continue
+            }
+            if (score > 0) photoQualityScores[file.absolutePath] = score
+            acceptCameraPhoto(file, key)
+        }
+        if (data.getBooleanExtra(ClaimPhotoCaptureActivity.EXTRA_USE_SYSTEM_CAMERA, false)) {
+            val fallbackKey = data.getStringExtra(ClaimPhotoCaptureActivity.EXTRA_ACTIVE_FIELD_KEY)
+                .orEmpty().ifBlank { pendingFieldKey }
+            if (fallbackKey.isNotBlank() && startCaptureFor(fallbackKey)) {
+                launchSystemCameraPhoto(fallbackKey)
+            }
+        }
+        updateGuidedReadinessCard()
     }
 
     private val scanBarcodeLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -540,6 +573,10 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 submitCompleteClaim()
             }
         }
+
+        binding.btnStartGuidedCapture.setOnClickListener {
+            startGuidedCaptureFlow()
+        }
     }
 
     private fun searchReturn(query: String) {
@@ -850,9 +887,111 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 removeEvidence(field.fieldKey)
             }
 
-            evidenceCardBindings[field.fieldKey] = card
+        evidenceCardBindings[field.fieldKey] = card
             binding.layoutDynamicEvidenceCards.addView(card.root)
             renderEvidenceCard(field.fieldKey)
+        }
+        updateGuidedReadinessCard()
+    }
+
+    /** Builds the slot list passed to CameraX Guided Photo Studio, counting both local captures and already-saved server media. */
+    private fun photoSlotSpecsForStudio(): List<ClaimPhotoQuality.PhotoSlotSpec> {
+        val saved = serverMediaCounts()
+        return currentEvidenceFields
+            .filter { it.fieldType != "video" }
+            .map { f ->
+                val totalCaptured = (capturedFiles[f.fieldKey]?.size ?: 0) + (saved[f.fieldKey] ?: 0)
+                ClaimPhotoQuality.PhotoSlotSpec(
+                    fieldKey = f.fieldKey,
+                    fieldLabel = f.fieldLabel,
+                    required = f.required,
+                    minCount = f.minCount,
+                    maxCount = f.maxCount,
+                    capturedCount = totalCaptured,
+                    maxFileSizeMb = f.maxFileSizeMb
+                )
+            }
+    }
+
+    private fun startGuidedCaptureFlow() {
+        val slots = photoSlotSpecsForStudio()
+        val nextPhoto = ClaimPhotoQuality.nextPendingPhotoSlot(slots)
+        if (nextPhoto != null) {
+            if (!startCaptureFor(nextPhoto.fieldKey)) return
+            checkAndRun(arrayOf(android.Manifest.permission.CAMERA)) {
+                launchGuidedPhotoStudio(nextPhoto.fieldKey, guidedMode = true)
+            }
+            return
+        }
+        val missingVideo = currentEvidenceFields.firstOrNull { field ->
+            field.fieldType == "video" && field.required &&
+                ((capturedFiles[field.fieldKey]?.size ?: 0) + (serverMediaCounts()[field.fieldKey] ?: 0)) < maxOf(1, field.minCount)
+        }
+        if (missingVideo != null) {
+            if (!startCaptureFor(missingVideo.fieldKey)) return
+            checkAndRun(arrayOf(android.Manifest.permission.CAMERA)) {
+                recordVideoLauncher.launch(Intent(this, ClaimVideoCaptureActivity::class.java))
+            }
+            return
+        }
+        // Optional extra photos only when a slot still has capacity; claim submission stays exclusively on Submit
+        val firstPhoto = slots.firstOrNull { it.canAddMore }
+        if (firstPhoto != null) {
+            if (!startCaptureFor(firstPhoto.fieldKey)) return
+            checkAndRun(arrayOf(android.Manifest.permission.CAMERA)) {
+                launchGuidedPhotoStudio(firstPhoto.fieldKey, guidedMode = true)
+            }
+        } else {
+            showMessage("All evidence slots are filled. Tap Submit Claim below.")
+        }
+    }
+
+    private fun updateGuidedReadinessCard() {
+        val requiredFields = currentEvidenceFields.filter { it.required }
+        val saved = serverMediaCounts()
+        val requiredDone = requiredFields.count { f ->
+            val have = (capturedFiles[f.fieldKey]?.size ?: 0) + (saved[f.fieldKey] ?: 0)
+            have >= maxOf(1, f.minCount)
+        }
+        val requiredTotal = requiredFields.size
+        val studioSlots = photoSlotSpecsForStudio()
+        val nextPhoto = ClaimPhotoQuality.nextPendingPhotoSlot(studioSlots)
+        val canCaptureExtraPhoto = studioSlots.any { it.canAddMore }
+        val missingVideo = currentEvidenceFields.firstOrNull { f ->
+            f.fieldType == "video" && f.required &&
+                ((capturedFiles[f.fieldKey]?.size ?: 0) + (saved[f.fieldKey] ?: 0)) < maxOf(1, f.minCount)
+        }
+
+        binding.tvGuidedReadinessSummary.text = ClaimPhotoQuality.readinessSummary(
+            requiredDone = requiredDone,
+            requiredTotal = requiredTotal,
+            nextPhotoLabel = nextPhoto?.fieldLabel,
+            missingVideoLabel = missingVideo?.fieldLabel
+        )
+        val pct = if (requiredTotal <= 0) 100 else ((requiredDone * 100) / requiredTotal).coerceIn(0, 100)
+        binding.progressGuidedReadiness.progress = pct
+
+        val totalCaptured = capturedFiles.values.sumOf { it.size }
+        when {
+            nextPhoto != null -> {
+                binding.btnStartGuidedCapture.visibility = View.VISIBLE
+                binding.btnStartGuidedCapture.text = "Auto-Capture Next: ${nextPhoto.fieldLabel}  →"
+                binding.btnSubmitClaim.text = "Submit Claim & Upload Images"
+            }
+            missingVideo != null -> {
+                binding.btnStartGuidedCapture.visibility = View.VISIBLE
+                binding.btnStartGuidedCapture.text = "Record Required Video: ${missingVideo.fieldLabel}  →"
+                binding.btnSubmitClaim.text = "Submit Claim & Upload Images"
+            }
+            else -> {
+                binding.btnStartGuidedCapture.visibility = if (canCaptureExtraPhoto) View.VISIBLE else View.GONE
+                binding.btnStartGuidedCapture.text = "Capture Extra Photo (Optional)"
+                binding.btnSubmitClaim.text = if (totalCaptured > 0) {
+                    "✓ All Ready — Submit Claim ($totalCaptured file${if (totalCaptured == 1) "" else "s"})"
+                } else {
+                    "✓ All Saved — Update & Queue Claim Now"
+                }
+            }
         }
     }
 
@@ -876,6 +1015,25 @@ class ClaimCaptureActivity : AppCompatActivity() {
     }
 
     private fun launchCameraPhoto(fieldKey: String) {
+        launchGuidedPhotoStudio(fieldKey, guidedMode = false)
+    }
+
+    private fun launchGuidedPhotoStudio(fieldKey: String, guidedMode: Boolean) {
+        val subOrder = binding.etSubOrderNumber.text?.toString()?.trim().orEmpty()
+            .ifBlank { binding.etAwbNumber.text?.toString()?.trim().orEmpty() }
+        val slots = photoSlotSpecsForStudio()
+        val intent = Intent(this, ClaimPhotoCaptureActivity::class.java).apply {
+            putExtra(ClaimPhotoCaptureActivity.EXTRA_MARKETPLACE, selectedMarketplace.displayName)
+            putExtra(ClaimPhotoCaptureActivity.EXTRA_SUB_ORDER, subOrder)
+            putExtra(ClaimPhotoCaptureActivity.EXTRA_SLOTS_JSON, ClaimPhotoQuality.PhotoSlotSpec.toJsonList(slots))
+            putExtra(ClaimPhotoCaptureActivity.EXTRA_INITIAL_FIELD_KEY, fieldKey)
+            putExtra(ClaimPhotoCaptureActivity.EXTRA_INITIAL_FIELD_LABEL, evidenceLabels[fieldKey] ?: fieldKey)
+            putExtra(ClaimPhotoCaptureActivity.EXTRA_GUIDED_MODE, guidedMode)
+        }
+        guidedPhotoLauncher.launch(intent)
+    }
+
+    private fun launchSystemCameraPhoto(fieldKey: String) {
         val file = createEvidenceFile(fieldKey, ".jpg")
         pendingPhotoFile = file
         pendingFieldKey = fieldKey
@@ -937,6 +1095,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         list.add(CapturedFile(file, mimeType, fieldKey))
         saveEvidenceDraft()
         renderEvidenceCard(fieldKey)
+        updateGuidedReadinessCard()
         showMessage("Saved ${file.name}")
     }
 
@@ -961,7 +1120,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
         card.layoutEvidencePreview.visibility = View.VISIBLE
         card.tvEvidenceFileName.text = file.name
         val sizeMb = file.length().toDouble() / (1024.0 * 1024.0)
-        card.tvEvidenceFileSize.text = String.format(Locale.US, "%.2f MB · Ready for upload", sizeMb)
+        val quality = photoQualityScores[file.absolutePath]
+        card.tvEvidenceFileSize.text = if (quality != null && quality > 0) {
+            String.format(Locale.US, "%.2f MB · ✓ Sharp %d%% · Ready for upload", sizeMb, quality)
+        } else {
+            String.format(Locale.US, "%.2f MB · Ready for upload", sizeMb)
+        }
         card.tvEvidenceCount.text = "${list.size} / ${evidenceMaxCounts[fieldKey] ?: 1}$countSuffix"
 
         if (latest.mimeType.startsWith("image/")) {
@@ -1046,11 +1210,13 @@ class ClaimCaptureActivity : AppCompatActivity() {
     private fun removeEvidence(fieldKey: String) {
         val list = capturedFiles[fieldKey] ?: return
         for (item in list) {
+            photoQualityScores.remove(item.file.absolutePath)
             item.file.delete()
         }
         list.clear()
         saveEvidenceDraft()
         renderEvidenceCard(fieldKey)
+        updateGuidedReadinessCard()
     }
 
     /** Deletes every captured evidence file, from memory and disk, and empties the cards. Returns how many were dropped. */
@@ -1059,6 +1225,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         // Photos still being shrunk are deleted when they finish (the generation check). They leave the draft now, so a
         // kill before then cannot restore them onto the next return's claim.
         photosBeingSaved.clear()
+        photoQualityScores.clear()
         var dropped = 0
         for (list in capturedFiles.values) {
             for (item in list) {
@@ -1072,6 +1239,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         capturedFiles.clear()
         saveEvidenceDraft()
         for (fieldKey in evidenceCardBindings.keys) renderEvidenceCard(fieldKey)
+        updateGuidedReadinessCard()
         return dropped
     }
 
@@ -1206,6 +1374,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             val orderTag = if (selectedMarketplace.key == ClaimMarketplaceConfig.Key.MEESHO) "Sub Order" else "Order"
             binding.tvStep2SubOrderAwb.text = "$orderTag: $subOrder · AWB: $awb"
             binding.tvStep2PacketInfo.text = "State: $selectedPacketState · Packet ID: $packetId"
+            updateGuidedReadinessCard()
         }
     }
 

@@ -73,6 +73,12 @@
             android:screenOrientation="portrait" />
 
         <activity
+            android:name=".ui.ClaimPhotoCaptureActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:theme="@style/Theme.ReturnScan.Scanner" />
+
+        <activity
             android:name=".ui.ClaimVideoCaptureActivity"
             android:exported="false"
             android:screenOrientation="portrait"

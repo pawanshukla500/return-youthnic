@@ -862,6 +862,67 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
+                <!-- Step 2 Automated Capture Readiness & Guided Studio Card -->
+                <com.google.android.material.card.MaterialCardView
+                    android:id="@+id/cardGuidedCaptureBanner"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="14dp"
+                    app:cardBackgroundColor="@color/claim_primary_soft"
+                    app:cardCornerRadius="12dp"
+                    app:cardElevation="0dp"
+                    app:strokeColor="@color/claim_primary"
+                    app:strokeWidth="1dp">
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:orientation="vertical"
+                        android:padding="12dp">
+
+                        <TextView
+                            android:id="@+id/tvGuidedReadinessTitle"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="Guided Evidence Capture · Accurate First Time"
+                            android:textColor="@color/claim_primary_dark"
+                            android:textSize="13sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvGuidedReadinessSummary"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="4dp"
+                            android:textColor="@color/text_primary"
+                            android:textSize="12.5sp"
+                            tools:text="0 / 2 required ready · Next photo: Product Images" />
+
+                        <ProgressBar
+                            android:id="@+id/progressGuidedReadiness"
+                            style="?android:attr/progressBarStyleHorizontal"
+                            android:layout_width="match_parent"
+                            android:layout_height="6dp"
+                            android:layout_marginTop="8dp"
+                            android:max="100"
+                            android:progress="0"
+                            android:progressTint="@color/claim_primary" />
+
+                        <com.google.android.material.button.MaterialButton
+                            android:id="@+id/btnStartGuidedCapture"
+                            android:layout_width="match_parent"
+                            android:layout_height="44dp"
+                            android:layout_marginTop="10dp"
+                            android:backgroundTint="@color/claim_primary"
+                            android:text="Start Guided Auto-Capture  →"
+                            android:textAllCaps="false"
+                            android:textColor="@color/text_on_primary"
+                            android:textSize="13.5sp"
+                            android:textStyle="bold"
+                            app:cornerRadius="10dp" />
+                    </LinearLayout>
+                </com.google.android.material.card.MaterialCardView>
+
                 <!-- Dynamic Evidence List (Populated with item_claim_evidence_card.xml) -->
                 <LinearLayout
                     android:id="@+id/layoutDynamicEvidenceCards"
