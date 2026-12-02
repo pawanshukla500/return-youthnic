@@ -80,7 +80,7 @@ if [ -f "pyproject.toml" ] || [ -f "setup.py" ] || [ -f "requirements.txt" ]; th
 
     if command -v $PYTHON_CMD &>/dev/null; then
         echo "Running syntax check..."
-        if $PYTHON_CMD -m py_compile $(find . -name "*.py" -not -path "./.venv/*" -not -path "./venv/*" | head -20) 2>&1; then
+        if find . -name "*.py" -not -path "./.venv/*" -not -path "./venv/*" -not -path "./node_modules/*" -exec "$PYTHON_CMD" -m py_compile {} + 2>&1; then
             echo "✓ Syntax check passed"
         else
             echo "✗ Syntax check failed"

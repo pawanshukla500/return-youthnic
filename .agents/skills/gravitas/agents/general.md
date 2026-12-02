@@ -79,8 +79,9 @@ The scope is what the plan says. Don't:
 ### Always run the full chain for the language
 
 ```bash
-# TypeScript
-tsc --noEmit && eslint . && vitest run
+# TypeScript / Node (use project-declared scripts so all tsconfig projects and test runners execute)
+npm run typecheck && npm test
+# (Or if no scripts are declared: tsc --noEmit && eslint . && vitest run)
 
 # Python
 mypy . && ruff check . && pytest

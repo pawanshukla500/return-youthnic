@@ -123,9 +123,9 @@ separate; self-review never counts as correctness evidence.
 
 ## When Self-Review Is Acceptable
 
-Only as supplementary evidence when no test runner is available, the change is purely cosmetic, or the validator cannot run in current environment. State the limitation explicitly:
+Only as supplementary evidence when no test runner is available, the change is purely cosmetic, or the validator cannot run in current environment. Never emit a partial or conditional PASS — report `VERDICT: FAIL` and state the exact limitation explicitly:
 Note: test runner unavailable in this environment. Diff review only.
-VERDICT: CONDITIONAL PASS -- requires human test execution before merge.
+VERDICT: FAIL -- test runner unavailable in this environment; requires executable test verification before merge.
 
 ## Completion Gating
 

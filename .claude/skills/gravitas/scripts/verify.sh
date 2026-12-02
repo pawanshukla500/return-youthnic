@@ -31,11 +31,13 @@ log_warn() { echo -e "${YELLOW}⚠${NC} $1"; }
 # ============================================================
 
 detect_language() {
-  if [ -f "tsconfig.json" ] || [ -f "package.json" ]; then
-    if grep -q "vitest\|jest\|mocha" package.json 2>/dev/null; then
-      echo "typescript"
-      return
-    fi
+  if [ -f "tsconfig.json" ]; then
+    echo "typescript"
+    return
+  fi
+  if [ -f "package.json" ] && grep -qE '"(test|typecheck)"|vitest|jest|mocha|node:test' package.json 2>/dev/null; then
+    echo "typescript"
+    return
   fi
   if [ -f "pyproject.toml" ] || [ -f "setup.py" ] || [ -f "requirements.txt" ]; then
     echo "python"
@@ -86,12 +88,22 @@ verify_typescript() {
   echo ""
 
   # Type check
-  log_info "Step 1/3: Type check (tsc --noEmit)"
-  if output=$(tsc --noEmit 2>&1); then
-    log_pass "Type check: clean"
+  if [ -f "package.json" ] && grep -q '"typecheck"' package.json 2>/dev/null; then
+    log_info "Step 1/3: Type check (npm run typecheck)"
+    if output=$(npm run typecheck 2>&1); then
+      log_pass "Type check: clean"
+    else
+      log_fail "Type check FAILED"
+      echo "$output" | head -20
+    fi
   else
-    log_fail "Type check FAILED"
-    echo "$output" | head -20
+    log_info "Step 1/3: Type check (tsc --noEmit)"
+    if output=$(tsc --noEmit 2>&1); then
+      log_pass "Type check: clean"
+    else
+      log_fail "Type check FAILED"
+      echo "$output" | head -20
+    fi
   fi
 
   # Lint
@@ -112,7 +124,7 @@ verify_typescript() {
   if command -v vitest &>/dev/null || npx vitest --version &>/dev/null 2>&1; then
     if output=$(npx vitest run --reporter=verbose 2>&1); then
       # Extract test counts
-      passed=$(echo "$output" | grep -E "Tests:.*passed" | tail -1)
+      passed=$(echo "$output" | grep -E "Tests:.*passed" | tail -1 || true)
       log_pass "Tests: $passed"
       echo "$output" | tail -10
     else
@@ -121,7 +133,15 @@ verify_typescript() {
     fi
   elif [ -f "package.json" ] && grep -q '"jest"' package.json; then
     if output=$(npx jest --verbose 2>&1); then
-      log_pass "Tests: $(echo "$output" | grep -E 'Tests:' | tail -1)"
+      log_pass "Tests: $(echo "$output" | grep -E 'Tests:' | tail -1 || true)"
+    else
+      log_fail "Tests FAILED"
+      echo "$output" | tail -30
+    fi
+  elif [ -f "package.json" ] && grep -q '"test"' package.json; then
+    if output=$(npm test 2>&1); then
+      log_pass "Tests: passed (npm test)"
+      echo "$output" | tail -15
     else
       log_fail "Tests FAILED"
       echo "$output" | tail -30
@@ -251,8 +271,8 @@ verify_go() {
 
   log_info "Step 3/3: Tests (go test)"
   if output=$(go test ./... -v 2>&1); then
-    passed=$(echo "$output" | grep -c "^--- PASS")
-    failed=$(echo "$output" | grep -c "^--- FAIL")
+    passed=$(echo "$output" | grep -c "^--- PASS" || true)
+    failed=$(echo "$output" | grep -c "^--- FAIL" || true)
     if [ "$failed" -eq 0 ]; then
       log_pass "Tests: $passed passed, $failed failed"
     else

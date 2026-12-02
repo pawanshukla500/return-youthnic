@@ -152,7 +152,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
             photosBeingSaved.remove(saving)
             val newest = fieldKey !in EvidenceUploads.REPLACED_SLOTS || slotCaptureOrder.isNewest(fieldKey, ticket)
             if (generation == evidenceGeneration && newest) {
-                recordCapturedEvidence(fieldKey, file, "image/jpeg")
+                val maxBytes = maxBytesForField(fieldKey, isVideo = false)
+                if (file.length() > maxBytes) {
+                    file.delete()
+                    saveEvidenceDraft()
+                    showMessage("Captured photo exceeds size limit (${maxBytes / (1024 * 1024)} MB).")
+                } else {
+                    recordCapturedEvidence(fieldKey, file, "image/jpeg")
+                }
             } else {
                 // A saved draft that still lists it names a deleted file, which a restore skips (photosToShrink).
                 file.delete()
@@ -197,11 +204,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
         val path = result.data?.getStringExtra(ClaimVideoCaptureActivity.EXTRA_FILE_PATH).orEmpty()
         if (path.isNotBlank()) {
             val file = File(path)
-            if (file.exists() && file.length() <= MAX_VIDEO_BYTES) {
+            val maxBytes = maxBytesForField(pendingFieldKey, isVideo = true)
+            if (file.exists() && file.length() <= maxBytes) {
                 recordCapturedEvidence(pendingFieldKey, file, "video/mp4")
             } else {
                 file.delete()
-                showMessage("Video exceeds maximum permitted size. Please record again.")
+                showMessage("Video exceeds maximum permitted size (${maxBytes / (1024 * 1024)} MB). Please record again.")
             }
         }
     }
@@ -325,6 +333,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 // Cancel any in-flight lookup and invalidate stale return data, template, and evidence from the
                 // previous marketplace so a claim can never be submitted against the wrong return or template.
                 lookupOrder.next(LOOKUP)
+                binding.progressClaim.visibility = View.GONE
+                binding.btnClaimSearch.isEnabled = true
                 val hadLookup = lookupData != null
                 if (hadLookup) {
                     lookupData = null
@@ -820,6 +830,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
         takePhotoLauncher.launch(uri)
     }
 
+    private fun maxBytesForField(fieldKey: String, isVideo: Boolean): Long {
+        val cap = if (isVideo) MAX_VIDEO_BYTES else MAX_IMAGE_BYTES
+        val slotLimitMb = evidenceMaxSizeMb[fieldKey] ?: return cap
+        return minOf(slotLimitMb.toLong() * 1024L * 1024L, cap)
+    }
+
     private fun copyUriToEvidence(uri: Uri, fieldKey: String) {
         val mime = contentResolver.getType(uri).orEmpty().ifBlank { "application/octet-stream" }
         val ext = when {
@@ -836,8 +852,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 file.outputStream().use { outStream -> inStream.copyTo(outStream) }
             } ?: throw IllegalStateException("Cannot open input stream.")
 
-            val slotLimitMb = evidenceMaxSizeMb[fieldKey] ?: 25
-            val maxBytes = minOf(slotLimitMb.toLong() * 1024L * 1024L, if (ext == ".mp4") MAX_VIDEO_BYTES else MAX_IMAGE_BYTES)
+            val maxBytes = maxBytesForField(fieldKey, isVideo = ext == ".mp4")
             if (file.length() > maxBytes) {
                 file.delete()
                 showMessage("Selected file exceeds size limit (${maxBytes / (1024 * 1024)} MB).")

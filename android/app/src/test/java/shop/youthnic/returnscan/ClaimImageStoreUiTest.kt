@@ -116,9 +116,12 @@ class ClaimImageStoreUiTest {
         assertTrue("spinnerMarketplace listener must exist", listenerStart > 0)
         val listenerBlock = capture.substring(listenerStart, capture.indexOf("binding.spinnerStateOfPacket.adapter", listenerStart))
         assertTrue("Switching marketplace must cancel in-flight lookups", listenerBlock.contains("lookupOrder.next(LOOKUP)"))
+        assertTrue("Switching marketplace must clear progress spinner", listenerBlock.contains("binding.progressClaim.visibility = View.GONE"))
+        assertTrue("Switching marketplace must re-enable search button", listenerBlock.contains("binding.btnClaimSearch.isEnabled = true"))
         assertTrue("Switching marketplace must clear stale lookupData", listenerBlock.contains("lookupData = null"))
         assertTrue("Switching marketplace must clear stale selectedTemplate", listenerBlock.contains("selectedTemplate = null"))
         assertTrue("Switching marketplace must drop captured evidence from previous marketplace", listenerBlock.contains("clearCapturedEvidence()"))
         assertTrue("Switching marketplace must rebuild evidence cards for new marketplace", listenerBlock.contains("rebuildDefaultCards = true"))
+        assertTrue("All capture paths must enforce template maxBytesForField", capture.contains("maxBytesForField(fieldKey, isVideo = false)") && capture.contains("maxBytesForField(pendingFieldKey, isVideo = true)") && capture.contains("maxBytesForField(fieldKey, isVideo = ext == \".mp4\")"))
     }
 }
