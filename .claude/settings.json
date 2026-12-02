@@ -1,5 +1,16 @@
 {
   "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "echo GRAVITAS is on by default in this repo, AGENTS.md rule 21: load the gravitas skill, ground before mutating, stay in scope, never exact-retry a failed approach, verify with fresh executable evidence, and report What Changed, Evidence and Why.",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "Bash|Grep",
