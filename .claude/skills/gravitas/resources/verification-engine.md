@@ -27,20 +27,18 @@ Verification requires running. The computer is the ground truth.
 
 ## Verification Chains (by Language)
 
-### TypeScript
+### TypeScript / Node (use project-declared scripts from `package.json` or `gravitas validators`)
 ```bash
-# Required chain (run in this order)
-tsc --noEmit                    # type correctness first
-eslint . --max-warnings 0       # zero warnings allowed
-vitest run --reporter=verbose   # all tests
+# Example chain — run only the checks configured in this repository
+npm run typecheck               # or: npx tsc --noEmit
+# If ESLint is configured in the repo:
+# npx eslint . --max-warnings 0
+npm test                        # or the project's declared runner (node:test / vitest / jest)
 
-# With coverage (Tier 2)
-vitest run --coverage --reporter=verbose
-
-# Full output capture
-tsc --noEmit 2>&1 && echo "TYPES: PASS" || echo "TYPES: FAIL"
-eslint . --max-warnings 0 2>&1 && echo "LINT: PASS" || echo "LINT: FAIL"
-vitest run --reporter=verbose 2>&1 | tail -30
+# Preserve failure exit codes when summarizing output
+set -o pipefail
+npm run typecheck 2>&1 && echo "TYPES: PASS" || { echo "TYPES: FAIL"; exit 1; }
+npm test 2>&1 | tail -30
 ```
 
 ### Python

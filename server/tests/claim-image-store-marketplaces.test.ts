@@ -70,7 +70,10 @@ test("[synthetic] buildMarketplaceStandardReasons builds tailored reasons and pr
 
 test("[synthetic] schema-claim-automation.sql enables Amazon's 5-slot template additively and respects Admin edits", () => {
   const sql = fs.readFileSync(path.join(root, "server", "schema-claim-automation.sql"), "utf8")
-  assert.ok(sql.includes("WHERE m.name IN ('Myntra VB', 'Myntra EJ', 'Ajio', 'Amazon')"), "Amazon seeded with all 5 standard evidence slots")
+  assert.ok(
+    sql.includes("WHERE m.name = 'Amazon' AND t.name = 'Standard Claim Template' AND t.created_by IS NULL"),
+    "Amazon seeds the 5 standard evidence slots only on its seeded Standard Claim Template",
+  )
   assert.ok(sql.includes("claim_template.amazon_image_store_enable"), "Amazon reactivation is audited once")
   assert.ok(sql.includes("'claim_template.update'"), "Amazon reactivation never overrides an explicit Admin update")
   assert.ok(!/\b(DROP\s+TABLE|TRUNCATE|DELETE\s+FROM)\b/i.test(sql), "schema remains strictly additive")

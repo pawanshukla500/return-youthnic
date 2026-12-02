@@ -141,7 +141,7 @@ FROM marketplaces m
 WHERE m.name IN ('Myntra VB', 'Myntra EJ', 'Meesho', 'Ajio', 'Flipkart', 'Amazon')
 ON CONFLICT DO NOTHING;
 
--- Standard evidence field slots for Myntra VB, Myntra EJ, Ajio, Amazon (Images + Unpacking Video)
+-- Standard evidence field slots for Myntra VB, Myntra EJ, Ajio (Images + Unpacking Video)
 INSERT INTO claim_template_fields (template_id, field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
 SELECT t.id, v.field_key, v.field_label, v.field_type, v.required, v.min_count, v.max_count, v.max_file_size_mb, v.sort_order
 FROM claim_templates t
@@ -153,7 +153,22 @@ CROSS JOIN (VALUES
   ('unboxing_video', 'Unpacking Video', 'video', true, 1, 1, 100, 4),
   ('attachments', 'Attachments', 'document', false, 0, 5, 25, 5)
 ) AS v(field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
-WHERE m.name IN ('Myntra VB', 'Myntra EJ', 'Ajio', 'Amazon')
+WHERE m.name IN ('Myntra VB', 'Myntra EJ', 'Ajio')
+ON CONFLICT (template_id, field_key) DO NOTHING;
+
+-- Standard evidence field slots for Amazon's seeded Standard Claim Template only (never touches Admin-created templates)
+INSERT INTO claim_template_fields (template_id, field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
+SELECT t.id, v.field_key, v.field_label, v.field_type, v.required, v.min_count, v.max_count, v.max_file_size_mb, v.sort_order
+FROM claim_templates t
+JOIN marketplaces m ON m.id = t.marketplace_id
+CROSS JOIN (VALUES
+  ('product_images', 'Image of product received', 'image', true, 1, 10, 25, 1),
+  ('barcode_image', 'Barcode Image', 'image', false, 0, 1, 25, 2),
+  ('reverse_waybill', 'Reverse Waybill', 'image', true, 1, 1, 25, 3),
+  ('unboxing_video', 'Unpacking Video', 'video', true, 1, 1, 100, 4),
+  ('attachments', 'Attachments', 'document', false, 0, 5, 25, 5)
+) AS v(field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
+WHERE m.name = 'Amazon' AND t.name = 'Standard Claim Template' AND t.created_by IS NULL
 ON CONFLICT (template_id, field_key) DO NOTHING;
 
 -- Standard evidence field slots for Flipkart (Images Only - No Unpacking Video)

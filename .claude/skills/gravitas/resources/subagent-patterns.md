@@ -11,7 +11,7 @@ Coordination patterns for investigator, reviewer, and implementer roles.
 Should I spawn a subagent?
 
 Is the task a single-step lookup?
-  → NO. Act directly. Subagent overhead isn't worth it.
+  → YES: Act directly (do not spawn). Subagent overhead isn't worth it.
 
 Is the task complex enough to benefit from specialization?
   → YES. Use specialized agents.
