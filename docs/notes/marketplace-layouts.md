@@ -108,7 +108,9 @@ The return-file layout above is import history; the claim side today is the
   `I received a damaged product`. Duplicated/Used/wrong-barcode/Not-as-shown
   are unchanged. Internal codes and portal labels are stored separately.
 - **Missing components:** Top, Bottom, Dupatta, Blouse, Saree, Complete
-  Product, Other (multi-select, feeds the description and the amount).
+  Product, Other (multi-select, feeds the description; fixed names also set
+  the amount — matched scan-item prices only, unmatched free text stores 0,
+  per the CodeAnt instruction above).
 - **Description:** exact Wrong/Missing/Damaged templates with
   `{{order_id}}`/`{{master_sku}}` filled, contact
   `9662362543 / 9426279142`, Ethnic Junction sign-off. OBD line only when
