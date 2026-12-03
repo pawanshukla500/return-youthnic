@@ -7,7 +7,6 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
-import android.graphics.drawable.Drawable
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.View
@@ -17,7 +16,6 @@ import android.widget.ImageView
 import android.widget.Spinner
 import android.widget.TextView
 import androidx.annotation.DrawableRes
-import androidx.core.content.ContextCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -200,6 +198,8 @@ class ClaimImageStoreFlowTest {
                 Pair(account.id.toString(), "Bearer $TOKEN") in lookupRequests
             )
         }
+        // Each scoped lookup finds its own return, so none may fall back to the unscoped search, which can find any account's.
+        assertTrue("No marketplace lookup may fall back to an unscoped search", lookupRequests.none { it.first == null })
         onMain { store.finish() }
         home.close()
     }
@@ -275,24 +275,32 @@ class ClaimImageStoreFlowTest {
     private fun jsonResponse(body: String): MockResponse =
         MockResponse().setHeader("Content-Type", "application/json").setBody(body)
 
-    /** Waits until [view] is laid out on screen, then checks it draws exactly the [expected] vector logo. */
+    /**
+     * Waits until [view] is laid out on screen, then checks that what the view draws is pixel for pixel what a plain
+     * fit-center ImageView of the same size draws for the [expected] vector logo: the right logo, whole, not tinted,
+     * cropped or stretched.
+     */
     private fun assertLogo(@DrawableRes expected: Int, view: ImageView, what: String) {
         waitUntil("$what logo on screen") { view.isShown && view.width > 0 && view.height > 0 }
         onMain {
-            val shown = view.drawable ?: throw AssertionError("$what has no logo")
-            val shownPixels = render(shown)
-            assertTrue("$what logo draws nothing", hasInk(shownPixels))
-            assertTrue("$what shows the wrong logo", shownPixels.sameAs(render(ContextCompat.getDrawable(view.context, expected)!!)))
+            assertNotNull("$what has no logo", view.drawable)
+            val shown = draw(view)
+            assertTrue("$what logo draws nothing", hasInk(shown))
+            val reference = ImageView(view.context).apply {
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setImageResource(expected)
+                measure(
+                    View.MeasureSpec.makeMeasureSpec(view.width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(view.height, View.MeasureSpec.EXACTLY)
+                )
+                layout(0, 0, view.width, view.height)
+            }
+            assertTrue("$what does not draw the expected logo, whole and untinted", shown.sameAs(draw(reference)))
         }
     }
 
-    private fun render(drawable: Drawable): Bitmap {
-        val copy = drawable.constantState?.newDrawable()?.mutate() ?: drawable
-        val bitmap = Bitmap.createBitmap(LOGO_PX, LOGO_PX, Bitmap.Config.ARGB_8888)
-        copy.setBounds(0, 0, LOGO_PX, LOGO_PX)
-        copy.draw(Canvas(bitmap))
-        return bitmap
-    }
+    private fun draw(view: View): Bitmap =
+        Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888).also { view.draw(Canvas(it)) }
 
     private fun hasInk(bitmap: Bitmap): Boolean {
         val pixels = IntArray(bitmap.width * bitmap.height)
@@ -345,6 +353,5 @@ class ClaimImageStoreFlowTest {
         const val SHOT_DIR = "/data/local/tmp/claim-image-store"
         const val TIMEOUT_MS = 20_000L
         const val SETTLE_MS = 500L
-        const val LOGO_PX = 96
     }
 }
