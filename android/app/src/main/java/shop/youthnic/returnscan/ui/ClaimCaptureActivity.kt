@@ -602,6 +602,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         binding.tvLabelSubOrder.text = spec.orderFieldLabel
         binding.etSubOrderNumber.hint = spec.orderFieldHint
         binding.tvPacketIdHelp.text = spec.packetIdHelp
+        applyFlipkartChrome(spec)
         binding.tvClaimScreenTitle.text = if (currentStep == 2) {
             "${spec.displayName} · Click Images"
         } else {
@@ -616,7 +617,55 @@ class ClaimCaptureActivity : AppCompatActivity() {
         }
     }
 
+    private fun applyFlipkartChrome(spec: ClaimMarketplaceConfig.MarketplaceSpec) {
+        if (ClaimMarketplaceConfig.isTwoSection(spec)) {
+            binding.layoutClaimTabs.visibility = View.GONE
+            binding.tvLabelStateOfPacket.visibility = View.GONE
+            binding.spinnerStateOfPacket.visibility = View.GONE
+            binding.tvLabelPacketId.visibility = View.GONE
+            binding.layoutPacketIdRow.visibility = View.GONE
+            binding.tvPacketIdHelp.visibility = View.GONE
+            binding.tvLabelClaimTitle.visibility = View.GONE
+            binding.layoutClaimTitle.visibility = View.GONE
+            // Hidden defaults so the server contract still gets packet/state/title.
+            if (binding.etPacketId.text.isNullOrBlank()) binding.etPacketId.setText("NA")
+            selectedPacketState = "Unknown"
+        } else {
+            binding.layoutClaimTabs.visibility = View.VISIBLE
+            binding.tvLabelStateOfPacket.visibility = View.VISIBLE
+            binding.spinnerStateOfPacket.visibility = View.VISIBLE
+            binding.tvLabelPacketId.visibility = View.VISIBLE
+            binding.layoutPacketIdRow.visibility = View.VISIBLE
+            binding.tvPacketIdHelp.visibility = View.VISIBLE
+            binding.tvLabelClaimTitle.visibility = View.VISIBLE
+            binding.layoutClaimTitle.visibility = View.VISIBLE
+        }
+        renderMissingComponentSelector()
+    }
+
+    private fun selectedMissingComponents(): List<String> {
+        val ordered = ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS.filter { it in selectedMissingLabels }
+        val out = mutableListOf<String>()
+        out.addAll(ordered.filter { it != "Other" })
+        if ("Other" in ordered) {
+            val note = binding.etMissingOther.text?.toString()?.trim().orEmpty()
+            if (note.isNotEmpty()) out.add(note)
+        }
+        return out
+    }
+
     private fun setupListeners() {
+        binding.checkFlipkartObd.setOnCheckedChangeListener { _, _ -> updateDescriptionAndTitle(selectedIssueCode) }
+        binding.etDamageDetails.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) { updateDescriptionAndTitle(selectedIssueCode) }
+        })
+        binding.etMissingOther.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            override fun afterTextChanged(s: android.text.Editable?) { updateDescriptionAndTitle(selectedIssueCode) }
+        })
         onBackPressedDispatcher.addCallback(this) {
             if (currentStep == 2) {
                 showStep(1)
@@ -760,7 +809,13 @@ class ClaimCaptureActivity : AppCompatActivity() {
         val keepEvidence = sameReturn || (lookupData == null && ClaimPayload.isReturn(evidenceReturnKey, data))
         val droppedEvidence = if (keepEvidence) 0 else clearCapturedEvidence()
         lookupData = data
-        selectedMissingLabels = data.missingItems.map { it.label }.toSet()
+        if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
+            selectedMissingLabels = data.missingItems
+                .flatMap { item -> ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS.filter { item.label.contains(it, ignoreCase = true) } }
+                .toSet()
+        } else {
+            selectedMissingLabels = data.missingItems.map { it.label }.toSet()
+        }
         evidenceReturnKey = ClaimPayload.returnKey(data)
         binding.layoutStepReturnDetails.visibility = View.VISIBLE
 
@@ -921,7 +976,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
         } else {
             for (fieldKey in evidenceCardBindings.keys) renderEvidenceCard(fieldKey)
         }
-        showStep(1)
+        // Flipkart: File a Claim opens automatically after scanning (never submits). Others start at Return Details.
+        if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
+            showStep(2)
+        } else {
+            showStep(1)
+        }
         if (droppedEvidence > 0) {
             showMessage("$droppedEvidence evidence file(s) from the previous return were removed. Capture evidence again for $resolvedSubOrder.")
         } else if (marketplaceChanged) {
@@ -931,32 +991,34 @@ class ClaimCaptureActivity : AppCompatActivity() {
         benchScanBlockMessage(resolvedSubOrder, resolvedAwb)?.let { showMessage(it) }
     }
 
-    /** Flipkart missing description/amount use the operator's checked components; everyone else uses the lookup as-is. */
     private fun effectiveLookupForDescription(): ClaimReturnLookup? {
-        val data = lookupData ?: return null
-        if (!ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) || selectedIssueCode != "missing_items") return data
-        if (data.missingItems.isEmpty()) return data
-        val chosen = data.missingItems.filter { it.label in selectedMissingLabels }
-        return data.copy(missingItems = chosen, missingAmount = chosen.sumOf { it.amount })
+        return lookupData
     }
 
     private fun renderMissingComponentSelector() {
-        val show = ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) && selectedIssueCode == "missing_items" && lookupData != null && lookupData!!.missingItems.isNotEmpty()
-        binding.layoutMissingComponents.visibility = if (show) View.VISIBLE else View.GONE
-        if (!show) return
+        val isFlipkart = ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)
+        val showMissing = isFlipkart && selectedIssueCode == "missing_items"
+        binding.layoutMissingComponents.visibility = if (showMissing) View.VISIBLE else View.GONE
+        binding.checkFlipkartObd.visibility = if (isFlipkart && selectedIssueCode == "wrong_return") View.VISIBLE else View.GONE
+        binding.etDamageDetails.visibility = if (isFlipkart && selectedIssueCode == "damaged_return") View.VISIBLE else View.GONE
+        if (!showMissing) return
         val container = binding.layoutMissingCheckboxes
         container.removeAllViews()
-        for (item in lookupData!!.missingItems) {
+        for (component in ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS) {
             val box = android.widget.CheckBox(this)
-            box.text = "${item.label} (${item.quantity} x Rs.${String.format(Locale.US, "%.2f", item.amountEach)} = Rs.${String.format(Locale.US, "%.2f", item.amount)})"
-            box.isChecked = item.label in selectedMissingLabels
+            box.text = component
+            box.isChecked = component in selectedMissingLabels
             box.setTextSize(13f)
             box.setOnCheckedChangeListener { _, isChecked ->
-                selectedMissingLabels = if (isChecked) selectedMissingLabels + item.label else selectedMissingLabels - item.label
+                selectedMissingLabels = if (isChecked) selectedMissingLabels + component else selectedMissingLabels - component
+                if (component == "Other") {
+                    binding.etMissingOther.visibility = if (isChecked) View.VISIBLE else View.GONE
+                }
                 updateDescriptionAndTitle(selectedIssueCode)
             }
             container.addView(box)
         }
+        binding.etMissingOther.visibility = if ("Other" in selectedMissingLabels) View.VISIBLE else View.GONE
     }
 
     private fun updateDescriptionAndTitle(code: String) {
@@ -980,7 +1042,10 @@ class ClaimCaptureActivity : AppCompatActivity() {
             awb = awb,
             packetId = packetId,
             packetState = selectedPacketState,
-            lookup = data
+            lookup = data,
+            missingComponents = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) selectedMissingComponents() else emptyList(),
+            damageDetails = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) binding.etDamageDetails.text?.toString()?.trim().orEmpty() else "",
+            obdReported = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) binding.checkFlipkartObd.isChecked else false
         )
         binding.etClaimTitle.setText(text.title)
         binding.etClaimContent.setText(text.description)
@@ -1479,6 +1544,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
     }
 
     private fun validateStep1(): Boolean {
+        val isFlipkart = ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)
         val subOrder = binding.etSubOrderNumber.text?.toString()?.trim().orEmpty()
         if (subOrder.isBlank()) {
             showMessage("Sub Order Number is required.")
@@ -1491,16 +1557,31 @@ class ClaimCaptureActivity : AppCompatActivity() {
             binding.etAwbNumber.requestFocus()
             return false
         }
-        val title = binding.etClaimTitle.text?.toString()?.trim().orEmpty()
-        if (title.isBlank()) {
-            showMessage("Please enter a Claim Title.")
-            binding.etClaimTitle.requestFocus()
-            return false
+        if (!isFlipkart) {
+            val title = binding.etClaimTitle.text?.toString()?.trim().orEmpty()
+            if (title.isBlank()) {
+                showMessage("Please enter a Claim Title.")
+                binding.etClaimTitle.requestFocus()
+                return false
+            }
+            if (title.length > 200) {
+                showMessage("Claim Title must be 200 characters or fewer.")
+                return false
+            }
         }
         val desc = binding.etClaimContent.text?.toString()?.trim().orEmpty()
         if (desc.isBlank()) {
             showMessage("Please enter a Description.")
             binding.etClaimContent.requestFocus()
+            return false
+        }
+        if (desc.length > 2000) {
+            showMessage("Description must be 2000 characters or fewer (portal limit).")
+            binding.etClaimContent.requestFocus()
+            return false
+        }
+        if (isFlipkart && selectedIssueCode == "missing_items" && selectedMissingComponents().isEmpty()) {
+            showMessage("Select at least one missing component for the Flipkart claim.")
             return false
         }
         // The claim carries the looked-up return's details, so the form must show a return the server found. When it
@@ -1553,7 +1634,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
             binding.tvStep2IssueLabel.text = selectedIssueLabel
             val orderTag = if (selectedMarketplace.key == ClaimMarketplaceConfig.Key.MEESHO) "Sub Order" else "Order"
             binding.tvStep2SubOrderAwb.text = "$orderTag: $subOrder · AWB: $awb"
-            binding.tvStep2PacketInfo.text = "State: $selectedPacketState · Packet ID: $packetId"
+            if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
+                binding.tvStep2PacketInfo.visibility = View.GONE
+            } else {
+                binding.tvStep2PacketInfo.visibility = View.VISIBLE
+                binding.tvStep2PacketInfo.text = "State: $selectedPacketState · Packet ID: $packetId"
+            }
             updateGuidedReadinessCard()
         }
     }
@@ -1563,14 +1649,16 @@ class ClaimCaptureActivity : AppCompatActivity() {
             showMessage("A photo is still being saved. Try again in a moment.")
             return
         }
+        val isFlipkart = ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)
+        val formOrder = binding.etSubOrderNumber.text?.toString()?.trim().orEmpty()
         val form = ClaimFormInput(
-            subOrderId = binding.etSubOrderNumber.text?.toString()?.trim().orEmpty(),
+            subOrderId = formOrder,
             awb = binding.etAwbNumber.text?.toString()?.trim().orEmpty(),
-            packetId = binding.etPacketId.text?.toString()?.trim().orEmpty().ifBlank { "NA" },
-            packetState = selectedPacketState,
+            packetId = if (isFlipkart) "NA" else binding.etPacketId.text?.toString()?.trim().orEmpty().ifBlank { "NA" },
+            packetState = if (isFlipkart) "Unknown" else selectedPacketState,
             issueCode = selectedIssueCode,
             issueLabel = selectedIssueLabel,
-            title = binding.etClaimTitle.text?.toString()?.trim().orEmpty(),
+            title = if (isFlipkart) "$selectedIssueLabel - Order $formOrder".take(200) else binding.etClaimTitle.text?.toString()?.trim().orEmpty(),
             content = binding.etClaimContent.text?.toString()?.trim().orEmpty(),
             templateId = selectedTemplate?.id
         )
@@ -1578,10 +1666,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
         // return, and no customer, price, SKU or packet ID remembered from an earlier scan.
         // A screen File Claim opened files the claim on the bench scan it saved (receiptScanId), not on the lookup's scan;
         // without a saved bench scan there is no body (ClaimPayload.benchScanIdFor).
-        // Flipkart missing claims send only the checked components' amount (see effectiveLookupForDescription).
-        if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) && selectedIssueCode == "missing_items" && lookupData != null && lookupData!!.missingItems.isNotEmpty() && selectedMissingLabels.isEmpty()) {
+        // Flipkart missing claims require at least one fixed-component selection.
+        if (isFlipkart && selectedIssueCode == "missing_items" && selectedMissingComponents().isEmpty()) {
             showStep(1)
             showMessage("Select at least one missing component for the Flipkart missing-items claim.")
+            return
+        }
+        if (form.content.length > 2000) {
+            showMessage("Description must be 2000 characters or fewer (portal limit).")
             return
         }
         val body = ClaimPayload.build(effectiveLookupForDescription(), form, benchScan)
