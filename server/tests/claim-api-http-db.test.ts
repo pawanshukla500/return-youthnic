@@ -1,5 +1,6 @@
 // HTTP checks of the claim API the Android app calls, against a real PostgreSQL. They run only when TEST_DATABASE_URL is
 // set to a dedicated test database whose name contains "test" (CI sets one); otherwise every check is skipped.
+// npm test runs it through claim-lookup-db.test.ts: a change to package.json's test list starts a desktop release.
 //
 // The routes are the real ones (mountRegisterRoutes, mountClaimAutomationRoutes) behind the real session check
 // (makeRequireUser, the same middleware index.ts uses), and every request carries "Authorization: Bearer <token>" from
@@ -46,7 +47,8 @@ const skip = skipReason()
 // database; only this test process sees the change.
 if (!skip) process.env.DATABASE_URL = rawUrl
 
-const run = Date.now().toString(36).toUpperCase()
+// Own prefix: claim-lookup-db.test.ts loads this file into its process, and its names use the bare timestamp.
+const run = `HTTP${Date.now().toString(36).toUpperCase()}`
 const USER_AGENT = "SYN-claim-api-http-test"
 
 let pool: pg.Pool
