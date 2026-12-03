@@ -89,8 +89,14 @@ class ClaimImageStoreFlowTest {
     @Volatile
     private var accountsBody = "{\"accounts\":[]}"
 
+    private var savedServerUrl = ""
+    private var savedAuthToken: String? = null
+
     @Before
     fun setUp() {
+        // The test points the app at the mock server; tearDown gives a reused device back its own server and session.
+        savedServerUrl = app.sessionManager.serverUrl
+        savedAuthToken = app.sessionManager.authToken
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse {
                 val url = request.requestUrl
@@ -119,6 +125,8 @@ class ClaimImageStoreFlowTest {
 
     @After
     fun tearDown() {
+        app.sessionManager.serverUrl = savedServerUrl
+        app.sessionManager.authToken = savedAuthToken
         server.shutdown()
     }
 
