@@ -609,6 +609,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
     }
 
     private fun populateReturnDetails(data: ClaimReturnLookup) {
+        // The unscoped fallback search can find a return on a marketplace with no claim flow (Shopify). Refuse it before
+        // anything changes; fromName() below would file it under its default, Meesho. A blank name keeps that default.
+        if (data.marketplace.isNotBlank() && ClaimMarketplaceConfig.resolveOrNull(data.marketplace) == null) {
+            showMessage("This return is on ${data.marketplace}, which has no claim flow in the app. It cannot be claimed here.")
+            return
+        }
         // Captured evidence belongs to the return it was captured for. The same return keeps it and its cards as they
         // are; a different one (the sub order was corrected or changed) drops it, so it never goes on this claim.
         // Evidence restored after the app was killed stays on the first lookup only if it is the return it was saved for.

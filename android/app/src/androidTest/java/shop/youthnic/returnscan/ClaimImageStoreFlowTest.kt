@@ -2,6 +2,7 @@ package shop.youthnic.returnscan
 
 import android.Manifest
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -76,6 +77,9 @@ class ClaimImageStoreFlowTest {
         SynAccount(9106, "SYN-Flipkart", R.drawable.ic_logo_flipkart)
     )
 
+    // An account the user can see whose marketplace has no claim flow.
+    private val shopifyAccount = SynAccount(9301, "SYN-Shopify", R.drawable.ic_logo_shopify)
+
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app: ReturnScanApp get() = instrumentation.targetContext.applicationContext as ReturnScanApp
     private val server = MockWebServer()
@@ -98,9 +102,12 @@ class ClaimImageStoreFlowTest {
                         jsonResponse(accountsBody)
                     }
                     request.method == "GET" && url?.encodedPath == "/api/claims/return-lookup" -> {
-                        lookupRequests += Pair(url?.queryParameter("marketplaceId"), request.getHeader("Authorization"))
-                        val account = sixMarketplaces.firstOrNull { it.subOrder == url?.queryParameter("query") }
-                        jsonResponse(if (account == null) "{\"found\":false}" else lookupJson(account))
+                        val scopedTo = url?.queryParameter("marketplaceId")
+                        lookupRequests += Pair(scopedTo, request.getHeader("Authorization"))
+                        // Like the server: a lookup scoped to another account finds nothing.
+                        val account = (sixMarketplaces + shopifyAccount).firstOrNull { it.subOrder == url?.queryParameter("query") }
+                        val found = account != null && (scopedTo == null || scopedTo == account.id.toString())
+                        jsonResponse(if (found) lookupJson(account!!) else "{\"found\":false}")
                     }
                     else -> MockResponse().setResponseCode(404).setBody("{\"error\":\"SYN-not-mocked\"}")
                 }
@@ -218,6 +225,34 @@ class ClaimImageStoreFlowTest {
         // Store order, and Shopify has no claim marketplace.
         assertEquals(listOf("SYN-Meesho", "SYN-Flipkart"), names)
         screenshot("20-claim-image-store-scoped")
+        scenario.close()
+    }
+
+    @Test
+    fun claimScreenRefusesAReturnOnAMarketplaceWithNoClaimFlow() {
+        val meesho = sixMarketplaces.first()
+        val scenario = ActivityScenario.launch<ClaimCaptureActivity>(
+            Intent(app, ClaimCaptureActivity::class.java)
+                .putExtra(ClaimCaptureActivity.EXTRA_MARKETPLACE, meesho.name)
+                .putExtra(ClaimCaptureActivity.EXTRA_MARKETPLACE_ID, meesho.id)
+        )
+        lateinit var message: TextView
+        lateinit var subOrderField: EditText
+        scenario.onActivity {
+            message = it.findViewById<TextView>(R.id.tvClaimMessage)
+            subOrderField = it.findViewById<EditText>(R.id.etSubOrderNumber)
+            it.findViewById<EditText>(R.id.etClaimSearch).setText(shopifyAccount.subOrder)
+            it.findViewById<View>(R.id.btnClaimSearch).performClick()
+        }
+        waitUntil("the Shopify return to be refused") {
+            message.visibility == View.VISIBLE && message.text.contains(shopifyAccount.name)
+        }
+        assertEquals("A refused return must not fill the form", "", onMain { subOrderField.text.toString() })
+        assertTrue(
+            "The Meesho-scoped lookup finds nothing, so the app retries unscoped",
+            Pair(null, "Bearer $TOKEN") in lookupRequests
+        )
+        screenshot("21-claim-refuses-shopify-return")
         scenario.close()
     }
 
