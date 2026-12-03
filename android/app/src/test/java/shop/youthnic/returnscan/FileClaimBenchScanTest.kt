@@ -112,7 +112,7 @@ class FileClaimBenchScanTest {
         assertTrue(claim.contains("intent.getIntExtra(EXTRA_SCAN_ID, 0)"))
         assertTrue(claim.contains("intent.getIntExtra(EXTRA_EXPECTED_RETURN_ID, 0)"))
         assertTrue(claim.contains("BenchScan(scanId, subOrder, awb, expectedReturnId)"))
-        assertTrue(claim.contains("ClaimPayload.build(lookupData, form, benchScan)"))
+        assertTrue(claim.contains("ClaimPayload.build(effectiveLookupForDescription(), form, benchScan)"))
     }
 
     @Test
@@ -141,7 +141,7 @@ class FileClaimBenchScanTest {
         val proceed = claim.substringAfter("private fun validateStep1(").substringBefore("private fun benchScanBlockMessage(")
         assertTrue("Proceed must refuse a return with no saved bench scan", proceed.contains("benchScanBlockMessage(subOrder, awb)"))
         val submit = claim.substringAfter("private fun submitCompleteClaim(").substringBefore("Validate required evidence fields")
-        assertTrue(submit.contains("ClaimPayload.build(lookupData, form, benchScan)"))
+        assertTrue(submit.contains("ClaimPayload.build(effectiveLookupForDescription(), form, benchScan)"))
         assertTrue("Submit must say why it sent nothing", submit.contains("benchScanBlockMessage(form.subOrderId, form.awb)"))
     }
 }
