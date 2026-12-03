@@ -241,7 +241,8 @@ object ClaimMarketplaceConfig {
                 spec = spec,
                 accountId = account.id,
                 accountName = account.name.ifBlank { spec.displayName },
-                accentHex = account.color.ifBlank { spec.accentHex }
+                // The marketplace's own accent: MarketplaceAccount.fromJson gives every Myntra account VB pink.
+                accentHex = spec.accentHex
             )
         }
         return ALL.mapNotNull { byKey[it.key] }

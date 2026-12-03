@@ -2,9 +2,12 @@ package shop.youthnic.returnscan
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.json.JSONObject
 import shop.youthnic.returnscan.claim.ClaimMarketplaceConfig
+import shop.youthnic.returnscan.data.MarketplaceAccount
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -202,5 +205,19 @@ class ClaimImageStoreUiTest {
         val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
         assertTrue("Click Photo must launch ClaimPhotoCaptureActivity", capture.contains("ClaimPhotoCaptureActivity::class.java"))
         assertTrue("ClaimCaptureActivity must compute live readiness state", capture.contains("updateGuidedReadinessCard()"))
+    }
+
+    @Test
+    fun myntraVbAndEjStoreCardsKeepTheirOwnAccentColour() {
+        // GET /api/accounts sends id and name only, so fromJson fills one name-based colour for every Myntra account.
+        val entries = ClaimMarketplaceConfig.storeEntriesForAccounts(
+            listOf(
+                MarketplaceAccount.fromJson(JSONObject().put("id", 1).put("name", "SYN-Myntra VB")),
+                MarketplaceAccount.fromJson(JSONObject().put("id", 2).put("name", "SYN-Myntra EJ"))
+            )
+        )
+        assertEquals(listOf(ClaimMarketplaceConfig.Key.MYNTRA_VB, ClaimMarketplaceConfig.Key.MYNTRA_EJ), entries.map { it.spec.key })
+        for (entry in entries) assertEquals(entry.spec.accentHex, entry.accentHex)
+        assertNotEquals(entries[0].accentHex, entries[1].accentHex)
     }
 }

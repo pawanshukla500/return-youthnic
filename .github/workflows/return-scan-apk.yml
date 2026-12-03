@@ -249,6 +249,9 @@ jobs:
 
       - name: Run the flow on an emulator
         uses: reactivecircus/android-emulator-runner@v2
+        env:
+          # The debug build's default server: a closed local port, so nothing the test app sends reaches production.
+          API_URL: "http://127.0.0.1:9"
         with:
           api-level: 30
           arch: x86_64
@@ -256,7 +259,7 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back emulated
           working-directory: android
-          script: chmod +x gradlew && ./gradlew connectedDebugAndroidTest --no-daemon; status=$?; adb pull /data/local/tmp/claim-image-store build/claim-image-store || true; exit $status
+          script: chmod +x gradlew && ./gradlew connectedDebugAndroidTest --no-daemon; status=$?; mkdir -p build && adb pull /data/local/tmp/claim-image-store build/claim-image-store || true; exit $status
 
       - name: Upload screenshots and test report
         if: always()

@@ -11,6 +11,7 @@ import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.Spinner
 import android.widget.TextView
@@ -28,6 +29,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
@@ -43,11 +45,13 @@ import shop.youthnic.returnscan.ui.ClaimStoreActivity
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
- * Runs the Claim Image Store on a real Android runtime (the CI emulator, return-scan-apk.yml job "ui-test"):
- * home Claims card -> store with one card and bundled brand logo per marketplace -> each card's claim screen
- * (logo in the header and in Select Marketplace) -> its guided camera. Every logo is compared pixel for pixel with the
- * marketplace's own vector drawable. The server is a local MockWebServer that answers GET /api/accounts with synthetic
- * SYN- accounts; nothing reaches production. Screenshots go to [SHOT_DIR] for the workflow to upload.
+ * Runs the Claim Image Store on a real Android runtime (the CI emulator, return-scan-apk.yml job "ui-test") the way an
+ * operator does: home Claims card -> store with one card and bundled brand logo per marketplace -> each card's claim
+ * screen (logo in the header and in Select Marketplace) -> search the return -> Proceed -> Click Images -> its guided
+ * camera. Every logo is compared pixel for pixel with the marketplace's own vector drawable.
+ * The app's API calls go to a local MockWebServer that answers GET /api/accounts and GET /api/claims/return-lookup with
+ * synthetic SYN- data; the job builds with API_URL on a closed local port, so none reaches production. Firebase Analytics
+ * may still record the emulator session. Screenshots go to [SHOT_DIR] for the workflow to upload.
  */
 @RunWith(AndroidJUnit4::class)
 class ClaimImageStoreFlowTest {
@@ -58,6 +62,8 @@ class ClaimImageStoreFlowTest {
     private data class SynAccount(val id: Int, val name: String, @DrawableRes val logo: Int) {
         val spec: ClaimMarketplaceConfig.MarketplaceSpec get() = ClaimMarketplaceConfig.fromName(name)
         val slug: String get() = spec.displayName.lowercase().replace(' ', '-')
+        val subOrder: String get() = "SYN-SUB-$id"
+        val awb: String get() = "SYN-AWB-$id"
     }
 
     // In the store's order (ClaimMarketplaceConfig.ALL).
@@ -75,19 +81,30 @@ class ClaimImageStoreFlowTest {
     private val server = MockWebServer()
     private val accountRequestAuth = CopyOnWriteArrayList<String>()
 
+    // (marketplaceId query parameter, Authorization header) of each GET /api/claims/return-lookup
+    private val lookupRequests = CopyOnWriteArrayList<Pair<String?, String?>>()
+
     @Volatile
     private var accountsBody = "{\"accounts\":[]}"
 
     @Before
     fun setUp() {
         server.dispatcher = object : Dispatcher() {
-            override fun dispatch(request: RecordedRequest): MockResponse =
-                if (request.method == "GET" && request.path == "/api/accounts") {
-                    accountRequestAuth += request.getHeader("Authorization").orEmpty()
-                    MockResponse().setHeader("Content-Type", "application/json").setBody(accountsBody)
-                } else {
-                    MockResponse().setResponseCode(404).setBody("{\"error\":\"SYN-not-mocked\"}")
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val url = request.requestUrl
+                return when {
+                    request.method == "GET" && url?.encodedPath == "/api/accounts" -> {
+                        accountRequestAuth += request.getHeader("Authorization").orEmpty()
+                        jsonResponse(accountsBody)
+                    }
+                    request.method == "GET" && url?.encodedPath == "/api/claims/return-lookup" -> {
+                        lookupRequests += Pair(url?.queryParameter("marketplaceId"), request.getHeader("Authorization"))
+                        val account = sixMarketplaces.firstOrNull { it.subOrder == url?.queryParameter("query") }
+                        jsonResponse(if (account == null) "{\"found\":false}" else lookupJson(account))
+                    }
+                    else -> MockResponse().setResponseCode(404).setBody("{\"error\":\"SYN-not-mocked\"}")
                 }
+            }
         }
         server.start()
         app.sessionManager.serverUrl = server.url("/").toString()
@@ -136,16 +153,31 @@ class ClaimImageStoreFlowTest {
                 onMain { spinner.selectedView.findViewById<ImageView>(R.id.ivMarketplaceOptionLogo) },
                 "${account.name} Select Marketplace"
             )
-            screenshot("%02d-claim-screen-%s".format(index * 2 + 2, account.slug))
+
+            // Step 1 as an operator does it: search the return, check the details it loads, then Proceed.
+            onMain {
+                capture.findViewById<EditText>(R.id.etClaimSearch).setText(account.subOrder)
+                capture.findViewById<View>(R.id.btnClaimSearch).performClick()
+            }
+            val subOrderField = onMain { capture.findViewById<EditText>(R.id.etSubOrderNumber) }
+            waitUntil("${account.name} return lookup") { subOrderField.text.toString() == account.subOrder }
+            assertEquals(account.awb, onMain { capture.findViewById<EditText>(R.id.etAwbNumber).text.toString() })
+            screenshot("%02d-claim-details-%s".format(index * 3 + 2, account.slug))
 
             val guided = onMain { capture.findViewById<View>(R.id.btnStartGuidedCapture) }
-            waitUntil("${account.name} guided capture button") { guided.visibility == View.VISIBLE }
+            assertFalse("${account.name} Click Images must stay hidden until Proceed", onMain { guided.isShown })
+            onMain { capture.findViewById<View>(R.id.btnProceedToUpload).performClick() }
+            waitUntil("${account.name} Click Images step") { guided.isShown }
+            assertLogo(account.logo, onMain { capture.findViewById<ImageView>(R.id.ivStep2MarketplaceLogo) }, "${account.name} Click Images")
+            screenshot("%02d-click-images-%s".format(index * 3 + 3, account.slug))
+
             val camera = startAndWait<ClaimPhotoCaptureActivity> { onMain { guided.performClick() } }
             assertEquals(account.spec.displayName, camera.intent.getStringExtra(ClaimPhotoCaptureActivity.EXTRA_MARKETPLACE))
+            assertEquals(account.subOrder, camera.intent.getStringExtra(ClaimPhotoCaptureActivity.EXTRA_SUB_ORDER))
             assertLogo(account.logo, onMain { camera.findViewById<ImageView>(R.id.ivPhotoMarketplaceLogo) }, "${account.name} camera")
             val header = onMain { camera.findViewById<TextView>(R.id.tvPhotoMarketplace).text.toString() }
             assertTrue("Camera header '$header' must name ${account.spec.displayName}", header.startsWith(account.spec.displayName))
-            screenshot("%02d-camera-%s".format(index * 2 + 3, account.slug))
+            screenshot("%02d-camera-%s".format(index * 3 + 4, account.slug))
 
             onMain { camera.findViewById<View>(R.id.btnPhotoClose).performClick() }
             waitUntil("${account.name} camera to close") { camera.isDestroyed }
@@ -155,6 +187,12 @@ class ClaimImageStoreFlowTest {
 
         assertTrue("The store must load its marketplaces from GET /api/accounts", accountRequestAuth.isNotEmpty())
         assertTrue("Every GET /api/accounts must carry the session token", accountRequestAuth.all { it == "Bearer $TOKEN" })
+        for (account in sixMarketplaces) {
+            assertTrue(
+                "${account.name} lookup must be scoped to its account and carry the session token",
+                Pair(account.id.toString(), "Bearer $TOKEN") in lookupRequests
+            )
+        }
         onMain { store.finish() }
         home.close()
     }
@@ -179,12 +217,28 @@ class ClaimImageStoreFlowTest {
         }
         // Store order, and Shopify has no claim marketplace.
         assertEquals(listOf("SYN-Meesho", "SYN-Flipkart"), names)
-        screenshot("14-claim-image-store-scoped")
+        screenshot("20-claim-image-store-scoped")
         scenario.close()
     }
 
     private fun accountsJson(accounts: List<SynAccount>): String =
         JSONObject().put("accounts", JSONArray(accounts.map { JSONObject().put("id", it.id).put("name", it.name) })).toString()
+
+    /** A return found in [account], with a saved bench scan (scanId), as GET /api/claims/return-lookup sends it. */
+    private fun lookupJson(account: SynAccount): String = JSONObject()
+        .put("found", true)
+        .put("scanId", account.id + 80_000)
+        .put("marketplace", account.name)
+        .put("marketplaceId", account.id)
+        .put("subOrderId", account.subOrder)
+        .put("orderId", "SYN-ORD-${account.id}")
+        .put("awb", account.awb)
+        .put("trackingNumber", account.awb)
+        .put("customerName", "SYN-Customer")
+        .toString()
+
+    private fun jsonResponse(body: String): MockResponse =
+        MockResponse().setHeader("Content-Type", "application/json").setBody(body)
 
     /** Waits until [view] is laid out on screen, then checks it draws exactly the [expected] vector logo. */
     private fun assertLogo(@DrawableRes expected: Int, view: ImageView, what: String) {
@@ -232,7 +286,10 @@ class ClaimImageStoreFlowTest {
     private fun waitUntil(what: String, condition: () -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + TIMEOUT_MS
         while (!onMain(condition)) {
-            if (SystemClock.uptimeMillis() > deadline) fail("Timed out after $TIMEOUT_MS ms waiting for $what")
+            if (SystemClock.uptimeMillis() > deadline) {
+                screenshot("zz-timeout-" + what.replace(Regex("[^A-Za-z0-9]+"), "-"))
+                fail("Timed out after $TIMEOUT_MS ms waiting for $what")
+            }
             SystemClock.sleep(100)
         }
     }
