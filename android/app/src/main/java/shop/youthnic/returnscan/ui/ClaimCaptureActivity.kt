@@ -992,7 +992,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
     }
 
     private fun effectiveLookupForDescription(): ClaimReturnLookup? {
-        return lookupData
+        val data = lookupData ?: return null
+        if (!ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) || selectedIssueCode != "missing_items") return data
+        if (data.missingItems.isEmpty()) return data
+        // Fixed-component selections map back to scan items by name; the amount follows the description.
+        val chosen = data.missingItems.filter { item ->
+            ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS.any { item.label.contains(it, ignoreCase = true) && it in selectedMissingLabels }
+        }
+        return data.copy(missingItems = chosen, missingAmount = chosen.sumOf { it.amount })
     }
 
     private fun renderMissingComponentSelector() {
