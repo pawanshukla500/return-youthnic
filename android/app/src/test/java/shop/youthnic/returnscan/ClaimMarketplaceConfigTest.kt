@@ -358,6 +358,56 @@ class ClaimMarketplaceConfigTest {
     }
 
     @Test
+    fun flipkartFallbackKeepsOrderAwbPacketDetails() {
+        val spec = ClaimMarketplaceConfig.fromName("Flipkart")
+        val text = ClaimMarketplaceConfig.buildTitleAndDescription(
+            spec = spec,
+            issueCode = "damaged_return",
+            issueLabel = "Damaged Product Received",
+            subOrder = "SYN-FK-2",
+            awb = "SYN-FK-AWB-2",
+            packetId = "SYN-PKT-2",
+            packetState = "Tampered",
+            lookup = null
+        )
+        assertTrue(text.description.contains("Order ID: SYN-FK-2"))
+        assertTrue(text.description.contains("AWB Number: SYN-FK-AWB-2"))
+        assertTrue(text.description.contains("State of the packet: Tampered"))
+        assertTrue(text.description.contains("Packet ID: SYN-PKT-2"))
+        assertTrue(text.description.contains("shipping label and evidence images"))
+    }
+
+    @Test
+    fun flipkartMissingDescriptionListsCheckedComponents() {
+        val spec = ClaimMarketplaceConfig.fromName("Flipkart")
+        val lookup = ClaimReturnLookup(
+            missingItems = listOf(
+                MeeshoMissingItem("SYN Dupatta", 1, 199.0, 199.0),
+                MeeshoMissingItem("SYN Bottom", 1, 299.0, 299.0)
+            ),
+            missingAmount = 498.0,
+            standardReasons = listOf(
+                ClaimStandardReason("missing_items", "Item Missing / Partial Item Received", "SYN title", "SYN server body without selection")
+            )
+        )
+        val text = ClaimMarketplaceConfig.buildTitleAndDescription(
+            spec = spec,
+            issueCode = "missing_items",
+            issueLabel = "Item Missing / Partial Item Received",
+            subOrder = "SYN-FK-3",
+            awb = "SYN-FK-AWB-3",
+            packetId = "NA",
+            packetState = "Tampered",
+            lookup = lookup.copy(missingItems = listOf(lookup.missingItems[0]), missingAmount = 199.0)
+        )
+        assertTrue(text.description.contains("SYN Dupatta"))
+        assertFalse(text.description.contains("SYN Bottom"))
+        assertTrue(text.description.contains("199.00"))
+        assertTrue(text.description.contains("Order ID: SYN-FK-3"))
+        assertTrue(text.description.contains("shipping label and evidence images"))
+    }
+
+    @Test
     fun flipkartTwoSectionValidationNeedsFourEvidenceImages() {
         val fields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName("Flipkart"))
         assertEquals("Evidence Images", ClaimMarketplaceConfig.missingRequiredFieldLabel(fields, emptyMap()))

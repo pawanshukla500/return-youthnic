@@ -557,16 +557,32 @@ object ClaimMarketplaceConfig {
 
         val skuStr = if (masterSku.isNotBlank()) " (SKU: $masterSku)" else ""
         val serverBody = serverReason?.suggestedContent?.takeIf { it.isNotBlank() }
-        val desc = if (serverBody != null) {
-            if (serverBody.contains("State of the packet:", ignoreCase = true)) {
-                serverBody
-            } else {
-                "$serverBody\nState of the packet: $packetState"
+        // Flipkart missing: the operator's checked components (caller passes a filtered lookup) must appear even when a server reason body exists.
+        val flipkartMissingBody = if (isTwoSection(spec) && issueCode == "missing_items" && lookup != null && lookup.missingItems.isNotEmpty()) {
+            val missingDetails = ": " + lookup.missingItems.joinToString(", ") {
+                "${it.label} (${it.quantity} \u00D7 Rs.${String.format(Locale.US, "%.2f", it.amountEach)} = Rs.${String.format(Locale.US, "%.2f", it.amount)})"
             }
-        } else {
+            val amountStr = if (lookup.missingAmount > 0) "Total claim amount: Rs.${String.format(Locale.US, "%.2f", lookup.missingAmount)}.\n" else ""
             "Team,\n\n" +
+                "${spec.displayName} return claim for Order $subOrder$skuStr: $issueLabel$missingDetails.\n" +
+                amountStr +
+                "Please review the attached shipping label and evidence images.\n\n" +
+                "Order ID: $subOrder\n" +
+                "AWB Number: $awb\n" +
+                "State of the packet: $packetState\n" +
+                "Packet ID: $cleanPacketId\n\n" +
+                "Regards,\n" +
+                "Return Team"
+        } else {
+            null
+        }
+        val evidenceSentence = if (isTwoSection(spec)) "Please review the attached shipping label and evidence images.\n\n" else "Please review the attached product images, reverse waybill, and unpacking video.\n\n"
+        val desc = when {
+            flipkartMissingBody != null -> flipkartMissingBody
+            serverBody != null -> if (serverBody.contains("State of the packet:", ignoreCase = true)) serverBody else "$serverBody\nState of the packet: $packetState"
+            else -> "Team,\n\n" +
                 "${spec.displayName} return claim for Order $subOrder$skuStr: $issueLabel. " +
-                if (isTwoSection(spec)) "Please review the attached shipping label and evidence images.\n\n" else "Please review the attached product images, reverse waybill, and unpacking video.\n\n" +
+                evidenceSentence +
                 "Order ID: $subOrder\n" +
                 "AWB Number: $awb\n" +
                 "State of the packet: $packetState\n" +
