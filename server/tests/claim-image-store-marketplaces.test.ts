@@ -92,6 +92,7 @@ test("[synthetic] schema-claim-automation.sql narrows Flipkart to the 2-section 
     sql.includes("f.field_key IN ('barcode_image', 'unboxing_video', 'attachments')"),
     "Flipkart switches the 3 extra slots off, never deleted",
   )
+  assert.ok(sql.includes("WHERE m.name = 'Flipkart' AND t.created_by IS NULL"), "Flipkart seeds never touch Admin-created templates")
   assert.ok(sql.includes("claim_template_field.flipkart_two_section"), "Flipkart narrowing is audited once per field")
   assert.ok(!/\b(DROP\s+TABLE|TRUNCATE|DELETE\s+FROM)\b/i.test(sql), "schema remains strictly additive")
 })

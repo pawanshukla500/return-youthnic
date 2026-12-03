@@ -181,7 +181,7 @@ CROSS JOIN (VALUES
   ('product_images', 'Evidence Images', 'image', true, 4, 10, 25, 1),
   ('reverse_waybill', 'Shipping Label', 'image', true, 1, 1, 25, 2)
 ) AS v(field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
-WHERE m.name = 'Flipkart'
+WHERE m.name = 'Flipkart' AND t.created_by IS NULL
 ON CONFLICT (template_id, field_key) DO NOTHING;
 
 -- Existing Flipkart databases: narrow the Standard Claim Template to the 2-section store above.
