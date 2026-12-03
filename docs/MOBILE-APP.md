@@ -34,6 +34,7 @@ flowchart LR
   | Flipkart | flipkart.com | `idWdImNSUt` |
 
   `ClaimMarketplaceConfigTest.brandfetchIdentitiesMatchTheirVerifiedDomains` pins these, and `ClaimImageStoreUiTest` checks each `ic_logo_*.xml` names the same ID and domain. The vectors ship inside the APK and never load over the network. This project's Brandfetch key has no API credits, so `get_brand_data` cannot return Brandfetch's own SVG files to re-check the artwork against.
+- **Emulator test (`ClaimImageStoreFlowTest`, `android/app/src/androidTest/`):** runs the real app on an API 30 emulator the way an operator does: home **Claims** card → store (six cards, Myntra VB/EJ pills) → for each marketplace, its claim screen → search a `SYN-` return → **Proceed** → **Click Images** → guided camera. Each logo (store card, claim header, Select Marketplace row, step 2, camera header) is compared pixel for pixel with that marketplace's vector drawable. A second test checks that the store lists only the signed-in user's claim marketplaces. The server is a local MockWebServer (`GET /api/accounts`, `GET /api/claims/return-lookup`), and the job builds with `API_URL` on a closed local port, so nothing reaches production. It runs in the `ui-test` job of `return-scan-apk.yml` for pull requests and manual runs, and uploads the screenshots and report as the `claim-image-store-ui` artifact.
 - **Marketplace Context Safety:** Selecting or switching a marketplace in `ClaimCaptureActivity` cancels any in-flight `lookupOrder` request, clears stale `lookupData` and `selectedTemplate`, drops prior marketplace draft captures, and rebuilds the active template slots before allowing submission.
 
 ## 2. Automated CameraX Guided Claim Photo Studio
@@ -96,7 +97,7 @@ Android work happens only on the permanent **`mobile-app`** branch (AGENTS.md ru
    git push origin mobile-app
    gh pr create --base main --head mobile-app
    ```
-3. The PR runs `Build Native Android Return Scanner APK` (`testDebugUnitTest`, `lintDebug`, `assembleRelease`, APK uploaded as a workflow artifact, never published) and `Verify Web & API`, which `main` requires.
+3. The PR runs `Build Native Android Return Scanner APK` (`testDebugUnitTest`, `lintDebug`, `assembleRelease`, APK uploaded as a workflow artifact, never published), `Claim Image Store on emulator` (the emulator test above; not required by `main`, never gates a release) and `Verify Web & API`, which `main` requires.
 4. Merge with a standard merge commit (never squash or rebase), then fast-forward `mobile-app` from `origin/main`.
 5. The `push: main` run signs and publishes `v1.0.<run>` (`versionCode` `10000 + run`). It needs all four signing secrets. All four are set (2026-12-03; `v1.0.99` was the first release after #76). If one goes missing, the signing step fails before anything is published.
 6. After a publish, bump the offline fallback (`data/return-scan-release.json` and `DEFAULT_RELEASE` in `server/mobile-release.ts`, kept identical by `server/tests/mobile-app.test.ts`) to the new version in a `mobile-app` PR (rule 12). That change does not start another APK build: the APK workflow runs only for `android/**` and its own file.

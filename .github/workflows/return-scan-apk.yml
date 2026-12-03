@@ -259,7 +259,7 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim -camera-back emulated
           working-directory: android
-          script: chmod +x gradlew && ./gradlew connectedDebugAndroidTest --no-daemon; status=$?; mkdir -p build && adb pull /data/local/tmp/claim-image-store build/claim-image-store || true; exit $status
+          script: adb shell rm -rf /data/local/tmp/claim-image-store; chmod +x gradlew && ./gradlew connectedDebugAndroidTest --no-daemon; status=$?; mkdir -p build && adb pull /data/local/tmp/claim-image-store build/claim-image-store || true; exit $status
 
       - name: Upload screenshots and test report
         if: always()
