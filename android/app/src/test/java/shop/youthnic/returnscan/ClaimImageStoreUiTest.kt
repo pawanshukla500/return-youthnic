@@ -2,9 +2,12 @@ package shop.youthnic.returnscan
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.json.JSONObject
 import shop.youthnic.returnscan.claim.ClaimMarketplaceConfig
+import shop.youthnic.returnscan.data.MarketplaceAccount
 import java.io.File
 import javax.xml.parsers.DocumentBuilderFactory
 
@@ -158,9 +161,13 @@ class ClaimImageStoreUiTest {
         assertTrue("Switching marketplace must cancel in-flight lookups", listenerBlock.contains("lookupOrder.next(LOOKUP)"))
         assertTrue("Switching marketplace must clear progress spinner", listenerBlock.contains("binding.progressClaim.visibility = View.GONE"))
         assertTrue("Switching marketplace must re-enable search button", listenerBlock.contains("binding.btnClaimSearch.isEnabled = true"))
-        assertTrue("Switching marketplace must clear stale lookupData", listenerBlock.contains("lookupData = null"))
-        assertTrue("Switching marketplace must clear stale selectedTemplate", listenerBlock.contains("selectedTemplate = null"))
-        assertTrue("Switching marketplace must drop captured evidence from previous marketplace", listenerBlock.contains("clearCapturedEvidence()"))
+        assertTrue("Switching marketplace must drop the loaded return", listenerBlock.contains("clearLoadedReturn("))
+        val clearStart = capture.indexOf("private fun clearLoadedReturn(")
+        assertTrue("clearLoadedReturn must exist", clearStart > 0)
+        val clearBlock = capture.substring(clearStart, capture.indexOf("return dropped", clearStart))
+        assertTrue("Dropping the loaded return must clear stale lookupData", clearBlock.contains("lookupData = null"))
+        assertTrue("Dropping the loaded return must clear stale selectedTemplate", clearBlock.contains("selectedTemplate = null"))
+        assertTrue("Dropping the loaded return must drop its captured evidence", clearBlock.contains("clearCapturedEvidence()"))
         assertTrue("Switching marketplace must rebuild evidence cards for new marketplace", listenerBlock.contains("rebuildDefaultCards = true"))
         assertTrue("All capture paths must enforce template maxBytesForField", capture.contains("maxBytesForField(fieldKey, isVideo = false)") && capture.contains("maxBytesForField(pendingFieldKey, isVideo = true)") && capture.contains("maxBytesForField(fieldKey, isVideo = ext == \".mp4\")"))
     }
@@ -202,5 +209,19 @@ class ClaimImageStoreUiTest {
         val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
         assertTrue("Click Photo must launch ClaimPhotoCaptureActivity", capture.contains("ClaimPhotoCaptureActivity::class.java"))
         assertTrue("ClaimCaptureActivity must compute live readiness state", capture.contains("updateGuidedReadinessCard()"))
+    }
+
+    @Test
+    fun myntraVbAndEjStoreCardsKeepTheirOwnAccentColour() {
+        // GET /api/accounts sends id and name only, so fromJson fills one name-based colour for every Myntra account.
+        val entries = ClaimMarketplaceConfig.storeEntriesForAccounts(
+            listOf(
+                MarketplaceAccount.fromJson(JSONObject().put("id", 1).put("name", "SYN-Myntra VB")),
+                MarketplaceAccount.fromJson(JSONObject().put("id", 2).put("name", "SYN-Myntra EJ"))
+            )
+        )
+        assertEquals(listOf(ClaimMarketplaceConfig.Key.MYNTRA_VB, ClaimMarketplaceConfig.Key.MYNTRA_EJ), entries.map { it.spec.key })
+        for (entry in entries) assertEquals(entry.spec.accentHex, entry.accentHex)
+        assertNotEquals(entries[0].accentHex, entries[1].accentHex)
     }
 }

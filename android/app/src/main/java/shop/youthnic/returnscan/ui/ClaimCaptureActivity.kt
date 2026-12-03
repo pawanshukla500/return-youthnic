@@ -365,28 +365,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 lookupOrder.next(LOOKUP)
                 binding.progressClaim.visibility = View.GONE
                 binding.btnClaimSearch.isEnabled = true
-                val hadLookup = lookupData != null
-                if (hadLookup) {
-                    lookupData = null
-                    selectedTemplate = null
-                    evidenceReturnKey = ""
-                    val dropped = clearCapturedEvidence()
-                    binding.cardExistingClaim.visibility = View.GONE
-                    binding.btnQuickUpdateQueue.visibility = View.GONE
-                    binding.btnProceedToUpload.text = "Proceed to Click Claim Images  →"
-                    binding.btnSubmitClaim.text = "Submit Claim & Upload Images"
-                    binding.cardClaimTatBanner.visibility = View.GONE
-                    binding.tvOrderNumber.text = "—"
-                    binding.tvCustomerName.text = "—"
-                    binding.tvOrderTotalAndQty.text = "₹ 0.00 · Qty: 1"
-                    binding.tvProductTitle.text = "Search a ${picked.displayName} return to load details"
-                    binding.tvProductSku.text = ""
-                    binding.ivProductThumb.setImageResource(android.R.drawable.ic_menu_gallery)
-                    binding.ivProductThumb.setOnClickListener(null)
-                    binding.etSubOrderNumber.setText("")
-                    binding.etAwbNumber.setText("")
-                    binding.etPacketId.setText("NA")
-                    if (currentStep == 2) showStep(1)
+                if (lookupData != null) {
+                    val dropped = clearLoadedReturn("Search a ${picked.displayName} return to load details")
                     val droppedNote = if (dropped > 0) " ($dropped evidence file(s) cleared)" else ""
                     showMessage("Switched to ${picked.displayName}. Search a ${picked.displayName} return before proceeding$droppedNote.")
                 }
@@ -609,6 +589,15 @@ class ClaimCaptureActivity : AppCompatActivity() {
     }
 
     private fun populateReturnDetails(data: ClaimReturnLookup) {
+        // The unscoped fallback search can find a return on a marketplace with no claim flow (Shopify). Refuse it:
+        // fromName() below would file it under its default, Meesho. A blank name keeps that default. A return loaded
+        // before is dropped too, or Submit would file that one while the operator is on this one.
+        if (data.marketplace.isNotBlank() && ClaimMarketplaceConfig.resolveOrNull(data.marketplace) == null) {
+            val dropped = if (lookupData != null) clearLoadedReturn("Search a ${selectedMarketplace.displayName} return to load details") else 0
+            val droppedNote = if (dropped > 0) " ($dropped evidence file(s) cleared)" else ""
+            showMessage("This return is on ${data.marketplace}, which has no claim flow in the app. It cannot be claimed here$droppedNote.")
+            return
+        }
         // Captured evidence belongs to the return it was captured for. The same return keeps it and its cards as they
         // are; a different one (the sub order was corrected or changed) drops it, so it never goes on this claim.
         // Evidence restored after the app was killed stays on the first lookup only if it is the return it was saved for.
@@ -1584,6 +1573,34 @@ class ClaimCaptureActivity : AppCompatActivity() {
      * the first return and its bench scan came back and the next return's evidence was deleted. The fresh screen has no
      * bench scan, so the next return files on its own saved scan, and its cards show as on first load.
      */
+    /**
+     * Drops the loaded return with its template and evidence, empties the return fields and goes back to step 1, so
+     * nothing can be claimed against that return. Returns how many evidence files were cleared.
+     */
+    private fun clearLoadedReturn(productHint: String): Int {
+        lookupData = null
+        selectedTemplate = null
+        evidenceReturnKey = ""
+        val dropped = clearCapturedEvidence()
+        binding.cardExistingClaim.visibility = View.GONE
+        binding.btnQuickUpdateQueue.visibility = View.GONE
+        binding.btnProceedToUpload.text = "Proceed to Click Claim Images  →"
+        binding.btnSubmitClaim.text = "Submit Claim & Upload Images"
+        binding.cardClaimTatBanner.visibility = View.GONE
+        binding.tvOrderNumber.text = "—"
+        binding.tvCustomerName.text = "—"
+        binding.tvOrderTotalAndQty.text = "₹ 0.00 · Qty: 1"
+        binding.tvProductTitle.text = productHint
+        binding.tvProductSku.text = ""
+        binding.ivProductThumb.setImageResource(android.R.drawable.ic_menu_gallery)
+        binding.ivProductThumb.setOnClickListener(null)
+        binding.etSubOrderNumber.setText("")
+        binding.etAwbNumber.setText("")
+        binding.etPacketId.setText("NA")
+        if (currentStep == 2) showStep(1)
+        return dropped
+    }
+
     private fun resetFormForNextClaim() {
         // Submit has already handed every file to its upload job; this only drops a stray capture and the draft's return.
         evidenceReturnKey = ""

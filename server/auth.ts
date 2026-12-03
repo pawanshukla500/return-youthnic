@@ -56,9 +56,14 @@ export function generateToken(): string {
   return crypto.randomBytes(32).toString("hex")
 }
 
+// The Android app's User-Agent (android/.../data/AppUserAgent.kt): "ReturnScan/<versionName> (<versionCode>; Android <release>)".
+const APP_USER_AGENT = /^ReturnScan\/(\S+) \((\d+); Android ([^)]*)\)/
+
 // Friendly device name extractor from User-Agent
 export function parseDeviceName(userAgent: string): string {
   if (!userAgent) return "Warehouse Terminal"
+  const app = APP_USER_AGENT.exec(userAgent)
+  if (app) return `Return Scan app ${app[1]} (${app[2]}) on Android ${app[3]}`.trim()
   const ua = userAgent.toLowerCase()
   let os = "Device"
   if (ua.includes("windows")) os = "Windows PC"
@@ -283,6 +288,7 @@ export async function validateSessionToken(
   db: pg.Pool,
   token: string,
   userSelectQuery: string,
+  userAgent?: string,
 ): Promise<ValidatedSession | null> {
   if (!token || token.length < 16) return null
   const tokenHash = hashToken(token)
@@ -330,11 +336,17 @@ export async function validateSessionToken(
           ? config.rememberIdleDays * 24 * 60 * 60 * 1000
           : config.standardIdleHours * 60 * 60 * 1000
         const newIdle = new Date(now.getTime() + idleMs)
+        // The app updates itself without signing in again, so its session takes the version it sends now. Browser
+        // sessions and the app's image requests (plain OkHttp User-Agent) keep what was recorded at sign-in.
+        const ua = (userAgent || "").slice(0, 500)
+        const appUserAgent = APP_USER_AGENT.test(ua) ? ua : null
 
         // Asynchronous fire-and-forget update to keep latency minimal
         db.query(
-          "UPDATE user_sessions SET last_active_at = $1, idle_expires_at = $2 WHERE id = $3",
-          [now, newIdle, row.session_id],
+          `UPDATE user_sessions SET last_active_at = $1, idle_expires_at = $2,
+             user_agent = COALESCE($4, user_agent), device_name = COALESCE($5, device_name)
+           WHERE id = $3`,
+          [now, newIdle, row.session_id, appUserAgent, appUserAgent && parseDeviceName(appUserAgent)],
         ).catch(() => undefined)
       }
 

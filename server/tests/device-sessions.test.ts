@@ -5,9 +5,11 @@ import {
   generateToken,
   parseDeviceName,
   parseCookies,
+  validateSessionToken,
   DEFAULT_SESSION_CONFIG,
   SESSION_COOKIE_NAME,
 } from "../auth.js"
+import type pg from "pg"
 
 test("generateToken produces a high-entropy 64-character hex string", () => {
   const token1 = generateToken()
@@ -49,6 +51,48 @@ test("parseDeviceName identifies OS and browser correctly", () => {
     "Safari on iOS Device",
   )
   assert.equal(parseDeviceName(""), "Warehouse Terminal")
+})
+
+const APP_UA = "ReturnScan/1.0.100 (10100; Android 14)"
+const CHROME_ANDROID_UA = "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 Chrome/110.0 Mobile Safari/537.36"
+
+test("parseDeviceName keeps the Android app's version and still names browsers", () => {
+  assert.equal(parseDeviceName(APP_UA), "Return Scan app 1.0.100 (10100) on Android 14")
+  assert.equal(parseDeviceName(CHROME_ANDROID_UA), "Chrome on Android Device")
+  assert.equal(parseDeviceName("okhttp/4.12.0"), "Browser on Device")
+})
+
+// A session last touched 10 minutes ago, so validation renews it and records the User-Agent of this request.
+async function renewWith(userAgent: string): Promise<unknown[]> {
+  let updateParams: unknown[] = []
+  const db = {
+    query: async (sql: string, params: unknown[] = []) => {
+      if (sql.includes("WHERE s.token_hash")) {
+        const future = new Date(Date.now() + 60 * 60 * 1000)
+        return {
+          rows: [{
+            session_id: 7, user_id: 3, is_remembered: true, expires_at: future, idle_expires_at: future,
+            last_active_at: new Date(Date.now() - 10 * 60 * 1000), revoked_at: null, user_status: "active",
+          }],
+        }
+      }
+      if (sql.startsWith("UPDATE user_sessions")) updateParams = params
+      return { rows: [] }
+    },
+  } as unknown as pg.Pool
+  const validated = await validateSessionToken(db, "SYN-token-0123456789abcdef", "u.id", userAgent)
+  assert.equal(validated?.sessionId, 7)
+  return updateParams
+}
+
+test("an app session takes the version the app sends now; a browser session keeps its sign-in record", async () => {
+  const app = await renewWith(APP_UA)
+  assert.equal(app[3], APP_UA)
+  assert.equal(app[4], "Return Scan app 1.0.100 (10100) on Android 14")
+
+  const browser = await renewWith(CHROME_ANDROID_UA)
+  assert.equal(browser[3], null)
+  assert.equal(browser[4], null)
 })
 
 test("parseCookies extracts individual cookies properly", () => {

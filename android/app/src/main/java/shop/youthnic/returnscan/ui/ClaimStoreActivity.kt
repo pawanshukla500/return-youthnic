@@ -114,7 +114,6 @@ class ClaimStoreActivity : AppCompatActivity() {
 
             Ui.tint(card.viewStoreMarker, accentColor)
             card.ivStoreBrandLogo.setImageResource(MarketplaceBrandUi.logoResFor(entry.accountName))
-            card.ivStoreBrandLogo.contentDescription = "${entry.accountName} logo"
             card.tvStoreMarketplaceName.text = entry.accountName
             card.tvStoreMarketplaceSubtitle.text = spec.subtitle
             card.tvStoreModeBadge.text = spec.storeBadge
