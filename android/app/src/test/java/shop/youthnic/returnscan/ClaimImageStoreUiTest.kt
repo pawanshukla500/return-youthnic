@@ -226,6 +226,7 @@ class ClaimImageStoreUiTest {
 
         val studio = read("src/main/java/shop/youthnic/returnscan/ui/ClaimPhotoCaptureActivity.kt")
         assertTrue("Guided studio must enforce 4:3 capture", studio.contains("setTargetAspectRatio(AspectRatio.RATIO_4_3)"))
+        assertTrue("Fast capture must start on the first slot that needs more (resumed label goes straight to Evidence)", studio.contains("slots.indexOfFirst { it.needsMoreRequired }"))
     }
 
     @Test

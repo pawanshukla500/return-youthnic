@@ -112,8 +112,8 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
             ?: slots.indexOfFirst { it.needsMoreRequired }.takeIf { it >= 0 }
             ?: 0
         if (isFlipkartFast) {
-            // Fast capture always starts on Shipping Label.
-            activeSlotIndex = slots.indexOfFirst { it.fieldKey == "reverse_waybill" }.takeIf { it >= 0 } ?: activeSlotIndex
+            // Starts on Shipping Label, or straight on Evidence when the label is already saved (resumed claim).
+            activeSlotIndex = slots.indexOfFirst { it.needsMoreRequired }.takeIf { it >= 0 } ?: activeSlotIndex
         }
 
         setupHeaderAndControls()
