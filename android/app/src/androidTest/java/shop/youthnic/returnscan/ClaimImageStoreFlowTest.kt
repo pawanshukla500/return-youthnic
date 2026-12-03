@@ -1,0 +1,258 @@
+package shop.youthnic.returnscan
+
+import android.Manifest
+import android.app.Activity
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Rect
+import android.graphics.drawable.Drawable
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.view.View
+import android.view.ViewGroup
+import android.widget.ImageView
+import android.widget.Spinner
+import android.widget.TextView
+import androidx.annotation.DrawableRes
+import androidx.core.content.ContextCompat
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.rule.GrantPermissionRule
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import shop.youthnic.returnscan.claim.ClaimMarketplaceConfig
+import shop.youthnic.returnscan.ui.ChannelActivity
+import shop.youthnic.returnscan.ui.ClaimCaptureActivity
+import shop.youthnic.returnscan.ui.ClaimPhotoCaptureActivity
+import shop.youthnic.returnscan.ui.ClaimStoreActivity
+import java.util.concurrent.CopyOnWriteArrayList
+
+/**
+ * Runs the Claim Image Store on a real Android runtime (the CI emulator, return-scan-apk.yml job "ui-test"):
+ * home Claims card -> store with one card and bundled brand logo per marketplace -> each card's claim screen
+ * (logo in the header and in Select Marketplace) -> its guided camera. Every logo is compared pixel for pixel with the
+ * marketplace's own vector drawable. The server is a local MockWebServer that answers GET /api/accounts with synthetic
+ * SYN- accounts; nothing reaches production. Screenshots go to [SHOT_DIR] for the workflow to upload.
+ */
+@RunWith(AndroidJUnit4::class)
+class ClaimImageStoreFlowTest {
+
+    @get:Rule
+    val cameraPermission: GrantPermissionRule = GrantPermissionRule.grant(Manifest.permission.CAMERA)
+
+    private data class SynAccount(val id: Int, val name: String, @DrawableRes val logo: Int) {
+        val spec: ClaimMarketplaceConfig.MarketplaceSpec get() = ClaimMarketplaceConfig.fromName(name)
+        val slug: String get() = spec.displayName.lowercase().replace(' ', '-')
+    }
+
+    // In the store's order (ClaimMarketplaceConfig.ALL).
+    private val sixMarketplaces = listOf(
+        SynAccount(9101, "SYN-Meesho", R.drawable.ic_logo_meesho),
+        SynAccount(9102, "SYN-Myntra VB", R.drawable.ic_logo_myntra),
+        SynAccount(9103, "SYN-Myntra EJ", R.drawable.ic_logo_myntra),
+        SynAccount(9104, "SYN-Amazon", R.drawable.ic_logo_amazon),
+        SynAccount(9105, "SYN-Ajio", R.drawable.ic_logo_ajio),
+        SynAccount(9106, "SYN-Flipkart", R.drawable.ic_logo_flipkart)
+    )
+
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val app: ReturnScanApp get() = instrumentation.targetContext.applicationContext as ReturnScanApp
+    private val server = MockWebServer()
+    private val accountRequestAuth = CopyOnWriteArrayList<String>()
+
+    @Volatile
+    private var accountsBody = "{\"accounts\":[]}"
+
+    @Before
+    fun setUp() {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse =
+                if (request.method == "GET" && request.path == "/api/accounts") {
+                    accountRequestAuth += request.getHeader("Authorization").orEmpty()
+                    MockResponse().setHeader("Content-Type", "application/json").setBody(accountsBody)
+                } else {
+                    MockResponse().setResponseCode(404).setBody("{\"error\":\"SYN-not-mocked\"}")
+                }
+        }
+        server.start()
+        app.sessionManager.serverUrl = server.url("/").toString()
+        app.sessionManager.authToken = TOKEN
+        shell("mkdir -p $SHOT_DIR")
+    }
+
+    @After
+    fun tearDown() {
+        server.shutdown()
+    }
+
+    @Test
+    fun homeCardOpensStoreWhereEachMarketplaceOpensItsClaimScreenAndCamera() {
+        accountsBody = accountsJson(sixMarketplaces)
+        val home = ActivityScenario.launch(ChannelActivity::class.java)
+        val store = startAndWait<ClaimStoreActivity> {
+            home.onActivity { it.findViewById<View>(R.id.cardClaims).performClick() }
+        }
+        val cards = onMain { store.findViewById<ViewGroup>(R.id.layoutClaimMarketplaces) }
+        waitUntil("six marketplace cards") { cards.childCount == sixMarketplaces.size }
+        screenshot("01-claim-image-store")
+
+        sixMarketplaces.forEachIndexed { index, account ->
+            val card = onMain { cards.getChildAt(index) }
+            onMain {
+                card.requestRectangleOnScreen(Rect(0, 0, card.width, card.height), true)
+                assertEquals(account.name, card.findViewById<TextView>(R.id.tvStoreMarketplaceName).text.toString())
+                val pill = card.findViewById<TextView>(R.id.tvStoreAccountPill)
+                if (account.spec.accountBadge.isNotBlank()) {
+                    assertEquals("${account.name} account pill", View.VISIBLE, pill.visibility)
+                    assertEquals(account.spec.accountBadge, pill.text.toString())
+                }
+            }
+            assertLogo(account.logo, onMain { card.findViewById<ImageView>(R.id.ivStoreBrandLogo) }, "${account.name} store card")
+
+            val capture = startAndWait<ClaimCaptureActivity> { onMain { card.performClick() } }
+            assertEquals(account.name, capture.intent.getStringExtra(ClaimCaptureActivity.EXTRA_MARKETPLACE))
+            assertEquals(account.id, capture.intent.getIntExtra(ClaimCaptureActivity.EXTRA_MARKETPLACE_ID, 0))
+            assertLogo(account.logo, onMain { capture.findViewById<ImageView>(R.id.ivClaimMarketplaceLogo) }, "${account.name} claim header")
+            val spinner = onMain { capture.findViewById<Spinner>(R.id.spinnerMarketplace) }
+            waitUntil("${account.name} Select Marketplace row") { spinner.selectedView != null }
+            assertEquals(ClaimMarketplaceConfig.indexOf(account.spec), onMain { spinner.selectedItemPosition })
+            assertLogo(
+                account.logo,
+                onMain { spinner.selectedView.findViewById<ImageView>(R.id.ivMarketplaceOptionLogo) },
+                "${account.name} Select Marketplace"
+            )
+            screenshot("%02d-claim-screen-%s".format(index * 2 + 2, account.slug))
+
+            val guided = onMain { capture.findViewById<View>(R.id.btnStartGuidedCapture) }
+            waitUntil("${account.name} guided capture button") { guided.visibility == View.VISIBLE }
+            val camera = startAndWait<ClaimPhotoCaptureActivity> { onMain { guided.performClick() } }
+            assertEquals(account.spec.displayName, camera.intent.getStringExtra(ClaimPhotoCaptureActivity.EXTRA_MARKETPLACE))
+            assertLogo(account.logo, onMain { camera.findViewById<ImageView>(R.id.ivPhotoMarketplaceLogo) }, "${account.name} camera")
+            val header = onMain { camera.findViewById<TextView>(R.id.tvPhotoMarketplace).text.toString() }
+            assertTrue("Camera header '$header' must name ${account.spec.displayName}", header.startsWith(account.spec.displayName))
+            screenshot("%02d-camera-%s".format(index * 2 + 3, account.slug))
+
+            onMain { camera.findViewById<View>(R.id.btnPhotoClose).performClick() }
+            waitUntil("${account.name} camera to close") { camera.isDestroyed }
+            onMain { capture.finish() }
+            waitUntil("${account.name} claim screen to close") { capture.isDestroyed }
+        }
+
+        assertTrue("The store must load its marketplaces from GET /api/accounts", accountRequestAuth.isNotEmpty())
+        assertTrue("Every GET /api/accounts must carry the session token", accountRequestAuth.all { it == "Bearer $TOKEN" })
+        onMain { store.finish() }
+        home.close()
+    }
+
+    @Test
+    fun storeShowsOnlyTheMarketplacesOfTheSignedInUsersAccounts() {
+        accountsBody = accountsJson(
+            listOf(
+                SynAccount(9201, "SYN-Flipkart", R.drawable.ic_logo_flipkart),
+                SynAccount(9202, "SYN-Shopify", R.drawable.ic_logo_shopify),
+                SynAccount(9203, "SYN-Meesho", R.drawable.ic_logo_meesho)
+            )
+        )
+        val scenario = ActivityScenario.launch(ClaimStoreActivity::class.java)
+        lateinit var cards: ViewGroup
+        scenario.onActivity { cards = it.findViewById<ViewGroup>(R.id.layoutClaimMarketplaces) }
+        waitUntil("the scoped store cards") { cards.childCount > 0 }
+        val names = onMain {
+            (0 until cards.childCount).map {
+                cards.getChildAt(it).findViewById<TextView>(R.id.tvStoreMarketplaceName).text.toString()
+            }
+        }
+        // Store order, and Shopify has no claim marketplace.
+        assertEquals(listOf("SYN-Meesho", "SYN-Flipkart"), names)
+        screenshot("14-claim-image-store-scoped")
+        scenario.close()
+    }
+
+    private fun accountsJson(accounts: List<SynAccount>): String =
+        JSONObject().put("accounts", JSONArray(accounts.map { JSONObject().put("id", it.id).put("name", it.name) })).toString()
+
+    /** Waits until [view] is laid out on screen, then checks it draws exactly the [expected] vector logo. */
+    private fun assertLogo(@DrawableRes expected: Int, view: ImageView, what: String) {
+        waitUntil("$what logo on screen") { view.isShown && view.width > 0 && view.height > 0 }
+        onMain {
+            val shown = view.drawable ?: throw AssertionError("$what has no logo")
+            val shownPixels = render(shown)
+            assertTrue("$what logo draws nothing", hasInk(shownPixels))
+            assertTrue("$what shows the wrong logo", shownPixels.sameAs(render(ContextCompat.getDrawable(view.context, expected)!!)))
+        }
+    }
+
+    private fun render(drawable: Drawable): Bitmap {
+        val copy = drawable.constantState?.newDrawable()?.mutate() ?: drawable
+        val bitmap = Bitmap.createBitmap(LOGO_PX, LOGO_PX, Bitmap.Config.ARGB_8888)
+        copy.setBounds(0, 0, LOGO_PX, LOGO_PX)
+        copy.draw(Canvas(bitmap))
+        return bitmap
+    }
+
+    private fun hasInk(bitmap: Bitmap): Boolean {
+        val pixels = IntArray(bitmap.width * bitmap.height)
+        bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+        return pixels.any { Color.alpha(it) != 0 }
+    }
+
+    private inline fun <reified T : Activity> startAndWait(action: () -> Unit): T {
+        val monitor = instrumentation.addMonitor(T::class.java.name, null, false)
+        try {
+            action()
+            val activity = instrumentation.waitForMonitorWithTimeout(monitor, TIMEOUT_MS)
+            assertNotNull("${T::class.java.simpleName} did not open", activity)
+            return activity as T
+        } finally {
+            instrumentation.removeMonitor(monitor)
+        }
+    }
+
+    private fun <T> onMain(block: () -> T): T {
+        var result: Result<T>? = null
+        instrumentation.runOnMainSync { result = runCatching(block) }
+        return result!!.getOrThrow()
+    }
+
+    private fun waitUntil(what: String, condition: () -> Boolean) {
+        val deadline = SystemClock.uptimeMillis() + TIMEOUT_MS
+        while (!onMain(condition)) {
+            if (SystemClock.uptimeMillis() > deadline) fail("Timed out after $TIMEOUT_MS ms waiting for $what")
+            SystemClock.sleep(100)
+        }
+    }
+
+    /** screencap runs as the shell user, so the file outlives the app's uninstall at the end of the test run. */
+    private fun screenshot(name: String) {
+        instrumentation.waitForIdleSync()
+        SystemClock.sleep(SETTLE_MS)
+        shell("screencap -p $SHOT_DIR/$name.png")
+    }
+
+    private fun shell(command: String) {
+        ParcelFileDescriptor.AutoCloseInputStream(instrumentation.uiAutomation.executeShellCommand(command)).use { it.readBytes() }
+    }
+
+    private companion object {
+        const val TOKEN = "SYN-instrumented-session-token"
+        const val SHOT_DIR = "/data/local/tmp/claim-image-store"
+        const val TIMEOUT_MS = 20_000L
+        const val SETTLE_MS = 500L
+        const val LOGO_PX = 96
+    }
+}
