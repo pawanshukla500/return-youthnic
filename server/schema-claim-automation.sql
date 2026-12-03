@@ -171,28 +171,75 @@ CROSS JOIN (VALUES
 WHERE m.name = 'Amazon' AND t.name = 'Standard Claim Template' AND t.created_by IS NULL
 ON CONFLICT (template_id, field_key) DO NOTHING;
 
--- Standard evidence field slots for Flipkart (Images Only - No Unpacking Video)
+-- Standard evidence field slots for Flipkart — 2-section Claim Image Store (owner decision 2026-12-03):
+-- Shipping Label (single) + Evidence Images (minimum 4) via one common capture button. No video slot.
 INSERT INTO claim_template_fields (template_id, field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
 SELECT t.id, v.field_key, v.field_label, v.field_type, v.required, v.min_count, v.max_count, v.max_file_size_mb, v.sort_order
 FROM claim_templates t
 JOIN marketplaces m ON m.id = t.marketplace_id
 CROSS JOIN (VALUES
-  ('product_images', 'Image of product received', 'image', true, 1, 10, 25, 1),
-  ('barcode_image', 'Barcode Image', 'image', false, 0, 1, 25, 2),
-  ('reverse_waybill', 'Reverse Waybill', 'image', true, 1, 1, 25, 3),
-  ('attachments', 'Attachments', 'document', false, 0, 5, 25, 4)
+  ('product_images', 'Evidence Images', 'image', true, 4, 10, 25, 1),
+  ('reverse_waybill', 'Shipping Label', 'image', true, 1, 1, 25, 2)
 ) AS v(field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
-WHERE m.name = 'Flipkart'
+WHERE m.name = 'Flipkart' AND t.created_by IS NULL
 ON CONFLICT (template_id, field_key) DO NOTHING;
 
--- Flipkart uses the same 5 slots as Myntra and Ajio (owner decision 2026-11-20): add its Unpacking Video slot.
--- Added, never changed: an existing slot row is left as it is, so the video sorts after Attachments.
-INSERT INTO claim_template_fields (template_id, field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
-SELECT t.id, 'unboxing_video', 'Unpacking Video', 'video', true, 1, 1, 100, 5
-FROM claim_templates t
-JOIN marketplaces m ON m.id = t.marketplace_id
-WHERE m.name = 'Flipkart' AND t.name = 'Standard Claim Template'
-ON CONFLICT (template_id, field_key) DO NOTHING;
+-- Existing Flipkart databases: narrow the Standard Claim Template to the 2-section store above.
+-- Switched off, never deleted; existing rows are otherwise left as they are. Seeded rows only, once:
+-- a field an Admin already edited (any audit row for it) is left as it is.
+WITH narrowed AS (
+  UPDATE claim_template_fields f
+  SET is_active = false
+  FROM claim_templates t
+  JOIN marketplaces m ON m.id = t.marketplace_id
+  WHERE f.template_id = t.id
+    AND m.name = 'Flipkart'
+    AND t.name = 'Standard Claim Template'
+    AND t.created_by IS NULL
+    AND f.field_key IN ('barcode_image', 'unboxing_video', 'attachments')
+    AND f.is_active = true
+    AND NOT EXISTS (
+      SELECT 1 FROM register_audit_log a
+      WHERE a.entity_type = 'claim_template_field' AND a.entity_id = f.id::text
+    )
+  RETURNING f.id, f.field_key
+)
+INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+SELECT NULL, 'claim_template_field.flipkart_two_section', 'claim_template_field', n.id::text,
+       jsonb_build_object(
+         'fieldKey', n.field_key, 'isActive', false,
+         'reason', 'Flipkart 2-section Claim Image Store: Shipping Label + Evidence Images (min 4). The row is kept.'
+       )
+FROM narrowed n;
+
+WITH relabelled AS (
+  UPDATE claim_template_fields f
+  SET field_label = CASE f.field_key WHEN 'product_images' THEN 'Evidence Images' ELSE 'Shipping Label' END,
+      min_count = CASE f.field_key WHEN 'product_images' THEN 4 ELSE f.min_count END
+  FROM claim_templates t
+  JOIN marketplaces m ON m.id = t.marketplace_id
+  WHERE f.template_id = t.id
+    AND m.name = 'Flipkart'
+    AND t.name = 'Standard Claim Template'
+    AND t.created_by IS NULL
+    AND f.field_key IN ('product_images', 'reverse_waybill')
+    AND NOT EXISTS (
+      SELECT 1 FROM register_audit_log a
+      WHERE a.entity_type = 'claim_template_field' AND a.entity_id = f.id::text
+    )
+    AND (
+      f.field_label <> CASE f.field_key WHEN 'product_images' THEN 'Evidence Images' ELSE 'Shipping Label' END
+      OR (f.field_key = 'product_images' AND f.min_count <> 4)
+    )
+  RETURNING f.id, f.field_key
+)
+INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+SELECT NULL, 'claim_template_field.flipkart_two_section', 'claim_template_field', r.id::text,
+       jsonb_build_object(
+         'fieldKey', r.field_key,
+         'reason', 'Flipkart 2-section Claim Image Store: Evidence Images minimum 4, Shipping Label single.'
+       )
+FROM relabelled r;
 
 -- One claim template per marketplace (owner decision 2026-11-20; Amazon enabled for Claim Image Store 2026-12-02).
 -- Switched off, never deleted; fields are not touched.

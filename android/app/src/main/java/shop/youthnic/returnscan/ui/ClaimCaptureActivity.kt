@@ -76,6 +76,10 @@ class ClaimCaptureActivity : AppCompatActivity() {
     private var suppressMarketplaceSelection = false
     private var suppressIssueSelection = false
     private var currentIssues: List<ClaimMarketplaceConfig.IssueOption> = ClaimMarketplaceConfig.MEESHO_ISSUES
+    private var currentFlipkartAreaIndex: Int = 0
+    private var currentFlipkartTypes: List<ClaimMarketplaceConfig.IssueOption> = emptyList()
+    private var suppressAreaSelection: Boolean = false
+    private var selectedMissingLabels: Set<String> = emptySet()
     private var currentEvidenceFields: List<ClaimFieldTemplate> =
         ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.MEESHO)
 
@@ -397,33 +401,183 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
     private fun bindIssueSpinner(spec: ClaimMarketplaceConfig.MarketplaceSpec) {
         currentIssues = spec.issues
-        val labels = currentIssues.map { it.label }
+        if (ClaimMarketplaceConfig.isTwoSection(spec)) {
+            bindFlipkartIssueSpinners()
+        } else {
+            binding.tvLabelIssueArea.visibility = View.GONE
+            binding.spinnerFlipkartArea.visibility = View.GONE
+            currentFlipkartTypes = emptyList()
+            val labels = currentIssues.map { it.label }
+            binding.spinnerMeeshoIssue.adapter = ArrayAdapter(
+                this,
+                android.R.layout.simple_spinner_dropdown_item,
+                labels
+            )
+            binding.spinnerStep2Issue.adapter = ArrayAdapter(
+                this,
+                android.R.layout.simple_spinner_dropdown_item,
+                labels
+            )
+            selectedIssueCode = currentIssues[0].code
+            selectedIssueLabel = currentIssues[0].label
+            binding.tvStep2IssueLabel.text = selectedIssueLabel
+            val listener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                    if (suppressIssueSelection) return
+                    selectIssueAt(position)
+                    updateDescriptionAndTitle(selectedIssueCode)
+                }
+                override fun onNothingSelected(parent: AdapterView<*>?) {}
+            }
+            binding.spinnerMeeshoIssue.onItemSelectedListener = listener
+            binding.spinnerStep2Issue.onItemSelectedListener = listener
+        }
+        renderMissingComponentSelector()
+    }
+
+    private fun bindFlipkartIssueSpinners() {
+        binding.tvLabelIssueArea.visibility = View.VISIBLE
+        binding.spinnerFlipkartArea.visibility = View.VISIBLE
+        binding.spinnerFlipkartArea.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            ClaimMarketplaceConfig.FLIPKART_AREAS.map { it.label }
+        )
+        val areaIndex = ClaimMarketplaceConfig.flipkartAreaIndexForType(selectedIssueCode)
+        currentFlipkartAreaIndex = if (areaIndex >= 0) areaIndex else 0
+        currentFlipkartTypes = ClaimMarketplaceConfig.flipkartTypesForArea(currentFlipkartAreaIndex)
+        val typeLabels = currentFlipkartTypes.map { it.label }
         binding.spinnerMeeshoIssue.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
-            labels
+            typeLabels
         )
         binding.spinnerStep2Issue.adapter = ArrayAdapter(
             this,
             android.R.layout.simple_spinner_dropdown_item,
-            labels
+            typeLabels
         )
-        selectedIssueCode = currentIssues[0].code
-        selectedIssueLabel = currentIssues[0].label
+        val typeIndex = ClaimMarketplaceConfig.flipkartTypeIndexForType(selectedIssueCode)
+        val safeTypeIndex = if (typeIndex >= 0) typeIndex else 0
+        selectedIssueCode = currentFlipkartTypes[safeTypeIndex].code
+        selectedIssueLabel = currentFlipkartTypes[safeTypeIndex].label
         binding.tvStep2IssueLabel.text = selectedIssueLabel
-        val listener = object : AdapterView.OnItemSelectedListener {
+        suppressAreaSelection = true
+        binding.spinnerFlipkartArea.setSelection(currentFlipkartAreaIndex, false)
+        binding.spinnerMeeshoIssue.setSelection(safeTypeIndex, false)
+        binding.spinnerStep2Issue.setSelection(safeTypeIndex, false)
+        suppressAreaSelection = false
+        val typeListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (suppressIssueSelection) return
-                selectIssueAt(position)
+                if (suppressIssueSelection || suppressAreaSelection) return
+                selectFlipkartTypeAt(position)
                 updateDescriptionAndTitle(selectedIssueCode)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
-        binding.spinnerMeeshoIssue.onItemSelectedListener = listener
-        binding.spinnerStep2Issue.onItemSelectedListener = listener
+        binding.spinnerMeeshoIssue.onItemSelectedListener = typeListener
+        binding.spinnerStep2Issue.onItemSelectedListener = typeListener
+        binding.spinnerFlipkartArea.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (suppressAreaSelection) return
+                selectFlipkartAreaAt(position)
+                updateDescriptionAndTitle(selectedIssueCode)
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+    }
+
+    private fun selectFlipkartAreaAt(areaIndex: Int) {
+        currentFlipkartAreaIndex = areaIndex.coerceIn(0, (ClaimMarketplaceConfig.FLIPKART_AREAS.size - 1).coerceAtLeast(0))
+        currentFlipkartTypes = ClaimMarketplaceConfig.flipkartTypesForArea(currentFlipkartAreaIndex)
+        val typeLabels = currentFlipkartTypes.map { it.label }
+        suppressIssueSelection = true
+        suppressAreaSelection = true
+        binding.spinnerMeeshoIssue.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            typeLabels
+        )
+        binding.spinnerStep2Issue.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            typeLabels
+        )
+        binding.spinnerFlipkartArea.setSelection(currentFlipkartAreaIndex, false)
+        suppressAreaSelection = false
+        selectFlipkartTypeAt(0)
+        suppressIssueSelection = false
+    }
+
+    private fun selectFlipkartTypeAt(typeIndex: Int) {
+        val safeIdx = typeIndex.coerceIn(0, (currentFlipkartTypes.size - 1).coerceAtLeast(0))
+        val item = currentFlipkartTypes.getOrNull(safeIdx) ?: return
+        selectedIssueCode = item.code
+        selectedIssueLabel = item.label
+        binding.tvStep2IssueLabel.text = selectedIssueLabel
+        val areaIndex = ClaimMarketplaceConfig.flipkartAreaIndexForType(item.code)
+        if (areaIndex >= 0 && areaIndex != currentFlipkartAreaIndex) {
+            currentFlipkartAreaIndex = areaIndex
+            currentFlipkartTypes = ClaimMarketplaceConfig.flipkartTypesForArea(areaIndex)
+            suppressAreaSelection = true
+            binding.spinnerFlipkartArea.setSelection(areaIndex, false)
+            suppressAreaSelection = false
+            val labels = currentFlipkartTypes.map { it.label }
+            binding.spinnerMeeshoIssue.adapter = ArrayAdapter(
+                this,
+                android.R.layout.simple_spinner_dropdown_item,
+                labels
+            )
+            binding.spinnerStep2Issue.adapter = ArrayAdapter(
+                this,
+                android.R.layout.simple_spinner_dropdown_item,
+                labels
+            )
+            val innerIdx = ClaimMarketplaceConfig.flipkartTypeIndexForType(item.code).coerceAtLeast(0)
+            suppressIssueSelection = true
+            binding.spinnerMeeshoIssue.setSelection(innerIdx, false)
+            binding.spinnerStep2Issue.setSelection(innerIdx, false)
+            suppressIssueSelection = false
+        } else {
+            suppressIssueSelection = true
+            binding.spinnerMeeshoIssue.setSelection(safeIdx, false)
+            binding.spinnerStep2Issue.setSelection(safeIdx, false)
+            suppressIssueSelection = false
+        }
+        renderMissingComponentSelector()
     }
 
     private fun selectIssueAt(index: Int) {
+        if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
+            val code = currentIssues.getOrNull(index.coerceIn(0, (currentIssues.size - 1).coerceAtLeast(0)))?.code ?: return
+            val areaIndex = ClaimMarketplaceConfig.flipkartAreaIndexForType(code)
+            if (areaIndex >= 0 && areaIndex != currentFlipkartAreaIndex) {
+                currentFlipkartAreaIndex = areaIndex
+                currentFlipkartTypes = ClaimMarketplaceConfig.flipkartTypesForArea(areaIndex)
+                val labels = currentFlipkartTypes.map { it.label }
+                suppressAreaSelection = true
+                binding.spinnerFlipkartArea.adapter = ArrayAdapter(
+                    this,
+                    android.R.layout.simple_spinner_dropdown_item,
+                    ClaimMarketplaceConfig.FLIPKART_AREAS.map { it.label }
+                )
+                binding.spinnerFlipkartArea.setSelection(areaIndex, false)
+                binding.spinnerMeeshoIssue.adapter = ArrayAdapter(
+                    this,
+                    android.R.layout.simple_spinner_dropdown_item,
+                    labels
+                )
+                binding.spinnerStep2Issue.adapter = ArrayAdapter(
+                    this,
+                    android.R.layout.simple_spinner_dropdown_item,
+                    labels
+                )
+                suppressAreaSelection = false
+            }
+            selectFlipkartTypeAt(ClaimMarketplaceConfig.flipkartTypeIndexForType(code).coerceAtLeast(0))
+            renderMissingComponentSelector()
+            return
+        }
         val safeIdx = index.coerceIn(0, (currentIssues.size - 1).coerceAtLeast(0))
         val item = currentIssues.getOrNull(safeIdx) ?: return
         selectedIssueCode = item.code
@@ -433,6 +587,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         binding.spinnerMeeshoIssue.setSelection(safeIdx, false)
         binding.spinnerStep2Issue.setSelection(safeIdx, false)
         suppressIssueSelection = false
+        renderMissingComponentSelector()
     }
 
     private fun applyMarketplaceUi(
@@ -605,6 +760,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         val keepEvidence = sameReturn || (lookupData == null && ClaimPayload.isReturn(evidenceReturnKey, data))
         val droppedEvidence = if (keepEvidence) 0 else clearCapturedEvidence()
         lookupData = data
+        selectedMissingLabels = data.missingItems.map { it.label }.toSet()
         evidenceReturnKey = ClaimPayload.returnKey(data)
         binding.layoutStepReturnDetails.visibility = View.VISIBLE
 
@@ -775,8 +931,36 @@ class ClaimCaptureActivity : AppCompatActivity() {
         benchScanBlockMessage(resolvedSubOrder, resolvedAwb)?.let { showMessage(it) }
     }
 
+    /** Flipkart missing description/amount use the operator's checked components; everyone else uses the lookup as-is. */
+    private fun effectiveLookupForDescription(): ClaimReturnLookup? {
+        val data = lookupData ?: return null
+        if (!ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) || selectedIssueCode != "missing_items") return data
+        if (data.missingItems.isEmpty()) return data
+        val chosen = data.missingItems.filter { it.label in selectedMissingLabels }
+        return data.copy(missingItems = chosen, missingAmount = chosen.sumOf { it.amount })
+    }
+
+    private fun renderMissingComponentSelector() {
+        val show = ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) && selectedIssueCode == "missing_items" && lookupData != null && lookupData!!.missingItems.isNotEmpty()
+        binding.layoutMissingComponents.visibility = if (show) View.VISIBLE else View.GONE
+        if (!show) return
+        val container = binding.layoutMissingCheckboxes
+        container.removeAllViews()
+        for (item in lookupData!!.missingItems) {
+            val box = android.widget.CheckBox(this)
+            box.text = "${item.label} (${item.quantity} x Rs.${String.format(Locale.US, "%.2f", item.amountEach)} = Rs.${String.format(Locale.US, "%.2f", item.amount)})"
+            box.isChecked = item.label in selectedMissingLabels
+            box.setTextSize(13f)
+            box.setOnCheckedChangeListener { _, isChecked ->
+                selectedMissingLabels = if (isChecked) selectedMissingLabels + item.label else selectedMissingLabels - item.label
+                updateDescriptionAndTitle(selectedIssueCode)
+            }
+            container.addView(box)
+        }
+    }
+
     private fun updateDescriptionAndTitle(code: String) {
-        val data = lookupData
+        val data = effectiveLookupForDescription()
         // Only the form and the looked-up return feed the description; a remembered earlier return never does.
         val subOrder = binding.etSubOrderNumber.text?.toString()?.trim().orEmpty()
             .ifBlank { data?.subOrderId?.ifBlank { data.orderId } ?: "" }
@@ -809,10 +993,21 @@ class ClaimCaptureActivity : AppCompatActivity() {
         evidenceLabels.clear()
         evidenceMaxSizeMb.clear()
 
-        val effectiveFields = if (fields.isEmpty()) {
+        val baseFields = if (fields.isEmpty()) {
             ClaimMarketplaceConfig.defaultEvidenceFieldsFor(selectedMarketplace)
         } else {
             fields
+        }
+        // Flipkart 2-section store: only Evidence Images + Shipping Label, evidence minimum 4 even if a stale server template still says 1.
+        val effectiveFields = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
+            listOf(
+                baseFields.find { it.fieldKey == "product_images" }?.copy(minCount = maxOf(4, baseFields.find { it.fieldKey == "product_images" }?.minCount ?: 4))
+                    ?: ClaimMarketplaceConfig.defaultEvidenceFieldsFor(selectedMarketplace).first { it.fieldKey == "product_images" },
+                baseFields.find { it.fieldKey == "reverse_waybill" }
+                    ?: ClaimMarketplaceConfig.defaultEvidenceFieldsFor(selectedMarketplace).first { it.fieldKey == "reverse_waybill" }
+            )
+        } else {
+            baseFields
         }
         currentEvidenceFields = effectiveFields
 
@@ -1383,7 +1578,13 @@ class ClaimCaptureActivity : AppCompatActivity() {
         // return, and no customer, price, SKU or packet ID remembered from an earlier scan.
         // A screen File Claim opened files the claim on the bench scan it saved (receiptScanId), not on the lookup's scan;
         // without a saved bench scan there is no body (ClaimPayload.benchScanIdFor).
-        val body = ClaimPayload.build(lookupData, form, benchScan)
+        // Flipkart missing claims send only the checked components' amount (see effectiveLookupForDescription).
+        if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) && selectedIssueCode == "missing_items" && lookupData != null && lookupData!!.missingItems.isNotEmpty() && selectedMissingLabels.isEmpty()) {
+            showStep(1)
+            showMessage("Select at least one missing component for the Flipkart missing-items claim.")
+            return
+        }
+        val body = ClaimPayload.build(effectiveLookupForDescription(), form, benchScan)
         if (body == null) {
             showStep(1)
             showMessage(

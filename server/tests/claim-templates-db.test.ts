@@ -3,9 +3,9 @@
 // test database whose name contains "test"; otherwise they are skipped. Every value this file creates starts with SYN.
 //
 // What the database checks cover, against a real PostgreSQL:
-//  - Myntra VB, Myntra EJ, Ajio, Amazon and Flipkart resolve to the one 'Standard Claim Template' with the five slots
-//    (Flipkart's Unpacking Video is added last, after Attachments). The older 'Default claim template' is switched off
-//    and kept with its fields.
+//  - Myntra VB, Myntra EJ, Ajio and Amazon resolve to the one 'Standard Claim Template' with the five slots.
+//    Flipkart resolves to its 2-section Standard Claim Template (Evidence Images min 4 + Shipping Label) since 2026-12-03.
+//    The older 'Default claim template' is switched off and kept with its fields.
 //  - Amazon is enabled for Claim Image Store (2026-12-02), with its five active evidence slots; a marketplace with no
 //    active template (e.g. Shopify) still resolves to null and is refused with 422 "not supported yet".
 //  - A requested switched-off template falls back to the marketplace's one template.
@@ -48,8 +48,8 @@ const run = Date.now().toString(36).toUpperCase()
 const scope: AccountScope = { all: true }
 const SWITCH_OFF = "claim_template.seed_switch_off"
 const FIVE_SLOTS = ["product_images", "barcode_image", "reverse_waybill", "unboxing_video", "attachments"]
-// The same five slots; Flipkart's seed had Attachments at sort 4, so its added Unpacking Video sorts last.
-const FLIPKART_SLOTS = ["product_images", "barcode_image", "reverse_waybill", "attachments", "unboxing_video"]
+// Flipkart 2-section store (2026-12-03): Evidence Images min 4 + Shipping Label single, no video slot.
+const FLIPKART_SLOTS = ["product_images", "reverse_waybill"]
 const MEESHO_SLOTS = ["barcode_image", "product_images", "reverse_waybill", "unboxing_video", "attachments"]
 
 let pool: pg.Pool
@@ -157,6 +157,21 @@ test("db: Myntra VB, Myntra EJ, Ajio and Flipkart each resolve to one template w
       [mkt],
     )
     assert.equal(usable.rows[0].n, 1, `${name} has exactly one usable template`)
+
+    if (name === "Flipkart") {
+      const mins = await pool.query(
+        `SELECT field_key, min_count FROM claim_template_fields WHERE template_id = $1 AND is_active = true ORDER BY sort_order`,
+        [resolved!],
+      )
+      assert.deepEqual(
+        mins.rows.map((r) => [String(r.field_key), Number(r.min_count)]),
+        [
+          ["product_images", 4],
+          ["reverse_waybill", 1],
+        ],
+        "Flipkart evidence minimum is 4, shipping label single",
+      )
+    }
 
     // The older template is switched off, audited once, and kept with its fields.
     const old = await templateId(pool, mkt, "Default claim template")
@@ -338,11 +353,20 @@ test("db: all 6 Claim Image Store marketplaces accept claim creation and complet
     })
     assert.equal(claim.status, "pending_evidence", `${name} starts pending_evidence`)
 
-    const uploads = [
-      { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img-${run}-${label}` },
-      { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-way-${run}-${label}` },
-      { key: "unboxing_video", mime: "video/mp4", ext: ".mp4", hash: `syn-vid-${run}-${label}` },
-    ]
+    const uploads =
+      name === "Flipkart"
+        ? [
+            { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img1-${run}-${label}` },
+            { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img2-${run}-${label}` },
+            { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img3-${run}-${label}` },
+            { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img4-${run}-${label}` },
+            { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-way-${run}-${label}` },
+          ]
+        : [
+            { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img-${run}-${label}` },
+            { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-way-${run}-${label}` },
+            { key: "unboxing_video", mime: "video/mp4", ext: ".mp4", hash: `syn-vid-${run}-${label}` },
+          ]
     for (const u of uploads) {
       const target = await prepareClaimMediaUpload(pool, scope, claim.id, {
         fieldKey: u.key,
@@ -366,7 +390,7 @@ test("db: all 6 Claim Image Store marketplaces accept claim creation and complet
     const detail = await getClaim(pool, scope, claim.id)
     assert.equal(detail.evidenceComplete, true, `${name} evidence complete after required uploads`)
     assert.equal(detail.status, "ready_for_claim", `${name} transitions automatically to ready_for_claim`)
-    assert.equal(detail.mediaCount, 3, `${name} stored all 3 required media records`)
+    assert.equal(detail.mediaCount, name === "Flipkart" ? 5 : 3, `${name} stored all required media records`)
   }
 })
 

@@ -81,6 +81,22 @@ test("[synthetic] schema-claim-automation.sql enables Amazon's 5-slot template a
   assert.ok(!/\b(DROP\s+TABLE|TRUNCATE|DELETE\s+FROM)\b/i.test(sql), "schema remains strictly additive")
 })
 
+test("[synthetic] schema-claim-automation.sql narrows Flipkart to the 2-section store additively", () => {
+  const sql = fs.readFileSync(path.join(root, "server", "schema-claim-automation.sql"), "utf8")
+  assert.ok(
+    sql.includes("('product_images', 'Evidence Images', 'image', true, 4, 10, 25, 1)"),
+    "Flipkart seeds Evidence Images with minimum 4",
+  )
+  assert.ok(sql.includes("('reverse_waybill', 'Shipping Label', 'image', true, 1, 1, 25, 2)"), "Flipkart seeds Shipping Label single")
+  assert.ok(
+    sql.includes("f.field_key IN ('barcode_image', 'unboxing_video', 'attachments')"),
+    "Flipkart switches the 3 extra slots off, never deleted",
+  )
+  assert.ok(sql.includes("WHERE m.name = 'Flipkart' AND t.created_by IS NULL"), "Flipkart seeds never touch Admin-created templates")
+  assert.ok(sql.includes("claim_template_field.flipkart_two_section"), "Flipkart narrowing is audited once per field")
+  assert.ok(!/\b(DROP\s+TABLE|TRUNCATE|DELETE\s+FROM)\b/i.test(sql), "schema remains strictly additive")
+})
+
 test("[synthetic] evidenceContentError validates image/video/document headers for Claim Image Store uploads", () => {
   const validJpeg = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])
   const validPng = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
