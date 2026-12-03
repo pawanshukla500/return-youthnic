@@ -8,7 +8,7 @@ import cors from "cors"
 import dotenv from "dotenv"
 import express, { type NextFunction, type Request, type Response } from "express"
 import multer from "multer"
-import { scopeFor, type AccountScope } from "./access.js"
+import type { AccountScope } from "./access.js"
 import {
   createDeviceSession,
   setSessionCookie,
@@ -54,6 +54,7 @@ import { closePaymentPool, paymentDatabaseUrl } from "./payment/db.js"
 import { mountIronRoutes } from "./iron-routes.js"
 import { mountClaimsRoutes } from "./claims-routes.js"
 import { mountClaimAutomationRoutes } from "./claim-automation-routes.js"
+import { makeRequireUser, scopeOfRow, userSelect, type SessionRequest, type UserRow } from "./session-user.js"
 import { enrollUntrackedClaims } from "./claim-follow-up-service.js"
 import { mountReturnTrackingRoutes } from "./return-tracking-routes.js"
 import { attachLiveServer, closeLiveServer } from "./live.js"
@@ -74,71 +75,6 @@ if (SENTRY_DSN) {
     tracesSampleRate: process.env.NODE_ENV === "production" ? 0.2 : 1.0,
   })
 }
-
-// One row of the signed-in user, as userSelect reads it. password_hash is used only to check a sign-in and is never
-// sent to the browser (publicUser picks the fields).
-type UserRow = {
-  id: number
-  initials: string
-  name: string
-  email: string
-  role: string
-  sidebar_label: string
-  has_all_marketplaces: boolean
-  can_receive_reports?: boolean
-  marketplace_ids: number[]
-  assigned_marketplaces: string
-  scans_today: number
-  status: string
-  last_session_at: Date | null
-  password_hash: string
-}
-
-// The request after requireUser: the profile row, plus the account scope every route of this request is limited to.
-type SessionRequest = Request & {
-  user: UserRow & { scope: AccountScope }
-  sessionMetadata?: { sessionId?: number; tokenHash?: string; isRemembered?: boolean }
-}
-
-// Calendar days are Indian Standard Time, the timezone the scan screen already uses.
-const TODAY_IST = "(now() AT TIME ZONE 'Asia/Kolkata')::date"
-const SCAN_DAY_IST = "(rs.scanned_at AT TIME ZONE 'Asia/Kolkata')::date"
-
-const userSelect = `
-  u.id,
-  u.initials,
-  u.name,
-  u.email,
-  u.role,
-  u.sidebar_label,
-  u.status,
-  u.password_hash,
-  u.has_all_marketplaces,
-  COALESCE(u.can_receive_reports, false) AS can_receive_reports,
-  ARRAY(
-    SELECT um.marketplace_id FROM user_marketplaces um WHERE um.user_id = u.id ORDER BY um.marketplace_id
-  )::integer[] AS marketplace_ids,
-  (
-    SELECT GREATEST(
-      (SELECT MAX(se.created_at) FROM sessions se WHERE se.user_id = u.id),
-      (SELECT MAX(us.last_active_at) FROM user_sessions us WHERE us.user_id = u.id AND us.revoked_at IS NULL)
-    )
-  ) AS last_session_at,
-  (
-    SELECT COUNT(*)::int
-    FROM receipt_scans rs
-    WHERE rs.scanned_by = u.id AND ${SCAN_DAY_IST} = ${TODAY_IST}
-  ) AS scans_today,
-  CASE
-    WHEN u.has_all_marketplaces THEN 'All marketplaces'
-    ELSE COALESCE((
-      SELECT string_agg(m.name, ', ' ORDER BY m.sort_order, m.id)
-      FROM user_marketplaces um
-      JOIN marketplaces m ON m.id = um.marketplace_id
-      WHERE um.user_id = u.id
-    ), '')
-  END AS assigned_marketplaces
-`
 
 let ready = false
 let dbMessage = "Add DATABASE_URL to the .env file and restart the server."
@@ -196,14 +132,6 @@ app.use((req, res, next) => {
   next()
 })
 
-function scopeOfRow(row: UserRow): AccountScope {
-  return scopeFor({
-    role: row.role,
-    hasAllMarketplaces: row.has_all_marketplaces,
-    marketplaceIds: row.marketplace_ids ?? [],
-  })
-}
-
 function publicUser(user: UserRow) {
   return {
     id: user.id,
@@ -226,25 +154,7 @@ function requireDatabase(_req: Request, res: Response, next: NextFunction) {
 }
 
 // Loads the signed-in user from the session token (cookie or header) and attaches the account scope.
-async function requireUser(req: Request, res: Response, next: NextFunction) {
-  try {
-    if (!ready) return res.status(503).json({ error: dbMessage })
-    const token = extractSessionToken(req)
-    if (!token) return res.status(401).json({ error: "Sign in required" })
-    const validated = await validateSessionToken(getPool(), token, userSelect, req.header("user-agent"))
-    if (!validated) return res.status(401).json({ error: "Sign in required or session expired" })
-    const userRow = validated.user as UserRow
-    ;(req as SessionRequest).user = { ...userRow, scope: scopeOfRow(userRow) }
-    ;(req as SessionRequest).sessionMetadata = {
-      sessionId: validated.sessionId,
-      tokenHash: validated.tokenHash,
-      isRemembered: validated.isRemembered,
-    }
-    next()
-  } catch (error) {
-    next(error)
-  }
-}
+const requireUser = makeRequireUser(() => (ready ? "" : dbMessage))
 
 // The same session check as requireUser, for the WebSocket upgrade request of /api/live (server/live.ts). The browser
 // sends its session cookie; the Android app sends its Authorization header.
