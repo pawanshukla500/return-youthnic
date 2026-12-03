@@ -89,6 +89,34 @@ That rule assumes each file is the complete list of open returns. These files do
   - return type: `courier_return` becomes "RTO", `customer_return` becomes "Customer Return"
   - reason = the reason code made readable, plus " · " and the sub-reason
 
+### Flipkart claim flow (as shipped, APK v1.0.118 / desktop 1.3.32, 2026-12-03)
+
+The return-file layout above is import history; the claim side today is the
+2-section Image Store. Exact behaviour lives in
+`android/.../claim/ClaimMarketplaceConfig.kt` (mobile) and
+`server/claim-automation-service.ts` (server + desktop bot).
+
+- **Capture:** exactly two slots — Shipping Label (1 image) and Evidence
+  Images (min 4, max 10). One shutter: capture, save, immediately ready for
+  the next. Label auto-switches to Evidence. No Auto-Snap, Done, or video.
+- **UI:** no Accept/tabs; File a Claim opens after scan with
+  SKU/Order/Item/AWB/qty/deadline/issue/description prefilled. State of
+  Packet, Packet ID, Claim Title and video are hidden. Issue Area defaults
+  to Main Product.
+- **SPF mapping:** Wrong → `I received a wrong product`, Missing →
+  `Product was missing from the received return`, Damaged →
+  `I received a damaged product`. Duplicated/Used/wrong-barcode/Not-as-shown
+  are unchanged. Internal codes and portal labels are stored separately.
+- **Missing components:** Top, Bottom, Dupatta, Blouse, Saree, Complete
+  Product, Other (multi-select, feeds the description and the amount).
+- **Description:** exact Wrong/Missing/Damaged templates with
+  `{{order_id}}`/`{{master_sku}}` filled, contact
+  `9662362543 / 9426279142`, Ethnic Junction sign-off. OBD line only when
+  confirmed; damage line only when present. Editable, validated to the
+  portal limit, stored verbatim for the desktop bot.
+- **Camera:** 4:3 output and 640×480 4:3 preview (shared with other
+  marketplaces).
+
 ## Meesho (verified on the file)
 
 - **Rows:** 1,708 data rows, 22 columns.

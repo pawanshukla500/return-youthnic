@@ -193,6 +193,7 @@ while a check is open: both use the same supplier browser profile.
 |---|---|---|
 | Meesho | Fully automatic | Filed only on a **new 9–15 digit Meesho ticket** absent before Submit |
 | Flipkart / Amazon / Myntra VB / Myntra EJ / Ajio | Assisted | Prepares form + evidence, waits for operator; never auto-completes |
+| Flipkart SPF (desktop 1.3.32) | Assisted | Fast-capture queue (1 Shipping Label + min 4 Evidence, mobile-stored description) |
 
 A job is never marked submitted from a screenshot alone. Duplicate filing is
 prevented by server-side leases + bounded attempts; an uncertain submission
