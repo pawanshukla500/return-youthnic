@@ -16,12 +16,12 @@ npm run build
 
 JDK=/tmp/test-env/jdk-21.0.13.1+2
 SDK=/tmp/test-env/android-sdk
-if [ -x "$JDK/bin/java" ] && [ -x "$SDK/cmdline-tools/latest/bin/sdkmanager" ] && [ -d "$SDK/platforms/android-34" ]; then
+if [ -x "$JDK/bin/java" ] && [ -d "$SDK/platforms/android-34" ]; then
   echo "== 4/5 android unit tests =="
   export JAVA_HOME="$JDK" ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK"
   (cd android && ./gradlew testDebugUnitTest lintDebug --no-daemon)
-  echo "== 5/5 android review APK (debug-signed, no secrets) =="
-  (cd android && ./gradlew assembleRelease --no-daemon)
+  echo "== 5/5 android review APK (debug-signed) =="
+  (cd android && ./gradlew assembleDebug --no-daemon)
 else
   echo "== 4-5/5 android skipped locally (no JDK/SDK in /tmp/test-env) — CI runs testDebugUnitTest + lintDebug + assembleRelease =="
 fi
