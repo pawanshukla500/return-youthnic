@@ -21,14 +21,14 @@ export type MobileReleaseInfo = {
 // Must stay identical to data/return-scan-release.json (a test checks it). Update both
 // when a newer Android release is published so the offline fallback never goes stale.
 export const DEFAULT_RELEASE: MobileReleaseInfo = {
-  versionCode: 10108,
-  versionName: "1.0.108",
+  versionCode: 10115,
+  versionName: "1.0.115",
   minRequiredVersionCode: 10001,
-  sha256: "972efb09d77fda432775d6a07e15418a6fe876e5e8fbe898f361476e3b05c652",
-  sizeBytes: 3922135,
-  notes: "Official Android Release APK for Return Scanning App (v1.0.108). Built from commit 0e791fd7c2222224dd2e8332664cdaafae748ec6.",
-  publishedAt: "2026-12-03T09:12:55Z",
-  downloadUrl: "https://github.com/pawanshukla500/return-youthnic/releases/download/v1.0.108/ReturnScan-v1.0.108.apk",
+  sha256: "825a2a83d720f4437506e869bb72fe90e276e84bfc47d89987aa7dbba7441cf5",
+  sizeBytes: 3922475,
+  notes: "Official Android Release APK for Return Scanning App (v1.0.115). Built from commit 4bb2d683dc60ba4555a5e156ad7b8186bd7a21e7.",
+  publishedAt: "2026-12-03T12:35:00Z",
+  downloadUrl: "https://github.com/pawanshukla500/return-youthnic/releases/download/v1.0.115/ReturnScan-v1.0.115.apk",
   pageUrl: "https://github.com/pawanshukla500/return-youthnic/releases",
 }
 
