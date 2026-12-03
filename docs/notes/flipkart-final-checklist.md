@@ -8,7 +8,7 @@ Skills checked: graphify 0.9.115, ponytail available, UA graph rebuilt. Typechec
 - Issue: Area→Type two dropdowns for Flipkart only; Type code (5 SPF codes) drives desktop. Other marketplaces unchanged.
 - Perf stash: separate PR.
 
-## Tasks (dependency order) — all complete 2026-12-03
+## Tasks (dependency order) — code and merge complete 2026-12-03; device install pass pending (manual)
 
 - [x] T0 Baseline — `npm run typecheck` + `npm test` green on base (1216 pass).
 - [x] T1 Server template — done, committed `a24e7c4`. Fresh seed 2 fields; existing migration switches off 3, min 4, audited.
