@@ -20,9 +20,9 @@ if [ -x "$JDK/bin/java" ] && [ -d "$SDK/platforms/android-34" ]; then
   echo "== 4/5 android unit tests =="
   export JAVA_HOME="$JDK" ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK"
   (cd android && ./gradlew testDebugUnitTest lintDebug --no-daemon)
-  # Debug variant uses the debug keystore and ignores RS_KEY_* (release signing stays in CI).
+  # Debug variant uses the debug keystore; clear release env so no release signer can leak in.
   echo "== 5/5 android review APK (debug-signed) =="
-  (cd android && ./gradlew assembleDebug --no-daemon)
+  (cd android && env -u RS_KEYSTORE -u RS_KEYSTORE_PASSWORD -u RS_KEY_ALIAS -u RS_KEY_PASSWORD ./gradlew assembleDebug --no-daemon)
 else
   echo "== 4-5/5 android skipped locally (no JDK/SDK in /tmp/test-env) — CI runs testDebugUnitTest + lintDebug + assembleRelease =="
 fi
