@@ -22,6 +22,8 @@ import { lookupReturnForClaim, resolveClaimScanId, syncClaimTicketToRegister } f
 import { createClaim } from "../claims-service.js"
 import { ServiceError, recordScan, type Actor } from "../register-service.js"
 import type { AccountScope } from "../access.js"
+// The phone's claim calls over HTTP; loaded here because adding a file to package.json's test list starts a desktop release.
+import "./claim-api-http-db.test.js"
 
 const rawUrl = process.env.TEST_DATABASE_URL?.trim() || ""
 
