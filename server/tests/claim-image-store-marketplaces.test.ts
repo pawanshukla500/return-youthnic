@@ -65,7 +65,12 @@ test("[synthetic] buildMarketplaceStandardReasons builds tailored reasons and pr
     assert.equal(reasons[0].code, "damaged_return", `${mkt} detected issue is sorted first`)
     assert.ok(reasons[0].suggestedTitle.includes(expectedTitleToken), `${mkt} title contains ${expectedTitleToken}`)
     assert.ok(reasons[0].suggestedContent.includes("SYN-SUB-101"), `${mkt} content includes order/sub-order`)
-    assert.ok(reasons[0].suggestedContent.includes("SYN-AWB-101"), `${mkt} content includes AWB`)
+    if (mkt === "Flipkart") {
+      assert.ok(!reasons[0].suggestedContent.includes("SYN-AWB-101"), "Flipkart SPF body omits AWB per exact template")
+      assert.ok(!reasons[0].suggestedContent.toLowerCase().includes("packet"), "Flipkart SPF body omits packet refs")
+    } else {
+      assert.ok(reasons[0].suggestedContent.includes("SYN-AWB-101"), `${mkt} content includes AWB`)
+    }
     assert.ok(reasons[0].suggestedContent.includes("SYN-SKU-101"), `${mkt} content includes master SKU`)
   }
 })

@@ -178,8 +178,13 @@ class ClaimImageStoreFlowTest {
             screenshot("%02d-claim-details-%s".format(index * 3 + 2, account.slug))
 
             val guided = onMain { capture.findViewById<View>(R.id.btnStartGuidedCapture) }
-            assertFalse("${account.name} Click Images must stay hidden until Proceed", onMain { guided.isShown })
-            onMain { capture.findViewById<View>(R.id.btnProceedToUpload).performClick() }
+            val isFlipkart = account.name == "SYN-Flipkart"
+            if (isFlipkart) {
+                waitUntil("Flipkart File a Claim auto-opens") { guided.isShown }
+            } else {
+                assertFalse("${account.name} Click Images must stay hidden until Proceed", onMain { guided.isShown })
+                onMain { capture.findViewById<View>(R.id.btnProceedToUpload).performClick() }
+            }
             waitUntil("${account.name} Click Images step") { guided.isShown }
             assertLogo(account.logo, onMain { capture.findViewById<ImageView>(R.id.ivStep2MarketplaceLogo) }, "${account.name} Click Images")
             screenshot("%02d-click-images-%s".format(index * 3 + 3, account.slug))

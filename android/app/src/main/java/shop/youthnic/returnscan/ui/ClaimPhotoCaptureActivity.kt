@@ -65,6 +65,7 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
     private var marketplaceName: String = "Meesho"
     private var subOrderText: String = ""
     private var guidedMode: Boolean = false
+    private val isFlipkartFast: Boolean get() = marketplaceName.equals("Flipkart", ignoreCase = true)
     private val slots = mutableListOf<ClaimPhotoQuality.PhotoSlotSpec>()
     private var activeSlotIndex = 0
 
@@ -103,10 +104,17 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
             slots.addAll(parsedSlots)
         }
 
+        if (isFlipkartFast) {
+            slots.sortBy { if (it.fieldKey == "reverse_waybill") 0 else 1 }
+        }
         val initialKey = intent.getStringExtra(EXTRA_INITIAL_FIELD_KEY).orEmpty()
         activeSlotIndex = slots.indexOfFirst { it.fieldKey == initialKey }.takeIf { it >= 0 }
             ?: slots.indexOfFirst { it.needsMoreRequired }.takeIf { it >= 0 }
             ?: 0
+        if (isFlipkartFast) {
+            // Fast capture always starts on Shipping Label.
+            activeSlotIndex = slots.indexOfFirst { it.fieldKey == "reverse_waybill" }.takeIf { it >= 0 } ?: activeSlotIndex
+        }
 
         setupHeaderAndControls()
         renderActiveSlotUi()
@@ -156,6 +164,12 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
             finish()
         }
 
+        if (isFlipkartFast) {
+            binding.btnAutoSnapToggle.visibility = View.GONE
+            binding.btnFinishCapture.visibility = View.GONE
+            binding.btnSystemCameraFallback.visibility = View.GONE
+            binding.layoutPhotoSlotChips.visibility = View.GONE
+        }
         binding.btnCapturePhoto.setOnClickListener { capturePhoto() }
         binding.btnFinishCapture.setOnClickListener {
             discardPendingReviewFileOnly()
@@ -184,7 +198,7 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
         binding.tvPhotoSlotCount.text = slot.progressLabel()
         binding.tvPhotoFramingHint.text = ClaimPhotoQuality.framingHintFor(slot.fieldKey, slot.fieldLabel, marketplaceName)
         binding.btnFinishCapture.text = "Done (${acceptedItems.size})"
-        renderSlotChips()
+        if (!isFlipkartFast) renderSlotChips()
     }
 
     private fun renderSlotChips() {
@@ -260,8 +274,9 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
         val provider = cameraProvider ?: return
         provider.unbindAll()
 
+        // Shared 4:3 preview (capture output is already RATIO_4_3). 640x480 matches the analysis stream.
         val previewBuilder = Preview.Builder()
-            .setResolutionSelector(CameraTuning.resolutionSelector(CameraTuning.HD.first, CameraTuning.HD.second))
+            .setResolutionSelector(CameraTuning.resolutionSelector(640, 480))
         Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(
             CaptureRequest.CONTROL_AF_MODE,
             CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE
@@ -459,6 +474,12 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
                 return@launch
             }
 
+            if (isFlipkartFast) {
+                // Fast: auto-save locally and stay ready. No review gate; quality still scored for telemetry.
+                previewBmp?.recycle()
+                acceptFastShot(slot, file, verdict.score)
+                return@launch
+            }
             pendingReviewFile = file
             pendingReviewScore = verdict.score
             showReviewOverlay(slot, verdict, previewBmp)
@@ -508,6 +529,31 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
         }
 
         binding.cardReviewOverlay.visibility = View.VISIBLE
+    }
+
+    private fun acceptFastShot(slot: ClaimPhotoQuality.PhotoSlotSpec, file: File, score: Int) {
+        if (slot.fieldKey in EvidenceUploads.REPLACED_SLOTS) {
+            val iter = acceptedItems.iterator()
+            while (iter.hasNext()) {
+                val existing = iter.next()
+                if (existing.fieldKey == slot.fieldKey) {
+                    try {
+                        if (existing.file.absolutePath != file.absolutePath) existing.file.delete()
+                    } catch (_: Exception) {}
+                    iter.remove()
+                }
+            }
+            slots[activeSlotIndex] = slot.copy(capturedCount = 1)
+        } else {
+            slots[activeSlotIndex] = slot.copy(capturedCount = slot.capturedCount + 1)
+        }
+        acceptedItems.add(AcceptedShot(slot.fieldKey, file, score))
+        if (slot.fieldKey == "reverse_waybill") {
+            val evidenceIndex = slots.indexOfFirst { it.fieldKey == "product_images" }
+            if (evidenceIndex >= 0) activeSlotIndex = evidenceIndex
+        }
+        consecutiveSharpFrames = 0
+        renderActiveSlotUi()
     }
 
     private fun acceptPendingReview(advanceToNext: Boolean) {

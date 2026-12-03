@@ -405,8 +405,9 @@
                     android:textSize="12sp"
                     android:textStyle="bold" />
 
-                <!-- Segmented Tabs: Accept Return | File a Claim -->
+                <!-- Segmented Tabs: Accept Return | File a Claim (hidden on Flipkart) -->
                 <LinearLayout
+                    android:id="@+id/layoutClaimTabs"
                     android:layout_width="match_parent"
                     android:layout_height="48dp"
                     android:layout_marginBottom="16dp"
@@ -591,7 +592,36 @@
                         android:layout_height="wrap_content"
                         android:layout_marginTop="4dp"
                         android:orientation="vertical" />
+
+                    <EditText
+                        android:id="@+id/etMissingOther"
+                        android:layout_width="match_parent"
+                        android:layout_height="48dp"
+                        android:layout_marginTop="4dp"
+                        android:hint="Other component details"
+                        android:inputType="text"
+                        android:textSize="14sp"
+                        android:visibility="gone" />
                 </LinearLayout>
+
+                <CheckBox
+                    android:id="@+id/checkFlipkartObd"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:text="Reported during OBD"
+                    android:textSize="14sp"
+                    android:visibility="gone" />
+
+                <EditText
+                    android:id="@+id/etDamageDetails"
+                    android:layout_width="match_parent"
+                    android:layout_height="48dp"
+                    android:layout_marginTop="6dp"
+                    android:hint="Damage details (optional)"
+                    android:inputType="text"
+                    android:textSize="14sp"
+                    android:visibility="gone" />
 
                 <!-- Sub Order Number (Pre-filled from DB) -->
                 <TextView
@@ -697,6 +727,7 @@
                     android:textStyle="bold" />
 
                 <LinearLayout
+                    android:id="@+id/layoutPacketIdRow"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
@@ -731,8 +762,9 @@
                     android:textColor="@color/text_secondary"
                     android:textSize="11sp" />
 
-                <!-- Claim Title -->
+                <!-- Claim Title (auto on Flipkart) -->
                 <TextView
+                    android:id="@+id/tvLabelClaimTitle"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="14dp"
@@ -742,6 +774,7 @@
                     android:textStyle="bold" />
 
                 <com.google.android.material.textfield.TextInputLayout
+                    android:id="@+id/layoutClaimTitle"
                     style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
@@ -779,7 +812,7 @@
                     app:boxCornerRadiusTopEnd="8dp"
                     app:boxCornerRadiusTopStart="8dp"
                     app:counterEnabled="true"
-                    app:counterMaxLength="1000">
+                    app:counterMaxLength="2000">
 
                     <com.google.android.material.textfield.TextInputEditText
                         android:id="@+id/etClaimContent"
@@ -787,7 +820,7 @@
                         android:layout_height="wrap_content"
                         android:gravity="top"
                         android:hint="Enter description..."
-                        android:maxLength="1000"
+                        android:maxLength="2000"
                         android:minLines="3"
                         android:textSize="14sp" />
                 </com.google.android.material.textfield.TextInputLayout>

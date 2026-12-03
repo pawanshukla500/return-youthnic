@@ -77,20 +77,24 @@ object ClaimMarketplaceConfig {
         IssueOption("used_product", "Used Product / Tag Loop Broken")
     )
 
+    // SPF display labels (internal codes unchanged, stored separately). Used and wrong-barcode keep their portal wording.
     val FLIPKART_ISSUES: List<IssueOption> = listOf(
-        IssueOption("wrong_return", "Wrong Item Received"),
-        IssueOption("missing_items", "Item Missing / Partial Item Received"),
-        IssueOption("damaged_return", "Damaged Product Received"),
+        IssueOption("wrong_return", "I received a wrong product"),
+        IssueOption("missing_items", "Product was missing from the received return"),
+        IssueOption("damaged_return", "I received a damaged product"),
         IssueOption("used_product", "Used / Old Product Received"),
         IssueOption("wrong_barcode_rto", "Wrong Item in RTO / Courier Label Tampered")
     )
 
+    /** Fixed Flipkart missing components. "Other" is selected with the fixed ones; the operator's note joins the description. */
+    val FLIPKART_MISSING_COMPONENTS: List<String> = listOf("Top", "Bottom", "Dupatta", "Blouse", "Saree", "Complete Product", "Other")
+
     /** One Flipkart SPF issue area: the operator picks an area, then one of its types. Type codes stay authoritative. */
     data class IssueArea(val label: String, val typeCodes: List<String>)
 
-    /** Flipkart SPF areas grouping the 5 verified desktop SPF types (desktop-agent/flipkart.ts). No new portal codes. */
+    /** Flipkart SPF areas grouping the 5 desktop SPF types (desktop-agent/flipkart.ts). No new portal codes. Defaults to Main Product. */
     val FLIPKART_AREAS: List<IssueArea> = listOf(
-        IssueArea("Product Condition", listOf("wrong_return", "damaged_return", "used_product")),
+        IssueArea("Main Product", listOf("wrong_return", "damaged_return", "used_product")),
         IssueArea("Quantity", listOf("missing_items")),
         IssueArea("Courier & Label", listOf("wrong_barcode_rto"))
     )
@@ -474,7 +478,10 @@ object ClaimMarketplaceConfig {
         awb: String,
         packetId: String,
         packetState: String,
-        lookup: ClaimReturnLookup?
+        lookup: ClaimReturnLookup?,
+        missingComponents: List<String> = emptyList(),
+        damageDetails: String = "",
+        obdReported: Boolean = false
     ): TitleAndDescription {
         val cleanPacketId = packetId.ifBlank { "NA" }
         val masterSku = ClaimPayload.sku(lookup)
@@ -555,30 +562,65 @@ object ClaimMarketplaceConfig {
         val title = serverReason?.suggestedTitle?.takeIf { it.isNotBlank() }
             ?: if (subOrder.isNotBlank()) "${spec.displayName}: $issueLabel - Order $subOrder" else "${spec.displayName}: $issueLabel"
 
+        // Flipkart SPF templates (exact wording). Internal code + SPF label stay separate; desktop files this description.
+        if (isTwoSection(spec)) {
+            val orderId = subOrder.ifBlank { awb }
+            val sku = masterSku.ifBlank { "NA" }
+            val desc = when (issueCode) {
+                "missing_items" -> {
+                    val components = (if (missingComponents.isNotEmpty()) missingComponents else lookup?.missingItems?.map { it.label }.orEmpty())
+                        .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+                    val list = if (components.isNotEmpty()) components.joinToString(", ") else "components"
+                    "Team,\n\n" +
+                        "We have received an incomplete product in the return shipment. The following components are missing: $list.\n\n" +
+                        "Kindly review the attached evidence, verify the issue and approve the SPF claim.\n\n" +
+                        "Order ID: $orderId\n" +
+                        "SKU: $sku\n\n" +
+                        "Please contact us at 9662362543 / 9426279142 if you have any queries.\n\n" +
+                        "Regards,\n" +
+                        "Ethnic Junction Claim Team"
+                }
+                "damaged_return" -> {
+                    val cleanDamage = damageDetails.trim()
+                    val damageLine = if (cleanDamage.isNotEmpty()) "Damage details: $cleanDamage\n\n" else ""
+                    "Team,\n\n" +
+                        "We have received a damaged product against the below-mentioned return order.\n\n" +
+                        damageLine +
+                        "Kindly review the attached evidence, verify the damage and approve the SPF claim.\n\n" +
+                        "Order ID: $orderId\n" +
+                        "SKU: $sku\n\n" +
+                        "Please contact us at 9662362543 / 9426279142 if you have any queries.\n\n" +
+                        "Regards,\n" +
+                        "Ethnic Junction Claim Team"
+                }
+                "wrong_return" -> {
+                    val obd = if (obdReported) "We have also reported the issue during Open Box Delivery (OBD).\n\n" else ""
+                    "Team,\n\n" +
+                        "We have received an incorrect product against the below-mentioned return order. $obd" +
+                        "Kindly review the attached evidence, verify the issue and approve the SPF claim.\n\n" +
+                        "Order ID: $orderId\n" +
+                        "SKU: $sku\n\n" +
+                        "Please contact us at 9662362543 / 9426279142 if you have any queries.\n\n" +
+                        "Regards,\n" +
+                        "Ethnic Junction Claim Team"
+                }
+                else -> {
+                    "Team,\n\n" +
+                        "We have received an issue with the return order. Kindly review the attached evidence, verify the issue and approve the SPF claim.\n\n" +
+                        "Order ID: $orderId\n" +
+                        "SKU: $sku\n\n" +
+                        "Please contact us at 9662362543 / 9426279142 if you have any queries.\n\n" +
+                        "Regards,\n" +
+                        "Ethnic Junction Claim Team"
+                }
+            }
+            return TitleAndDescription(title, desc)
+        }
+
         val skuStr = if (masterSku.isNotBlank()) " (SKU: $masterSku)" else ""
         val serverBody = serverReason?.suggestedContent?.takeIf { it.isNotBlank() }
-        // Flipkart missing: the operator's checked components (caller passes a filtered lookup) must appear even when a server reason body exists.
-        val flipkartMissingBody = if (isTwoSection(spec) && issueCode == "missing_items" && lookup != null && lookup.missingItems.isNotEmpty()) {
-            val missingDetails = ": " + lookup.missingItems.joinToString(", ") {
-                "${it.label} (${it.quantity} \u00D7 Rs.${String.format(Locale.US, "%.2f", it.amountEach)} = Rs.${String.format(Locale.US, "%.2f", it.amount)})"
-            }
-            val amountStr = if (lookup.missingAmount > 0) "Total claim amount: Rs.${String.format(Locale.US, "%.2f", lookup.missingAmount)}.\n" else ""
-            "Team,\n\n" +
-                "${spec.displayName} return claim for Order $subOrder$skuStr: $issueLabel$missingDetails.\n" +
-                amountStr +
-                "Please review the attached shipping label and evidence images.\n\n" +
-                "Order ID: $subOrder\n" +
-                "AWB Number: $awb\n" +
-                "State of the packet: $packetState\n" +
-                "Packet ID: $cleanPacketId\n\n" +
-                "Regards,\n" +
-                "Return Team"
-        } else {
-            null
-        }
-        val evidenceSentence = if (isTwoSection(spec)) "Please review the attached shipping label and evidence images.\n\n" else "Please review the attached product images, reverse waybill, and unpacking video.\n\n"
+        val evidenceSentence = "Please review the attached product images, reverse waybill, and unpacking video.\n\n"
         val desc = when {
-            flipkartMissingBody != null -> flipkartMissingBody
             serverBody != null -> if (serverBody.contains("State of the packet:", ignoreCase = true)) serverBody else "$serverBody\nState of the packet: $packetState"
             else -> "Team,\n\n" +
                 "${spec.displayName} return claim for Order $subOrder$skuStr: $issueLabel. " +
