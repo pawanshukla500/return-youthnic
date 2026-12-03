@@ -201,7 +201,6 @@ WITH narrowed AS (
     AND NOT EXISTS (
       SELECT 1 FROM register_audit_log a
       WHERE a.entity_type = 'claim_template_field' AND a.entity_id = f.id::text
-        AND a.action = 'claim_template_field.flipkart_two_section'
     )
   RETURNING f.id, f.field_key
 )
@@ -227,7 +226,6 @@ WITH relabelled AS (
     AND NOT EXISTS (
       SELECT 1 FROM register_audit_log a
       WHERE a.entity_type = 'claim_template_field' AND a.entity_id = f.id::text
-        AND a.action = 'claim_template_field.flipkart_two_section'
     )
     AND (
       f.field_label <> CASE f.field_key WHEN 'product_images' THEN 'Evidence Images' ELSE 'Shipping Label' END
