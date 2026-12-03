@@ -20,6 +20,7 @@ if [ -x "$JDK/bin/java" ] && [ -d "$SDK/platforms/android-34" ]; then
   echo "== 4/5 android unit tests =="
   export JAVA_HOME="$JDK" ANDROID_HOME="$SDK" ANDROID_SDK_ROOT="$SDK"
   (cd android && ./gradlew testDebugUnitTest lintDebug --no-daemon)
+  # Debug variant uses the debug keystore and ignores RS_KEY_* (release signing stays in CI).
   echo "== 5/5 android review APK (debug-signed) =="
   (cd android && ./gradlew assembleDebug --no-daemon)
 else
