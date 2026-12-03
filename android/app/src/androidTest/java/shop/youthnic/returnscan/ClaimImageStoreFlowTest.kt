@@ -238,16 +238,32 @@ class ClaimImageStoreFlowTest {
         )
         lateinit var message: TextView
         lateinit var subOrderField: EditText
+        lateinit var awbField: EditText
+        lateinit var search: EditText
+        lateinit var searchButton: View
         scenario.onActivity {
             message = it.findViewById<TextView>(R.id.tvClaimMessage)
             subOrderField = it.findViewById<EditText>(R.id.etSubOrderNumber)
-            it.findViewById<EditText>(R.id.etClaimSearch).setText(shopifyAccount.subOrder)
-            it.findViewById<View>(R.id.btnClaimSearch).performClick()
+            awbField = it.findViewById<EditText>(R.id.etAwbNumber)
+            search = it.findViewById<EditText>(R.id.etClaimSearch)
+            searchButton = it.findViewById<View>(R.id.btnClaimSearch)
+        }
+        // The operator loads a Meesho return first, then searches a Shopify one.
+        onMain {
+            search.setText(meesho.subOrder)
+            searchButton.performClick()
+        }
+        waitUntil("the Meesho return to load") { subOrderField.text.toString() == meesho.subOrder }
+        onMain {
+            search.setText(shopifyAccount.subOrder)
+            searchButton.performClick()
         }
         waitUntil("the Shopify return to be refused") {
             message.visibility == View.VISIBLE && message.text.contains(shopifyAccount.name)
         }
-        assertEquals("A refused return must not fill the form", "", onMain { subOrderField.text.toString() })
+        // The Meesho return is dropped too, or Submit would file it while the operator is on the Shopify parcel.
+        assertEquals("A refused return must leave no return to claim", "", onMain { subOrderField.text.toString() })
+        assertEquals("A refused return must leave no AWB to claim", "", onMain { awbField.text.toString() })
         assertTrue(
             "The Meesho-scoped lookup finds nothing, so the app retries unscoped",
             Pair(null, "Bearer $TOKEN") in lookupRequests
