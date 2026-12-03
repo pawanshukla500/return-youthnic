@@ -13,9 +13,9 @@ import { logger } from "../logger.js"
  * Never invent an issue label: unmapped codes pause for manual review.
  */
 export const FLIPKART_SPF_ISSUE_LABELS: Record<string, string> = {
-  wrong_return: "Wrong Item Received",
-  missing_items: "Item Missing / Partial Item Received",
-  damaged_return: "Damaged Product Received",
+  wrong_return: "I received a wrong product",
+  missing_items: "Product was missing from the received return",
+  damaged_return: "I received a damaged product",
   used_product: "Used / Old Product Received",
   wrong_barcode_rto: "Wrong Item in RTO / Courier Label Tampered",
 }

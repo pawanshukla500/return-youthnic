@@ -308,29 +308,38 @@ class ClaimMarketplaceConfigTest {
         assertTrue(amazonText.description.contains("SYN server SAFE-T body"))
         assertTrue(amazonText.description.contains("State of the packet: Intact"))
 
-        // Offline local fallback for Flipkart without server lookup
+        // Offline local fallback for Flipkart without server lookup (SPF template, no packet refs)
         val flipkartFallback = ClaimMarketplaceConfig.buildTitleAndDescription(
             spec = ClaimMarketplaceConfig.fromName("Flipkart"),
             issueCode = "damaged_return",
-            issueLabel = "Damaged Product Received",
+            issueLabel = "I received a damaged product",
             subOrder = "SYN-FK-1",
             awb = "SYN-FK-AWB-1",
             packetId = "SYN-PKT-1",
             packetState = "Tampered",
             lookup = null
         )
-        assertEquals("Flipkart: Damaged Product Received - Order SYN-FK-1", flipkartFallback.title)
-        assertTrue(flipkartFallback.description.contains("Flipkart return claim"))
+        assertEquals("Flipkart: I received a damaged product - Order SYN-FK-1", flipkartFallback.title)
+        assertTrue(flipkartFallback.description.contains("We have received a damaged product"))
         assertTrue(flipkartFallback.description.contains("Order ID: SYN-FK-1"))
-        assertTrue(flipkartFallback.description.contains("State of the packet: Tampered"))
+        assertTrue(flipkartFallback.description.contains("Ethnic Junction Claim Team"))
+        assertFalse(flipkartFallback.description.contains("State of the packet"))
+        assertFalse(flipkartFallback.description.contains("Packet ID"))
     }
 
     @Test
     fun flipkartAreasGroupTheFiveSpfTypesExactlyOnce() {
         assertEquals(
-            listOf("Product Condition", "Quantity", "Courier & Label"),
+            listOf("Main Product", "Quantity", "Courier & Label"),
             ClaimMarketplaceConfig.FLIPKART_AREAS.map { it.label }
         )
+        assertEquals(
+            listOf("Top", "Bottom", "Dupatta", "Blouse", "Saree", "Complete Product", "Other"),
+            ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS
+        )
+        assertEquals("I received a wrong product", ClaimMarketplaceConfig.FLIPKART_ISSUES[0].label)
+        assertEquals("Product was missing from the received return", ClaimMarketplaceConfig.FLIPKART_ISSUES[1].label)
+        assertEquals("I received a damaged product", ClaimMarketplaceConfig.FLIPKART_ISSUES[2].label)
         val allTypeCodes = ClaimMarketplaceConfig.FLIPKART_AREAS.flatMap { it.typeCodes }
         assertEquals(5, allTypeCodes.size)
         assertEquals(allTypeCodes.toSet().size, allTypeCodes.size)
@@ -358,23 +367,26 @@ class ClaimMarketplaceConfigTest {
     }
 
     @Test
-    fun flipkartFallbackKeepsOrderAwbPacketDetails() {
+    fun flipkartDamagedTemplateHasNoPacketRefs() {
         val spec = ClaimMarketplaceConfig.fromName("Flipkart")
         val text = ClaimMarketplaceConfig.buildTitleAndDescription(
             spec = spec,
             issueCode = "damaged_return",
-            issueLabel = "Damaged Product Received",
+            issueLabel = "I received a damaged product",
             subOrder = "SYN-FK-2",
             awb = "SYN-FK-AWB-2",
             packetId = "SYN-PKT-2",
             packetState = "Tampered",
-            lookup = null
+            lookup = null,
+            damageDetails = "Torn sleeve"
         )
         assertTrue(text.description.contains("Order ID: SYN-FK-2"))
-        assertTrue(text.description.contains("AWB Number: SYN-FK-AWB-2"))
-        assertTrue(text.description.contains("State of the packet: Tampered"))
-        assertTrue(text.description.contains("Packet ID: SYN-PKT-2"))
-        assertTrue(text.description.contains("shipping label and evidence images"))
+        assertTrue(text.description.contains("Damage details: Torn sleeve"))
+        assertFalse(text.description.contains("AWB"))
+        assertFalse(text.description.contains("Packet"))
+        assertFalse(text.description.contains("video"))
+        assertTrue(text.description.contains("9662362543"))
+        assertTrue(text.description.contains("Ethnic Junction Claim Team"))
     }
 
     @Test
@@ -382,29 +394,62 @@ class ClaimMarketplaceConfigTest {
         val spec = ClaimMarketplaceConfig.fromName("Flipkart")
         val lookup = ClaimReturnLookup(
             missingItems = listOf(
-                MeeshoMissingItem("SYN Dupatta", 1, 199.0, 199.0),
-                MeeshoMissingItem("SYN Bottom", 1, 299.0, 299.0)
+                MeeshoMissingItem("Dupatta", 1, 199.0, 199.0),
+                MeeshoMissingItem("Bottom", 1, 299.0, 299.0)
             ),
             missingAmount = 498.0,
             standardReasons = listOf(
-                ClaimStandardReason("missing_items", "Item Missing / Partial Item Received", "SYN title", "SYN server body without selection")
+                ClaimStandardReason("missing_items", "Product was missing from the received return", "SYN title", "SYN server body without selection")
             )
         )
         val text = ClaimMarketplaceConfig.buildTitleAndDescription(
             spec = spec,
             issueCode = "missing_items",
-            issueLabel = "Item Missing / Partial Item Received",
+            issueLabel = "Product was missing from the received return",
             subOrder = "SYN-FK-3",
             awb = "SYN-FK-AWB-3",
             packetId = "NA",
             packetState = "Tampered",
-            lookup = lookup.copy(missingItems = listOf(lookup.missingItems[0]), missingAmount = 199.0)
+            lookup = lookup,
+            missingComponents = listOf("Top", "Dupatta")
         )
-        assertTrue(text.description.contains("SYN Dupatta"))
-        assertFalse(text.description.contains("SYN Bottom"))
-        assertTrue(text.description.contains("199.00"))
+        assertTrue(text.description.contains("Top"))
+        assertTrue(text.description.contains("Dupatta"))
+        assertFalse(text.description.contains("Bottom"))
         assertTrue(text.description.contains("Order ID: SYN-FK-3"))
-        assertTrue(text.description.contains("shipping label and evidence images"))
+        assertTrue(text.description.contains("9662362543"))
+        assertFalse(text.description.contains("Packet"))
+        assertFalse(text.description.contains("video"))
+    }
+
+    @Test
+    fun flipkartWrongTemplateIncludesObdOnlyWhenConfirmed() {
+        val spec = ClaimMarketplaceConfig.fromName("Flipkart")
+        val withoutObd = ClaimMarketplaceConfig.buildTitleAndDescription(
+            spec = spec,
+            issueCode = "wrong_return",
+            issueLabel = "I received a wrong product",
+            subOrder = "SYN-FK-4",
+            awb = "SYN-FK-AWB-4",
+            packetId = "NA",
+            packetState = "Tampered",
+            lookup = null,
+            obdReported = false
+        )
+        assertTrue(withoutObd.description.contains("incorrect product"))
+        assertFalse(withoutObd.description.contains("Open Box Delivery"))
+        val withObd = ClaimMarketplaceConfig.buildTitleAndDescription(
+            spec = spec,
+            issueCode = "wrong_return",
+            issueLabel = "I received a wrong product",
+            subOrder = "SYN-FK-4",
+            awb = "SYN-FK-AWB-4",
+            packetId = "NA",
+            packetState = "Tampered",
+            lookup = null,
+            obdReported = true
+        )
+        assertTrue(withObd.description.contains("Open Box Delivery (OBD)"))
     }
 
     @Test

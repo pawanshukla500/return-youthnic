@@ -12,9 +12,9 @@ import {
 
 describe("Flipkart issue reason mapping", () => {
   it("maps known claim issue codes to Flipkart SPF categories", () => {
-    assert.equal(resolveFlipkartIssueLabel("wrong_return"), "Wrong Item Received")
-    assert.equal(resolveFlipkartIssueLabel("missing_items"), "Item Missing / Partial Item Received")
-    assert.equal(resolveFlipkartIssueLabel("damaged_return"), "Damaged Product Received")
+    assert.equal(resolveFlipkartIssueLabel("wrong_return"), "I received a wrong product")
+    assert.equal(resolveFlipkartIssueLabel("missing_items"), "Product was missing from the received return")
+    assert.equal(resolveFlipkartIssueLabel("damaged_return"), "I received a damaged product")
     assert.equal(resolveFlipkartIssueLabel("used_product"), "Used / Old Product Received")
     assert.equal(resolveFlipkartIssueLabel("wrong_barcode_rto"), "Wrong Item in RTO / Courier Label Tampered")
   })

@@ -2083,6 +2083,7 @@ export function buildMarketplaceStandardReasons(
   const lower = marketplaceName.trim().toLowerCase()
   const refOrder = input.subOrderId || input.orderId
   const skuNote = input.masterSku ? ` (SKU: ${input.masterSku})` : ""
+  const masterSkuForBody = input.masterSku || "NA"
   const tail = `\n\nOrder ID: ${refOrder}\nAWB Number: ${input.awb}\nPacket ID: ${input.packetId || "NA"}\n\nRegards,\nReturn Team`
 
   const catalog: Array<{ code: string; label: string; title: string; body: string }> =
@@ -2129,33 +2130,33 @@ export function buildMarketplaceStandardReasons(
         ? [
             {
               code: "wrong_return",
-              label: "Wrong Item Received",
-              title: `Flipkart SPF: Wrong Item Received - Order ${refOrder}`,
-              body: `Received a different/wrong product in Flipkart return${skuNote}. Please review the attached product images, shipping label, and unpacking video for SPF approval.`,
+              label: "I received a wrong product",
+              title: `Flipkart SPF: I received a wrong product - Order ${refOrder}`,
+              body: `Team,\n\nWe have received an incorrect product against the below-mentioned return order.\n\nKindly review the attached evidence, verify the issue and approve the SPF claim.\n\nOrder ID: ${refOrder}\nSKU: ${masterSkuForBody}\n\nPlease contact us at 9662362543 / 9426279142 if you have any queries.\n\nRegards,\nEthnic Junction Claim Team`,
             },
             {
               code: "missing_items",
-              label: "Item Missing / Partial Item Received",
-              title: `Flipkart SPF: Missing Item - Order ${refOrder}`,
-              body: `Flipkart return arrived empty or with missing/partial items${skuNote} (Expected qty: ${input.quantity}). Attached unpacking video and photos verify the shortage.`,
+              label: "Product was missing from the received return",
+              title: `Flipkart SPF: Product was missing from the received return - Order ${refOrder}`,
+              body: `Team,\n\nWe have received an incomplete product in the return shipment. The following components are missing: components.\n\nKindly review the attached evidence, verify the issue and approve the SPF claim.\n\nOrder ID: ${refOrder}\nSKU: ${masterSkuForBody}\n\nPlease contact us at 9662362543 / 9426279142 if you have any queries.\n\nRegards,\nEthnic Junction Claim Team`,
             },
             {
               code: "damaged_return",
-              label: "Damaged Product Received",
-              title: `Flipkart SPF: Damaged Product - Order ${refOrder}`,
-              body: `Flipkart return product arrived physically damaged / unsellable${skuNote}. Attached photos of damage, reverse waybill, and unpacking video.`,
+              label: "I received a damaged product",
+              title: `Flipkart SPF: I received a damaged product - Order ${refOrder}`,
+              body: `Team,\n\nWe have received a damaged product against the below-mentioned return order.\n\nKindly review the attached evidence, verify the damage and approve the SPF claim.\n\nOrder ID: ${refOrder}\nSKU: ${masterSkuForBody}\n\nPlease contact us at 9662362543 / 9426279142 if you have any queries.\n\nRegards,\nEthnic Junction Claim Team`,
             },
             {
               code: "used_product",
               label: "Used / Old Product Received",
               title: `Flipkart SPF: Used Product - Order ${refOrder}`,
-              body: `Flipkart return item is used/soiled with missing tags${skuNote}. Attached product photos and unpacking video.`,
+              body: `Team,\n\nWe have received an issue with the return order. Kindly review the attached evidence, verify the issue and approve the SPF claim.\n\nOrder ID: ${refOrder}\nSKU: ${masterSkuForBody}\n\nPlease contact us at 9662362543 / 9426279142 if you have any queries.\n\nRegards,\nEthnic Junction Claim Team`,
             },
             {
               code: "wrong_barcode_rto",
               label: "Wrong Item in RTO / Courier Label Tampered",
               title: `Flipkart SPF: Wrong RTO / Label Tampered - Order ${refOrder}`,
-              body: `Flipkart RTO package carries a mismatched or tampered courier label${skuNote}. Attached barcode, waybill, and unpacking video.`,
+              body: `Team,\n\nWe have received an issue with the return order. Kindly review the attached evidence, verify the issue and approve the SPF claim.\n\nOrder ID: ${refOrder}\nSKU: ${masterSkuForBody}\n\nPlease contact us at 9662362543 / 9426279142 if you have any queries.\n\nRegards,\nEthnic Junction Claim Team`,
             },
           ]
         : lower === "amazon"
@@ -2228,7 +2229,8 @@ export function buildMarketplaceStandardReasons(
     code: item.code,
     label: item.label,
     suggestedTitle: item.title,
-    suggestedContent: `${item.body}${tail}`,
+    // Flipkart bodies are exact SPF templates (Order + SKU + contact + sign-off); the generic tail would duplicate them.
+    suggestedContent: lower === "flipkart" ? item.body : `${item.body}${tail}`,
   }))
 
   if (!input.detectedCode) return reasons
