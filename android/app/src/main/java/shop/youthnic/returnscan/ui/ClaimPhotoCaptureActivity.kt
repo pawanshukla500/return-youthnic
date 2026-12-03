@@ -20,6 +20,7 @@ import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.FocusMeteringAction
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
@@ -271,6 +272,7 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
 
         val captureBuilder = ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+            .setTargetAspectRatio(AspectRatio.RATIO_4_3)
         Camera2Interop.Extender(captureBuilder).setCaptureRequestOption(
             CaptureRequest.CONTROL_AF_MODE,
             CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE

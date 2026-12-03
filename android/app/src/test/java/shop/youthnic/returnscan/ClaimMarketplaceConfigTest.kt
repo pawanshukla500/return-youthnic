@@ -168,7 +168,7 @@ class ClaimMarketplaceConfigTest {
         )
         assertEquals(25, meeshoFields.first { it.fieldKey == "unboxing_video" }.maxFileSizeMb)
 
-        for (name in listOf("Myntra VB", "Myntra EJ", "Amazon", "Ajio", "Flipkart")) {
+        for (name in listOf("Myntra VB", "Myntra EJ", "Amazon", "Ajio")) {
             val fields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName(name))
             assertEquals(
                 "$name standard 5 slots",
@@ -181,6 +181,14 @@ class ClaimMarketplaceConfigTest {
             assertFalse(fields.first { it.fieldKey == "barcode_image" }.required)
             assertFalse(fields.first { it.fieldKey == "attachments" }.required)
         }
+
+        val flipkartFields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName("Flipkart"))
+        assertEquals(listOf("product_images", "reverse_waybill"), flipkartFields.map { it.fieldKey })
+        assertEquals(4, flipkartFields.first { it.fieldKey == "product_images" }.minCount)
+        assertEquals(1, flipkartFields.first { it.fieldKey == "reverse_waybill" }.minCount)
+        assertTrue(ClaimMarketplaceConfig.isTwoSection(ClaimMarketplaceConfig.fromName("Flipkart")))
+        assertFalse(ClaimMarketplaceConfig.isTwoSection(ClaimMarketplaceConfig.MEESHO))
+        assertFalse(ClaimMarketplaceConfig.isTwoSection(ClaimMarketplaceConfig.fromName("Amazon")))
     }
 
     @Test
@@ -315,6 +323,60 @@ class ClaimMarketplaceConfigTest {
         assertTrue(flipkartFallback.description.contains("Flipkart return claim"))
         assertTrue(flipkartFallback.description.contains("Order ID: SYN-FK-1"))
         assertTrue(flipkartFallback.description.contains("State of the packet: Tampered"))
+    }
+
+    @Test
+    fun flipkartAreasGroupTheFiveSpfTypesExactlyOnce() {
+        assertEquals(
+            listOf("Product Condition", "Quantity", "Courier & Label"),
+            ClaimMarketplaceConfig.FLIPKART_AREAS.map { it.label }
+        )
+        val allTypeCodes = ClaimMarketplaceConfig.FLIPKART_AREAS.flatMap { it.typeCodes }
+        assertEquals(5, allTypeCodes.size)
+        assertEquals(allTypeCodes.toSet().size, allTypeCodes.size)
+        assertEquals(
+            ClaimMarketplaceConfig.FLIPKART_ISSUES.map { it.code }.toSet(),
+            allTypeCodes.toSet()
+        )
+        assertEquals(0, ClaimMarketplaceConfig.flipkartAreaIndexForType("wrong_return"))
+        assertEquals(1, ClaimMarketplaceConfig.flipkartAreaIndexForType("missing_items"))
+        assertEquals(2, ClaimMarketplaceConfig.flipkartAreaIndexForType("wrong_barcode_rto"))
+        assertEquals(-1, ClaimMarketplaceConfig.flipkartAreaIndexForType("unknown_code"))
+        assertEquals(
+            listOf("wrong_return", "damaged_return", "used_product"),
+            ClaimMarketplaceConfig.flipkartTypesForArea(0).map { it.code }
+        )
+        assertEquals(
+            listOf("missing_items"),
+            ClaimMarketplaceConfig.flipkartTypesForArea(1).map { it.code }
+        )
+        assertEquals(0, ClaimMarketplaceConfig.flipkartTypeIndexForType("wrong_return"))
+        assertEquals(1, ClaimMarketplaceConfig.flipkartTypeIndexForType("damaged_return"))
+        assertEquals(0, ClaimMarketplaceConfig.flipkartTypeIndexForType("missing_items"))
+        assertEquals(-1, ClaimMarketplaceConfig.flipkartTypeIndexForType("unknown_code"))
+        assertTrue(ClaimMarketplaceConfig.flipkartTypesForArea(99).isEmpty())
+    }
+
+    @Test
+    fun flipkartTwoSectionValidationNeedsFourEvidenceImages() {
+        val fields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName("Flipkart"))
+        assertEquals("Evidence Images", ClaimMarketplaceConfig.missingRequiredFieldLabel(fields, emptyMap()))
+        assertEquals(
+            "Evidence Images",
+            ClaimMarketplaceConfig.missingRequiredFieldLabel(fields, mapOf("product_images" to 3, "reverse_waybill" to 1))
+        )
+        assertNull(
+            ClaimMarketplaceConfig.missingRequiredFieldLabel(
+                fields,
+                mapOf("product_images" to 4, "reverse_waybill" to 1)
+            )
+        )
+        assertNull(
+            ClaimMarketplaceConfig.missingRequiredFieldLabel(
+                fields,
+                mapOf("product_images" to 6, "reverse_waybill" to 1)
+            )
+        )
     }
 
     @Test

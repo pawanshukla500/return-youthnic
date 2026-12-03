@@ -212,6 +212,23 @@ class ClaimImageStoreUiTest {
     }
 
     @Test
+    fun flipkartTwoSectionAreaAndMissingWiringIsPresent() {
+        val layout = read("src/main/res/layout/activity_claim_capture.xml")
+        assertTrue("Flipkart must expose the Issue Area picker", layout.contains("android:id=\"@+id/spinnerFlipkartArea\""))
+        assertTrue("Missing components selector must exist", layout.contains("android:id=\"@+id/layoutMissingComponents\""))
+        assertTrue("Missing checkboxes container must exist", layout.contains("android:id=\"@+id/layoutMissingCheckboxes\""))
+
+        val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
+        assertTrue("Flipkart Area to Type binding must exist", capture.contains("bindFlipkartIssueSpinners()"))
+        assertTrue("Flipkart 2-section filter must exist", capture.contains("isTwoSection(selectedMarketplace)"))
+        assertTrue("Missing selector render must exist", capture.contains("renderMissingComponentSelector()"))
+        assertTrue("Missing selection must feed the claim amount", capture.contains("effectiveLookupForDescription()"))
+
+        val studio = read("src/main/java/shop/youthnic/returnscan/ui/ClaimPhotoCaptureActivity.kt")
+        assertTrue("Guided studio must enforce 4:3 capture", studio.contains("setTargetAspectRatio(AspectRatio.RATIO_4_3)"))
+    }
+
+    @Test
     fun myntraVbAndEjStoreCardsKeepTheirOwnAccentColour() {
         // GET /api/accounts sends id and name only, so fromJson fills one name-based colour for every Myntra account.
         val entries = ClaimMarketplaceConfig.storeEntriesForAccounts(

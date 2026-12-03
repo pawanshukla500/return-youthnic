@@ -85,6 +85,36 @@ object ClaimMarketplaceConfig {
         IssueOption("wrong_barcode_rto", "Wrong Item in RTO / Courier Label Tampered")
     )
 
+    /** One Flipkart SPF issue area: the operator picks an area, then one of its types. Type codes stay authoritative. */
+    data class IssueArea(val label: String, val typeCodes: List<String>)
+
+    /** Flipkart SPF areas grouping the 5 verified desktop SPF types (desktop-agent/flipkart.ts). No new portal codes. */
+    val FLIPKART_AREAS: List<IssueArea> = listOf(
+        IssueArea("Product Condition", listOf("wrong_return", "damaged_return", "used_product")),
+        IssueArea("Quantity", listOf("missing_items")),
+        IssueArea("Courier & Label", listOf("wrong_barcode_rto"))
+    )
+
+    /** Types in one Flipkart area, in the verified FLIPKART_ISSUES order. */
+    fun flipkartTypesForArea(areaIndex: Int): List<IssueOption> {
+        val codes = FLIPKART_AREAS.getOrNull(areaIndex)?.typeCodes.orEmpty().toSet()
+        return FLIPKART_ISSUES.filter { it.code in codes }
+    }
+
+    /** Index of the Flipkart area holding [typeCode], or -1 when unknown. */
+    fun flipkartAreaIndexForType(typeCode: String): Int =
+        FLIPKART_AREAS.indexOfFirst { typeCode.trim() in it.typeCodes }
+
+    /** Index of [typeCode] within its Flipkart area's type list, or -1 when unknown. */
+    fun flipkartTypeIndexForType(typeCode: String): Int {
+        val areaIndex = flipkartAreaIndexForType(typeCode)
+        if (areaIndex < 0) return -1
+        return flipkartTypesForArea(areaIndex).indexOfFirst { it.code == typeCode.trim() }
+    }
+
+    /** True for the Flipkart 2-section Claim Image Store (Shipping Label + Evidence Images, min 4). */
+    fun isTwoSection(spec: MarketplaceSpec): Boolean = spec.key == Key.FLIPKART
+
     val AMAZON_ISSUES: List<IssueOption> = listOf(
         IssueOption("wrong_return", "Wrong / Different Item Returned"),
         IssueOption("missing_items", "Missing Item / Empty Package"),
@@ -272,9 +302,10 @@ object ClaimMarketplaceConfig {
     }
 
     /**
-     * Standard 5-slot evidence fields matching the server's seeded templates:
-     *  - Meesho: schema-meesho-claims.sql (25 MB video limit)
-     *  - Myntra VB, Myntra EJ, Amazon, Ajio, Flipkart: schema-claim-automation.sql (100 MB video limit; mobile records 480p SD <= 25 MB)
+     * Standard evidence fields matching the server's seeded templates:
+     *  - Meesho: schema-meesho-claims.sql (5 slots, 25 MB video limit)
+     *  - Flipkart: 2-section store — Evidence Images min 4 + Shipping Label (no video), schema-claim-automation.sql
+     *  - Myntra VB, Myntra EJ, Amazon, Ajio: schema-claim-automation.sql 5 slots (100 MB video limit; mobile records 480p SD <= 25 MB)
      */
     fun defaultEvidenceFieldsFor(spec: MarketplaceSpec): List<ClaimFieldTemplate> {
         if (spec.key == Key.MEESHO) {
@@ -322,6 +353,28 @@ object ClaimMarketplaceConfig {
                     required = false,
                     minCount = 0,
                     maxCount = 5,
+                    maxFileSizeMb = 25
+                )
+            )
+        }
+        if (spec.key == Key.FLIPKART) {
+            return listOf(
+                ClaimFieldTemplate(
+                    fieldKey = "product_images",
+                    fieldLabel = "Evidence Images",
+                    fieldType = "image",
+                    required = true,
+                    minCount = 4,
+                    maxCount = 10,
+                    maxFileSizeMb = 25
+                ),
+                ClaimFieldTemplate(
+                    fieldKey = "reverse_waybill",
+                    fieldLabel = "Shipping Label",
+                    fieldType = "image",
+                    required = true,
+                    minCount = 1,
+                    maxCount = 1,
                     maxFileSizeMb = 25
                 )
             )
@@ -513,7 +566,7 @@ object ClaimMarketplaceConfig {
         } else {
             "Team,\n\n" +
                 "${spec.displayName} return claim for Order $subOrder$skuStr: $issueLabel. " +
-                "Please review the attached product images, reverse waybill, and unpacking video.\n\n" +
+                if (isTwoSection(spec)) "Please review the attached shipping label and evidence images.\n\n" else "Please review the attached product images, reverse waybill, and unpacking video.\n\n" +
                 "Order ID: $subOrder\n" +
                 "AWB Number: $awb\n" +
                 "State of the packet: $packetState\n" +
@@ -558,7 +611,8 @@ object ClaimMarketplaceConfig {
                 "• Standard TAT is 7 calendar days from return receipt."
         Key.FLIPKART ->
             "For Flipkart SPF Claims:\n" +
-                "• Capture outer packaging, shipping label / reverse waybill, received product photos, and unpacking video.\n" +
+                "• Capture the Shipping Label (single) and at least 4 Evidence Images with the common capture button.\n" +
+                "• Pick the Issue Area, then the matching Issue Type. Both select automatically from the scan.\n" +
                 "• Standard Flipkart SPF window is 14 calendar days from return delivery."
     }
 }
