@@ -231,7 +231,7 @@ async function requireUser(req: Request, res: Response, next: NextFunction) {
     if (!ready) return res.status(503).json({ error: dbMessage })
     const token = extractSessionToken(req)
     if (!token) return res.status(401).json({ error: "Sign in required" })
-    const validated = await validateSessionToken(getPool(), token, userSelect)
+    const validated = await validateSessionToken(getPool(), token, userSelect, req.header("user-agent"))
     if (!validated) return res.status(401).json({ error: "Sign in required or session expired" })
     const userRow = validated.user as UserRow
     ;(req as SessionRequest).user = { ...userRow, scope: scopeOfRow(userRow) }
