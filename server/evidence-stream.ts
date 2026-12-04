@@ -17,7 +17,7 @@ import multer from "multer"
 import { openFirebaseStorageDownload } from "./firebase-storage.js"
 import { ServiceError } from "./register-service.js"
 
-const EVIDENCE_MAX_BYTES = 100 * 1024 * 1024
+const EVIDENCE_MAX_BYTES = 200 * 1024 * 1024
 const MULTIPART_SLACK_BYTES = 64 * 1024 // boundaries and the small text fields sent with the file
 const HEAD_BYTES = 16 // covers every file signature evidenceContentError checks
 const STALE_TEMP_MS = 24 * 60 * 60 * 1000

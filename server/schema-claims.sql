@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS claim_template_fields (
   required boolean NOT NULL DEFAULT true,
   min_count integer NOT NULL DEFAULT 1 CHECK (min_count >= 0),
   max_count integer NOT NULL DEFAULT 10 CHECK (max_count >= 1),
-  max_file_size_mb integer NOT NULL DEFAULT 25 CHECK (max_file_size_mb BETWEEN 1 AND 100),
+  max_file_size_mb integer NOT NULL DEFAULT 25 CHECK (max_file_size_mb BETWEEN 1 AND 200),
   sort_order integer NOT NULL DEFAULT 0,
   is_active boolean NOT NULL DEFAULT true,
   created_at timestamptz NOT NULL DEFAULT now(),
@@ -54,6 +54,18 @@ DO $$ BEGIN
     ALTER TABLE claim_template_fields ADD CONSTRAINT claim_template_fields_type_check
       CHECK (field_type IN ('image', 'video', 'document'));
   END IF;
+END $$;
+
+-- Widen the file-size cap 100 -> 200 MB for the Myntra damaged-product video (additive: check only).
+DO $$ BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid = 'claim_template_fields'::regclass AND conname = 'claim_template_fields_max_file_size_mb_check'
+  ) THEN
+    ALTER TABLE claim_template_fields DROP CONSTRAINT claim_template_fields_max_file_size_mb_check;
+  END IF;
+  ALTER TABLE claim_template_fields ADD CONSTRAINT claim_template_fields_max_file_size_mb_check
+    CHECK (max_file_size_mb BETWEEN 1 AND 200);
 END $$;
 
 -- ---------------------------------------------------------------------------------------------------------------

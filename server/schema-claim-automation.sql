@@ -141,7 +141,20 @@ FROM marketplaces m
 WHERE m.name IN ('Myntra VB', 'Myntra EJ', 'Meesho', 'Ajio', 'Flipkart', 'Amazon')
 ON CONFLICT DO NOTHING;
 
--- Standard evidence field slots for Myntra VB, Myntra EJ, Ajio (Images + Unpacking Video)
+-- Standard evidence field slots for Myntra VB, Myntra EJ: SPF evidence (Shipping Label + Product & Outer Packing + damaged video)
+INSERT INTO claim_template_fields (template_id, field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
+SELECT t.id, v.field_key, v.field_label, v.field_type, v.required, v.min_count, v.max_count, v.max_file_size_mb, v.sort_order
+FROM claim_templates t
+JOIN marketplaces m ON m.id = t.marketplace_id
+CROSS JOIN (VALUES
+  ('shipping_label', 'Shipping Label', 'image', true, 1, 1, 5, 1),
+  ('product_outer_packing', 'Product & Outer Packing', 'image', true, 1, 10, 3, 2),
+  ('damaged_product_outer_packaging_video', 'Damaged Product or Outer Packaging', 'video', true, 1, 1, 200, 3)
+) AS v(field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
+WHERE m.name IN ('Myntra VB', 'Myntra EJ')
+ON CONFLICT (template_id, field_key) DO NOTHING;
+
+-- Standard evidence field slots for Ajio (Images + Unpacking Video)
 INSERT INTO claim_template_fields (template_id, field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
 SELECT t.id, v.field_key, v.field_label, v.field_type, v.required, v.min_count, v.max_count, v.max_file_size_mb, v.sort_order
 FROM claim_templates t
@@ -153,7 +166,7 @@ CROSS JOIN (VALUES
   ('unboxing_video', 'Unpacking Video', 'video', true, 1, 1, 100, 4),
   ('attachments', 'Attachments', 'document', false, 0, 5, 25, 5)
 ) AS v(field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
-WHERE m.name IN ('Myntra VB', 'Myntra EJ', 'Ajio')
+WHERE m.name = 'Ajio'
 ON CONFLICT (template_id, field_key) DO NOTHING;
 
 -- Standard evidence field slots for Amazon's seeded Standard Claim Template only (never touches Admin-created templates)
@@ -265,6 +278,28 @@ SELECT NULL, 'claim_template_field.amazon_safe_t', 'claim_template_field', n.id:
          'reason', 'Amazon SAFE-T 3-category Claim Image Store: Contents + Package/Label (max 2 each) + Serial (max 1, optional). The row is kept.'
        )
 FROM amazon_narrowed n;
+
+-- Existing Myntra databases: narrow the Standard Claim Template to the SPF 3-slot store above.
+WITH myntra_narrowed AS (
+  UPDATE claim_template_fields f
+  SET is_active = false
+  FROM claim_templates t
+  JOIN marketplaces m ON m.id = t.marketplace_id
+  WHERE f.template_id = t.id
+    AND m.name IN ('Myntra VB', 'Myntra EJ')
+    AND t.name = 'Standard Claim Template'
+    AND t.created_by IS NULL
+    AND f.field_key IN ('product_images', 'barcode_image', 'reverse_waybill', 'unboxing_video', 'attachments')
+    AND f.is_active = true
+  RETURNING f.id, f.field_key
+)
+INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+SELECT NULL, 'claim_template_field.myntra_spf', 'claim_template_field', n.id::text,
+       jsonb_build_object(
+         'fieldKey', n.field_key, 'isActive', false,
+         'reason', 'Myntra SPF store: Shipping Label + Product & Outer Packing + damaged video. The row is kept.'
+       )
+FROM myntra_narrowed n;
 
 -- One claim template per marketplace (owner decision 2026-11-20; Amazon enabled for Claim Image Store 2026-12-02).
 -- Switched off, never deleted; fields are not touched.
