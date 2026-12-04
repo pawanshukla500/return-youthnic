@@ -2778,8 +2778,9 @@ export async function updateExistingClaimForSubmission(
        FROM claim_template_fields f
        LEFT JOIN claim_media cm ON cm.claim_id = $1 AND cm.field_key = f.field_key AND cm.is_active = true
        WHERE f.template_id = $2 AND f.is_active = true AND f.required = true
+         AND ($3 <> 'Amazon' OR f.field_key IN ('return_contents', 'return_package_with_shipping_label', 'item_serial_number'))
        GROUP BY f.id, f.min_count`,
-      [claimId, Number(row.claim_template_id)],
+      [claimId, Number(row.claim_template_id), mktName],
     )
     const evidenceComplete =
       mediaCheck.rows.length > 0 &&
