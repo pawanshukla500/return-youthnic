@@ -2082,7 +2082,8 @@ export function buildMarketplaceStandardReasons(
 ): MarketplaceStandardReason[] {
   const lower = marketplaceName.trim().toLowerCase()
   // Amazon has no sub-orders: its Order Item ID must never stand in for the Order ID in titles/content.
-  const refOrder = lower === "amazon" ? input.orderId || input.subOrderId : input.subOrderId || input.orderId
+  // A blank Amazon Order ID yields no order reference rather than the item ID.
+  const refOrder = lower === "amazon" ? input.orderId : input.subOrderId || input.orderId
   const skuNote = input.masterSku ? ` (SKU: ${input.masterSku})` : ""
   const masterSkuForBody = input.masterSku || "NA"
   // Amazon SAFE-T text carries no packet references (the LPN still rides the packetId field).
