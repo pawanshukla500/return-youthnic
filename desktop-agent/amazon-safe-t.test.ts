@@ -4,7 +4,9 @@ import {
   AMAZON_SAFE_T_ISSUE_LABELS,
   AMAZON_SAFE_T_LIMITS,
   AMAZON_DESCRIPTION_SELECTORS,
+  amazonAcceptedFilesScript,
   amazonDescriptionValueScript,
+  amazonFileInputsScript,
   amazonFormTextScript,
   amazonOrderBoundTriggerScript,
   amazonRequiredFieldsScript,
@@ -204,6 +206,17 @@ describe("Amazon SAFE-T order verification", () => {
   it("re-verifies the order when the submit scope falls back to the document", () => {
     const script = amazonSubmitClickScript("403-7281901-3315502")
     assert.ok(script.includes("document.body"))
+  })
+
+  it("enumerates upload inputs only inside the verified form", () => {
+    const script = amazonFileInputsScript()
+    assert.ok(script.includes('[role="dialog"]'))
+    assert.ok(script.includes("scope.querySelectorAll"))
+  })
+
+  it("checks how many files an upload input actually holds", () => {
+    const script = amazonAcceptedFilesScript("input[type=file]")
+    assert.ok(script.includes("files"))
   })
 })
 

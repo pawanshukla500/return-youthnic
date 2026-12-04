@@ -252,6 +252,33 @@ export function amazonDescriptionValueScript(selector: string): string {
 }
 
 /**
+ * JavaScript enumerating the file inputs inside the verified SAFE-T form
+ * (largest visible dialog/modal/form, or the document when none exists).
+ * Background forms must never contribute evidence to the active claim.
+ */
+export function amazonFileInputsScript(): string {
+  return `(() => {
+    let scope = document;
+    const scopeCands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
+      .filter((el) => el.getBoundingClientRect().width > 0);
+    if (scopeCands.length > 0) {
+      scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
+      scope = scopeCands[0];
+    }
+    return Array.from(scope.querySelectorAll('input[type="file"]')).map(el => ({
+      id: el.id || '',
+      name: el.name || '',
+      label: (el.getAttribute('aria-label') || el.placeholder || (el.closest('label') ? el.closest('label').textContent : '') || (el.parentElement ? el.parentElement.textContent : '') || '').trim().slice(0, 160),
+    }));
+  })()`
+}
+
+/** JavaScript returning how many files the given upload input actually holds. */
+export function amazonAcceptedFilesScript(selector: string): string {
+  return `(() => { const el = document.querySelector(${JSON.stringify(selector)}); return el && el.files ? el.files.length : 0; })()`
+}
+
+/**
  * JavaScript listing visible, enabled, still-empty required controls inside
  * the opened SAFE-T form (or the document when no form-like element exists):
  * required text inputs, textareas and selects that the bot does not fill
@@ -521,13 +548,7 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     const safeFiles = (field: AmazonSafeTUploadField) =>
       (this.evidenceFilesMap.get(field) || []).filter((f) => /\.(jpe?g|png)$/i.test(f))
 
-    const fileInputs = await this.browser.evaluate<Array<{ id: string; name: string; label: string }>>(`
-      Array.from(document.querySelectorAll('input[type="file"]')).map(el => ({
-        id: el.id || "",
-        name: el.name || "",
-        label: (el.getAttribute("aria-label") || el.placeholder || (el.closest("label") ? el.closest("label").textContent : "") || (el.parentElement ? el.parentElement.textContent : "") || "").trim().slice(0, 160),
-      }))
-    `).catch(() => [])
+    const fileInputs = await this.browser.evaluate<Array<{ id: string; name: string; label: string }>>(amazonFileInputsScript()).catch(() => [])
 
     const attached = new Set<string>()
     if (fileInputs.length > 0) {
@@ -550,7 +571,8 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
         const chosen = safeFiles(field).slice(0, AMAZON_SAFE_T_LIMITS[field])
         if (chosen.length > 0) {
           const ok = await this.uploadFiles(selector, chosen)
-          if (ok) attached.add(field)
+          const accepted = ok ? await this.browser.evaluate<number>(amazonAcceptedFilesScript(selector)).catch(() => 0) : 0
+          if (accepted > 0) attached.add(field)
           await this.delay(1000)
         }
       }

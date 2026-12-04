@@ -1080,9 +1080,13 @@ class ClaimCaptureActivity : AppCompatActivity() {
                     ?: ClaimMarketplaceConfig.defaultEvidenceFieldsFor(selectedMarketplace).first { it.fieldKey == "reverse_waybill" }
             )
         } else if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) {
-            ClaimMarketplaceConfig.AMAZON_SAFE_FIELDS.map { safe ->
-                baseFields.find { it.fieldKey == safe.fieldKey }?.copy(minCount = safe.minCount, maxCount = safe.maxCount) ?: safe
+            // Honor omissions once the server supplies SAFE-T fields (an Admin
+            // disabling a category must stick); only legacy templates with no
+            // SAFE-T field at all fall back to the full 3-category default.
+            val serverSafe = ClaimMarketplaceConfig.AMAZON_SAFE_FIELDS.mapNotNull { safe ->
+                baseFields.find { it.fieldKey == safe.fieldKey }?.copy(minCount = safe.minCount, maxCount = safe.maxCount)
             }
+            if (serverSafe.isEmpty()) ClaimMarketplaceConfig.AMAZON_SAFE_FIELDS else serverSafe
         } else {
             baseFields
         }

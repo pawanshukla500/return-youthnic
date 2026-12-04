@@ -233,6 +233,7 @@ class ClaimImageStoreUiTest {
     fun amazonSafeThreeCategoryFastCaptureIsPresent() {
         val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
         assertTrue("Amazon 3-category filter must exist", capture.contains("isThreeSection(selectedMarketplace)"))
+        assertTrue("Server-disabled Amazon categories must be honored, not restored from defaults", capture.contains("serverSafe") && capture.contains("mapNotNull"))
 
         val studio = read("src/main/java/shop/youthnic/returnscan/ui/ClaimPhotoCaptureActivity.kt")
         assertTrue("Amazon must run the shared fast capture", studio.contains("marketplaceName.equals(\"Amazon\", ignoreCase = true)"))
