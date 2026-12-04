@@ -312,12 +312,21 @@ test("job progress: a worker without the lease cannot report progress", async ()
 })
 
 test("job progress: a failure after Submit was pressed goes to a person, never back to the queue", async () => {
-  for (const [stored, reported] of [["submitting_clicked", undefined], ["filling_form", "submitting_clicked"]]) {
-    const { pool, queries } = fakePool({ checkpoint: stored })
+  const cases: Array<[Record<string, unknown>, string | undefined]> = [
+    [{ checkpoint: "submitting_clicked" }, undefined],
+    // The desktop's crash handler reports its own checkpoint; the stored marker still counts.
+    [{ checkpoint: "submitting_clicked" }, "error_retry_scheduled"],
+    [{ checkpoint: "filling_form" }, "submitting_clicked"],
+    // An approved submission lease: the server refuses checkpoints there, so the stage itself says Submit may have run.
+    [{ stage: "submitting", checkpoint: "approved" }, "error_retry_scheduled"],
+  ]
+  for (const [job, reported] of cases) {
+    const { pool, queries } = fakePool(job)
     await updateJobProgress(pool, 7, { stage: "failed", checkpoint: reported, logMessage: "SYN-crash" }, 9)
     const jobUpdate = queries.find((q) => q.sql.includes("UPDATE claim_automation_jobs"))
     assert.ok(jobUpdate)
-    assert.equal(jobUpdate.params[1], "manual_intervention_required", `stored ${stored}, reported ${reported}`)
+    assert.equal(jobUpdate.params[1], "manual_intervention_required", `${JSON.stringify(job)}, reported ${reported}`)
+    assert.equal(jobUpdate.params[3], "submitting_clicked", "the marker is stored so a claim edit cannot re-queue it")
     assert.doesNotMatch(jobUpdate.sql, /next_retry_at = now\(\)/)
     assert.ok(jobUpdate.params.some((p) => String(p).includes("Verify whether the marketplace created a ticket")))
     const claimUpdate = queries.find((q) => q.sql.includes("UPDATE claims"))
@@ -325,7 +334,7 @@ test("job progress: a failure after Submit was pressed goes to a person, never b
   }
   // Control: a failure before Submit still retries.
   const { pool, queries } = fakePool({ checkpoint: "form_filled" })
-  await updateJobProgress(pool, 7, { stage: "failed", logMessage: "SYN-early" }, 9)
+  await updateJobProgress(pool, 7, { stage: "failed", checkpoint: "error_retry_scheduled", logMessage: "SYN-early" }, 9)
   assert.equal(queries.find((q) => q.sql.includes("UPDATE claim_automation_jobs"))?.params[1], "queued")
 })
 

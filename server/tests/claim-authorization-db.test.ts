@@ -264,6 +264,8 @@ test("db: a job whose Submit was pressed is parked when its lease expires, never
   assert.ok(leased)
   assert.equal(leased.jobId, jobId)
   await updateJobProgress(pool, jobId, { stage: "filling_form", checkpoint: "submitting_clicked", logMessage: "SYN-clicked" }, agent1)
+  await updateJobProgress(pool, jobId, { stage: "filling_form", checkpoint: "SYN-reading-ticket", logMessage: "SYN-later" }, agent1)
+  assert.equal((await jobRow(jobId)).checkpoint, "submitting_clicked", "a later checkpoint never replaces the Submit marker")
   await pool.query(`UPDATE claim_automation_jobs SET lease_expires_at = now() - INTERVAL '1 minute' WHERE id = $1`, [jobId])
   const afterPoll = await pollNextAutomationJob(pool, agentUuid2, scope)
   assert.equal(afterPoll, null, "the clicked job must not lease again")

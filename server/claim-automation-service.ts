@@ -1107,9 +1107,14 @@ export async function updateJobProgress(
     const attempts = Number(currentJob.rows[0].attempts || 0)
     const maxAttempts = Number(currentJob.rows[0].max_attempts || 3)
     const rawReason = String(data.manualActionReason || data.logMessage || "Desktop automation attempt failed.").trim()
-    // Submit may already have been pressed: a retry could file the same claim twice, so a person checks the portal.
+    // Submit may already have been pressed (the marker, or an approved submission lease): a retry could file the same
+    // claim twice, so a person checks the portal. The desktop's crash report carries its own checkpoint, so the stored
+    // marker counts too.
     const submitMayHaveHappened =
-      data.stage === "failed" && (data.checkpoint || String(currentJob.rows[0].checkpoint || "")) === SUBMIT_CLICKED_CHECKPOINT
+      data.stage === "failed" &&
+      (String(currentJob.rows[0].checkpoint || "") === SUBMIT_CLICKED_CHECKPOINT ||
+        data.checkpoint === SUBMIT_CLICKED_CHECKPOINT ||
+        String(currentJob.rows[0].stage || "") === "submitting")
     const retryAfterFailure = data.stage === "failed" && !submitMayHaveHappened && !isTerminalAttempt(attempts, maxAttempts)
     const exhaustedToManual = data.stage === "failed" && !submitMayHaveHappened && isTerminalAttempt(attempts, maxAttempts)
     const storedStage = retryAfterFailure
@@ -1135,9 +1140,11 @@ export async function updateJobProgress(
     ]
     const params: unknown[] = [jobId, storedStage, newLog]
 
-    if (data.checkpoint) {
-      params.push(data.checkpoint)
-      setClauses.push(`checkpoint = $${params.length}`)
+    const nextCheckpoint = submitMayHaveHappened ? SUBMIT_CLICKED_CHECKPOINT : data.checkpoint
+    if (nextCheckpoint) {
+      params.push(nextCheckpoint, SUBMIT_CLICKED_CHECKPOINT)
+      // The Submit marker stays until an operator's Retry clears it, whatever the desktop reports after it.
+      setClauses.push(`checkpoint = CASE WHEN checkpoint = $${params.length} THEN checkpoint ELSE $${params.length - 1} END`)
     }
     if (retryAfterFailure) {
       const backoffSec =
