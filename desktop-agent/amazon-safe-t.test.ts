@@ -100,6 +100,14 @@ describe("Amazon SAFE-T Claim ID extraction", () => {
     assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in", text, orderNumber), "77001122")
   })
 
+  it("extracts a labelled ID from the confirmation URL", () => {
+    assert.equal(
+      extractAmazonClaimId("https://sellercentral.amazon.in/case/claim-id:AMZN-99881122/confirmation", "Claim submitted.", orderNumber),
+      "AMZN-99881122",
+    )
+    assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in/cases/12345", "Submitted.", orderNumber), null)
+  })
+
   it("returns null when no labelled ID is present", () => {
     assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in", "Claim submitted successfully.", orderNumber), null)
     assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in", "", orderNumber), null)

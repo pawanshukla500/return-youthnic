@@ -237,6 +237,7 @@ class ClaimImageStoreUiTest {
         val studio = read("src/main/java/shop/youthnic/returnscan/ui/ClaimPhotoCaptureActivity.kt")
         assertTrue("Amazon must run the shared fast capture", studio.contains("marketplaceName.equals(\"Amazon\", ignoreCase = true)"))
         assertTrue("Amazon must auto-switch when a category is full", studio.contains("slots.indexOfFirst { it.canAddMore }"))
+        assertTrue("Amazon must keep the system-camera fallback as its CameraX recovery path", studio.contains("if (isFlipkartFast) binding.btnSystemCameraFallback.visibility = View.GONE"))
         assertTrue("Guided studio must enforce 4:3 capture", studio.contains("setTargetAspectRatio(AspectRatio.RATIO_4_3)"))
 
         val uploads = read("src/main/java/shop/youthnic/returnscan/claim/EvidenceUploads.kt")

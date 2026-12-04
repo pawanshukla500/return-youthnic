@@ -169,7 +169,8 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
         if (isFastCapture) {
             binding.btnAutoSnapToggle.visibility = View.GONE
             binding.btnFinishCapture.visibility = View.GONE
-            binding.btnSystemCameraFallback.visibility = View.GONE
+            // Amazon keeps the system-camera fallback as its CameraX recovery path.
+            if (isFlipkartFast) binding.btnSystemCameraFallback.visibility = View.GONE
             binding.layoutPhotoSlotChips.visibility = View.GONE
         }
         binding.btnCapturePhoto.setOnClickListener { capturePhoto() }

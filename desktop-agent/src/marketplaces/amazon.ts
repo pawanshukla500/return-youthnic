@@ -91,12 +91,12 @@ export function extractAmazonClaimId(url: string, text: string, orderNumber: str
     known.add(digits)
   }
 
-  const labelledMatch =
-    text.match(/(?:safe-?t\s*)?(?:claim|case)\s*(?:id|number|#)?\s*[:\-#]\s*([A-Z0-9_\-]{6,25})/i) ||
-    text.match(/(?:safe-?t\s*)?(?:claim|case)\s+(?:id|number|#)\s+([A-Z0-9_\-]{6,25})/i)
-  if (labelledMatch && labelledMatch[1]) {
-    const candidate = labelledMatch[1].trim()
-    if (/\d/.test(candidate) && !known.has(candidate)) return candidate
+  const labelled = /(?:safe-?t\s*)?(?:claim|case)[-_\s]*(?:id|number|#)?[-_\s#:=/]*((?:[A-Za-z]{2,}-)?\d[A-Za-z0-9_\-]{4,})/gi
+  for (const source of [text, url]) {
+    for (const match of source.matchAll(labelled)) {
+      const candidate = (match[1] ?? "").trim()
+      if (candidate && /\d/.test(candidate) && !known.has(candidate)) return candidate
+    }
   }
 
   return null
@@ -276,32 +276,48 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       await this.delay(500)
     }
 
-    await this.browser.evaluate(`
+    const issueSelected = await this.browser.evaluate<boolean>(`
       (() => {
         const selects = Array.from(document.querySelectorAll('select'));
         const sel = selects.find(s =>
           Array.from(s.options || []).some(o => o.text.toLowerCase().includes('damaged') || o.text.toLowerCase().includes('wrong') || o.text.toLowerCase().includes('missing'))
         );
-        if (sel) {
-          const opt = Array.from(sel.options || []).find(o => o.text.toLowerCase().includes(${JSON.stringify(issueLabel.toLowerCase().split(" ")[0])}));
-          if (opt) { sel.value = opt.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
-        }
+        if (!sel) return false;
+        const wanted = ${JSON.stringify(issueLabel.toLowerCase())};
+        const matches = Array.from(sel.options || []).filter(o => o.text.trim().toLowerCase().includes(wanted));
+        if (matches.length !== 1) return false;
+        sel.value = matches[0].value;
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return true;
       })()
-    `).catch(() => undefined)
+    `).catch(() => false)
+    if (!issueSelected) {
+      const shot = path.join(this.workDir, `issue-select-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: shot,
+        checkpoint: "issue_select_failed",
+        manualActionReason: `Amazon SAFE-T issue category "${issueLabel}" could not be uniquely matched in the form. An operator must select it and run the job again.`,
+      }
+    }
 
     // Step 6: Upload the three categorized SAFE-T photographs (JPEG/JPG/PNG, max 2/2/1)
     const safeFiles = (field: AmazonSafeTUploadField) =>
       (this.evidenceFilesMap.get(field) || []).filter((f) => /\.(jpe?g|png)$/i.test(f))
 
-    const fileInputs = await this.browser.evaluate<string[]>(`
-      Array.from(document.querySelectorAll('input[type="file"]')).map(el => el.id || el.name || 'file-input')
+    const fileInputs = await this.browser.evaluate<Array<{ id: string; name: string }>>(`
+      Array.from(document.querySelectorAll('input[type="file"]')).map(el => ({ id: el.id || "", name: el.name || "" }))
     `).catch(() => [])
 
+    const attached = new Set<string>()
     if (fileInputs.length > 0) {
       logger.info(`Attaching SAFE-T evidence to ${fileInputs.length} Amazon upload boxes...`)
-      for (const inputKey of fileInputs) {
-        const selector = inputKey.startsWith("#") ? inputKey : (inputKey === "file-input" ? 'input[type="file"]' : `#${inputKey}`)
-        const field = resolveAmazonUploadField(inputKey)
+      for (const input of fileInputs) {
+        const key = input.id || input.name || "file-input"
+        const selector = input.id ? `input[id="${input.id.replace(/"/g, '\\"')}"]` : input.name ? `input[name="${input.name.replace(/"/g, '\\"')}"]` : 'input[type="file"]'
+        const field = resolveAmazonUploadField(`${input.id} ${input.name} ${key}`)
         if (!field) {
           const shot = path.join(this.workDir, `unknown-upload-amazon-${this.job.jobId}.png`)
           await this.browser.captureScreenshot(shot)
@@ -310,19 +326,20 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
             stage: "manual_intervention_required",
             screenshotPath: shot,
             checkpoint: "upload_field_unknown",
-            manualActionReason: `Amazon SAFE-T form shows an unrecognized file input ("${inputKey}"). Evidence must not be filed into the wrong box; an operator must review this claim manually.`,
+            manualActionReason: `Amazon SAFE-T form shows an unrecognized file input ("${key}"). Evidence must not be filed into the wrong box; an operator must review this claim manually.`,
           }
         }
         const chosen = safeFiles(field).slice(0, AMAZON_SAFE_T_LIMITS[field])
         if (chosen.length > 0) {
-          await this.uploadFiles(selector, chosen)
+          const ok = await this.uploadFiles(selector, chosen)
+          if (ok) attached.add(field)
           await this.delay(1000)
         }
       }
     }
 
     const missingRequired = (["return_contents", "return_package_with_shipping_label"] as const).filter(
-      (field) => safeFiles(field).length === 0,
+      (field) => !attached.has(field),
     )
     if (missingRequired.length > 0) {
       const shot = path.join(this.workDir, `evidence-missing-amazon-${this.job.jobId}.png`)
@@ -355,6 +372,17 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     // Step 8: Submission
     logger.info(`Submitting Amazon SAFE-T claim (Job #${this.job.jobId})...`)
     const submitted = await this.browser.evaluate<boolean>(amazonSubmitClickScript()).catch(() => false)
+    if (!submitted) {
+      const shot = path.join(this.workDir, `submit-failed-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: shot,
+        checkpoint: "submit_failed",
+        manualActionReason: "Amazon SAFE-T submit control was not found or not enabled. The claim was not submitted; an operator must submit it in the browser.",
+      }
+    }
     await this.delay(3000)
 
     const confScreenshot = path.join(this.workDir, `submitted-amazon-${this.job.jobId}.png`)
