@@ -20,7 +20,6 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -219,7 +218,7 @@ class ScannerActivity : AppCompatActivity() {
     private fun loadSessionData() {
         lifecycleScope.launch {
             val app = application as ReturnScanApp
-            val result = app.apiClient.getSessionData(accountId)
+            val result = app.apiClient.getSessionData()
             val data = result.getOrNull()
             if (data != null) {
                 applySessionData(data)
@@ -234,7 +233,7 @@ class ScannerActivity : AppCompatActivity() {
     private suspend fun ensureSessionData() {
         if (sessionData.categories.isNotEmpty()) return
         val app = application as ReturnScanApp
-        app.apiClient.getSessionData(accountId).getOrNull()?.let { applySessionData(it) }
+        app.apiClient.getSessionData().getOrNull()?.let { applySessionData(it) }
     }
 
     private fun applySessionData(data: ScanSessionData) {
@@ -256,7 +255,7 @@ class ScannerActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val api = (application as ReturnScanApp).apiClient
             val result = if (sessionData.categories.isEmpty()) {
-                api.getSessionData(accountId).map { data ->
+                api.getSessionData().map { data ->
                     sessionData = data
                     data.shift
                 }
@@ -423,7 +422,7 @@ class ScannerActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    @OptIn(ExperimentalCamera2Interop::class)
+    @SuppressLint("UnsafeOptInUsageError")
     private fun bindCameraUseCases() {
         val provider = cameraProvider ?: return
         provider.unbindAll()

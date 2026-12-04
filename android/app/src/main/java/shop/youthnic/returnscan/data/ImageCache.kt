@@ -47,6 +47,7 @@ class ImageCache(
     }
 
     fun load(url: String?, target: ImageView, placeholderResId: Int? = null) {
+        placeholderResId?.let { target.setImageResource(it) }
         if (url.isNullOrBlank()) {
             target.setImageDrawable(null)
             return

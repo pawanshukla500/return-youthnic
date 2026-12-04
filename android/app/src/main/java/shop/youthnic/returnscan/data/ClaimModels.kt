@@ -356,7 +356,8 @@ private fun JSONArray?.strings(): List<String> {
     if (this == null) return emptyList()
     return buildList {
         for (index in 0 until length()) {
-            optString(index).takeIf { it.isNotBlank() }?.let(::add)
+            val value = optString(index)
+            if (value.isNotBlank()) add(value)
         }
     }
 }
