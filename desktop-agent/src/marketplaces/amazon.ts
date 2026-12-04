@@ -385,7 +385,10 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       }
     }
 
-    // Step 8: Submission
+    // Step 8: Submission. The Claim ID is only trusted when it is new: it must not
+    // already be present on the page before this submission (a stale case ID must
+    // never be filed as this claim's ticket).
+    const preSubmitText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
     logger.info(`Submitting Amazon SAFE-T claim (Job #${this.job.jobId})...`)
     const submitted = await this.browser.evaluate<boolean>(amazonSubmitClickScript()).catch(() => false)
     if (!submitted) {
@@ -407,8 +410,9 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     const postUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
     const postText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
     const claimId = extractAmazonClaimId(postUrl, postText, this.job.claim.orderNumber)
+    const isFreshClaimId = claimId !== null && !preSubmitText.includes(claimId)
 
-    if (claimId) {
+    if (claimId && isFreshClaimId) {
       logger.info(`Amazon SAFE-T claim successfully submitted! Claim ID: ${claimId}`)
       await this.reportCheckpoint("ticket_extracted", `SAFE-T claim raised: ${claimId}`)
       return {
@@ -426,7 +430,9 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       stage: "manual_intervention_required",
       screenshotPath: confScreenshot,
       checkpoint: "ticket_id_missing",
-      manualActionReason: "Amazon SAFE-T claim submitted or prepared, but the Claim ID could not be automatically confirmed. Please check the open browser window to verify or complete.",
+      manualActionReason: claimId
+        ? `A Claim ID (${claimId}) was visible before submission and could not be confirmed as new. Please verify the SAFE-T submission in the open browser window.`
+        : "Amazon SAFE-T claim submitted or prepared, but the Claim ID could not be automatically confirmed. Please check the open browser window to verify or complete.",
     }
   }
 
