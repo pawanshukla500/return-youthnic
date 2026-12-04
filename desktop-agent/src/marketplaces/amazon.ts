@@ -1,47 +1,395 @@
 import path from "node:path"
-import { BaseMarketplaceAutomation, type MarketplaceAutomationResult } from "./base-automation.js"
+import {
+  BaseMarketplaceAutomation,
+  type ClaimStatusCheckResult,
+  type MarketplaceAutomationResult,
+} from "./base-automation.js"
+import { isPortalLoggedIn, resolvePortalLoginUrl } from "../portal-login.js"
 import { logger } from "../logger.js"
+
+/**
+ * Amazon SAFE-T (Safe-T) issue reason mapping.
+ * Never invent an issue label: unmapped codes pause for manual review.
+ */
+export const AMAZON_SAFE_T_ISSUE_LABELS: Record<string, string> = {
+  wrong_return: "Wrong / Different Item Returned",
+  missing_items: "Missing Item / Empty Package",
+  damaged_return: "Damaged / Defective Return",
+  used_product: "Used / Unsellable Item Returned",
+  wrong_barcode_rto: "Wrong Barcode / LPN Mismatch",
+}
+
+export function resolveAmazonIssueLabel(issueCode: string): string | null {
+  return AMAZON_SAFE_T_ISSUE_LABELS[(issueCode || "").trim()] ?? null
+}
+
+/** Amazon SAFE-T photo categories, matching the portal form fields. */
+export type AmazonSafeTUploadField =
+  | "return_contents"
+  | "return_package_with_shipping_label"
+  | "item_serial_number"
+
+/** Per-category upload limits on the SAFE-T form. */
+export const AMAZON_SAFE_T_LIMITS: Record<AmazonSafeTUploadField, number> = {
+  return_contents: 2,
+  return_package_with_shipping_label: 2,
+  item_serial_number: 1,
+}
+
+/**
+ * Map an upload input's id/name/label to one of the three SAFE-T photo fields.
+ * Returns null for anything unrecognized so the claim pauses rather than filing wrong evidence.
+ */
+export function resolveAmazonUploadField(inputIdOrLabel: string): AmazonSafeTUploadField | null {
+  const norm = (inputIdOrLabel || "").toLowerCase()
+  if (!norm) return null
+  if (norm.includes("serial")) return "item_serial_number"
+  if (
+    norm.includes("shipping label") ||
+    norm.includes("package") ||
+    norm.includes("label") ||
+    norm.includes("waybill") ||
+    norm.includes("awb")
+  ) {
+    return "return_package_with_shipping_label"
+  }
+  if (norm.includes("contents") || norm.includes("content")) return "return_contents"
+  if (norm.includes("product") || norm.includes("item") || norm.includes("photo") || norm.includes("evidence")) {
+    return "return_contents"
+  }
+  return null
+}
+
+const AMAZON_EARLY_BLOCKERS = [
+  "already raised",
+  "not eligible for safe-t",
+  "claim window expired",
+  "return not delivered",
+  "in transit",
+  "claim rejected previously",
+]
+
+export function detectAmazonEarlyBlocker(text: string): string | null {
+  const raw = (text || "").trim()
+  if (!raw) return null
+  const lower = raw.toLowerCase()
+  for (const phrase of AMAZON_EARLY_BLOCKERS) {
+    if (lower.includes(phrase)) {
+      return raw.replace(/\s+/g, " ").slice(0, 400)
+    }
+  }
+  return null
+}
+
+/**
+ * Pure helper to extract the SAFE-T Claim ID from confirmation text or URL.
+ * Only labelled IDs are accepted; guesses are never filed as tickets.
+ */
+export function extractAmazonClaimId(url: string, text: string, orderNumber: string): string | null {
+  const known = new Set<string>()
+  for (const digits of String(orderNumber || "").match(/\d{9,16}/g) || []) {
+    known.add(digits)
+  }
+
+  const labelledMatch =
+    text.match(/(?:safe-?t\s*)?(?:claim|case)\s*(?:id|number|#)?\s*[:\-#]\s*([A-Z0-9_\-]{6,25})/i) ||
+    text.match(/(?:safe-?t\s*)?(?:claim|case)\s+(?:id|number|#)\s+([A-Z0-9_\-]{6,25})/i)
+  if (labelledMatch && labelledMatch[1]) {
+    const candidate = labelledMatch[1].trim()
+    if (/\d/.test(candidate) && !known.has(candidate)) return candidate
+  }
+
+  return null
+}
+
+/**
+ * JavaScript click script for the enabled Amazon SAFE-T Submit/Confirm button.
+ * Uses exact text matching without invalid pseudo-classes.
+ */
+export function amazonSubmitClickScript(): string {
+  return `(() => {
+    const candidates = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'));
+    const match = candidates.find((el) => {
+      const isInput = el instanceof HTMLInputElement;
+      const text = (isInput ? el.value : (el.textContent || '')).trim().toLowerCase();
+      const rect = el.getBoundingClientRect();
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (style && (style.visibility === 'hidden' || style.display === 'none')) return false;
+      const visible = rect.width > 0 && rect.height > 0 && (el.offsetParent !== null || (style && style.position === 'fixed'));
+      const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
+      const isSubmitText = text === 'submit' || text === 'submit claim' || text === 'submit request' || text === 'create claim' || text === 'file claim' || text === 'confirm';
+      return visible && !disabled && isSubmitText;
+    });
+    if (match) {
+      match.scrollIntoView({ block: 'center' });
+      match.click();
+      return true;
+    }
+    return false;
+  })()`
+}
 
 export class AmazonAutomation extends BaseMarketplaceAutomation {
   readonly marketplaceName = "Amazon"
 
   async execute(action: "prepare" | "submit"): Promise<MarketplaceAutomationResult> {
-    const portalUrl = this.job.portalUrl || "https://sellercentral.amazon.in/"
-    logger.info(`Starting Amazon claim automation for Job #${this.job.jobId} (Order: ${this.job.claim.orderNumber}, Action: ${action})...`)
-
-    await this.browser.navigate(portalUrl)
-
-    const challenge = await this.browser.detectCaptchaOrOtp()
-    if (challenge.challengeDetected) {
-      const screenshot = path.join(this.workDir, `challenge-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(screenshot)
+    const issueLabel = resolveAmazonIssueLabel(this.job.claim.marketplaceIssueCode)
+    if (!issueLabel) {
       return {
         success: false,
         stage: "manual_intervention_required",
-        screenshotPath: screenshot,
-        manualActionReason: challenge.reason || "CAPTCHA or OTP challenge detected on Amazon Seller Central",
+        manualActionReason: `Claim issue "${this.job.claim.marketplaceIssueCode || "missing"}" has no verified Amazon SAFE-T category. An operator must review this claim manually.`,
       }
     }
 
+    const portalUrl = resolvePortalLoginUrl("Amazon", this.job.portalUrl || "https://sellercentral.amazon.in/")
+    logger.info(`Starting Amazon SAFE-T automation for Job #${this.job.jobId} (Order: ${this.job.claim.orderNumber}, Action: ${action})...`)
+
+    await this.browser.navigate(portalUrl)
+    await this.delay(2000)
+
+    // Check challenge (CAPTCHA / OTP)
+    const challenge = await this.browser.detectCaptchaOrOtp()
+    if (challenge.challengeDetected) {
+      const shot = path.join(this.workDir, `challenge-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: shot,
+        loginRequired: true,
+        checkpoint: "login_required",
+        manualActionReason: challenge.reason || "CAPTCHA or 2FA detected on Amazon Seller Central.",
+      }
+    }
+
+    // Check session login state
+    const currentUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
+    const bodyText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
+    const hasPassword = await this.browser.evaluate<boolean>(`Boolean(document.querySelector('input[type="password"]'))`).catch(() => false)
+    const loggedIn = isPortalLoggedIn("Amazon", currentUrl, bodyText, hasPassword)
+
+    if (!loggedIn) {
+      if (this.job.credentials.username && this.job.credentials.password) {
+        logger.info("Attempting auto-fill of Amazon seller credentials...")
+        const userSelector = 'input[type="text"][name*="login" i], input[name="username" i], input[type="text"]'
+        await this.humanType(userSelector, this.job.credentials.username)
+        await this.humanType('input[type="password"]', this.job.credentials.password)
+        await this.humanClick('button[type="submit"]')
+        await this.delay(5000)
+      } else {
+        const shot = path.join(this.workDir, `login-needed-amazon-${this.job.jobId}.png`)
+        await this.browser.captureScreenshot(shot)
+        return {
+          success: false,
+          stage: "manual_intervention_required",
+          screenshotPath: shot,
+          loginRequired: true,
+          checkpoint: "login_required",
+          manualActionReason: "Please sign in to Amazon Seller Central in the open browser window.",
+        }
+      }
+    }
+
+    await this.reportCheckpoint("portal_authenticated", "Signed in to Amazon Seller Central.")
+
+    // Step 2: Search the return order
+    logger.info(`Searching for Amazon order ${this.job.claim.orderNumber}...`)
+    const searchSelector = 'input[placeholder*="Order" i], input[placeholder*="Tracking" i], input[placeholder*="Return" i], input[type="search"]'
+    const hasSearch = await this.waitForSelector(searchSelector, 10000)
+    if (hasSearch) {
+      await this.humanType(searchSelector, this.job.claim.orderNumber)
+      await this.delay(1000)
+      await this.browser.evaluate(`
+        (() => {
+          const inp = document.querySelector(${JSON.stringify(searchSelector)});
+          if (inp) {
+            inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+            inp.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+          }
+          const btn = Array.from(document.querySelectorAll('button')).find(b => /search|find/i.test(b.textContent || ''));
+          if (btn) btn.click();
+        })()
+      `)
+      await this.delay(2500)
+    }
+
+    // Step 3: Check eligibility / early blockers
+    const pageText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
+    const blocker = detectAmazonEarlyBlocker(pageText)
+    if (blocker) {
+      const shot = path.join(this.workDir, `not-eligible-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      logger.warn(`Amazon says return is not eligible: ${blocker}`)
+      return {
+        success: false,
+        stage: "not_eligible",
+        screenshotPath: shot,
+        manualActionReason: `Not eligible on Amazon SAFE-T: ${blocker}`,
+      }
+    }
+
+    // Step 4: Open the SAFE-T claim form
+    logger.info("Looking for the SAFE-T claim form...")
+    let safeTFormOpen = await this.browser.evaluate<boolean>(`
+      (() => {
+        const triggers = Array.from(document.querySelectorAll('button, a, [role="button"]'))
+          .filter(el => {
+            const t = (el.textContent || '').trim().toLowerCase();
+            return t.includes('safe-t') || t.includes('safe t') || t.includes('raise claim') || t.includes('file claim') || t.includes('new claim');
+          });
+        const visible = triggers.find(el => el.getBoundingClientRect().width > 0);
+        if (visible) {
+          visible.click();
+          return true;
+        }
+        return false;
+      })()
+    `).catch(() => false)
+
+    if (safeTFormOpen) {
+      await this.delay(2000)
+    } else {
+      const shot = path.join(this.workDir, `safe-t-form-missing-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: shot,
+        checkpoint: "form_open_failed",
+        manualActionReason: "Amazon SAFE-T claim form could not be opened automatically. Please open it in the browser and run the job again.",
+      }
+    }
+
+    await this.reportCheckpoint("category_opened", `Opened Amazon SAFE-T claim section. Category: ${issueLabel}`)
+
+    // Step 5: Fill description and select the issue category when the form offers one
+    const description = this.job.claim.claimDescription ||
+      `Team,\n\nOrder ID: ${this.job.claim.orderNumber}\nSKU: ${this.job.claim.trackingId || "NA"}\n` +
+      `Issue: ${issueLabel}\nPlease approve SAFE-T reimbursement. ` +
+      `Photographs: return contents, returned package with shipping label, and item serial number where applicable.\n\nRegards,\nReturn Team`
+
+    const descSelector = 'textarea, input[name*="description" i], input[placeholder*="remarks" i]'
+    const hasDesc = await this.waitForSelector(descSelector, 5000)
+    if (hasDesc) {
+      await this.humanType(descSelector, description)
+      await this.delay(500)
+    }
+
+    await this.browser.evaluate(`
+      (() => {
+        const selects = Array.from(document.querySelectorAll('select'));
+        const sel = selects.find(s =>
+          Array.from(s.options || []).some(o => o.text.toLowerCase().includes('damaged') || o.text.toLowerCase().includes('wrong') || o.text.toLowerCase().includes('missing'))
+        );
+        if (sel) {
+          const opt = Array.from(sel.options || []).find(o => o.text.toLowerCase().includes(${JSON.stringify(issueLabel.toLowerCase().split(" ")[0])}));
+          if (opt) { sel.value = opt.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+        }
+      })()
+    `).catch(() => undefined)
+
+    // Step 6: Upload the three categorized SAFE-T photographs (JPEG/JPG/PNG, max 2/2/1)
+    const safeFiles = (field: AmazonSafeTUploadField) =>
+      (this.evidenceFilesMap.get(field) || []).filter((f) => /\.(jpe?g|png)$/i.test(f))
+
+    const fileInputs = await this.browser.evaluate<string[]>(`
+      Array.from(document.querySelectorAll('input[type="file"]')).map(el => el.id || el.name || 'file-input')
+    `).catch(() => [])
+
+    if (fileInputs.length > 0) {
+      logger.info(`Attaching SAFE-T evidence to ${fileInputs.length} Amazon upload boxes...`)
+      for (const inputKey of fileInputs) {
+        const selector = inputKey.startsWith("#") ? inputKey : (inputKey === "file-input" ? 'input[type="file"]' : `#${inputKey}`)
+        const field = resolveAmazonUploadField(inputKey)
+        if (!field) {
+          const shot = path.join(this.workDir, `unknown-upload-amazon-${this.job.jobId}.png`)
+          await this.browser.captureScreenshot(shot)
+          return {
+            success: false,
+            stage: "manual_intervention_required",
+            screenshotPath: shot,
+            checkpoint: "upload_field_unknown",
+            manualActionReason: `Amazon SAFE-T form shows an unrecognized file input ("${inputKey}"). Evidence must not be filed into the wrong box; an operator must review this claim manually.`,
+          }
+        }
+        const chosen = safeFiles(field).slice(0, AMAZON_SAFE_T_LIMITS[field])
+        if (chosen.length > 0) {
+          await this.uploadFiles(selector, chosen)
+          await this.delay(1000)
+        }
+      }
+    }
+
+    const missingRequired = (["return_contents", "return_package_with_shipping_label"] as const).filter(
+      (field) => safeFiles(field).length === 0,
+    )
+    if (missingRequired.length > 0) {
+      const shot = path.join(this.workDir, `evidence-missing-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: shot,
+        checkpoint: "evidence_missing",
+        manualActionReason: `Required SAFE-T photographs are missing (${missingRequired.join(", ")}). Upload them in the browser or recapture before filing.`,
+      }
+    }
+
+    await this.reportCheckpoint("details_filled", "Filled Amazon SAFE-T details and evidence.")
+
+    // Step 7: Capture Prepared Screenshot
     const prepScreenshot = path.join(this.workDir, `prepared-amazon-${this.job.jobId}.png`)
     await this.browser.captureScreenshot(prepScreenshot)
 
     if (action === "prepare" && this.job.requireApprovalBeforeSubmit) {
+      logger.info(`Amazon SAFE-T claim prepared for Job #${this.job.jobId}. Awaiting operator review.`)
       return {
         success: true,
         stage: "prepared",
         screenshotPath: prepScreenshot,
+        checkpoint: "details_filled",
       }
     }
+
+    // Step 8: Submission
+    logger.info(`Submitting Amazon SAFE-T claim (Job #${this.job.jobId})...`)
+    const submitted = await this.browser.evaluate<boolean>(amazonSubmitClickScript()).catch(() => false)
+    await this.delay(3000)
 
     const confScreenshot = path.join(this.workDir, `submitted-amazon-${this.job.jobId}.png`)
     await this.browser.captureScreenshot(confScreenshot)
 
+    const postUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
+    const postText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
+    const claimId = extractAmazonClaimId(postUrl, postText, this.job.claim.orderNumber)
+
+    if (claimId) {
+      logger.info(`Amazon SAFE-T claim successfully submitted! Claim ID: ${claimId}`)
+      await this.reportCheckpoint("ticket_extracted", `SAFE-T claim raised: ${claimId}`)
+      return {
+        success: true,
+        stage: "completed",
+        marketplaceClaimId: claimId,
+        screenshotPath: confScreenshot,
+        checkpoint: "ticket_extracted",
+      }
+    }
+
+    // If no verified Claim ID was extracted, require operator review to confirm
     return {
       success: false,
       stage: "manual_intervention_required",
       screenshotPath: confScreenshot,
-      manualActionReason: "Amazon did not show a case ID. Finish this claim in the open browser, then run it again.",
+      checkpoint: "ticket_id_missing",
+      manualActionReason: "Amazon SAFE-T claim submitted or prepared, but the Claim ID could not be automatically confirmed. Please check the open browser window to verify or complete.",
+    }
+  }
+
+  async checkClaimStatus(_marketplaceClaimId: string): Promise<ClaimStatusCheckResult> {
+    return {
+      supported: false,
+      reason: `Automated ticket status check is not implemented for ${this.marketplaceName} yet (live verification pending).`,
     }
   }
 }

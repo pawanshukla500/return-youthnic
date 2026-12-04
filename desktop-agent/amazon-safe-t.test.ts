@@ -1,0 +1,107 @@
+import { describe, it } from "node:test"
+import assert from "node:assert/strict"
+import {
+  AMAZON_SAFE_T_ISSUE_LABELS,
+  AMAZON_SAFE_T_LIMITS,
+  detectAmazonEarlyBlocker,
+  extractAmazonClaimId,
+  resolveAmazonIssueLabel,
+  resolveAmazonUploadField,
+} from "./src/marketplaces/amazon.js"
+
+describe("Amazon SAFE-T issue reason mapping", () => {
+  it("maps known claim issue codes to SAFE-T categories", () => {
+    assert.equal(resolveAmazonIssueLabel("wrong_return"), "Wrong / Different Item Returned")
+    assert.equal(resolveAmazonIssueLabel("missing_items"), "Missing Item / Empty Package")
+    assert.equal(resolveAmazonIssueLabel("damaged_return"), "Damaged / Defective Return")
+    assert.equal(resolveAmazonIssueLabel("used_product"), "Used / Unsellable Item Returned")
+    assert.equal(resolveAmazonIssueLabel("wrong_barcode_rto"), "Wrong Barcode / LPN Mismatch")
+  })
+
+  it("returns null for unknown or empty issue codes to pause for manual review", () => {
+    assert.equal(resolveAmazonIssueLabel("unknown_code"), null)
+    assert.equal(resolveAmazonIssueLabel(""), null)
+    assert.equal(resolveAmazonIssueLabel("  "), null)
+  })
+
+  it("covers exactly the five app-mapped codes", () => {
+    assert.deepEqual(Object.keys(AMAZON_SAFE_T_ISSUE_LABELS).sort(), [
+      "damaged_return",
+      "missing_items",
+      "used_product",
+      "wrong_barcode_rto",
+      "wrong_return",
+    ])
+  })
+})
+
+describe("Amazon SAFE-T upload field mapping", () => {
+  it("respects the 2/2/1 portal limits", () => {
+    assert.deepEqual(AMAZON_SAFE_T_LIMITS, {
+      return_contents: 2,
+      return_package_with_shipping_label: 2,
+      item_serial_number: 1,
+    })
+  })
+
+  it("maps portal field names to the three categories", () => {
+    assert.equal(resolveAmazonUploadField("photograph of the contents of the return"), "return_contents")
+    assert.equal(
+      resolveAmazonUploadField("photograph of the returned package with the shipping label affixed"),
+      "return_package_with_shipping_label",
+    )
+    assert.equal(resolveAmazonUploadField("serial number of the item"), "item_serial_number")
+  })
+
+  it("prefers the package category over contents when both words appear", () => {
+    assert.equal(
+      resolveAmazonUploadField("return package with shipping label + contents note"),
+      "return_package_with_shipping_label",
+    )
+    assert.equal(resolveAmazonUploadField("item serial"), "item_serial_number")
+  })
+
+  it("returns null for unrecognized inputs so wrong evidence is never filed", () => {
+    assert.equal(resolveAmazonUploadField(""), null)
+    assert.equal(resolveAmazonUploadField("invoice-pdf-upload"), null)
+    assert.equal(resolveAmazonUploadField("gst-invoice"), null)
+  })
+})
+
+describe("Amazon SAFE-T early blocker detection", () => {
+  it("flags returns that are not eligible or already claimed", () => {
+    assert.ok(detectAmazonEarlyBlocker("This return is not eligible for SAFE-T reimbursement"))
+    assert.ok(detectAmazonEarlyBlocker("A SAFE-T claim was already raised for this order"))
+    assert.ok(detectAmazonEarlyBlocker("Return not delivered yet"))
+  })
+
+  it("returns null for ordinary portal text", () => {
+    assert.equal(detectAmazonEarlyBlocker("Order 402-1234567-8901234 delivered on 2026-11-20"), null)
+    assert.equal(detectAmazonEarlyBlocker(""), null)
+  })
+})
+
+describe("Amazon SAFE-T Claim ID extraction", () => {
+  const orderNumber = "4021234567890"
+
+  it("extracts labelled claim and case IDs", () => {
+    assert.equal(
+      extractAmazonClaimId("https://sellercentral.amazon.in", "Your SAFE-T claim has been submitted. Claim ID: AMZN-44556677. We will investigate.", orderNumber),
+      "AMZN-44556677",
+    )
+    assert.equal(
+      extractAmazonClaimId("https://sellercentral.amazon.in", "Case ID: 88221100 created for order 4021234567890.", orderNumber),
+      "88221100",
+    )
+  })
+
+  it("ignores the order number itself when looking for digit runs", () => {
+    const text = `Order ${orderNumber} SAFE-T claim submitted. Claim ID: 77001122.`
+    assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in", text, orderNumber), "77001122")
+  })
+
+  it("returns null when no labelled ID is present", () => {
+    assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in", "Claim submitted successfully.", orderNumber), null)
+    assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in", "", orderNumber), null)
+  })
+})
