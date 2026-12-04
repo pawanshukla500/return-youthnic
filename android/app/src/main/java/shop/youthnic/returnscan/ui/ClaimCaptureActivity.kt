@@ -624,9 +624,10 @@ class ClaimCaptureActivity : AppCompatActivity() {
     }
 
     private fun applyFlipkartChrome(spec: ClaimMarketplaceConfig.MarketplaceSpec) {
-        // Flipkart (2-section) and Amazon (SAFE-T 3-section) drop the Accept/File tabs: File a Claim is
-        // already active. State of the Packet is a Meesho-only field: hidden for both.
-        if (ClaimMarketplaceConfig.isTwoSection(spec) || ClaimMarketplaceConfig.isThreeSection(spec)) {
+        // Flipkart (2-section), Amazon (SAFE-T 3-section) and Myntra drop the Accept/File tabs:
+        // File a Claim is already active. State of the Packet is a Meesho-only field: hidden for all three.
+        // Myntra keeps Packet ID (Order/Line ID context) visible; only State of the Packet is removed.
+        if (ClaimMarketplaceConfig.isTwoSection(spec) || ClaimMarketplaceConfig.isThreeSection(spec) || ClaimMarketplaceConfig.isMyntraSection(spec)) {
             binding.layoutClaimTabs.visibility = View.GONE
             binding.tvLabelStateOfPacket.visibility = View.GONE
             binding.spinnerStateOfPacket.visibility = View.GONE
@@ -665,7 +666,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
     }
 
     private fun selectedMissingComponents(): List<String> {
-        val ordered = ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS.filter { it in selectedMissingLabels }
+        val pool = if (ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) {
+            ClaimMarketplaceConfig.MYNTRA_MISSING_COMPONENTS
+        } else {
+            ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS
+        }
+        val ordered = pool.filter { it in selectedMissingLabels }
         val out = mutableListOf<String>()
         out.addAll(ordered.filter { it != "Other" })
         if ("Other" in ordered) {
@@ -834,6 +840,13 @@ class ClaimCaptureActivity : AppCompatActivity() {
             selectedMissingLabels = data.missingItems
                 .flatMap { item -> ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS.filter { item.label.contains(it, ignoreCase = true) } }
                 .toSet()
+        } else if (ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) {
+            selectedMissingLabels = data.missingItems
+                .flatMap { item -> ClaimMarketplaceConfig.MYNTRA_MISSING_COMPONENTS.filter { item.label.contains(it, ignoreCase = true) } }
+                .toSet()
+            if (selectedMissingLabels.isEmpty() && data.missingItems.isNotEmpty()) {
+                selectedMissingLabels = data.missingItems.map { it.label }.toSet()
+            }
         } else {
             selectedMissingLabels = data.missingItems.map { it.label }.toSet()
         }
@@ -1024,25 +1037,37 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
     private fun effectiveLookupForDescription(): ClaimReturnLookup? {
         val data = lookupData ?: return null
-        if (!ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) || selectedIssueCode != "missing_items") return data
+        val isMyntraMissing = ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace) &&
+            selectedIssueCode in setOf("missing_items", "shortage_in_return", "empty_box")
+        val isFlipkartMissing = ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) && selectedIssueCode == "missing_items"
+        if (!isFlipkartMissing && !isMyntraMissing) return data
         if (data.missingItems.isEmpty()) return data
         // Fixed-component selections map back to scan items by name; the amount follows the description.
+        val pool = if (ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) {
+            ClaimMarketplaceConfig.MYNTRA_MISSING_COMPONENTS
+        } else {
+            ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS
+        }
         val chosen = data.missingItems.filter { item ->
-            ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS.any { item.label.contains(it, ignoreCase = true) && it in selectedMissingLabels }
+            pool.any { item.label.contains(it, ignoreCase = true) && it in selectedMissingLabels }
         }
         return data.copy(missingItems = chosen, missingAmount = chosen.sumOf { it.amount })
     }
 
     private fun renderMissingComponentSelector() {
         val isFlipkart = ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)
-        val showMissing = isFlipkart && selectedIssueCode == "missing_items"
+        val isMyntra = ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)
+        val showMissing = (isFlipkart && selectedIssueCode == "missing_items") ||
+            (isMyntra && selectedIssueCode in setOf("missing_items", "shortage_in_return", "empty_box"))
         binding.layoutMissingComponents.visibility = if (showMissing) View.VISIBLE else View.GONE
         binding.checkFlipkartObd.visibility = if (isFlipkart && selectedIssueCode == "wrong_return") View.VISIBLE else View.GONE
-        binding.etDamageDetails.visibility = if (isFlipkart && selectedIssueCode == "damaged_return") View.VISIBLE else View.GONE
+        binding.etDamageDetails.visibility = if ((isFlipkart && selectedIssueCode == "damaged_return") ||
+                (isMyntra && selectedIssueCode in setOf("damaged_return", "stained_product", "damaged_packaging"))) View.VISIBLE else View.GONE
         if (!showMissing) return
         val container = binding.layoutMissingCheckboxes
         container.removeAllViews()
-        for (component in ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS) {
+        val components = if (isMyntra) ClaimMarketplaceConfig.MYNTRA_MISSING_COMPONENTS else ClaimMarketplaceConfig.FLIPKART_MISSING_COMPONENTS
+        for (component in components) {
             val box = android.widget.CheckBox(this)
             box.text = component
             box.isChecked = component in selectedMissingLabels
@@ -1081,8 +1106,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
             packetId = packetId,
             packetState = selectedPacketState,
             lookup = data,
-            missingComponents = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) selectedMissingComponents() else emptyList(),
-            damageDetails = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) binding.etDamageDetails.text?.toString()?.trim().orEmpty() else "",
+            missingComponents = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) || ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) selectedMissingComponents() else emptyList(),
+            damageDetails = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) || ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) binding.etDamageDetails.text?.toString()?.trim().orEmpty() else "",
             obdReported = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) binding.checkFlipkartObd.isChecked else false
         )
         binding.etClaimTitle.setText(text.title)
@@ -1103,7 +1128,13 @@ class ClaimCaptureActivity : AppCompatActivity() {
         }
         // Flipkart 2-section store: only Evidence Images + Shipping Label, evidence minimum 4 even if a stale server template still says 1.
         // Amazon SAFE-T store: only the 3 portal categories, even if a stale server template still names the old 5 slots.
-        val effectiveFields = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
+        // Myntra store: only Shipping Label + Product & Outer Packing + damaged video.
+        val effectiveFields = if (ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) {
+            val serverMyntra = ClaimMarketplaceConfig.MYNTRA_EVIDENCE_FIELDS.mapNotNull { safe ->
+                baseFields.find { it.fieldKey == safe.fieldKey }
+            }
+            if (serverMyntra.isEmpty()) ClaimMarketplaceConfig.MYNTRA_EVIDENCE_FIELDS else serverMyntra
+        } else if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
             listOf(
                 baseFields.find { it.fieldKey == "product_images" }?.copy(minCount = maxOf(4, baseFields.find { it.fieldKey == "product_images" }?.minCount ?: 4))
                     ?: ClaimMarketplaceConfig.defaultEvidenceFieldsFor(selectedMarketplace).first { it.fieldKey == "product_images" },
@@ -1131,16 +1162,17 @@ class ClaimCaptureActivity : AppCompatActivity() {
             card.tvEvidenceLabel.text = "${field.fieldLabel}$reqSuffix"
             evidenceMaxCounts[field.fieldKey] = field.maxCount
             evidenceLabels[field.fieldKey] = field.fieldLabel
-            evidenceMaxSizeMb[field.fieldKey] = field.maxFileSizeMb.coerceIn(1, 100)
+            evidenceMaxSizeMb[field.fieldKey] = if (field.fieldType == "video") field.maxFileSizeMb.coerceIn(1, 200) else field.maxFileSizeMb.coerceIn(1, 25)
 
             val isVideo = field.fieldType == "video"
             if (isVideo) {
-                card.btnCapturePrimary.text = "Record Video (480p SD)"
+                val isMyntraVideo = field.fieldKey == "damaged_product_outer_packaging_video"
+                card.btnCapturePrimary.text = if (isMyntraVideo) "Record Video (720p)" else "Record Video (480p SD)"
                 card.btnCapturePrimary.setOnClickListener {
                     if (!startCaptureFor(field.fieldKey)) return@setOnClickListener
                     // The unpacking video has no sound track, so only the camera permission is needed.
                     checkAndRun(arrayOf(android.Manifest.permission.CAMERA)) {
-                        recordVideoLauncher.launch(Intent(this, ClaimVideoCaptureActivity::class.java))
+                        recordVideoLauncher.launch(videoIntent(field.fieldKey, field.maxFileSizeMb, isMyntraVideo))
                     }
                 }
                 card.btnPickGallery.setOnClickListener {
@@ -1221,8 +1253,9 @@ class ClaimCaptureActivity : AppCompatActivity() {
         }
         if (missingVideo != null) {
             if (!startCaptureFor(missingVideo.fieldKey)) return
+            val isMyntraVideo = missingVideo.fieldKey == "damaged_product_outer_packaging_video"
             checkAndRun(arrayOf(android.Manifest.permission.CAMERA)) {
-                recordVideoLauncher.launch(Intent(this, ClaimVideoCaptureActivity::class.java))
+                recordVideoLauncher.launch(videoIntent(missingVideo.fieldKey, missingVideo.maxFileSizeMb, isMyntraVideo))
             }
             return
         }
@@ -1308,6 +1341,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
     private fun launchCameraPhoto(fieldKey: String) {
         launchGuidedPhotoStudio(fieldKey, guidedMode = false)
+    }
+
+    private fun videoIntent(fieldKey: String, maxMb: Int, hd: Boolean): Intent = Intent(this, ClaimVideoCaptureActivity::class.java).apply {
+        putExtra(ClaimVideoCaptureActivity.EXTRA_FIELD_KEY, fieldKey)
+        putExtra(ClaimVideoCaptureActivity.EXTRA_MAX_MB, maxMb)
+        putExtra(ClaimVideoCaptureActivity.EXTRA_HD, hd)
     }
 
     private fun launchGuidedPhotoStudio(fieldKey: String, guidedMode: Boolean) {
@@ -2001,6 +2040,6 @@ class ClaimCaptureActivity : AppCompatActivity() {
         private const val LOOKUP = "return_lookup"
 
         private const val MAX_IMAGE_BYTES = 25L * 1024L * 1024L
-        private const val MAX_VIDEO_BYTES = 25L * 1024L * 1024L
+        private const val MAX_VIDEO_BYTES = 200L * 1024L * 1024L
     }
 }

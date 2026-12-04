@@ -13,12 +13,20 @@ import { logger } from "../logger.js"
  * Verified categories for PPMP (VB Export) and Ethnic Junction.
  */
 export const MYNTRA_SPF_ISSUE_LABELS: Record<string, string> = {
-  wrong_return: "Wrong Customer Return",
-  missing_items: "Missing Item / Components",
-  wrong_barcode_rto: "Wrong-Barcoded RTO",
-  non_barcode_rto: "Non-Barcoded RTO",
-  damaged_return: "Damaged Return",
-  used_product: "Used Product / Tag Loop Broken",
+  wrong_return_other_seller: "Wrong Returns-Received other seller's product",
+  wrong_return_own_product: "Wrong Returns-Received own product",
+  damaged_return: "Damaged Returns",
+  stained_product: "Stained Returns",
+  damaged_packaging: "Box Damaged",
+  shortage_in_return: "Shortage in Return",
+  empty_box: "Empty Box",
+  fake_product: "Fake Returns",
+  missing_items: "Partial Return",
+  used_product: "Used Returns",
+  // Legacy aliases from the old 6-code set.
+  wrong_return: "Wrong Returns-Received other seller's product",
+  wrong_barcode_rto: "Wrong Returns-Received other seller's product",
+  non_barcode_rto: "Empty Box",
 }
 
 export function resolveMyntraIssueLabel(issueCode: string): string | null {
@@ -30,6 +38,12 @@ export type MyntraUploadField = "label_image" | "outer_package" | "tag_loop" | "
 export function resolveMyntraUploadField(inputIdOrLabel: string): MyntraUploadField | null {
   const norm = (inputIdOrLabel || "").toLowerCase()
   if (!norm) return null
+  // New SPF evidence identifiers.
+  if (norm.includes("damaged_product_outer_packaging_video") || norm.includes("damaged") && norm.includes("video")) {
+    return "unboxing_video"
+  }
+  if (norm.includes("shipping_label") || norm.includes("shipping label")) return "label_image"
+  if (norm.includes("product_outer_packing") || norm.includes("outer packing")) return "outer_package"
   if (norm.includes("video") || norm.includes("unboxing") || norm.includes("opening")) {
     return "unboxing_video"
   }
@@ -311,12 +325,12 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
         const selector = inputKey.startsWith("#") ? inputKey : (inputKey === "file-input" ? 'input[type="file"]' : `#${inputKey}`)
         const field = resolveMyntraUploadField(inputKey)
         const chosen = field === "unboxing_video"
-          ? (this.evidenceFilesMap.get("unboxing_video") || videoFiles)
+          ? (this.evidenceFilesMap.get("damaged_product_outer_packaging_video") || this.evidenceFilesMap.get("unboxing_video") || videoFiles)
           : field === "tag_loop"
-            ? (this.evidenceFilesMap.get("product_images") || imageFiles)
+            ? (this.evidenceFilesMap.get("product_outer_packing") || this.evidenceFilesMap.get("product_images") || imageFiles)
             : field === "label_image"
-              ? (this.evidenceFilesMap.get("reverse_waybill") || imageFiles)
-              : (this.evidenceFilesMap.get("product_images") || imageFiles)
+              ? (this.evidenceFilesMap.get("shipping_label") || this.evidenceFilesMap.get("reverse_waybill") || imageFiles)
+              : (this.evidenceFilesMap.get("product_outer_packing") || this.evidenceFilesMap.get("product_images") || imageFiles)
 
         if (chosen.length > 0) {
           await this.uploadFiles(selector, chosen)

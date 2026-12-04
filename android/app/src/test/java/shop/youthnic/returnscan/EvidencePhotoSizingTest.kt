@@ -167,9 +167,17 @@ class EvidencePhotoSizingTest {
     }
 
     @Test
-    fun storedPhotosAreJpegQuality80() {
+    fun storedPhotosAreJpegQuality90() {
         assertEquals(1600, EvidencePhotoSizing.MAX_LONG_EDGE)
-        assertEquals(80, EvidencePhotoSizing.JPEG_QUALITY)
+        assertEquals(90, EvidencePhotoSizing.JPEG_QUALITY)
+    }
+
+    @Test
+    fun amazonMinimum1440By1080IsLeftUntouched() {
+        // Amazon HQ: a 1440x1080 4:3 capture is already above the minimum and must not be resized.
+        val plan = EvidencePhotoSizing.plan(1440, 1080, exifOrientation = 1)
+        assertFalse(plan.rewrite)
+        assertEquals(1440 to 1080, plan.finalWidth to plan.finalHeight)
     }
 
     @Test

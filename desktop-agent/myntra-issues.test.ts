@@ -15,12 +15,16 @@ import type { SupplierBrowserApi } from "./src/browser-adapter.js"
 
 describe("Myntra issue reason mapping", () => {
   it("maps known claim issue codes to Myntra SPF categories", () => {
-    assert.equal(resolveMyntraIssueLabel("wrong_return"), "Wrong Customer Return")
-    assert.equal(resolveMyntraIssueLabel("missing_items"), "Missing Item / Components")
-    assert.equal(resolveMyntraIssueLabel("wrong_barcode_rto"), "Wrong-Barcoded RTO")
-    assert.equal(resolveMyntraIssueLabel("non_barcode_rto"), "Non-Barcoded RTO")
-    assert.equal(resolveMyntraIssueLabel("damaged_return"), "Damaged Return")
-    assert.equal(resolveMyntraIssueLabel("used_product"), "Used Product / Tag Loop Broken")
+    assert.equal(resolveMyntraIssueLabel("wrong_return_other_seller"), "Wrong Returns-Received other seller's product")
+    assert.equal(resolveMyntraIssueLabel("wrong_return_own_product"), "Wrong Returns-Received own product")
+    assert.equal(resolveMyntraIssueLabel("damaged_return"), "Damaged Returns")
+    assert.equal(resolveMyntraIssueLabel("stained_product"), "Stained Returns")
+    assert.equal(resolveMyntraIssueLabel("damaged_packaging"), "Box Damaged")
+    assert.equal(resolveMyntraIssueLabel("shortage_in_return"), "Shortage in Return")
+    assert.equal(resolveMyntraIssueLabel("empty_box"), "Empty Box")
+    assert.equal(resolveMyntraIssueLabel("fake_product"), "Fake Returns")
+    assert.equal(resolveMyntraIssueLabel("missing_items"), "Partial Return")
+    assert.equal(resolveMyntraIssueLabel("used_product"), "Used Returns")
   })
 
   it("returns null for unknown or empty issue codes to pause for manual review", () => {
