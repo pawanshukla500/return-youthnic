@@ -62,6 +62,120 @@ export function isMeeshoMarketplace(name: string | null | undefined): boolean {
   return String(name || "").toLowerCase().includes("meesho")
 }
 
+// True for the Flipkart marketplace account (Open Box Delivery remarks are Flipkart-only).
+export function isFlipkartMarketplace(name: string | null | undefined): boolean {
+  return String(name || "").toLowerCase().includes("flipkart")
+}
+
+// ---- Flipkart Open Box Delivery (OBD) ----
+// The Flipkart return report has an "OBD Remarks" column (row_data key obd_remarks). A claim for a different product,
+// a missing item or damage can be rejected when that issue was not recorded during OBD. The check below compares the
+// remarks with the issues saved at the bench. It is advisory: it never refuses a save, so the physical return is always
+// recorded, but only a 'verified' check means the claim is OBD-backed.
+
+export type ObdFamily = "different_product" | "missing" | "damage"
+
+// The scan categories that OBD can back. Other Issue, Iron Send and No Issue are not OBD-checked.
+export const OBD_ISSUE_FAMILIES: Record<string, ObdFamily> = {
+  wrong_product: "different_product",
+  sku_change: "different_product",
+  size_change: "different_product",
+  missing_component: "missing",
+  damaged_product: "damage",
+}
+
+export type ObdRemarkState = "not_applicable" | "blank" | "no_issue" | "recorded" | "unrecognized"
+
+export type ObdInfo = {
+  applicable: boolean
+  // The original remarks text exactly as uploaded (distinct non-empty values joined with " | ", in file order).
+  remarks: string
+  state: ObdRemarkState
+  // One entry per OBD_ISSUE_FAMILIES code: true when the remarks record that category's family.
+  covers: Record<string, boolean>
+}
+
+export type ObdCheck = "not_applicable" | "verified" | "not_recorded" | "unrecognized" | "mismatch"
+
+// Whole values (lowercased, spaces and punctuation removed) that mean "no issue recorded at OBD".
+const OBD_NO_ISSUE_VALUES = new Set(["noissue", "noissues", "noissuefound", "none", "nil", "na", "notapplicable", "ok", "okay"])
+
+// Keyword patterns on the normalized text (lowercase, non-alphanumerics as single spaces). Kept narrow on purpose: an
+// unknown remark is reported as unrecognized instead of being guessed into a family.
+// Phrases are matched as written ("not received" is itself a missing remark). A single keyword counts only when none of
+// the two words before it negates it, so "No damage", "Box not damaged" and "Nothing missing" record no issue.
+const OBD_FAMILY_PHRASES: [ObdFamily, RegExp][] = [
+  ["missing", /\b(not received|not inside|not found inside|short (qty|quantity)|less (qty|quantity)|partial (qty|quantity|item|items|delivery))\b/],
+  ["different_product", /\b(not matching|other brand|other product)\b/],
+]
+const OBD_FAMILY_WORDS: [ObdFamily, RegExp][] = [
+  ["damage", /^(damag\w*|broken|torn|tear|tears|defect\w*|scratch\w*|stain|stains|stained|dent|dents|dented|crack\w*|burn\w*|hole|holes)$/],
+  ["missing", /^(missing|empty)$/],
+  ["different_product", /^(different|wrong|mismatch\w*|incorrect|replaced|fake)$/],
+]
+const OBD_NEGATORS = new Set(["no", "not", "nothing", "without", "never", "zero", "nil"])
+// Words that may sit around a negated issue word and still leave a plain "no issue" remark ("Box not damaged, product ok").
+// Any other word ("No damage, customer refused open box") makes the remark unrecognized: it says something else too.
+const OBD_FILLERS = new Set(["found", "seen", "observed", "ok", "okay", "fine", "intact", "good", "product", "item", "items", "box", "packet", "package", "parcel", "and", "is", "was", "the", "in", "of"])
+
+export function classifyObdRemarks(values: string[]): { state: ObdRemarkState; families: ObdFamily[] } {
+  const families = new Set<ObdFamily>()
+  let nonBlank = 0
+  let noIssue = 0
+  for (const value of values) {
+    if (!String(value || "").trim()) continue
+    nonBlank += 1
+    const text = String(value).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim()
+    // A punctuation-only cell such as "-" says nothing was recorded, like a no-issue value.
+    if (!text || OBD_NO_ISSUE_VALUES.has(text.replace(/ /g, ""))) {
+      noIssue += 1
+      continue
+    }
+    const found = new Set<ObdFamily>()
+    for (const [family, pattern] of OBD_FAMILY_PHRASES) if (pattern.test(text)) found.add(family)
+    const words = text.split(" ")
+    let negated = false
+    let other = false
+    words.forEach((word, index) => {
+      let keyword = false
+      for (const [family, pattern] of OBD_FAMILY_WORDS) {
+        if (!pattern.test(word)) continue
+        keyword = true
+        if (OBD_NEGATORS.has(words[index - 1] ?? "") || OBD_NEGATORS.has(words[index - 2] ?? "")) negated = true
+        else found.add(family)
+      }
+      if (!keyword && !OBD_NEGATORS.has(word) && !OBD_FILLERS.has(word)) other = true
+    })
+    for (const family of found) families.add(family)
+    // Only negated issue words ("No damage found"): OBD recorded no issue. Anything else in the text stays unrecognized.
+    if (!found.size && negated && !other) noIssue += 1
+  }
+  const found = [...families]
+  if (found.length) return { state: "recorded", families: found }
+  if (nonBlank === 0) return { state: "blank", families: [] }
+  if (noIssue === nonBlank) return { state: "no_issue", families: [] }
+  return { state: "unrecognized", families: [] }
+}
+
+export function obdInfoFor(marketplace: string, values: string[]): ObdInfo {
+  const applicable = isFlipkartMarketplace(marketplace)
+  const remarks = applicable ? [...new Set(values.map((value) => String(value || "")).filter((value) => value.trim()))] : []
+  const { state, families } = applicable ? classifyObdRemarks(remarks) : { state: "not_applicable" as const, families: [] }
+  const covers: Record<string, boolean> = {}
+  for (const [code, family] of Object.entries(OBD_ISSUE_FAMILIES)) covers[code] = families.includes(family)
+  return { applicable, remarks: remarks.join(" | "), state, covers }
+}
+
+// The OBD check for the issues saved on a scan. Only 'verified' means every OBD-checked issue was recorded at OBD.
+export function obdCheckFor(info: ObdInfo, issueCodes: string[]): ObdCheck {
+  // Own keys only: an admin-made category code such as "constructor" must not match an inherited object property.
+  const relevant = [...new Set(issueCodes)].filter((code) => Object.prototype.hasOwnProperty.call(OBD_ISSUE_FAMILIES, code))
+  if (!info.applicable || relevant.length === 0) return "not_applicable"
+  if (info.state === "blank" || info.state === "no_issue" || info.state === "not_applicable") return "not_recorded"
+  if (info.state === "unrecognized") return "unrecognized"
+  return relevant.every((code) => info.covers[code]) ? "verified" : "mismatch"
+}
+
 // A flyer barcode, normalized the same way as a tracking ID: surrounding spaces
 // removed, letters upper-cased. Scientific notation is refused, because its digits
 // are already lost. Empty means "no flyer typed yet".
