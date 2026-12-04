@@ -612,6 +612,22 @@ export async function deactivateTemplateField(db: pg.Pool, actor: Actor, fieldId
   const client = await db.connect()
   try {
     await client.query("BEGIN")
+    const owner = await client.query<{ field_key: string; marketplace: string }>(
+      `SELECT f.field_key, m.name AS marketplace
+       FROM claim_template_fields f
+       JOIN claim_templates t ON t.id = f.template_id
+       JOIN marketplaces m ON m.id = t.marketplace_id
+       WHERE f.id = $1`,
+      [fieldId],
+    )
+    const owned = owner.rows[0]
+    if (
+      owned &&
+      owned.marketplace === "Amazon" &&
+      (owned.field_key === "return_contents" || owned.field_key === "return_package_with_shipping_label")
+    ) {
+      throw new ServiceError(400, `Amazon SAFE-T requires ${owned.field_key}; this category cannot be switched off.`)
+    }
     const result = await client.query(
       "UPDATE claim_template_fields SET is_active = false WHERE id = $1 AND is_active = true RETURNING template_id, field_key",
       [fieldId],
@@ -862,8 +878,9 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
           `SELECT field_key, field_label, min_count
            FROM claim_template_fields
            WHERE template_id = $1 AND is_active = true AND required = true
+             AND ($2 <> 'Amazon' OR field_key IN ('return_contents', 'return_package_with_shipping_label', 'item_serial_number'))
            ORDER BY sort_order, id`,
-          [row.claim_template_id],
+          [row.claim_template_id, String(row.marketplace || "")],
         )
       ).rows
     : []
@@ -1439,11 +1456,14 @@ async function evidenceReadiness(
 ): Promise<{ complete: boolean; missing: string[] }> {
   const result = await client.query(
     `SELECT f.field_label, f.min_count, COUNT(cm.id)::int AS uploaded_count
-     FROM claims c
-     JOIN claim_template_fields f ON f.template_id = c.claim_template_id
-       AND f.is_active = true AND f.required = true
+     FROM claim_template_fields f
+     JOIN claims c ON c.claim_template_id = f.template_id
+     JOIN claim_templates t ON t.id = c.claim_template_id
+     LEFT JOIN marketplaces m ON m.id = t.marketplace_id
      LEFT JOIN claim_media cm ON cm.claim_id = c.id AND cm.field_key = f.field_key AND cm.is_active = true
      WHERE c.id = $1
+       AND f.is_active = true AND f.required = true
+       AND (m.name IS DISTINCT FROM 'Amazon' OR f.field_key IN ('return_contents', 'return_package_with_shipping_label', 'item_serial_number'))
      GROUP BY f.id, f.field_label, f.min_count
      ORDER BY f.sort_order, f.id`,
     [claimId],

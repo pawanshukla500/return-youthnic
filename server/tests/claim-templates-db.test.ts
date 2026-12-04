@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url"
 import pg from "pg"
 import { SCHEMA_FILES, applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
-import { addClaimMedia, createClaim, getClaim, prepareClaimMediaUpload, resolveClaimTemplateId, updateClaimTemplate } from "../claims-service.js"
+import { addClaimMedia, createClaim, deactivateTemplateField, getClaim, prepareClaimMediaUpload, resolveClaimTemplateId, updateClaimTemplate } from "../claims-service.js"
 import {
   createOrQueueAutomationJob,
   lookupReturnForClaim,
@@ -50,6 +50,8 @@ const SWITCH_OFF = "claim_template.seed_switch_off"
 const FIVE_SLOTS = ["product_images", "barcode_image", "reverse_waybill", "unboxing_video", "attachments"]
 // Flipkart 2-section store (2026-12-03): Evidence Images min 4 + Shipping Label single, no video slot.
 const FLIPKART_SLOTS = ["product_images", "reverse_waybill"]
+// Amazon SAFE-T 3-category store: Contents + Package/Label (max 2 each) + Serial (max 1, optional), no video slot.
+const AMAZON_SAFE_T_SLOTS = ["return_contents", "return_package_with_shipping_label", "item_serial_number"]
 const MEESHO_SLOTS = ["barcode_image", "product_images", "reverse_waybill", "unboxing_video", "attachments"]
 
 let pool: pg.Pool
@@ -182,12 +184,12 @@ test("db: Myntra VB, Myntra EJ, Ajio and Flipkart each resolve to one template w
   }
 })
 
-test("db: Amazon resolves to its 5-slot Standard Claim Template and an unsupported marketplace is refused with 422", { skip: skip || false }, async () => {
+test("db: Amazon resolves to its SAFE-T 3-category Standard Claim Template and an unsupported marketplace is refused with 422", { skip: skip || false }, async () => {
   const amazon = await marketplaceId("Amazon")
   const amazonTemplate = await templateId(pool, amazon, "Standard Claim Template")
   assert.equal(await resolveClaimTemplateId(pool, amazon), amazonTemplate)
   assert.equal(await isActive(pool, amazonTemplate), true, "Amazon Standard Claim Template is active")
-  assert.deepEqual(await activeFieldKeys(amazonTemplate), FIVE_SLOTS, "Amazon has all five evidence slots")
+  assert.deepEqual(await activeFieldKeys(amazonTemplate), AMAZON_SAFE_T_SLOTS, "Amazon has the three SAFE-T evidence categories")
 
   const amazonScanId = await makeScan("AMZ", amazon)
   const amazonClaim = await createClaim(pool, admin, scope, claimInput(amazonScanId))
@@ -236,7 +238,7 @@ test("db: the claim return-lookup offers exactly the one template a claim will u
   const amazonFound = await lookupReturnForClaim(pool, scope, `SYN-${run}-AMZ-LOOKUP-AWB`, amazon)
   assert.ok(amazonFound)
   assert.deepEqual(amazonFound.templates.map((t) => t.id), [await templateId(pool, amazon, "Standard Claim Template")])
-  assert.deepEqual(amazonFound.templates[0].fields.map((f) => f.fieldKey), FIVE_SLOTS)
+  assert.deepEqual(amazonFound.templates[0].fields.map((f) => f.fieldKey), AMAZON_SAFE_T_SLOTS)
   assert.equal(amazonFound.tatDays, 15)
 })
 
@@ -296,6 +298,16 @@ test("db: the switch-off touches only seeded, unedited templates and never chang
     )
     const inactiveAmazon = await fresh("Amazon", "Standard Claim Template", [])
     await client.query(`UPDATE claim_templates SET is_active = false WHERE id = $1`, [inactiveAmazon])
+    const videoRow = await client.query(
+      `INSERT INTO claim_template_fields (template_id, field_key, field_label, required)
+       VALUES ($1, 'unboxing_video', 'SYN video', true) RETURNING id`,
+      [inactiveAmazon],
+    )
+    await client.query(
+      `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+       VALUES ($1, 'claim_template_field.edit', 'claim_template_field', $2, '{}'::jsonb)`,
+      [admin.id, String(videoRow.rows[0].id)],
+    )
     const fieldsBefore = await client.query(`SELECT * FROM claim_template_fields WHERE template_id = $1 ORDER BY id`, [seeded])
 
     await client.query(sql)
@@ -304,6 +316,7 @@ test("db: the switch-off touches only seeded, unedited templates and never chang
     assert.equal(await isActive(client, seeded), false, "a seeded Default is switched off")
     assert.equal(await switchOffAudits(client, seeded), 1, "once, with one audit row")
     assert.equal(await isActive(client, inactiveAmazon), true, "an unedited inactive Amazon Standard template is enabled with its 5 slots")
+    assert.equal((await client.query(`SELECT is_active FROM claim_template_fields WHERE id = $1`, [videoRow.rows[0].id])).rows[0].is_active, false, "an audited old Amazon slot is switched off so the Ready gate matches the app")
     assert.equal(await isActive(client, adminAddedField), true, "a template whose fields an Admin changed stays on")
     assert.equal(await isActive(client, adminDeactivatedField), true, "a template with an Admin field change stays on")
     // The seeds may add missing slots to any template; the rows that were there are never changed.
@@ -362,11 +375,17 @@ test("db: all 6 Claim Image Store marketplaces accept claim creation and complet
             { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img4-${run}-${label}` },
             { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-way-${run}-${label}` },
           ]
-        : [
-            { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img-${run}-${label}` },
-            { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-way-${run}-${label}` },
-            { key: "unboxing_video", mime: "video/mp4", ext: ".mp4", hash: `syn-vid-${run}-${label}` },
-          ]
+        : name === "Amazon"
+          ? [
+              { key: "return_contents", mime: "image/jpeg", ext: ".jpg", hash: `syn-safe1-${run}-${label}` },
+              { key: "return_package_with_shipping_label", mime: "image/jpeg", ext: ".jpg", hash: `syn-safe2-${run}-${label}` },
+              { key: "item_serial_number", mime: "image/jpeg", ext: ".jpg", hash: `syn-safe3-${run}-${label}` },
+            ]
+          : [
+              { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img-${run}-${label}` },
+              { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-way-${run}-${label}` },
+              { key: "unboxing_video", mime: "video/mp4", ext: ".mp4", hash: `syn-vid-${run}-${label}` },
+            ]
     for (const u of uploads) {
       const target = await prepareClaimMediaUpload(pool, scope, claim.id, {
         fieldKey: u.key,
@@ -392,6 +411,53 @@ test("db: all 6 Claim Image Store marketplaces accept claim creation and complet
     assert.equal(detail.status, "ready_for_claim", `${name} transitions automatically to ready_for_claim`)
     assert.equal(detail.mediaCount, name === "Flipkart" ? 5 : 3, `${name} stored all required media records`)
   }
+})
+
+test("db: an Admin-added custom required Amazon field does not block Ready (app only captures the SAFE-T 3)", { skip: skip || false }, async () => {
+  const amazon = await marketplaceId("Amazon")
+  const amazonTemplate = await templateId(pool, amazon, "Standard Claim Template")
+  const scanId = await makeScan("AMZ-CUSTOM", amazon)
+  const claim = await createClaim(pool, admin, scope, claimInput(scanId))
+  assert.equal(claim.status, "pending_evidence")
+  await pool.query(
+    `INSERT INTO claim_template_fields (template_id, field_key, field_label, required, min_count)
+     VALUES ($1, 'syn_custom_required', 'SYN custom required', true, 1)`,
+    [amazonTemplate],
+  )
+  for (const u of [
+    { key: "return_contents", hash: `syn-c1-${run}` },
+    { key: "return_package_with_shipping_label", hash: `syn-c2-${run}` },
+    { key: "item_serial_number", hash: `syn-c3-${run}` },
+  ]) {
+    const target = await prepareClaimMediaUpload(pool, scope, claim.id, {
+      fieldKey: u.key, contentHash: u.hash, mimeType: "image/jpeg", extension: ".jpg", sizeBytes: 1024,
+    })
+    await addClaimMedia(pool, admin, scope, claim.id, {
+      fieldKey: u.key, storageObjectPath: target.objectPath, contentHash: u.hash,
+      sizeBytes: 1024, mimeType: "image/jpeg", originalFilename: `SYN-${u.key}.jpg`,
+      capturedAt: new Date().toISOString(),
+    })
+  }
+  const detail = await getClaim(pool, scope, claim.id)
+  assert.equal(detail.evidenceComplete, true, "SAFE-T evidence completes despite the custom required field")
+  assert.equal(detail.status, "ready_for_claim", `${detail.status} must be ready_for_claim`)
+  await pool.query(`UPDATE claim_template_fields SET is_active = false WHERE template_id = $1 AND field_key = 'syn_custom_required'`, [amazonTemplate])
+})
+
+test("db: the two required Amazon SAFE-T categories cannot be switched off", { skip: skip || false }, async () => {
+  const amazon = await marketplaceId("Amazon")
+  const amazonTemplate = await templateId(pool, amazon, "Standard Claim Template")
+  for (const key of ["return_contents", "return_package_with_shipping_label"]) {
+    const field = await pool.query(`SELECT id FROM claim_template_fields WHERE template_id = $1 AND field_key = $2`, [amazonTemplate, key])
+    await assert.rejects(
+      deactivateTemplateField(pool, admin, Number(field.rows[0].id)),
+      (err: unknown) => err instanceof ServiceError && err.status === 400,
+    )
+  }
+  const serial = await pool.query(`SELECT id FROM claim_template_fields WHERE template_id = $1 AND field_key = 'item_serial_number'`, [amazonTemplate])
+  await deactivateTemplateField(pool, admin, Number(serial.rows[0].id))
+  assert.equal((await pool.query(`SELECT is_active FROM claim_template_fields WHERE id = $1`, [serial.rows[0].id])).rows[0].is_active, false)
+  await pool.query(`UPDATE claim_template_fields SET is_active = true, required = false WHERE id = $1`, [serial.rows[0].id])
 })
 
 test("db: updating an existing claim issue from wrong_return to missing_items updates claim fields, re-queues job, and blocks post-submit edits", { skip: skip || false }, async () => {

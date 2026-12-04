@@ -230,6 +230,22 @@ class ClaimImageStoreUiTest {
     }
 
     @Test
+    fun amazonSafeThreeCategoryFastCaptureIsPresent() {
+        val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
+        assertTrue("Amazon 3-category filter must exist", capture.contains("isThreeSection(selectedMarketplace)"))
+        assertTrue("Server-disabled Amazon categories must be honored, not restored from defaults", capture.contains("serverSafe") && capture.contains("mapNotNull"))
+
+        val studio = read("src/main/java/shop/youthnic/returnscan/ui/ClaimPhotoCaptureActivity.kt")
+        assertTrue("Amazon must run the shared fast capture", studio.contains("marketplaceName.equals(\"Amazon\", ignoreCase = true)"))
+        assertTrue("Amazon must auto-switch when a category is full", studio.contains("slots.indexOfFirst { it.canAddMore }"))
+        assertTrue("Amazon must keep the system-camera fallback as its CameraX recovery path", studio.contains("if (isFlipkartFast) binding.btnSystemCameraFallback.visibility = View.GONE"))
+        assertTrue("Guided studio must enforce 4:3 capture", studio.contains("setTargetAspectRatio(AspectRatio.RATIO_4_3)"))
+
+        val uploads = read("src/main/java/shop/youthnic/returnscan/claim/EvidenceUploads.kt")
+        assertTrue("Serial slot must replace like other singletons", uploads.contains("\"item_serial_number\""))
+    }
+
+    @Test
     fun myntraVbAndEjStoreCardsKeepTheirOwnAccentColour() {
         // GET /api/accounts sends id and name only, so fromJson fills one name-based colour for every Myntra account.
         val entries = ClaimMarketplaceConfig.storeEntriesForAccounts(

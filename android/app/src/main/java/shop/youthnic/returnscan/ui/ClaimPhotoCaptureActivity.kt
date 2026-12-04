@@ -66,6 +66,8 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
     private var subOrderText: String = ""
     private var guidedMode: Boolean = false
     private val isFlipkartFast: Boolean get() = marketplaceName.equals("Flipkart", ignoreCase = true)
+    private val isAmazonFast: Boolean get() = marketplaceName.equals("Amazon", ignoreCase = true)
+    private val isFastCapture: Boolean get() = isFlipkartFast || isAmazonFast
     private val slots = mutableListOf<ClaimPhotoQuality.PhotoSlotSpec>()
     private var activeSlotIndex = 0
 
@@ -111,8 +113,8 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
         activeSlotIndex = slots.indexOfFirst { it.fieldKey == initialKey }.takeIf { it >= 0 }
             ?: slots.indexOfFirst { it.needsMoreRequired }.takeIf { it >= 0 }
             ?: 0
-        if (isFlipkartFast) {
-            // Starts on Shipping Label, or straight on Evidence when the label is already saved (resumed claim).
+        if (isFastCapture) {
+            // Starts on the first slot that needs more, or straight on the next category when it is already filled (resumed claim).
             activeSlotIndex = slots.indexOfFirst { it.needsMoreRequired }.takeIf { it >= 0 } ?: activeSlotIndex
         }
 
@@ -164,10 +166,11 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
             finish()
         }
 
-        if (isFlipkartFast) {
+        if (isFastCapture) {
             binding.btnAutoSnapToggle.visibility = View.GONE
             binding.btnFinishCapture.visibility = View.GONE
-            binding.btnSystemCameraFallback.visibility = View.GONE
+            // Amazon keeps the system-camera fallback as its CameraX recovery path.
+            if (isFlipkartFast) binding.btnSystemCameraFallback.visibility = View.GONE
             binding.layoutPhotoSlotChips.visibility = View.GONE
         }
         binding.btnCapturePhoto.setOnClickListener { capturePhoto() }
@@ -198,7 +201,7 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
         binding.tvPhotoSlotCount.text = slot.progressLabel()
         binding.tvPhotoFramingHint.text = ClaimPhotoQuality.framingHintFor(slot.fieldKey, slot.fieldLabel, marketplaceName)
         binding.btnFinishCapture.text = "Done (${acceptedItems.size})"
-        if (!isFlipkartFast) renderSlotChips()
+        if (!isFastCapture) renderSlotChips()
     }
 
     private fun renderSlotChips() {
@@ -474,7 +477,7 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
                 return@launch
             }
 
-            if (isFlipkartFast) {
+            if (isFastCapture) {
                 // Fast: auto-save locally and stay ready. No review gate; quality still scored for telemetry.
                 previewBmp?.recycle()
                 acceptFastShot(slot, file, verdict.score)
@@ -548,9 +551,13 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
             slots[activeSlotIndex] = slot.copy(capturedCount = slot.capturedCount + 1)
         }
         acceptedItems.add(AcceptedShot(slot.fieldKey, file, score))
-        if (slot.fieldKey == "reverse_waybill") {
+        if (isFlipkartFast && slot.fieldKey == "reverse_waybill") {
             val evidenceIndex = slots.indexOfFirst { it.fieldKey == "product_images" }
             if (evidenceIndex >= 0) activeSlotIndex = evidenceIndex
+        } else if (isAmazonFast && !slots[activeSlotIndex].canAddMore) {
+            // Switch to the next category only when this one is full (limit reached), in field order.
+            val nextIndex = slots.indexOfFirst { it.canAddMore }
+            if (nextIndex >= 0) activeSlotIndex = nextIndex
         }
         consecutiveSharpFrames = 0
         renderActiveSlotUi()

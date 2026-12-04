@@ -192,7 +192,8 @@ while a check is open: both use the same supplier browser profile.
 | Panel | Mode | Confirmation rule |
 |---|---|---|
 | Meesho | Fully automatic | Filed only on a **new 9–15 digit Meesho ticket** absent before Submit |
-| Amazon / Myntra VB / Myntra EJ / Ajio | Assisted | Prepares form + evidence, waits for operator; never auto-completes |
+| Myntra VB / Myntra EJ / Ajio | Assisted | Prepares form + evidence, waits for operator; never auto-completes |
+| Amazon | Assisted | SAFE-T categorized filing (Contents 2 + Package/Label 2 + Serial 1, JPEG/PNG, mobile-stored description); unknown inputs pause for manual review |
 | Flipkart | Assisted | Fast-capture queue (1 Shipping Label + min 4 Evidence, mobile-stored description); never auto-completes |
 
 A job is never marked submitted from a screenshot alone. Duplicate filing is
