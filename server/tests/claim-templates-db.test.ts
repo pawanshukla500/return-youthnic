@@ -413,6 +413,37 @@ test("db: all 6 Claim Image Store marketplaces accept claim creation and complet
   }
 })
 
+test("db: an Admin-added custom required Amazon field does not block Ready (app only captures the SAFE-T 3)", { skip: skip || false }, async () => {
+  const amazon = await marketplaceId("Amazon")
+  const amazonTemplate = await templateId(pool, amazon, "Standard Claim Template")
+  const scanId = await makeScan("AMZ-CUSTOM", amazon)
+  const claim = await createClaim(pool, admin, scope, claimInput(scanId))
+  assert.equal(claim.status, "pending_evidence")
+  await pool.query(
+    `INSERT INTO claim_template_fields (template_id, field_key, field_label, required, min_count)
+     VALUES ($1, 'syn_custom_required', 'SYN custom required', true, 1)`,
+    [amazonTemplate],
+  )
+  for (const u of [
+    { key: "return_contents", hash: `syn-c1-${run}` },
+    { key: "return_package_with_shipping_label", hash: `syn-c2-${run}` },
+    { key: "item_serial_number", hash: `syn-c3-${run}` },
+  ]) {
+    const target = await prepareClaimMediaUpload(pool, scope, claim.id, {
+      fieldKey: u.key, contentHash: u.hash, mimeType: "image/jpeg", extension: ".jpg", sizeBytes: 1024,
+    })
+    await addClaimMedia(pool, admin, scope, claim.id, {
+      fieldKey: u.key, storageObjectPath: target.objectPath, contentHash: u.hash,
+      sizeBytes: 1024, mimeType: "image/jpeg", originalFilename: `SYN-${u.key}.jpg`,
+      capturedAt: new Date().toISOString(),
+    })
+  }
+  const detail = await getClaim(pool, scope, claim.id)
+  assert.equal(detail.evidenceComplete, true, "SAFE-T evidence completes despite the custom required field")
+  assert.equal(detail.status, "ready_for_claim", `${detail.status} must be ready_for_claim`)
+  await pool.query(`UPDATE claim_template_fields SET is_active = false WHERE template_id = $1 AND field_key = 'syn_custom_required'`, [amazonTemplate])
+})
+
 test("db: updating an existing claim issue from wrong_return to missing_items updates claim fields, re-queues job, and blocks post-submit edits", { skip: skip || false }, async () => {
   const meesho = await marketplaceId("Meesho")
   const scanId = await makeScan("ISSUE-SWITCH", meesho)

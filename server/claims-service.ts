@@ -862,8 +862,9 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
           `SELECT field_key, field_label, min_count
            FROM claim_template_fields
            WHERE template_id = $1 AND is_active = true AND required = true
+             AND ($2 <> 'Amazon' OR field_key IN ('return_contents', 'return_package_with_shipping_label', 'item_serial_number'))
            ORDER BY sort_order, id`,
-          [row.claim_template_id],
+          [row.claim_template_id, String(row.marketplace || "")],
         )
       ).rows
     : []
@@ -1439,11 +1440,14 @@ async function evidenceReadiness(
 ): Promise<{ complete: boolean; missing: string[] }> {
   const result = await client.query(
     `SELECT f.field_label, f.min_count, COUNT(cm.id)::int AS uploaded_count
-     FROM claims c
-     JOIN claim_template_fields f ON f.template_id = c.claim_template_id
-       AND f.is_active = true AND f.required = true
+     FROM claim_template_fields f
+     JOIN claims c ON c.claim_template_id = f.template_id
+     JOIN claim_templates t ON t.id = c.claim_template_id
+     JOIN marketplaces m ON m.id = t.marketplace_id
      LEFT JOIN claim_media cm ON cm.claim_id = c.id AND cm.field_key = f.field_key AND cm.is_active = true
      WHERE c.id = $1
+       AND f.is_active = true AND f.required = true
+       AND (m.name <> 'Amazon' OR f.field_key IN ('return_contents', 'return_package_with_shipping_label', 'item_serial_number'))
      GROUP BY f.id, f.field_label, f.min_count
      ORDER BY f.sort_order, f.id`,
     [claimId],

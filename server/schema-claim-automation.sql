@@ -253,7 +253,7 @@ WITH amazon_narrowed AS (
     AND m.name = 'Amazon'
     AND t.name = 'Standard Claim Template'
     AND t.created_by IS NULL
-    AND f.field_key IN ('product_images', 'barcode_image', 'reverse_waybill', 'unboxing_video', 'attachments')
+    AND f.field_key NOT IN ('return_contents', 'return_package_with_shipping_label', 'item_serial_number')
     AND f.is_active = true
   RETURNING f.id, f.field_key
 )
