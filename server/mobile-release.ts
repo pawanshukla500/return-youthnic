@@ -21,14 +21,14 @@ export type MobileReleaseInfo = {
 // Must stay identical to data/return-scan-release.json (a test checks it). Update both
 // when a newer Android release is published so the offline fallback never goes stale.
 export const DEFAULT_RELEASE: MobileReleaseInfo = {
-  versionCode: 10125,
-  versionName: "1.0.125",
+  versionCode: 10143,
+  versionName: "1.0.143",
   minRequiredVersionCode: 10001,
-  sha256: "5c7ef788f75500f23e4306ab7fd2e64a83c82dce6ddd6e8fbe4ce414c1567608",
-  sizeBytes: 3922980,
-  notes: "Official Android Release APK for Return Scanning App (v1.0.125). Built from commit f6fb0a948386f6226edb7246f2674e02d492e0f5.",
-  publishedAt: "2026-12-04T06:30:20Z",
-  downloadUrl: "https://github.com/pawanshukla500/return-youthnic/releases/download/v1.0.125/ReturnScan-v1.0.125.apk",
+  sha256: "fb91bae00c3e2280e9c1d920a6384927e4677caab8e792af39db18a7ea631157",
+  sizeBytes: 3922977,
+  notes: "Official Android Release APK for Return Scanning App (v1.0.143). Amazon SAFE-T 3-category claim capture + filing bot. Built from commit a84a301e5cfec997ad09d404472addd765648106.",
+  publishedAt: "2026-12-04T10:13:07Z",
+  downloadUrl: "https://github.com/pawanshukla500/return-youthnic/releases/download/v1.0.143/ReturnScan-v1.0.143.apk",
   pageUrl: "https://github.com/pawanshukla500/return-youthnic/releases",
 }
 
