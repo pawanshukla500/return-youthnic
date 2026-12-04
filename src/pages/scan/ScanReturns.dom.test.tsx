@@ -215,9 +215,29 @@ async function scanInBox(code: string) {
 
 // A hardware scanner while focus is not in a text field: characters in a burst, then Enter, on the focused element.
 function scannerBurst(code: string) {
-  const target = (document.activeElement as HTMLElement | null) ?? document.body
-  for (const key of code) fireEvent.keyDown(target, { key })
-  fireEvent.keyDown(target, { key: "Enter" })
+  atScannerSpeed(() => {
+    const target = (document.activeElement as HTMLElement | null) ?? document.body
+    for (const key of code) fireEvent.keyDown(target, { key })
+    fireEvent.keyDown(target, { key: "Enter" })
+  })
+}
+
+// The bench tells a scanner from a person by the time between keys (performance.now). The clock is held still while a
+// test types, so a busy machine can never make a simulated scan look like slow human typing. Nested calls share it.
+let frozenDepth = 0
+function atScannerSpeed(run: () => void) {
+  const real = performance.now
+  if (frozenDepth === 0) {
+    const at = real.call(performance)
+    performance.now = () => at
+  }
+  frozenDepth += 1
+  try {
+    run()
+  } finally {
+    frozenDepth -= 1
+    if (frozenDepth === 0) performance.now = real
+  }
 }
 
 const posts = (path: string) => calls.filter((call) => call.method === "POST" && call.path === path)
@@ -303,10 +323,12 @@ describe("scan bench", () => {
     await mountBench()
     const input = screen.getByLabelText("Tracking ID, AWB or Order ID") as HTMLInputElement
     input.blur()
-    fireEvent.keyDown(document.body, { key: "S" })
-    fireEvent.keyDown(document.body, { key: "Y" })
-    input.focus()
-    fireEvent.keyDown(input, { key: "N" })
+    atScannerSpeed(() => {
+      fireEvent.keyDown(document.body, { key: "S" })
+      fireEvent.keyDown(document.body, { key: "Y" })
+      input.focus()
+      fireEvent.keyDown(input, { key: "N" })
+    })
     assert.equal(input.value, "SY", "the characters typed before focus arrived are put in the box")
     fireEvent.change(input, { target: { value: "SYN-ONE" } })
     fireEvent.submit(input.closest("form")!)
@@ -318,10 +340,12 @@ describe("scan bench", () => {
     await mountBench()
     const input = screen.getByLabelText("Tracking ID, AWB or Order ID") as HTMLInputElement
     input.focus()
-    for (const key of "SYN-") fireEvent.keyDown(input, { key })
-    fireEvent.change(input, { target: { value: "SYN-" } })
-    input.blur()
-    scannerBurst("ONE")
+    atScannerSpeed(() => {
+      for (const key of "SYN-") fireEvent.keyDown(input, { key })
+      fireEvent.change(input, { target: { value: "SYN-" } })
+      input.blur()
+      scannerBurst("ONE")
+    })
     await waitFor(() => assert.equal(posts("/api/scan/lookup").length, 1))
     assert.equal(posts("/api/scan/lookup")[0].body.tracking, "SYN-ONE")
     assert.equal(input.value, "")
@@ -331,9 +355,11 @@ describe("scan bench", () => {
     await mountBench()
     const input = screen.getByLabelText("Tracking ID, AWB or Order ID") as HTMLInputElement
     input.blur()
-    for (const key of "SYN-ONE") fireEvent.keyDown(document.body, { key })
-    input.focus()
-    fireEvent.keyDown(input, { key: "Enter" })
+    atScannerSpeed(() => {
+      for (const key of "SYN-ONE") fireEvent.keyDown(document.body, { key })
+      input.focus()
+      fireEvent.keyDown(input, { key: "Enter" })
+    })
     assert.equal(input.value, "SYN-ONE", "the buffered characters are in the box when the form submits")
     fireEvent.submit(input.closest("form")!)
     await waitFor(() => assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), ["SYN-ONE"]))
@@ -343,10 +369,12 @@ describe("scan bench", () => {
     await mountBench()
     const input = screen.getByLabelText("Tracking ID, AWB or Order ID") as HTMLInputElement
     input.focus()
-    for (const key of "SYN-ONE") fireEvent.keyDown(input, { key })
-    fireEvent.change(input, { target: { value: "SYN-ONE" } })
-    input.blur()
-    fireEvent.keyDown(document.body, { key: "Enter" })
+    atScannerSpeed(() => {
+      for (const key of "SYN-ONE") fireEvent.keyDown(input, { key })
+      fireEvent.change(input, { target: { value: "SYN-ONE" } })
+      input.blur()
+      fireEvent.keyDown(document.body, { key: "Enter" })
+    })
     await waitFor(() => assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), ["SYN-ONE"]))
     assert.equal(input.value, "")
   })

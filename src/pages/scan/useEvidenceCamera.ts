@@ -163,11 +163,12 @@ export function useEvidenceCamera() {
   // A new return: finish the previous recording, forget its photos and start recording this one.
   const beginReturn = useCallback(
     async (awb: string) => {
-      if (!enabledRef.current) return
-      // Cleared before any await, so nothing of the previous parcel can be counted for this one.
+      // Cleared first, even with recording off, so photos of an earlier parcel are never counted for this one if the
+      // camera is switched back on during its verification.
       photosRef.current = []
       setPhotos([])
       videoReady.current = false
+      if (!enabledRef.current) return
       await stopRecording()
       videoReady.current = false
       startRecording(awb)
