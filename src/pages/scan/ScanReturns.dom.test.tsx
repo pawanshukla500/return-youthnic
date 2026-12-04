@@ -371,6 +371,25 @@ describe("scan bench", () => {
     assert.deepEqual(posts("/api/scan/correct").map((call) => call.body.flyerId), ["SYN-FLYER1", "SYN-FLYER1"])
   })
 
+  it("keeps Tab and Shift+Tab inside an open dialog", async () => {
+    await mountBench()
+    await scanInBox("SYN-ONE")
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+    fireEvent.click(screen.getByRole("button", { name: "Missing Item" }))
+    const dialog = await waitFor(() => screen.getByRole("dialog"))
+    const close = screen.getByRole("button", { name: "Close" })
+    const cancel = screen.getByRole("button", { name: "Cancel" })
+    cancel.focus()
+    fireEvent.keyDown(cancel, { key: "Tab" })
+    assert.equal(document.activeElement, close, "Tab from the last control wraps to the first")
+    fireEvent.keyDown(close, { key: "Tab", shiftKey: true })
+    assert.equal(document.activeElement, cancel, "Shift+Tab from the first control wraps to the last")
+    const input = screen.getByLabelText("Tracking ID, AWB or Order ID")
+    input.focus()
+    fireEvent.keyDown(input, { key: "Tab" })
+    assert.ok(dialog.contains(document.activeElement), "focus outside the dialog is brought back in")
+  })
+
   it("going back from the OBD warning saves nothing and keeps the return as saved", async () => {
     await mountBench()
     await scanInBox("SYN-FK")
