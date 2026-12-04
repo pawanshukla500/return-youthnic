@@ -50,6 +50,8 @@ const SWITCH_OFF = "claim_template.seed_switch_off"
 const FIVE_SLOTS = ["product_images", "barcode_image", "reverse_waybill", "unboxing_video", "attachments"]
 // Flipkart 2-section store (2026-12-03): Evidence Images min 4 + Shipping Label single, no video slot.
 const FLIPKART_SLOTS = ["product_images", "reverse_waybill"]
+// Amazon SAFE-T 3-category store: Contents + Package/Label (max 2 each) + Serial (max 1, optional), no video slot.
+const AMAZON_SAFE_T_SLOTS = ["return_contents", "return_package_with_shipping_label", "item_serial_number"]
 const MEESHO_SLOTS = ["barcode_image", "product_images", "reverse_waybill", "unboxing_video", "attachments"]
 
 let pool: pg.Pool
@@ -182,12 +184,12 @@ test("db: Myntra VB, Myntra EJ, Ajio and Flipkart each resolve to one template w
   }
 })
 
-test("db: Amazon resolves to its 5-slot Standard Claim Template and an unsupported marketplace is refused with 422", { skip: skip || false }, async () => {
+test("db: Amazon resolves to its SAFE-T 3-category Standard Claim Template and an unsupported marketplace is refused with 422", { skip: skip || false }, async () => {
   const amazon = await marketplaceId("Amazon")
   const amazonTemplate = await templateId(pool, amazon, "Standard Claim Template")
   assert.equal(await resolveClaimTemplateId(pool, amazon), amazonTemplate)
   assert.equal(await isActive(pool, amazonTemplate), true, "Amazon Standard Claim Template is active")
-  assert.deepEqual(await activeFieldKeys(amazonTemplate), FIVE_SLOTS, "Amazon has all five evidence slots")
+  assert.deepEqual(await activeFieldKeys(amazonTemplate), AMAZON_SAFE_T_SLOTS, "Amazon has the three SAFE-T evidence categories")
 
   const amazonScanId = await makeScan("AMZ", amazon)
   const amazonClaim = await createClaim(pool, admin, scope, claimInput(amazonScanId))
@@ -236,7 +238,7 @@ test("db: the claim return-lookup offers exactly the one template a claim will u
   const amazonFound = await lookupReturnForClaim(pool, scope, `SYN-${run}-AMZ-LOOKUP-AWB`, amazon)
   assert.ok(amazonFound)
   assert.deepEqual(amazonFound.templates.map((t) => t.id), [await templateId(pool, amazon, "Standard Claim Template")])
-  assert.deepEqual(amazonFound.templates[0].fields.map((f) => f.fieldKey), FIVE_SLOTS)
+  assert.deepEqual(amazonFound.templates[0].fields.map((f) => f.fieldKey), AMAZON_SAFE_T_SLOTS)
   assert.equal(amazonFound.tatDays, 15)
 })
 
@@ -362,11 +364,17 @@ test("db: all 6 Claim Image Store marketplaces accept claim creation and complet
             { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img4-${run}-${label}` },
             { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-way-${run}-${label}` },
           ]
-        : [
-            { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img-${run}-${label}` },
-            { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-way-${run}-${label}` },
-            { key: "unboxing_video", mime: "video/mp4", ext: ".mp4", hash: `syn-vid-${run}-${label}` },
-          ]
+        : name === "Amazon"
+          ? [
+              { key: "return_contents", mime: "image/jpeg", ext: ".jpg", hash: `syn-safe1-${run}-${label}` },
+              { key: "return_package_with_shipping_label", mime: "image/jpeg", ext: ".jpg", hash: `syn-safe2-${run}-${label}` },
+              { key: "item_serial_number", mime: "image/jpeg", ext: ".jpg", hash: `syn-safe3-${run}-${label}` },
+            ]
+          : [
+              { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img-${run}-${label}` },
+              { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-way-${run}-${label}` },
+              { key: "unboxing_video", mime: "video/mp4", ext: ".mp4", hash: `syn-vid-${run}-${label}` },
+            ]
     for (const u of uploads) {
       const target = await prepareClaimMediaUpload(pool, scope, claim.id, {
         fieldKey: u.key,
