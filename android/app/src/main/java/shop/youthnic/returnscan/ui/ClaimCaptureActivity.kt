@@ -301,8 +301,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
         amazonOrderId = order
         val rawSubOrder = intent.getStringExtra(EXTRA_SUB_ORDER_ID).orEmpty().trim().ifBlank { order }
         // Amazon has no sub-orders: the Order Item ID (e.g. TXzm0GGYs) must never stand in for the Order ID
-        // (e.g. 171-4677350-6199535) on the form, the lookup, or the description.
-        val subOrder = if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) && order.isNotBlank()) order else rawSubOrder
+        // (e.g. 171-4677350-6199535) on the form, the lookup, or the description — blank stays blank.
+        val subOrder = if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) order else rawSubOrder
         val packetId = intent.getStringExtra(EXTRA_PACKET_ID).orEmpty().trim()
         val title = intent.getStringExtra(EXTRA_PRODUCT_TITLE).orEmpty().trim()
         val sku = intent.getStringExtra(EXTRA_PRODUCT_SKU).orEmpty().trim()

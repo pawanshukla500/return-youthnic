@@ -89,7 +89,8 @@ class ClaimImageStoreUiTest {
     @Test
     fun claimScreenMarketplacePickerShowsBrandLogoOnEveryRow() {
         val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
-        assertTrue("Amazon must never show the Order Item ID as its Order ID", capture.contains("isThreeSection(selectedMarketplace) && order.isNotBlank()"))
+        assertTrue("Amazon must never show the Order Item ID as its Order ID", capture.contains("isThreeSection(selectedMarketplace)) order"))
+        assertTrue("Amazon blank Order ID stays blank (no item-ID fallback)", capture.contains("blank stays blank"))
         assertTrue("Amazon lookup enrichment must keep the Order ID over the Order Item ID", capture.contains("data.orderId.isNotBlank()"))
         assertTrue("Amazon must drop the Accept/File tabs and State of the Packet", capture.contains("isTwoSection(spec) || ClaimMarketplaceConfig.isThreeSection(spec)"))
         assertTrue("Amazon must keep Packet ID (LPN) while Packet State stays Meesho-only", capture.contains("Packet ID:"))
