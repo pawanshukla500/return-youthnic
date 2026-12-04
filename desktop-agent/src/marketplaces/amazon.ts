@@ -94,6 +94,16 @@ export function extractAmazonClaimId(url: string, text: string, orderNumber: str
 }
 
 /**
+ * A post-submit Claim ID is only trusted when it is new: it must not already
+ * appear in either the pre-submit page text or the pre-submit URL (a stale case
+ * ID carried in the URL must never be filed as this claim's ticket).
+ */
+export function isFreshAmazonClaimId(candidate: string | null, preSubmitText: string, preSubmitUrl: string): boolean {
+  if (!candidate) return false
+  return !preSubmitText.includes(candidate) && !preSubmitUrl.includes(candidate)
+}
+
+/**
  * JavaScript click script for the enabled Amazon SAFE-T Submit/Confirm button.
  * Uses exact text matching without invalid pseudo-classes.
  */
@@ -277,16 +287,25 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
 
     // Step 5: Fill description and select the issue category when the form offers one
     const description = this.job.claim.claimDescription ||
-      `Team,\n\nOrder ID: ${this.job.claim.orderNumber}\nSKU: ${this.job.claim.trackingId || "NA"}\n` +
+      `Team,\n\nOrder ID: ${this.job.claim.orderNumber}\nSKU: ${this.job.claim.sku || "NA"}\n` +
       `Issue: ${issueLabel}\nPlease approve SAFE-T reimbursement. ` +
       `Photographs: return contents, returned package with shipping label, and item serial number where applicable.\n\nRegards,\nReturn Team`
 
     const descSelector = 'textarea, input[name*="description" i], input[placeholder*="remarks" i]'
     const hasDesc = await this.waitForSelector(descSelector, 5000)
-    if (hasDesc) {
-      await this.humanType(descSelector, description)
-      await this.delay(500)
+    const descEntered = hasDesc ? await this.humanType(descSelector, description) : false
+    if (!descEntered) {
+      const shot = path.join(this.workDir, `description-failed-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: shot,
+        checkpoint: "description_failed",
+        manualActionReason: "The Amazon SAFE-T description could not be entered automatically. The claim was not filed without its description; an operator must enter it and run the job again.",
+      }
     }
+    await this.delay(500)
 
     const issueSelected = await this.browser.evaluate<boolean>(`
       (() => {
@@ -386,9 +405,10 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     }
 
     // Step 8: Submission. The Claim ID is only trusted when it is new: it must not
-    // already be present on the page before this submission (a stale case ID must
-    // never be filed as this claim's ticket).
+    // already be present in the page text or the URL before this submission (a stale
+    // case ID must never be filed as this claim's ticket).
     const preSubmitText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
+    const preSubmitUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
     logger.info(`Submitting Amazon SAFE-T claim (Job #${this.job.jobId})...`)
     const submitted = await this.browser.evaluate<boolean>(amazonSubmitClickScript()).catch(() => false)
     if (!submitted) {
@@ -410,7 +430,7 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     const postUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
     const postText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
     const claimId = extractAmazonClaimId(postUrl, postText, this.job.claim.orderNumber)
-    const isFreshClaimId = claimId !== null && !preSubmitText.includes(claimId)
+    const isFreshClaimId = isFreshAmazonClaimId(claimId, preSubmitText, preSubmitUrl)
 
     if (claimId && isFreshClaimId) {
       logger.info(`Amazon SAFE-T claim successfully submitted! Claim ID: ${claimId}`)

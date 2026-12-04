@@ -5,6 +5,7 @@ import {
   AMAZON_SAFE_T_LIMITS,
   detectAmazonEarlyBlocker,
   extractAmazonClaimId,
+  isFreshAmazonClaimId,
   resolveAmazonIssueLabel,
   resolveAmazonUploadField,
 } from "./src/marketplaces/amazon.js"
@@ -120,5 +121,23 @@ describe("Amazon SAFE-T Claim ID extraction", () => {
   it("returns null when no labelled ID is present", () => {
     assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in", "Claim submitted successfully.", orderNumber), null)
     assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in", "", orderNumber), null)
+  })
+})
+
+describe("Amazon SAFE-T Claim ID freshness", () => {
+  it("accepts an ID present in neither pre-submit text nor URL", () => {
+    assert.equal(isFreshAmazonClaimId("AMZN-44556677", "SAFE-T form", "https://sellercentral.amazon.in/form"), true)
+  })
+
+  it("rejects an ID already in the pre-submit page text (stale case ID)", () => {
+    assert.equal(isFreshAmazonClaimId("AMZN-44556677", "Existing case AMZN-44556677", "https://sellercentral.amazon.in/form"), false)
+  })
+
+  it("rejects an ID already in the pre-submit URL even when absent from page text", () => {
+    assert.equal(isFreshAmazonClaimId("AMZN-44556677", "SAFE-T form", "https://sellercentral.amazon.in/case/AMZN-44556677"), false)
+  })
+
+  it("returns false for a missing candidate", () => {
+    assert.equal(isFreshAmazonClaimId(null, "SAFE-T form", "https://sellercentral.amazon.in/form"), false)
   })
 })
