@@ -110,9 +110,14 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
             slots.sortBy { if (it.fieldKey == "reverse_waybill") 0 else 1 }
         }
         // The camera opens on the category the operator tapped (initialKey). Never silently start on
-        // another category: that saved the photo under a category the operator never chose.
+        // another category: that saved the photo under a category the operator never chose. A tapped
+        // slot that is already full (server media counts toward capturedCount) falls back to the first
+        // slot still needing photos instead of dead-ending every shutter press.
         val initialKey = intent.getStringExtra(EXTRA_INITIAL_FIELD_KEY).orEmpty()
-        activeSlotIndex = slots.indexOfFirst { it.fieldKey == initialKey }.takeIf { it >= 0 }
+        val tappedIndex = slots.indexOfFirst { it.fieldKey == initialKey }
+        activeSlotIndex = tappedIndex.takeIf { it >= 0 && slots[it].canAddMore }
+            ?: slots.indexOfFirst { it.canAddMore }.takeIf { it >= 0 }
+            ?: tappedIndex.takeIf { it >= 0 }
             ?: slots.indexOfFirst { it.needsMoreRequired }.takeIf { it >= 0 }
             ?: 0
 
