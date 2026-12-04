@@ -515,3 +515,49 @@ test("download: a file missing from storage is null", async () => {
   storageHandler = () => new Response("SYN-missing", { status: 404 })
   assert.equal(await openFirebaseStorageDownload(META.storageObjectPath), null)
 })
+
+// ---- Evidence ZIP (GET /api/claims/:id/media/zip) ----
+
+test("writeZip streams the files into a ZIP that reads back byte for byte, leaving out a file storage no longer has", async () => {
+  const { PassThrough, Readable } = await import("node:stream")
+  const { crc32, inflateRawSync } = await import("node:zlib")
+  const { writeZip } = await import("../zip-stream.js")
+  const photo = crypto.randomBytes(300_000) // several chunks, incompressible like a JPEG
+  const note = Buffer.from("SYN-AWB-1 evidence ".repeat(50))
+  const out = new PassThrough()
+  const parts: Buffer[] = []
+  out.on("data", (chunk: Buffer) => parts.push(chunk))
+  const written = await writeZip(out, [
+    { name: "1-return_contents.jpg", open: async () => Readable.from([photo.subarray(0, 100_000), photo.subarray(100_000)]) },
+    { name: "2-missing.jpg", open: async () => null },
+    { name: "3-notes.txt", open: async () => Readable.from([note]) },
+  ])
+  out.end()
+  assert.equal(written, 2)
+  const zip = Buffer.concat(parts)
+
+  const eocd = zip.length - 22
+  assert.equal(zip.readUInt32LE(eocd), 0x06054b50)
+  assert.equal(zip.readUInt16LE(eocd + 10), 2, "two entries in the central directory")
+  let cursor = zip.readUInt32LE(eocd + 16)
+  const files = new Map<string, Buffer>()
+  for (let i = 0; i < 2; i += 1) {
+    assert.equal(zip.readUInt32LE(cursor), 0x02014b50)
+    const crc = zip.readUInt32LE(cursor + 16)
+    const compressed = zip.readUInt32LE(cursor + 20)
+    const size = zip.readUInt32LE(cursor + 24)
+    const nameLength = zip.readUInt16LE(cursor + 28)
+    const local = zip.readUInt32LE(cursor + 42)
+    const name = zip.subarray(cursor + 46, cursor + 46 + nameLength).toString("utf8")
+    assert.equal(zip.readUInt32LE(local), 0x04034b50)
+    const dataStart = local + 30 + zip.readUInt16LE(local + 26)
+    const content = inflateRawSync(zip.subarray(dataStart, dataStart + compressed))
+    assert.equal(content.length, size)
+    assert.equal(crc32(content) >>> 0, crc, `${name} CRC`)
+    files.set(name, content)
+    cursor += 46 + nameLength
+  }
+  assert.deepEqual([...files.keys()], ["1-return_contents.jpg", "3-notes.txt"])
+  assert.ok(files.get("1-return_contents.jpg")?.equals(photo))
+  assert.ok(files.get("3-notes.txt")?.equals(note))
+})

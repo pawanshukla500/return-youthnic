@@ -1729,6 +1729,7 @@ export async function resolveManualClaim(
 ): Promise<{ claimId: number; marketplaceId: number; marketplaceClaimId: string }> {
   const ticket = String(data.marketplaceClaimId || "").trim()
   if (!ticket) throw new ServiceError(400, "Marketplace Ticket ID is required.")
+  if (ticket.length > 100) throw new ServiceError(400, "The Ticket ID is too long: 100 characters at most.")
   const client = await db.connect()
   try {
     await client.query("BEGIN")

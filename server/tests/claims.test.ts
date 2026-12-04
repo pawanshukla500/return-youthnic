@@ -31,6 +31,7 @@ import {
   statusReasonError,
   templateNameError,
   countClaimTabs,
+  evidencePurgeDue,
   listClaims,
 } from "../claims-service.js"
 import { meeshoClaimDescription, meeshoClaimDueDate, normalizeMeeshoPacketState } from "../meesho-claims.js"
@@ -374,6 +375,7 @@ test("claim status chart: a register ticket's Approved and a claim's approved ar
 test("claim queue tabs: every status counts in exactly one tab", () => {
   assert.deepEqual(
     countClaimTabs([
+      { status: "ready_for_claim", count: 7 },
       { status: "submitted", count: 3 },
       { status: "escalated", count: "2" },
       { status: "failed", count: 1 },
@@ -382,8 +384,22 @@ test("claim queue tabs: every status counts in exactly one tab", () => {
       { status: "approved", count: 1 },
       { status: "rejected", count: 2 },
     ]),
-    { all: 18, open: 5, needs_action: 5, approved: 6, rejected: 2 },
+    // Open is everything not filed yet (failed and manual included); Claim Submitted is filed and still tracked.
+    { all: 25, open: 12, submitted: 5, approved: 6, rejected: 2 },
   )
+})
+
+test("evidence is deleted once a claim is filed; Ajio keeps it until approved", () => {
+  for (const status of ["pending_evidence", "ready_for_claim", "waiting_for_approval", "processing", "failed", "manual_action_required"]) {
+    assert.equal(evidencePurgeDue("Meesho", status), false, `unfiled ${status} keeps its evidence`)
+  }
+  for (const status of ["submitted", "under_review", "escalated", "reclaim", "approved", "rejected", "reconciled", "paid"]) {
+    assert.equal(evidencePurgeDue("Amazon", status), true, `filed ${status} deletes the evidence`)
+  }
+  for (const status of ["submitted", "under_review", "rejected", "escalated", "reclaim"]) {
+    assert.equal(evidencePurgeDue("Ajio", status), false, `Ajio ${status} keeps the evidence`)
+  }
+  for (const status of ["approved", "reconciled", "paid"]) assert.equal(evidencePurgeDue(" AJIO ", status), true, `Ajio ${status}`)
 })
 
 test("claim queue tabs: the tab narrows the list, and the tab counts ignore the tab and status", async () => {
@@ -397,7 +413,7 @@ test("claim queue tabs: the tab narrows the list, and the tab counts ignore the 
     },
   } as unknown as pg.Pool
   const result = await listClaims(pool, { all: true }, { tab: "rejected", search: "SYN-AWB", page: 1, pageSize: 25 })
-  assert.deepEqual(result.tabCounts, { all: 3, open: 0, needs_action: 0, approved: 1, rejected: 2 })
+  assert.deepEqual(result.tabCounts, { all: 3, open: 0, submitted: 0, approved: 1, rejected: 2 })
   const counts = queries.find((q) => q.sql.includes("GROUP BY c.status"))
   assert.ok(counts && !counts.sql.includes("ANY("), "the tab counts must not be narrowed by the tab")
   const list = queries.find((q) => q.sql.includes("COUNT(*)::int AS total"))

@@ -25,7 +25,7 @@ import {
   updateExistingClaimForSubmission,
   updateJobProgress,
 } from "./claim-automation-service.js"
-import { createClaim, getClaim } from "./claims-service.js"
+import { createClaim, getClaim, purgeFiledClaimEvidenceFor } from "./claims-service.js"
 import { normalizeMeeshoPacketState } from "./meesho-claims.js"
 import { mountAiMemoryRoutes } from "./ai-memory-routes.js"
 import {
@@ -353,6 +353,7 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
         screenshotPath: text(body.screenshotPath),
         notes: text(body.notes),
       }, undefined, { agentId: agent.id })
+      await purgeFiledClaimEvidenceFor(getPool(), "claim_automation_jobs", id)
       publishChange({ kind: "claim.updated", marketplaceId })
       res.json({ ok: true })
     } catch (error) {
@@ -391,6 +392,7 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
         note: text(body.note),
         screenshotPath: text(body.screenshotPath),
       })
+      await purgeFiledClaimEvidenceFor(getPool(), "claim_automation_follow_ups", id)
       if (result.marketplaceId !== null) publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId })
       res.json({ ok: true, ...result })
     } catch (error) {
@@ -481,6 +483,7 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
         screenshotPath: text(body.screenshotPath),
         notes: text(body.notes),
       }, scopeOf(req), { operatorOverride: true })
+      await purgeFiledClaimEvidenceFor(getPool(), "claim_automation_jobs", id, actorOf(req).id)
       publishChange({ kind: "claim.updated", marketplaceId, actorId: actorOf(req).id })
       res.json({ ok: true })
     } catch (error) {
