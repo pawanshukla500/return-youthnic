@@ -345,6 +345,21 @@ export function isMeeshoAccountName(accountName: string): boolean {
   return accountName.toLowerCase().includes("meesho")
 }
 
+/** The checkpoint the desktop records just before it presses Submit; after it a retry could file the claim twice. */
+export const SUBMIT_CLICKED_CHECKPOINT = "submitting_clicked"
+
+/**
+ * Marketplace names (lower case) whose ready claims the desktop files: CLAIM_AUTOMATION_MARKETPLACES, comma separated.
+ * Meesho alone until a marketplace's filing has been verified on its live portal (for example "meesho,flipkart").
+ */
+export function automationMarketplaces(env: NodeJS.ProcessEnv = process.env): string[] {
+  const names = String(env.CLAIM_AUTOMATION_MARKETPLACES || "")
+    .split(",")
+    .map((name) => name.trim().toLowerCase())
+    .filter(Boolean)
+  return names.length ? names : ["meesho"]
+}
+
 /**
  * Standing submission authorization for a new credential (M9: a saved login
  * never authorizes; this flag is the authorization). Meesho runs full-auto
@@ -488,16 +503,20 @@ export async function createOrQueueAutomationJob(
      WHERE c.id = $1`,
     [claimId],
   )
-  if (String(marketplace.rows[0]?.name || "").trim().toLowerCase() !== "meesho") {
+  if (!automationMarketplaces().includes(String(marketplace.rows[0]?.name || "").trim().toLowerCase())) {
     return null
   }
   // Check if job already exists for this claim
   const existing = await db.query(
-    `SELECT id, stage FROM claim_automation_jobs WHERE claim_id = $1 ORDER BY id DESC LIMIT 1`,
+    `SELECT id, stage, checkpoint FROM claim_automation_jobs WHERE claim_id = $1 ORDER BY id DESC LIMIT 1`,
     [claimId],
   )
   const existingStage = String(existing.rows[0]?.stage || "")
-  const shouldRequeue = existingStage === "failed" || (Boolean(options.requeueReopened) && !ACTIVE_AUTOMATION_STAGES.has(existingStage))
+  // Submit may already have filed it: only an operator's Retry (after checking the portal) files it again.
+  const submitMayHaveHappened = String(existing.rows[0]?.checkpoint || "") === SUBMIT_CLICKED_CHECKPOINT
+  const shouldRequeue =
+    !submitMayHaveHappened &&
+    (existingStage === "failed" || (Boolean(options.requeueReopened) && !ACTIVE_AUTOMATION_STAGES.has(existingStage)))
   if (existing.rows[0] && !shouldRequeue) {
     return Number(existing.rows[0].id)
   }
@@ -607,18 +626,21 @@ export async function pollNextAutomationJob(
     const agentId = Number(agentRes.rows[0].id)
 
     // Once submission starts, an expired lease has an unknown external outcome. Never submit it again automatically,
-    // because Meesho may have accepted the claim before the worker lost connectivity.
+    // because the marketplace may have accepted the claim before the worker lost connectivity. A job filed without an
+    // approval step stays in filling_form; its "submitting_clicked" checkpoint says Submit was about to be pressed.
     const uncertainSubmissions = await client.query(
       `UPDATE claim_automation_jobs
        SET stage = 'manual_intervention_required',
+           checkpoint = $1,
            lease_expires_at = NULL,
-           last_error = 'Submission lease expired; verify the Meesho portal before retrying.',
-           manual_action_reason = 'The desktop lost contact during submission. Verify whether Meesho created a ticket before retrying.',
+           last_error = 'Submission lease expired; verify the marketplace portal before retrying.',
+           manual_action_reason = 'The desktop lost contact during submission. Verify whether the marketplace created a ticket before retrying.',
            updated_at = now()
-       WHERE stage = 'submitting'
+       WHERE (stage = 'submitting' OR (stage IN ('downloading_media', 'opening_portal', 'filling_form') AND checkpoint = $1))
          AND lease_expires_at IS NOT NULL
          AND lease_expires_at < now()
        RETURNING id, claim_id`,
+      [SUBMIT_CLICKED_CHECKPOINT],
     )
     for (const row of uncertainSubmissions.rows) {
       await client.query(
@@ -688,16 +710,16 @@ export async function pollNextAutomationJob(
       )
     }
 
-    // Backfill queue jobs for any pre-existing ready Meesho claims in scope that have
+    // Backfill queue jobs for any pre-existing ready claims (automated marketplaces) in scope that have
     // never entered claim_automation_jobs yet (preserves failed/prepared/completed rows).
-    const backfillParams: unknown[] = []
+    const backfillParams: unknown[] = [automationMarketplaces()]
     const backfillScope = accountCondition(scope, "c.marketplace_id", backfillParams)
     await client.query(
       `WITH missing AS (
          SELECT c.id, c.marketplace_id
          FROM claims c
          JOIN marketplaces m ON m.id = c.marketplace_id
-         WHERE LOWER(m.name) = 'meesho'
+         WHERE LOWER(m.name) = ANY($1::text[])
            AND c.status IN ('ready_for_claim', 'reclaim', 'escalated')
            AND ${backfillScope}
            AND NOT EXISTS (
@@ -733,6 +755,8 @@ export async function pollNextAutomationJob(
         .slice(0, 20),
     )
     const skipParam = `$${jobParams.length}::text[]`
+    jobParams.push(automationMarketplaces())
+    const automatedParam = `$${jobParams.length}::text[]`
 
     let job: Record<string, unknown> | null = null
     for (let dupSkip = 0; dupSkip < 50; dupSkip++) {
@@ -745,7 +769,7 @@ export async function pollNextAutomationJob(
          JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
          JOIN expected_returns er ON er.id = rs.expected_return_id
          WHERE j.stage IN ('queued', 'approved')
-           AND LOWER(m.name) = 'meesho'
+           AND LOWER(m.name) = ANY(${automatedParam})
            AND j.attempts < j.max_attempts
            AND (j.next_retry_at IS NULL OR j.next_retry_at <= now())
            -- Filing eligibility allowlist (M8): only claims that are ready to file, being
@@ -1060,7 +1084,7 @@ export async function updateJobProgress(
   try {
     await client.query("BEGIN")
     const currentJob = await client.query(
-      `SELECT j.attempts, j.max_attempts, j.stage, j.agent_id, j.lease_expires_at, c.marketplace_id
+      `SELECT j.attempts, j.max_attempts, j.stage, j.agent_id, j.lease_expires_at, j.checkpoint, c.marketplace_id
        FROM claim_automation_jobs j
        JOIN claims c ON c.id = j.claim_id
        WHERE j.id = $1
@@ -1083,16 +1107,21 @@ export async function updateJobProgress(
     const attempts = Number(currentJob.rows[0].attempts || 0)
     const maxAttempts = Number(currentJob.rows[0].max_attempts || 3)
     const rawReason = String(data.manualActionReason || data.logMessage || "Desktop automation attempt failed.").trim()
-    const retryAfterFailure = data.stage === "failed" && !isTerminalAttempt(attempts, maxAttempts)
-    const exhaustedToManual = data.stage === "failed" && isTerminalAttempt(attempts, maxAttempts)
+    // Submit may already have been pressed: a retry could file the same claim twice, so a person checks the portal.
+    const submitMayHaveHappened =
+      data.stage === "failed" && (data.checkpoint || String(currentJob.rows[0].checkpoint || "")) === SUBMIT_CLICKED_CHECKPOINT
+    const retryAfterFailure = data.stage === "failed" && !submitMayHaveHappened && !isTerminalAttempt(attempts, maxAttempts)
+    const exhaustedToManual = data.stage === "failed" && !submitMayHaveHappened && isTerminalAttempt(attempts, maxAttempts)
     const storedStage = retryAfterFailure
       ? "queued"
-      : exhaustedToManual
+      : exhaustedToManual || submitMayHaveHappened
         ? "manual_intervention_required"
         : data.stage
-    const finalManualReason = exhaustedToManual
-      ? (rawReason.startsWith("Failed after ") ? rawReason : `Failed after ${attempts} attempts: ${rawReason}`)
-      : data.manualActionReason
+    const finalManualReason = submitMayHaveHappened
+      ? `The desktop stopped after pressing Submit (${rawReason}). Verify whether the marketplace created a ticket before retrying.`
+      : exhaustedToManual
+        ? (rawReason.startsWith("Failed after ") ? rawReason : `Failed after ${attempts} attempts: ${rawReason}`)
+        : data.manualActionReason
 
     const newLog = data.logMessage
       ? JSON.stringify([{ timestamp: new Date().toISOString(), level: "info", message: data.logMessage }])
@@ -1121,7 +1150,7 @@ export async function updateJobProgress(
       setClauses.push(`last_error = $${params.length}`)
       setClauses.push(`failure_reason = $${params.length}`)
       setClauses.push("agent_id = NULL")
-    } else if (exhaustedToManual) {
+    } else if (exhaustedToManual || submitMayHaveHappened) {
       params.push(finalManualReason || rawReason)
       setClauses.push(`last_error = $${params.length}`)
       setClauses.push(`failure_reason = $${params.length}`)
@@ -2679,7 +2708,7 @@ export async function updateExistingClaimForSubmission(
     const scanId = Number(row.receipt_scan_id)
 
     const jobRes = await client.query(
-      `SELECT id, stage, marketplace_claim_id, lease_expires_at
+      `SELECT id, stage, checkpoint, marketplace_claim_id, lease_expires_at
        FROM claim_automation_jobs
        WHERE claim_id = $1
        ORDER BY id DESC
@@ -2905,10 +2934,12 @@ export async function updateExistingClaimForSubmission(
       )
     }
 
-    // Ensure Meesho desktop queue reflects the updated claim cleanly instead of keeping a stale prepared/approved/failed stage
+    // Ensure the desktop queue reflects the updated claim cleanly instead of keeping a stale prepared/approved/failed stage
     if (
-      mktLower === "meesho" &&
+      automationMarketplaces().includes(mktLower) &&
       latestJob &&
+      jobStage !== "submitting" &&
+      String(latestJob.checkpoint || "") !== SUBMIT_CLICKED_CHECKPOINT &&
       (updatedIssue || requeueableStatuses.has(currentStatus) || ["prepared", "approved", "failed", "manual_intervention_required", "not_eligible"].includes(jobStage))
     ) {
       if (jobStage === "queued" || jobStage === "approved" || jobStage === "prepared" || jobStage === "failed" || jobStage === "manual_intervention_required" || jobStage === "not_eligible" || (LEASED_JOB_STAGES.has(jobStage) && !leaseValid)) {

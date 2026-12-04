@@ -31,6 +31,7 @@ import {
   completeJobSubmission,
   pollNextAutomationJob,
   retryAutomationJob,
+  updateJobProgress,
 } from "../claim-automation-service.js"
 import {
   enrollUntrackedClaims,
@@ -115,7 +116,7 @@ async function makeJob(claimId: number, credentialId: number, stage: string): Pr
 }
 
 async function jobRow(jobId: number): Promise<Record<string, unknown>> {
-  const res = await pool.query(`SELECT stage, marketplace_claim_id, agent_id FROM claim_automation_jobs WHERE id = $1`, [jobId])
+  const res = await pool.query(`SELECT stage, checkpoint, marketplace_claim_id, agent_id FROM claim_automation_jobs WHERE id = $1`, [jobId])
   return res.rows[0]
 }
 
@@ -253,6 +254,22 @@ test("db: an expired lease cannot complete; the next poll parks the job", { skip
   assert.equal(afterPoll, null, "nothing is leasable while the uncertain job is parked")
   const row = await jobRow(jobId)
   assert.equal(row.stage, "manual_intervention_required", "expired submission lease parks the job instead of re-filing")
+})
+
+test("db: a job whose Submit was pressed is parked when its lease expires, never re-queued", { skip: skip || false }, async () => {
+  const claimId = await makeClaim("CLICKED")
+  const credId = await makeCredential("CLICKED-ACCT", false)
+  const jobId = await makeJob(claimId, credId, "queued")
+  const leased = await pollNextAutomationJob(pool, agentUuid1, scope)
+  assert.ok(leased)
+  assert.equal(leased.jobId, jobId)
+  await updateJobProgress(pool, jobId, { stage: "filling_form", checkpoint: "submitting_clicked", logMessage: "SYN-clicked" }, agent1)
+  await pool.query(`UPDATE claim_automation_jobs SET lease_expires_at = now() - INTERVAL '1 minute' WHERE id = $1`, [jobId])
+  const afterPoll = await pollNextAutomationJob(pool, agentUuid2, scope)
+  assert.equal(afterPoll, null, "the clicked job must not lease again")
+  const row = await jobRow(jobId)
+  assert.equal(row.stage, "manual_intervention_required")
+  assert.equal(row.checkpoint, "submitting_clicked")
 })
 
 test("db: an auto-submit account completes from a live prepare lease", { skip: skip || false }, async () => {

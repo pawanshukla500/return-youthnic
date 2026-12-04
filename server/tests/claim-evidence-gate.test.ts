@@ -67,9 +67,9 @@ test("held panels (3.1): skipped marketplaces bind as a parameter and exclude on
   const found = queries.find((q) => q.sql.includes("FROM claim_automation_jobs j"))
   assert.ok(found)
   assert.match(found.sql, /AND NOT \(j\.stage = 'queued' AND LOWER\(m\.name\) = ANY\(\$2::text\[\]\)\)/)
-  assert.deepEqual(found.params, [[3], ["meesho", "myntra vb"]], "account scope stays bound; names are trimmed and lower-cased")
+  assert.deepEqual(found.params, [[3], ["meesho", "myntra vb"], ["meesho"]], "account scope stays bound; names are trimmed and lower-cased; then the automated marketplaces")
   // An old desktop sends nothing: the list is empty and every eligible job still leases.
   const old = gatePool(null)
   await pollNextAutomationJob(old.pool, "SYN-agent-uuid", SCOPE)
-  assert.deepEqual(old.queries.find((q) => q.sql.includes("FROM claim_automation_jobs j"))?.params, [[]])
+  assert.deepEqual(old.queries.find((q) => q.sql.includes("FROM claim_automation_jobs j"))?.params, [[], ["meesho"]])
 })

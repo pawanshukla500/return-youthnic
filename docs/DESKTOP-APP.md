@@ -50,9 +50,15 @@ running in the tray.
 2. The **Dashboard** lists the six panels in order: Meesho, Flipkart, Amazon,
    Myntra VB, Myntra EJ, Ajio.
 3. Per panel: enter the supplier ID + password (or leave blank to reuse the
-   bot login saved on the web), Save, then **Connect**. The supplier page
-   opens as a supplier tab inside this app window — complete OTP/CAPTCHA
-   yourself, then switch back to the dashboard. Cookies are saved on this PC.
+   bot login saved on the web), Save, then **Connect** (or **Test login**). The
+   supplier page opens as a supplier tab inside this app window with the saved
+   ID and password **filled in, never submitted**: you click **Log in** yourself
+   (and type any OTP/CAPTCHA) within about 3 minutes, so the portal sees a
+   person signing in. Cookies are then saved on this PC, one browser profile per
+   panel (Myntra VB and Myntra EJ never share cookies).
+   The same rule applies when a session expires during filing: the claim stops
+   with `login_required`, the form is filled, and the claim continues on its own
+   once you click **Log in** in the Browsers tab.
 4. The counter tracks `X of 6 connected`. A panel whose session expires drops
    back to Connect with "ID saved — sign in again".
 5. Supplier passwords are stored encrypted on the server; the operator token
@@ -198,7 +204,21 @@ while a check is open: both use the same supplier browser profile.
 
 A job is never marked submitted from a screenshot alone. Duplicate filing is
 prevented by server-side leases + bounded attempts; an uncertain submission
-stops for manual reconciliation instead of retrying blind.
+stops for manual reconciliation instead of retrying blind. Just before pressing
+Submit the desktop records the `submitting_clicked` checkpoint on the server
+(and does not press Submit when the server did not record it, unless the job
+holds an approved submission lease). From then on the job is never queued
+again on its own: a crash, a reported failure, a lease expiry or a claim edit
+sends it to **Manual required** ("verify whether the marketplace created a
+ticket"), and only an operator's **Retry** files it again.
+
+**Which marketplaces the server queues for the desktop** is the
+`CLAIM_AUTOMATION_MARKETPLACES` server setting (lower-case marketplace names,
+comma separated, in the server's env file on the VPS; a deploy keeps keys it
+does not send). It is `meesho` until a marketplace's filing has been verified on its
+live portal, for example `meesho,flipkart,myntra vb,myntra ej`. Accounts other
+than Meesho still wait for approval before Submit unless the Admin turns
+approval off for that supplier login.
 
 **Ticket status reading exists for Meesho.** `desktop-agent/src/marketplaces/meesho.ts` implements `checkClaimStatus()` by opening the ticket's own deep link (`…/support/ticket/{ticketId}`) and classifying the page deterministically across priority tiers (terminal verdicts before progress/action-required states before open state, preferring status chips inside each tier; bare `"Resolved"` is never auto-treated as approval without payout/approval wording), with the Support ticket-table DOM reader as the fallback. All other panels use the shared default that answers "not implemented", which stops the follow-up for that panel instead of guessing. Once the status page for another marketplace is described, that marketplace implements `checkClaimStatus()` and its tickets start being tracked automatically.
 
