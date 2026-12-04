@@ -33,7 +33,7 @@ object EvidenceUploads {
     fun workName(claimId: Int, fileName: String): String = "claim-evidence-$claimId-$fileName"
 
     /** Slots that hold one file: a new capture replaces the old one, whose file ClaimCaptureActivity deletes. */
-    val REPLACED_SLOTS: Set<String> = setOf("unboxing_video", "reverse_waybill", "barcode_image")
+    val REPLACED_SLOTS: Set<String> = setOf("unboxing_video", "reverse_waybill", "barcode_image", "item_serial_number")
 
     /**
      * True when a slot holding [count] files, plus [beingSaved] camera photos still being shrunk into it, may take one

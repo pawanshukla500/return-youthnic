@@ -119,6 +119,9 @@ object ClaimMarketplaceConfig {
     /** True for the Flipkart 2-section Claim Image Store (Shipping Label + Evidence Images, min 4). */
     fun isTwoSection(spec: MarketplaceSpec): Boolean = spec.key == Key.FLIPKART
 
+    /** True for the Amazon 3-category SAFE-T Claim Image Store (Contents + Package/Label + Serial, no video). */
+    fun isThreeSection(spec: MarketplaceSpec): Boolean = spec.key == Key.AMAZON
+
     val AMAZON_ISSUES: List<IssueOption> = listOf(
         IssueOption("wrong_return", "Wrong / Different Item Returned"),
         IssueOption("missing_items", "Missing Item / Empty Package"),
@@ -306,10 +309,45 @@ object ClaimMarketplaceConfig {
     }
 
     /**
+     * Amazon SAFE-T evidence categories (portal-matched, schema-claim-automation.sql):
+     * Contents of the Return (max 2) + Returned Package with Shipping Label (max 2) + Serial Number (max 1, optional).
+     */
+    val AMAZON_SAFE_FIELDS: List<ClaimFieldTemplate> = listOf(
+        ClaimFieldTemplate(
+            fieldKey = "return_contents",
+            fieldLabel = "Contents of the Return",
+            fieldType = "image",
+            required = true,
+            minCount = 1,
+            maxCount = 2,
+            maxFileSizeMb = 25
+        ),
+        ClaimFieldTemplate(
+            fieldKey = "return_package_with_shipping_label",
+            fieldLabel = "Returned Package with Shipping Label",
+            fieldType = "image",
+            required = true,
+            minCount = 1,
+            maxCount = 2,
+            maxFileSizeMb = 25
+        ),
+        ClaimFieldTemplate(
+            fieldKey = "item_serial_number",
+            fieldLabel = "Serial Number of the Item",
+            fieldType = "image",
+            required = false,
+            minCount = 0,
+            maxCount = 1,
+            maxFileSizeMb = 25
+        )
+    )
+
+    /**
      * Standard evidence fields matching the server's seeded templates:
      *  - Meesho: schema-meesho-claims.sql (5 slots, 25 MB video limit)
      *  - Flipkart: 2-section store — Evidence Images min 4 + Shipping Label (no video), schema-claim-automation.sql
-     *  - Myntra VB, Myntra EJ, Amazon, Ajio: schema-claim-automation.sql 5 slots (100 MB video limit; mobile records 480p SD <= 25 MB)
+     *  - Amazon: 3-category SAFE-T — Contents (max 2) + Package/Label (max 2) + Serial (max 1, optional, no video), schema-claim-automation.sql
+     *  - Myntra VB, Myntra EJ, Ajio: schema-claim-automation.sql 5 slots (100 MB video limit; mobile records 480p SD <= 25 MB)
      */
     fun defaultEvidenceFieldsFor(spec: MarketplaceSpec): List<ClaimFieldTemplate> {
         if (spec.key == Key.MEESHO) {
@@ -382,6 +420,9 @@ object ClaimMarketplaceConfig {
                     maxFileSizeMb = 25
                 )
             )
+        }
+        if (spec.key == Key.AMAZON) {
+            return AMAZON_SAFE_FIELDS
         }
         return listOf(
             ClaimFieldTemplate(

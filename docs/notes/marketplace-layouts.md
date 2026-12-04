@@ -173,6 +173,35 @@ The return-file layout above is import history; the claim side today is the
 - **Camera:** 4:3 output and a 4:3 preview that prefers 640×480 (shared
   with other marketplaces; falls back to the closest supported size).
 
+### Amazon SAFE-T claim flow (as shipped, this APK / desktop 1.3.33)
+
+The Amazon claim side is the 3-category SAFE-T Image Store. Exact behaviour lives in
+`android/.../claim/ClaimMarketplaceConfig.kt` (mobile),
+`server/claim-automation-service.ts` (reasons) +
+`server/schema-claim-automation.sql` (template), and
+`desktop-agent/src/marketplaces/amazon.ts` (desktop bot).
+
+- **Capture:** exactly three slots — Contents of the Return (max 2), Returned Package
+  with Shipping Label (max 2), Serial Number of the Item (max 1, optional). One shutter:
+  capture, save, immediately ready for the next. The studio switches to the next category
+  when the current one is full. No Auto-Snap, Done, or video.
+- **UI:** the standard claim form (tabs, State/Packet/Title stay visible). Issue Area is a
+  single dropdown (no Area→Type split). Evidence cards bind the three SAFE-T fields.
+- **SAFE-T mapping:** Wrong → `Wrong / Different Item Returned`, Missing →
+  `Missing Item / Empty Package`, Damaged → `Damaged / Defective Return`,
+  Used → `Used / Unsellable Item Returned`, wrong-barcode →
+  `Wrong Barcode / LPN Mismatch`. Internal codes and portal labels are stored separately;
+  unmapped codes pause for manual review.
+- **Description:** SAFE-T bodies name the Order + SKU and reference the categorized
+  photographs (contents; package with shipping label; serial where applicable) — no video
+  references. Editable, validated to the portal limit, stored verbatim for the desktop bot.
+- **Desktop:** assisted filing to the SAFE-T form (contents/package/serial uploads,
+  JPEG/PNG, max 2/2/1; unknown inputs pause for manual review); follows the job's
+  approval setting (prepare vs submit); the SAFE-T Claim ID is stored and synced. Ticket follow-ups are not
+  implemented for Amazon.
+- **Camera:** 4:3 output and a 4:3 preview that prefers 640×480 (shared with other
+  marketplaces; falls back to the closest supported size).
+
 ## Meesho (verified on the file)
 
 - **Rows:** 1,708 data rows, 22 columns.

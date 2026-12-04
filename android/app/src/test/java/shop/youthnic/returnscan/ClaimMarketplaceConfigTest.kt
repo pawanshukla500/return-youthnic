@@ -168,7 +168,7 @@ class ClaimMarketplaceConfigTest {
         )
         assertEquals(25, meeshoFields.first { it.fieldKey == "unboxing_video" }.maxFileSizeMb)
 
-        for (name in listOf("Myntra VB", "Myntra EJ", "Amazon", "Ajio")) {
+        for (name in listOf("Myntra VB", "Myntra EJ", "Ajio")) {
             val fields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName(name))
             assertEquals(
                 "$name standard 5 slots",
@@ -189,6 +189,25 @@ class ClaimMarketplaceConfigTest {
         assertTrue(ClaimMarketplaceConfig.isTwoSection(ClaimMarketplaceConfig.fromName("Flipkart")))
         assertFalse(ClaimMarketplaceConfig.isTwoSection(ClaimMarketplaceConfig.MEESHO))
         assertFalse(ClaimMarketplaceConfig.isTwoSection(ClaimMarketplaceConfig.fromName("Amazon")))
+        assertTrue(ClaimMarketplaceConfig.isThreeSection(ClaimMarketplaceConfig.fromName("Amazon")))
+        assertFalse(ClaimMarketplaceConfig.isThreeSection(ClaimMarketplaceConfig.fromName("Flipkart")))
+
+        val amazonFields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName("Amazon"))
+        assertEquals(
+            listOf("return_contents", "return_package_with_shipping_label", "item_serial_number"),
+            amazonFields.map { it.fieldKey }
+        )
+        assertEquals("Contents of the Return", amazonFields[0].fieldLabel)
+        assertEquals("Returned Package with Shipping Label", amazonFields[1].fieldLabel)
+        assertEquals("Serial Number of the Item", amazonFields[2].fieldLabel)
+        assertTrue(amazonFields[0].required)
+        assertTrue(amazonFields[1].required)
+        assertFalse(amazonFields[2].required)
+        assertEquals(2, amazonFields[0].maxCount)
+        assertEquals(2, amazonFields[1].maxCount)
+        assertEquals(1, amazonFields[2].maxCount)
+        assertTrue(amazonFields.all { it.fieldType == "image" })
+        assertTrue(amazonFields.none { it.fieldType == "video" })
     }
 
     @Test
@@ -196,21 +215,18 @@ class ClaimMarketplaceConfigTest {
         val fields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName("Amazon"))
 
         assertEquals(
-            "Image of product received",
+            "Contents of the Return",
             ClaimMarketplaceConfig.missingRequiredFieldLabel(fields, emptyMap())
         )
         assertEquals(
-            "Reverse Waybill",
-            ClaimMarketplaceConfig.missingRequiredFieldLabel(fields, mapOf("product_images" to 2))
+            "Returned Package with Shipping Label",
+            ClaimMarketplaceConfig.missingRequiredFieldLabel(fields, mapOf("return_contents" to 2))
         )
-        assertEquals(
-            "Unpacking Video",
-            ClaimMarketplaceConfig.missingRequiredFieldLabel(fields, mapOf("product_images" to 2, "reverse_waybill" to 1))
-        )
+        // The optional serial slot never blocks readiness.
         assertNull(
             ClaimMarketplaceConfig.missingRequiredFieldLabel(
                 fields,
-                mapOf("product_images" to 1, "reverse_waybill" to 1, "unboxing_video" to 1)
+                mapOf("return_contents" to 1, "return_package_with_shipping_label" to 1)
             )
         )
 
@@ -228,15 +244,15 @@ class ClaimMarketplaceConfigTest {
             ClaimMarketplaceConfig.missingRequiredFieldLabel(
                 fields,
                 emptyMap(),
-                mapOf("product_images" to 1, "reverse_waybill" to 1, "unboxing_video" to 1)
+                mapOf("return_contents" to 1, "return_package_with_shipping_label" to 1)
             )
         )
         assertEquals(
-            "Unpacking Video",
+            "Returned Package with Shipping Label",
             ClaimMarketplaceConfig.missingRequiredFieldLabel(
                 fields,
                 emptyMap(),
-                mapOf("product_images" to 2, "reverse_waybill" to 1)
+                mapOf("return_contents" to 2)
             )
         )
 
