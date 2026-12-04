@@ -217,14 +217,60 @@ describe("FlipkartAutomation execution flow", () => {
       async setFileInputFiles() { return true },
       async close() {},
     } as unknown as SupplierBrowserApi
+    // Auto-submit account (no approval): the prepare run continues to Submit, so it needs the server's record first.
     const fk = new FlipkartAutomation(mockBrowser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir)
     fk.setProgressReporter(async (chk) => {
       if (chk === "submitting_clicked") throw new Error("SYN progress POST failed")
     })
-    const result = await fk.execute("submit")
+    const result = await fk.execute("prepare")
     assert.equal(result.success, false)
     assert.equal(result.checkpoint, "submit_not_recorded")
     assert.equal(submitPressed, false, "Submit must not be pressed without the server's record")
+  })
+
+  it("an approved claim (submitting lease) is still submitted when the server refuses the checkpoint", async () => {
+    // The real server answers 409 to any progress report with stage "submitting"; the lease itself protects the claim.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-approved-"))
+    let submitPressed = false
+    const mockBrowser = {
+      profileDirectory: tmpDir,
+      async connectToPage() {},
+      async send() { return {} },
+      async navigate() {},
+      async evaluate(script: string) {
+        if (script.includes("isSubmitText")) {
+          submitPressed = true
+          return true
+        }
+        if (script.includes("Boolean(document.querySelector")) return true
+        if (script.includes("window.location.href")) return submitPressed ? "https://seller.flipkart.com/claim-success" : "https://seller.flipkart.com/index.html#dashboard/returns-v2"
+        if (script.includes("document.body")) return submitPressed ? "SPF Claim Submitted. Incident ID: IN202611229977." : "Seller Hub Returns OD9876543210123 Raise SPF"
+        return false
+      },
+      async captureScreenshot(outputPath: string) {
+        fs.writeFileSync(outputPath, Buffer.alloc(100))
+        return outputPath
+      },
+      async detectCaptchaOrOtp() { return { challengeDetected: false } },
+      async delay() {},
+      async humanType() { return true },
+      async humanClick() { return true },
+      async clickByTextIncludes() { return true },
+      async clickByExactText() { return true },
+      async clickVisibleLabel() { return true },
+      async clickLabelInDom() { return { clicked: true, href: "" } },
+      async uploadViaChooser() { return true },
+      async setFileInputFiles() { return true },
+      async close() {},
+    } as unknown as SupplierBrowserApi
+    const fk = new FlipkartAutomation(mockBrowser, makeBundle({}, true), makeEvidenceSet(tmpDir), tmpDir)
+    fk.setProgressReporter(async () => {
+      throw new Error("HTTP 409: The submitting state is granted only by the queue lease")
+    })
+    const result = await fk.execute("submit")
+    assert.equal(submitPressed, true)
+    assert.equal(result.stage, "completed")
+    assert.equal(result.marketplaceClaimId, "IN202611229977")
   })
 
   it("fills the saved login and leaves the Log in click to a person", async () => {

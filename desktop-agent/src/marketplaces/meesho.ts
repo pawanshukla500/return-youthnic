@@ -1102,7 +1102,10 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
 
     // The server records "submitting_clicked" before Submit is pressed: if this run stops after the click, the claim
     // goes to a person instead of being filed a second time. No record, no click.
-    if (!(await this.reportCheckpoint("submitting_clicked", "Pressing Submit on the Meesho form; a retry must not file it again."))) {
+    // An approved claim already holds the server's "submitting" lease, which the server sends to a person if the run
+    // stops, so only an auto-submit run (no approval) must have this record before it may press Submit.
+    const submitRecorded = await this.reportCheckpoint("submitting_clicked", "Pressing Submit on the Meesho form; a retry must not file it again.")
+    if (action !== "submit" && !submitRecorded) {
       return {
         success: false,
         stage: "manual_intervention_required",

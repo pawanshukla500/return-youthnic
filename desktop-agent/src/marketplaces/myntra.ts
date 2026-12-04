@@ -351,7 +351,10 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     const preUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
     const preText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
     const shownBefore = extractMyntraTicketId(preUrl, preText, this.job.claim.orderNumber)
-    if (!(await this.reportCheckpoint("submitting_clicked", `Pressing Submit on the ${this.marketplaceName} SPF form; a retry must not file it again.`))) {
+    // An approved claim already holds the server's "submitting" lease, which the server sends to a person if the run
+    // stops, so only an auto-submit run (no approval) must have this record before it may press Submit.
+    const submitRecorded = await this.reportCheckpoint("submitting_clicked", `Pressing Submit on the ${this.marketplaceName} SPF form; a retry must not file it again.`)
+    if (action !== "submit" && !submitRecorded) {
       return {
         success: false,
         stage: "manual_intervention_required",

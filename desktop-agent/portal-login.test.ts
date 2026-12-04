@@ -348,7 +348,7 @@ test("completePortalLogin fills only the ID on the first page of a two-step logi
     sessionDir: dir,
   })
   assert.equal(res.loginRequired, true)
-  assert.match(res.message, /Click Next/)
+  assert.match(res.message, /click Next, type the password/)
   assert.equal(calls.typed.length, 1)
   assert.equal(calls.typed[0].includes('type="password"'), false)
   assert.equal(calls.clicks, 0)

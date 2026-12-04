@@ -268,7 +268,7 @@ export async function completePortalLogin(
       const landing = await browser.evaluate<boolean>(`Boolean(document.querySelector('#loginbutton, a[href*="/login"]'))`)
       // The landing page's Log in link only opens the login form (no credentials are sent), so the bot may click it.
       // Wait briefly before clicking #loginbutton on initial load so a valid cookie redirect settles untouched.
-      if (landing && Date.now() - startedAt >= 2000) {
+      if (landing && !typedUser && !typedPassword && Date.now() - startedAt >= 2000) {
         const alreadyAfterGrace = await loggedIn(browser, input.marketplace)
         if (!alreadyAfterGrace) {
           await browser.humanClick('#loginbutton, a[href*="/login"]')
@@ -319,7 +319,7 @@ export async function completePortalLogin(
           loginRequired: true,
           message: typedPassword
             ? `${input.marketplace} needs a login: the saved ID and password are filled in. Click Log in in the Browsers tab (and enter any code); the claim continues automatically.`
-            : `${input.marketplace} needs a login: the saved ID is filled in. Click Next, then Log in, in the Browsers tab; the claim continues automatically.`,
+            : `${input.marketplace} needs a login: the saved ID is filled in. In the Browsers tab click Next, type the password and click Log in; the claim continues automatically.`,
         }
       }
       logger.info(`${input.marketplace}: the saved login is filled in. Click ${typedPassword ? "Log in" : "Next"} in the supplier window; the cookies are saved once the panel opens.`)
@@ -383,7 +383,9 @@ export async function completePortalLogin(
   return {
     ok: false,
     loginRequired: true,
-    message: `${input.marketplace} did not finish signing in. The saved login was filled in; click Log in in the supplier browser window so the cookies can be saved.`,
+    message: typedPassword || typedUser
+      ? `${input.marketplace} did not finish signing in. The saved login was filled in; click Log in in the supplier browser window so the cookies can be saved.`
+      : `${input.marketplace} did not finish signing in. Open the login page in the supplier browser window and sign in so the cookies can be saved.`,
   }
 }
 
