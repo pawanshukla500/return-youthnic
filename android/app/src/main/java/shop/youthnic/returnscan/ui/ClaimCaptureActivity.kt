@@ -1071,6 +1071,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             fields
         }
         // Flipkart 2-section store: only Evidence Images + Shipping Label, evidence minimum 4 even if a stale server template still says 1.
+        // Amazon SAFE-T store: only the 3 portal categories, even if a stale server template still names the old 5 slots.
         val effectiveFields = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
             listOf(
                 baseFields.find { it.fieldKey == "product_images" }?.copy(minCount = maxOf(4, baseFields.find { it.fieldKey == "product_images" }?.minCount ?: 4))
@@ -1078,6 +1079,10 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 baseFields.find { it.fieldKey == "reverse_waybill" }
                     ?: ClaimMarketplaceConfig.defaultEvidenceFieldsFor(selectedMarketplace).first { it.fieldKey == "reverse_waybill" }
             )
+        } else if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) {
+            ClaimMarketplaceConfig.AMAZON_SAFE_FIELDS.map { safe ->
+                baseFields.find { it.fieldKey == safe.fieldKey }?.copy(minCount = safe.minCount, maxCount = safe.maxCount) ?: safe
+            }
         } else {
             baseFields
         }
