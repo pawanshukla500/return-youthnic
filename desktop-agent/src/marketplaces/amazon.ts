@@ -125,14 +125,26 @@ export function isAmazonDescriptionVerified(fieldValue: string, expected: string
   return actual.includes(want)
 }
 
-/** Description fields, most specific first; generic textarea is the last resort. */
-export const AMAZON_DESCRIPTION_SELECTOR =
-  'textarea[name*="description" i], textarea[id*="description" i], textarea[placeholder*="description" i], input[name*="description" i], textarea[placeholder*="remarks" i], textarea[aria-label*="description" i], textarea'
+/**
+ * Description fields, tried in order. A comma list never prioritizes by
+ * list order, so the caller probes each selector in sequence and the generic
+ * textarea is only ever the last resort.
+ */
+export const AMAZON_DESCRIPTION_SELECTORS = [
+  'textarea[name*="description" i]',
+  'textarea[id*="description" i]',
+  'textarea[placeholder*="description" i]',
+  'input[name*="description" i]',
+  'textarea[placeholder*="remarks" i]',
+  'textarea[aria-label*="description" i]',
+  'textarea',
+]
 
 /**
- * JavaScript that clicks a SAFE-T trigger bound to the searched order: the
- * trigger's own ancestor row must name the order, otherwise nothing is
- * clicked and the caller pauses for manual review.
+ * JavaScript that clicks a SAFE-T trigger bound to the searched order. Only
+ * the trigger's closest row-like ancestor counts: wrappers such as tbody or
+ * table can contain a sibling row naming the order, so a generic ancestor
+ * walk could click another order's action. Nothing is clicked otherwise.
  */
 export function amazonOrderBoundTriggerScript(orderNumber: string): string {
   return `(() => {
@@ -143,21 +155,30 @@ export function amazonOrderBoundTriggerScript(orderNumber: string): string {
     });
     for (const trigger of triggers) {
       if (trigger.getBoundingClientRect().width <= 0) continue;
-      let node = trigger;
-      for (let i = 0; i < 6 && node; i++) {
-        if ((node.textContent || '').includes(order)) {
-          trigger.click();
-          return true;
-        }
-        node = node.parentElement;
-      }
       const row = trigger.closest('tr, li, article, [class*="row"], [class*="item"], [class*="card"]');
-      if (row && (row.textContent || '').includes(order)) {
-        trigger.click();
-        return true;
-      }
+      if (!row) continue;
+      if (!(row.textContent || '').includes(order)) continue;
+      trigger.click();
+      return true;
     }
     return false;
+  })()`
+}
+
+/**
+ * JavaScript returning the text of the opened form/dialog/modal, falling back
+ * to the whole page only when no form-like element exists. Scoping to the
+ * opened form stops a results list behind it from satisfying the order check.
+ */
+export function amazonFormTextScript(): string {
+  return `(() => {
+    const cands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
+      .filter((el) => el.getBoundingClientRect().width > 0);
+    if (cands.length > 0) {
+      cands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
+      return cands[0].innerText || '';
+    }
+    return document.body ? document.body.innerText : '';
   })()`
 }
 
@@ -315,7 +336,7 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
 
     if (safeTFormOpen) {
       await this.delay(2000)
-      const formText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
+      const formText = await this.browser.evaluate<string>(amazonFormTextScript()).catch(() => "")
       if (!isAmazonOrderVerified(formText, this.job.claim.orderNumber)) {
         const shot = path.join(this.workDir, `form-order-unverified-amazon-${this.job.jobId}.png`)
         await this.browser.captureScreenshot(shot)
@@ -347,10 +368,16 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       `Issue: ${issueLabel}\nPlease approve SAFE-T reimbursement. ` +
       `Photographs: return contents, returned package with shipping label, and item serial number where applicable.\n\nRegards,\nReturn Team`
 
-    const hasDesc = await this.waitForSelector(AMAZON_DESCRIPTION_SELECTOR, 5000)
-    const descEntered = hasDesc ? await this.humanType(AMAZON_DESCRIPTION_SELECTOR, description) : false
-    const descValue = descEntered
-      ? await this.browser.evaluate<string>(`(() => { const el = document.querySelector(${JSON.stringify(AMAZON_DESCRIPTION_SELECTOR)}); return el ? (el.value || '') : ''; })()`).catch(() => "")
+    let descSelector: string | null = null
+    for (const sel of AMAZON_DESCRIPTION_SELECTORS) {
+      if (await this.waitForSelector(sel, 800)) {
+        descSelector = sel
+        break
+      }
+    }
+    const descEntered = descSelector ? await this.humanType(descSelector, description) : false
+    const descValue = descEntered && descSelector
+      ? await this.browser.evaluate<string>(`(() => { const el = document.querySelector(${JSON.stringify(descSelector)}); return el ? (el.value || '') : ''; })()`).catch(() => "")
       : ""
     if (!descEntered || !isAmazonDescriptionVerified(descValue, description)) {
       const shot = path.join(this.workDir, `description-failed-amazon-${this.job.jobId}.png`)

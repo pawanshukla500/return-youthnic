@@ -3,6 +3,8 @@ import assert from "node:assert/strict"
 import {
   AMAZON_SAFE_T_ISSUE_LABELS,
   AMAZON_SAFE_T_LIMITS,
+  AMAZON_DESCRIPTION_SELECTORS,
+  amazonFormTextScript,
   amazonOrderBoundTriggerScript,
   detectAmazonEarlyBlocker,
   extractAmazonClaimId,
@@ -157,11 +159,23 @@ describe("Amazon SAFE-T order verification", () => {
     assert.equal(isAmazonOrderVerified("Order 403-7281901-3315502", "   "), false)
   })
 
-  it("binds the SAFE-T trigger to a row naming the order", () => {
+  it("binds the SAFE-T trigger to its closest row naming the order", () => {
     const script = amazonOrderBoundTriggerScript("403-7281901-3315502")
     assert.ok(script.includes("403-7281901-3315502"))
     assert.ok(script.includes("safe-t"))
     assert.ok(script.includes("closest"))
+    assert.ok(!script.includes("parentElement"), "no generic ancestor walk that tbody/table could satisfy")
+  })
+
+  it("scopes the form order check to the opened form/dialog", () => {
+    const script = amazonFormTextScript()
+    assert.ok(script.includes('[role="dialog"]'))
+    assert.ok(script.includes("form"))
+  })
+
+  it("keeps the generic textarea as the last description candidate", () => {
+    assert.equal(AMAZON_DESCRIPTION_SELECTORS[AMAZON_DESCRIPTION_SELECTORS.length - 1], "textarea")
+    assert.ok(AMAZON_DESCRIPTION_SELECTORS[0].includes("description"))
   })
 })
 
