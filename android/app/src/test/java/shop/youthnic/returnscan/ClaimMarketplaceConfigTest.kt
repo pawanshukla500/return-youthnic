@@ -137,13 +137,15 @@ class ClaimMarketplaceConfigTest {
             assertEquals("${spec.displayName} missing_component", "missing_items", spec.issues[missingIdx].code)
 
             val wrongIdx = ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "wrong_product")
-            assertEquals("${spec.displayName} wrong_product", "wrong_return", spec.issues[wrongIdx].code)
+            val expectedWrong = if (ClaimMarketplaceConfig.isMyntraSection(spec)) "wrong_return_other_seller" else "wrong_return"
+            assertEquals("${spec.displayName} wrong_product", expectedWrong, spec.issues[wrongIdx].code)
 
             val damagedIdx = ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "damaged_product")
             assertEquals("${spec.displayName} damaged_product", "damaged_return", spec.issues[damagedIdx].code)
 
             val rtoIdx = ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "sku_change")
-            assertEquals("${spec.displayName} sku_change", "wrong_barcode_rto", spec.issues[rtoIdx].code)
+            val expectedRto = if (ClaimMarketplaceConfig.isMyntraSection(spec)) "wrong_return_other_seller" else "wrong_barcode_rto"
+            assertEquals("${spec.displayName} sku_change", expectedRto, spec.issues[rtoIdx].code)
 
             val usedIdx = ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "used_product")
             assertEquals("${spec.displayName} used_product", "used_product", spec.issues[usedIdx].code)
@@ -152,11 +154,15 @@ class ClaimMarketplaceConfigTest {
             assertEquals(0, ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, null))
         }
 
-        // Myntra-specific non_barcode_rto code maps cleanly on both VB and EJ
+        // Myntra centralized 10: legacy barcode codes resolve to Wrong Other Seller on both VB and EJ.
         val vb = ClaimMarketplaceConfig.fromName("Myntra VB")
         val ej = ClaimMarketplaceConfig.fromName("Myntra EJ")
-        assertEquals("non_barcode_rto", vb.issues[ClaimMarketplaceConfig.mapDetectedIssueIndex(vb, "non_barcode_rto")].code)
-        assertEquals("non_barcode_rto", ej.issues[ClaimMarketplaceConfig.mapDetectedIssueIndex(ej, "non_barcode_rto")].code)
+        assertEquals("wrong_return_other_seller", vb.issues[ClaimMarketplaceConfig.mapDetectedIssueIndex(vb, "non_barcode_rto")].code)
+        assertEquals("wrong_return_other_seller", ej.issues[ClaimMarketplaceConfig.mapDetectedIssueIndex(ej, "non_barcode_rto")].code)
+        assertEquals(10, vb.issues.size)
+        assertEquals(10, ej.issues.size)
+        assertEquals("Partial Return", ClaimMarketplaceConfig.MYNTRA_PORTAL_LABELS["missing_items"])
+        assertEquals("Shortage in Return", ClaimMarketplaceConfig.MYNTRA_PORTAL_LABELS["shortage_in_return"])
     }
 
     @Test
@@ -168,18 +174,36 @@ class ClaimMarketplaceConfigTest {
         )
         assertEquals(25, meeshoFields.first { it.fieldKey == "unboxing_video" }.maxFileSizeMb)
 
-        for (name in listOf("Myntra VB", "Myntra EJ", "Ajio")) {
+        // Ajio keeps the standard 5 slots.
+        val ajioFields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName("Ajio"))
+        assertEquals(
+            "Ajio standard 5 slots",
+            listOf("product_images", "barcode_image", "reverse_waybill", "unboxing_video", "attachments"),
+            ajioFields.map { it.fieldKey }
+        )
+        assertTrue(ajioFields.first { it.fieldKey == "product_images" }.required)
+        assertTrue(ajioFields.first { it.fieldKey == "reverse_waybill" }.required)
+        assertTrue(ajioFields.first { it.fieldKey == "unboxing_video" }.required)
+        assertFalse(ajioFields.first { it.fieldKey == "barcode_image" }.required)
+        assertFalse(ajioFields.first { it.fieldKey == "attachments" }.required)
+
+        // Myntra VB/EJ share one centralized SPF store: Shipping Label + Product & Outer Packing + damaged video.
+        for (name in listOf("Myntra VB", "Myntra EJ")) {
             val fields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName(name))
             assertEquals(
-                "$name standard 5 slots",
-                listOf("product_images", "barcode_image", "reverse_waybill", "unboxing_video", "attachments"),
+                "$name SPF 3 slots",
+                listOf("shipping_label", "product_outer_packing", "damaged_product_outer_packaging_video"),
                 fields.map { it.fieldKey }
             )
-            assertTrue(fields.first { it.fieldKey == "product_images" }.required)
-            assertTrue(fields.first { it.fieldKey == "reverse_waybill" }.required)
-            assertTrue(fields.first { it.fieldKey == "unboxing_video" }.required)
-            assertFalse(fields.first { it.fieldKey == "barcode_image" }.required)
-            assertFalse(fields.first { it.fieldKey == "attachments" }.required)
+            assertTrue(fields.first { it.fieldKey == "shipping_label" }.required)
+            assertTrue(fields.first { it.fieldKey == "product_outer_packing" }.required)
+            assertTrue(fields.first { it.fieldKey == "damaged_product_outer_packaging_video" }.required)
+            assertEquals(5, fields.first { it.fieldKey == "shipping_label" }.maxFileSizeMb)
+            assertEquals(3, fields.first { it.fieldKey == "product_outer_packing" }.maxFileSizeMb)
+            assertEquals(200, fields.first { it.fieldKey == "damaged_product_outer_packaging_video" }.maxFileSizeMb)
+            assertEquals(1, fields.first { it.fieldKey == "shipping_label" }.maxCount)
+            assertEquals(10, fields.first { it.fieldKey == "product_outer_packing" }.maxCount)
+            assertTrue(ClaimMarketplaceConfig.isMyntraSection(ClaimMarketplaceConfig.fromName(name)))
         }
 
         val flipkartFields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName("Flipkart"))

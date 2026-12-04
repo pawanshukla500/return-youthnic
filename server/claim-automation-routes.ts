@@ -483,7 +483,7 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
         screenshotPath: text(body.screenshotPath),
         notes: text(body.notes),
       }, scopeOf(req), { operatorOverride: true })
-      await purgeFiledClaimEvidenceFor(getPool(), "claim_automation_jobs", id)
+      await purgeFiledClaimEvidenceFor(getPool(), "claim_automation_jobs", id, actorOf(req).id)
       publishChange({ kind: "claim.updated", marketplaceId, actorId: actorOf(req).id })
       res.json({ ok: true })
     } catch (error) {

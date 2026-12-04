@@ -2060,12 +2060,14 @@ export type MarketplaceStandardReason = {
 export function normalizeClaimIssueCode(raw: string | null | undefined, isRto: boolean): string | null {
   const detectedRaw = raw ? String(raw).trim().toLowerCase() : null
   if (!detectedRaw) return isRto ? "wrong_barcode_rto" : null
-  if (detectedRaw === "wrong_product" || detectedRaw === "wrong_return") return isRto ? "wrong_barcode_rto" : "wrong_return"
+  if (detectedRaw === "wrong_product") return isRto ? "wrong_barcode_rto" : "wrong_return"
   if (detectedRaw === "missing_component" || detectedRaw === "missing_items" || detectedRaw === "missing_product") return "missing_items"
   if (detectedRaw === "damaged_product" || detectedRaw === "damaged_return") return "damaged_return"
   if (detectedRaw === "used_product") return "used_product"
   if (detectedRaw === "wrong_barcode_rto" || detectedRaw === "sku_change") return "wrong_barcode_rto"
   if (detectedRaw === "non_barcode_rto") return "non_barcode_rto"
+  // Pass through already-normalized codes (Myntra 10-category + legacy wrong_return).
+  if (["wrong_return", "wrong_return_other_seller", "wrong_return_own_product", "stained_product", "damaged_packaging", "shortage_in_return", "empty_box", "fake_product"].includes(detectedRaw)) return detectedRaw
   return null
 }
 
@@ -2096,40 +2098,64 @@ export function buildMarketplaceStandardReasons(
     lower.startsWith("myntra")
       ? [
           {
-            code: "wrong_return",
-            label: "Wrong Customer Return",
-            title: `Wrong Customer Return - Order ${refOrder}`,
-            body: `Received wrong item in ${marketplaceName} return package${skuNote}. Attached product photos, reverse waybill, and unpacking video confirm the mismatch.`,
+            code: "wrong_return_other_seller",
+            label: "Wrong Product — Other Seller",
+            title: `Wrong Returns-Received other seller's product - Order ${refOrder}`,
+            body: `Received other seller's product in ${marketplaceName} return package${skuNote} (Expected qty: ${input.quantity}). Shipping Label and Product & Outer Packing evidence attached; damaged-product video on file.`,
           },
           {
-            code: "missing_items",
-            label: "Missing Item / Components",
-            title: `Missing Item / Components - Order ${refOrder}`,
-            body: `Return package arrived empty or missing item/components for ${marketplaceName}${skuNote} (Expected qty: ${input.quantity}). Attached evidence shows opening condition.`,
-          },
-          {
-            code: "wrong_barcode_rto",
-            label: "Wrong-Barcoded RTO",
-            title: `Wrong-Barcoded RTO - Order ${refOrder}`,
-            body: `Received wrong-barcoded RTO package for ${marketplaceName}${skuNote}. Barcode label does not match our return manifest.`,
-          },
-          {
-            code: "non_barcode_rto",
-            label: "Non-Barcoded RTO",
-            title: `Non-Barcoded RTO - Order ${refOrder}`,
-            body: `Received non-barcoded RTO package for ${marketplaceName}${skuNote}. Attached outer package and unpacking proof.`,
+            code: "wrong_return_own_product",
+            label: "Wrong Product — Own Product",
+            title: `Wrong Returns-Received own product - Order ${refOrder}`,
+            body: `Received own product mismatch in ${marketplaceName} return package${skuNote} (Expected qty: ${input.quantity}). Shipping Label and Product & Outer Packing evidence attached.`,
           },
           {
             code: "damaged_return",
-            label: "Damaged Return",
-            title: `Damaged Return - Order ${refOrder}`,
-            body: `Returned item arrived physically damaged / torn for ${marketplaceName}${skuNote}. Evidence images and unpacking video attached.`,
+            label: "Damaged Product",
+            title: `Damaged Returns - Order ${refOrder}`,
+            body: `Returned item arrived physically damaged for ${marketplaceName}${skuNote} (Expected qty: ${input.quantity}). Shipping Label, Product & Outer Packing photos and damaged-product video attached.`,
+          },
+          {
+            code: "stained_product",
+            label: "Stained Product",
+            title: `Stained Returns - Order ${refOrder}`,
+            body: `Returned item arrived stained for ${marketplaceName}${skuNote} (Expected qty: ${input.quantity}). Shipping Label, Product & Outer Packing photos and damaged-product video attached.`,
+          },
+          {
+            code: "damaged_packaging",
+            label: "Damaged Packaging",
+            title: `Box Damaged - Order ${refOrder}`,
+            body: `Outer box arrived damaged for ${marketplaceName}${skuNote} (Expected qty: ${input.quantity}). Product & Outer Packing photos and damaged-product video attached.`,
+          },
+          {
+            code: "shortage_in_return",
+            label: "Quantity Shortage",
+            title: `Shortage in Return - Order ${refOrder}`,
+            body: `Shortage in ${marketplaceName} return package${skuNote} (Expected qty: ${input.quantity}). Shipping Label and Product & Outer Packing evidence attached.`,
+          },
+          {
+            code: "empty_box",
+            label: "Empty Parcel",
+            title: `Empty Box - Order ${refOrder}`,
+            body: `Empty box received in ${marketplaceName} return${skuNote} (Expected qty: ${input.quantity}). Shipping Label and Product & Outer Packing evidence attached.`,
+          },
+          {
+            code: "fake_product",
+            label: "Fake Product",
+            title: `Fake Returns - Order ${refOrder}`,
+            body: `Fake product received in ${marketplaceName} return${skuNote} (Expected qty: ${input.quantity}). Shipping Label, Product & Outer Packing photos and damaged-product video attached.`,
+          },
+          {
+            code: "missing_items",
+            label: "Missing Components",
+            title: `Partial Return - Order ${refOrder}`,
+            body: `Partial return / missing components in ${marketplaceName} package${skuNote} (Expected qty: ${input.quantity}). Shipping Label and Product & Outer Packing evidence attached.`,
           },
           {
             code: "used_product",
-            label: "Used Product / Tag Loop Broken",
-            title: `Used Product / Tag Missing - Order ${refOrder}`,
-            body: `Returned item shows signs of use, wear, or broken/missing brand tag loop for ${marketplaceName}${skuNote}. Evidence attached.`,
+            label: "Used Product",
+            title: `Used Returns - Order ${refOrder}`,
+            body: `Used product received in ${marketplaceName} return${skuNote} (Expected qty: ${input.quantity}). Shipping Label, Product & Outer Packing photos and damaged-product video attached.`,
           },
         ]
       : lower === "flipkart"

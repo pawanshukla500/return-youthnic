@@ -48,6 +48,8 @@ const run = Date.now().toString(36).toUpperCase()
 const scope: AccountScope = { all: true }
 const SWITCH_OFF = "claim_template.seed_switch_off"
 const FIVE_SLOTS = ["product_images", "barcode_image", "reverse_waybill", "unboxing_video", "attachments"]
+// Myntra SPF store: Shipping Label + Product & Outer Packing + damaged video.
+const MYNTRA_SLOTS = ["shipping_label", "product_outer_packing", "damaged_product_outer_packaging_video"]
 // Flipkart 2-section store (2026-12-03): Evidence Images min 4 + Shipping Label single, no video slot.
 const FLIPKART_SLOTS = ["product_images", "reverse_waybill"]
 // Amazon SAFE-T 3-category store: Contents + Package/Label (max 2 each) + Serial (max 1, optional), no video slot.
@@ -142,8 +144,8 @@ after(async () => {
 
 test("db: Myntra VB, Myntra EJ, Ajio and Flipkart each resolve to one template with the agreed slots", { skip: skip || false }, async () => {
   for (const [name, slots] of [
-    ["Myntra VB", FIVE_SLOTS],
-    ["Myntra EJ", FIVE_SLOTS],
+    ["Myntra VB", MYNTRA_SLOTS],
+    ["Myntra EJ", MYNTRA_SLOTS],
     ["Ajio", FIVE_SLOTS],
     ["Flipkart", FLIPKART_SLOTS],
   ] as const) {
@@ -381,6 +383,12 @@ test("db: all 6 Claim Image Store marketplaces accept claim creation and complet
               { key: "return_package_with_shipping_label", mime: "image/jpeg", ext: ".jpg", hash: `syn-safe2-${run}-${label}` },
               { key: "item_serial_number", mime: "image/jpeg", ext: ".jpg", hash: `syn-safe3-${run}-${label}` },
             ]
+          : name === "Myntra VB" || name === "Myntra EJ"
+            ? [
+                { key: "shipping_label", mime: "image/jpeg", ext: ".jpg", hash: `syn-myn-label-${run}-${label}` },
+                { key: "product_outer_packing", mime: "image/jpeg", ext: ".jpg", hash: `syn-myn-pack-${run}-${label}` },
+                { key: "damaged_product_outer_packaging_video", mime: "video/mp4", ext: ".mp4", hash: `syn-myn-vid-${run}-${label}` },
+              ]
           : [
               { key: "product_images", mime: "image/jpeg", ext: ".jpg", hash: `syn-img-${run}-${label}` },
               { key: "reverse_waybill", mime: "image/jpeg", ext: ".jpg", hash: `syn-way-${run}-${label}` },

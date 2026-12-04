@@ -32,6 +32,9 @@ test("[synthetic] marketplaceClaimTatDays returns portal-specific TAT for all 6 
 
 test("[synthetic] normalizeClaimIssueCode maps bench scan categories for customer returns and RTOs", () => {
   assert.equal(normalizeClaimIssueCode("wrong_product", false), "wrong_return")
+  assert.equal(normalizeClaimIssueCode("wrong_return_other_seller", false), "wrong_return_other_seller")
+  assert.equal(normalizeClaimIssueCode("shortage_in_return", false), "shortage_in_return")
+  assert.equal(normalizeClaimIssueCode("fake_product", false), "fake_product")
   assert.equal(normalizeClaimIssueCode("wrong_product", true), "wrong_barcode_rto")
   assert.equal(normalizeClaimIssueCode("missing_component", false), "missing_items")
   assert.equal(normalizeClaimIssueCode("damaged_product", false), "damaged_return")
@@ -54,8 +57,8 @@ test("[synthetic] buildMarketplaceStandardReasons builds tailored reasons and pr
   }
 
   for (const [mkt, expectedTitleToken, expectedCount] of [
-    ["Myntra VB", "Damaged Return", 6],
-    ["Myntra EJ", "Damaged Return", 6],
+    ["Myntra VB", "Damaged Returns", 10],
+    ["Myntra EJ", "Damaged Returns", 10],
     ["Flipkart", "Flipkart SPF", 5],
     ["Amazon", "Amazon SAFE-T", 5],
     ["Ajio", "Ajio:", 5],
@@ -153,8 +156,8 @@ test("[synthetic] evidenceContentError validates image/video/document headers fo
 test("[synthetic] lookupReturnForClaim returns tailored reasons, TAT, and active template for each of the 6 marketplaces", async () => {
   const cases = [
     { id: 1, name: "Meesho", tat: 7, expectedTitle: "I have received damaged return" },
-    { id: 2, name: "Myntra VB", tat: 7, expectedTitle: "Damaged Return" },
-    { id: 3, name: "Myntra EJ", tat: 7, expectedTitle: "Damaged Return" },
+    { id: 2, name: "Myntra VB", tat: 7, expectedTitle: "Damaged Returns" },
+    { id: 3, name: "Myntra EJ", tat: 7, expectedTitle: "Damaged Returns" },
     { id: 4, name: "Amazon", tat: 15, expectedTitle: "Amazon SAFE-T" },
     { id: 5, name: "Ajio", tat: 7, expectedTitle: "Ajio:" },
     { id: 6, name: "Flipkart", tat: 14, expectedTitle: "Flipkart SPF" },
