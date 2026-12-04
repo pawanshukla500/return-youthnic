@@ -456,7 +456,8 @@ Example of `found`:
         "brandLabel": "",
         "setContents": ""
       }
-    ]
+    ],
+    "obd": { "applicable": false, "remarks": "", "state": "not_applicable", "covers": { "wrong_product": false, "sku_change": false, "size_change": false, "missing_component": false, "damaged_product": false } }
   }
 }
 ```
@@ -467,6 +468,7 @@ Field notes:
 - `csvTrackingId` is the AWB exactly as the file wrote it. `urlTrackingId` is the AWB read from a verified tracking link, or empty.
 - `productSku` is empty when `productSkuSource` is `unresolved`. `marketplaceSkuIdentifier` is empty unless the file had an FNSKU, ASIN, FSN, JioCode or Myntra SKU code column.
 - `orderItemId` is the display identifier when there is one (`displayIdentifierKind` says which), otherwise the order line.
+- `obd` (Flipkart only; `applicable: false` elsewhere): the "OBD Remarks" cells of this AWB's rows in the upload that supplied the lookup row (`upload_rows.row_data->>'obd_remarks'`), exactly as uploaded (distinct non-empty values joined with ` | `). `state` is `blank`, `no_issue` (e.g. `NoIssues`), `recorded` or `unrecognized`. `covers` says, per OBD-checked category, whether the remarks record it: different product (`wrong_product`, `sku_change`, `size_change`), missing (`missing_component`), damage (`damaged_product`). See `classifyObdRemarks` in `server/register-rules.ts`.
 
 Lookup errors: 400 `Enter a tracking ID` for an empty value, and 400 with a message for a scientific-notation value (`... is in scientific notation, so its digits were lost. Scan the label again.`).
 
@@ -487,7 +489,7 @@ The shift counts today's scans of the user's accounts, in IST. Only active categ
 
 ### `POST /api/scan/correct`
 
-Adds an issue to a clear scan that this user just saved, using the same body as `POST /api/scan/complete`. The scan row is kept. A second correction is refused, because the first issue stays on the record. The user's account scope still applies.
+Adds an issue to a clear scan that this user just saved, using the same body as `POST /api/scan/complete`. The scan row is kept. The Flipkart OBD check (`obd` in the response) is recomputed from the saved remarks for the new issues. A second correction is refused, because the first issue stays on the record. The user's account scope still applies.
 
 ### `POST /api/scan/complete`
 
@@ -526,6 +528,7 @@ Rules, all checked before anything is written:
 - A ticket ID must be new. A ticket already in the register is refused with HTTP 409.
 - The scan key identifies the save. A repeated key returns the first result, with `"replayed": true`, and no second scan is made.
 - An AWB that is already received in the same account is refused with HTTP 409.
+- Flipkart Open Box Delivery: the server compares the saved issues with the uploaded OBD remarks (`obdCheckFor`) and stores the result with the scan (`obd_check`, `obd_remarks_snapshot`). It is advisory and never refuses a save, so the return is always recorded for review; the request takes no OBD field. Only `verified` means every OBD-checked issue was recorded during OBD.
 
 Response:
 
@@ -554,6 +557,7 @@ Response:
   "ironSendQty": 0,
   "flyerId": "",
   "flyerState": "not_required",
+  "obd": { "check": "not_applicable", "remarks": "" },
   "shift": { "scanned": "1", "correct": "0", "issues": "1", "accuracy": "0.0%", "progress": 0, "targetLabel": "No daily target set" },
   "claimsBadge": "1"
 }

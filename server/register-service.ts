@@ -28,6 +28,7 @@ import {
   decideLookup,
   describeIssues,
   flyerErrorFor,
+  isFlipkartMarketplace,
   isValidClientKey,
   legFor,
   matchedFieldFor,
@@ -35,6 +36,8 @@ import {
   normalizeFlyer,
   normalizeTicketCode,
   normalizeTracking,
+  obdCheckFor,
+  obdInfoFor,
   productSkuFor,
   productSkuSourceFor,
   registerCsv,
@@ -45,6 +48,8 @@ import {
   type IssuePart,
   type LookupEntry,
   type LookupItemRule,
+  type ObdCheck,
+  type ObdInfo,
   type RawRegisterRow,
   type RegisterRow,
   type ScanSubmission,
@@ -451,6 +456,8 @@ export type LookupShipment = {
   itemSummary: string
   isMulti: boolean
   items: LookupShipmentItem[]
+  // Flipkart Open Box Delivery remarks for this AWB, as uploaded, and which issue categories they record.
+  obd: ObdInfo
 }
 
 export type LookupResponse =
@@ -535,6 +542,21 @@ const ITEMS_SQL = `
   JOIN skus s ON s.id = eri.sku_id
   WHERE eri.expected_return_id = $1
   ORDER BY eri.sort_order, eri.id`
+
+// The exact "OBD Remarks" cells of the upload rows behind one lookup row, in file order. The rows are those of the
+// lookup row's own upload batch, so a later upload never changes what a saved scan was checked against.
+const OBD_REMARKS_SQL = `
+  SELECT ur.row_data->>'obd_remarks' AS remarks
+  FROM expected_returns er
+  JOIN upload_rows ur ON ur.upload_batch_id = er.upload_batch_id AND ur.tracking_id = er.tracking_id
+  WHERE er.id = $1
+  ORDER BY ur.line_no`
+
+async function obdInfoForShipment(client: pg.PoolClient, shipmentId: number, marketplace: string): Promise<ObdInfo> {
+  if (!isFlipkartMarketplace(marketplace)) return obdInfoFor(marketplace, [])
+  const rows = (await client.query(OBD_REMARKS_SQL, [shipmentId])).rows
+  return obdInfoFor(marketplace, rows.map((row) => String(row.remarks ?? "")))
+}
 
 // The display identifier is shown when it exists. Old rows that predate display_order_item_id fall back to the order line.
 function displayItemOf(row: Record<string, unknown>): string {
@@ -631,6 +653,7 @@ async function loadShipmentDetail(client: pg.PoolClient, shipmentId: number, sca
     itemSummary: `${items.length} ${items.length === 1 ? "item" : "items"} · ${units} qty`,
     isMulti: items.length > 1 || units > 1,
     items,
+    obd: await obdInfoForShipment(client, shipmentId, String(header.marketplace)),
   }
 }
 
@@ -765,6 +788,8 @@ export type ScanReceipt = {
   // Meesho flyer capture (permanent claim evidence). Empty unless flyerState is 'scanned'.
   flyerId: string
   flyerState: string
+  // Flipkart OBD check of the saved issues (advisory) and the remarks it was checked against.
+  obd: { check: ObdCheck; remarks: string }
   shift: ReturnType<typeof presentShift>
   claimsBadge: string
 }
@@ -830,6 +855,8 @@ async function loadReceipt(db: pg.Pool, scanId: number, replayed: boolean, scope
               rs.source_filename_snapshot AS source_filename, rs.source_batch_id,
               COALESCE(rs.flyer_id, '') AS flyer_id,
               COALESCE(rs.flyer_state, 'not_required') AS flyer_state,
+              COALESCE(rs.obd_check, 'not_applicable') AS obd_check,
+              COALESCE(rs.obd_remarks_snapshot, '') AS obd_remarks,
               (SELECT COUNT(*)::int FROM receipt_scan_items x WHERE x.receipt_scan_id = rs.id) AS item_count,
               (SELECT COUNT(*)::int FROM receipt_scan_issues y
                  JOIN receipt_scan_items x ON x.id = y.receipt_scan_item_id
@@ -875,6 +902,7 @@ async function loadReceipt(db: pg.Pool, scanId: number, replayed: boolean, scope
     ironSendQty: Number(scan.iron_send_qty || 0),
     flyerId: String(scan.flyer_id || ""),
     flyerState: String(scan.flyer_state || "not_required"),
+    obd: { check: String(scan.obd_check || "not_applicable") as ObdCheck, remarks: String(scan.obd_remarks || "") },
     shift: presentShift(shift),
     claimsBadge: ui.claimsBadge,
   }
@@ -900,6 +928,10 @@ function issueLabelParts(
   }
   const real = all.filter((entry) => entry.real)
   return (real.length ? real : all).map((entry) => entry.part)
+}
+
+function issueCodesOf(submission: ScanSubmission): string[] {
+  return submission.items.flatMap((item) => item.issues.map((issue) => issue.categoryCode))
 }
 
 // Saves one physical scan of one return, with every expected line verified.
@@ -1032,6 +1064,9 @@ export async function recordScan(
       ? String(submission.flyerState || "not_required").trim().toLowerCase()
       : "not_required"
     const parts = issueLabelParts(submission.items, categoryByCode, subById)
+    // Flipkart OBD check, from the uploaded remarks, never from the client. Advisory: it never refuses the save.
+    const obd = await obdInfoForShipment(client, submission.shipmentId, String(shipment.marketplace))
+    const obdCheck = obdCheckFor(obd, issueCodesOf(submission))
 
     const itemOrderIds = itemRows
       .flatMap((r) => [String(r.display_order_item_id || ""), String(r.order_line_id || "")])
@@ -1054,8 +1089,9 @@ export async function recordScan(
          scanned_tracking, matched_tracking_field, matched_leg, source_batch_id,
          logistic_partner_snapshot, partner_method_snapshot, partner_source_snapshot, tracking_validation_snapshot,
          csv_tracking_snapshot, url_tracking_snapshot, tracking_source_snapshot, forward_tracking_snapshot,
-         return_event_snapshot, source_filename_snapshot, return_type_raw_snapshot, flyer_id, flyer_state)
-       VALUES ($1, $2, now(), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28)
+         return_event_snapshot, source_filename_snapshot, return_type_raw_snapshot, flyer_id, flyer_state,
+         obd_remarks_snapshot, obd_check)
+       VALUES ($1, $2, now(), $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30)
        RETURNING id`,
       [
         submission.shipmentId,
@@ -1086,6 +1122,8 @@ export async function recordScan(
         String(shipment.return_type_raw || ""),
         flyerId,
         flyerState,
+        obd.remarks,
+        obdCheck,
       ],
     )
     const scanId = Number(scanInsert.rows[0].id)
@@ -1182,6 +1220,7 @@ export async function recordScan(
       matchedLeg: matched.leg,
       flyerId,
       flyerState,
+      obdCheck,
     })
     // Return tracking is secondary: an error there must never lose the scan, its items or its audit row.
     await runSecondaryWrite(client, "[Return Tracking Sync Warning] Non-fatal tracking sync error:", () =>
@@ -1303,7 +1342,8 @@ export async function correctScanIssue(
         }
       }
       await client.query(
-        `UPDATE receipt_scans SET outcome = 'clear', issue_label = '', status = 'Clear', flyer_id = '', flyer_state = 'not_required' WHERE id = $1`,
+        `UPDATE receipt_scans SET outcome = 'clear', issue_label = '', status = 'Clear', flyer_id = '', flyer_state = 'not_required',
+                obd_check = 'not_applicable' WHERE id = $1`,
         [found.scanId],
       )
       await syncIronRecordsForScan(client, found.scanId, actor.id, "Changed to a normal return at the scan bench")
@@ -1353,6 +1393,8 @@ export async function correctScanIssue(
     const correctFlyerState = realIssue
       ? String(submission.flyerState || "not_required").trim().toLowerCase()
       : "not_required"
+    const obd = await obdInfoForShipment(client, submission.shipmentId, String(scanMarket?.marketplace || ""))
+    const obdCheck = obdCheckFor(obd, issueCodesOf(submission))
     const ticketCodes: string[] = []
     for (const item of submission.items) {
       const scanItemId = scanItemByExpected.get(item.itemId)
@@ -1398,7 +1440,8 @@ export async function correctScanIssue(
     }
 
     await client.query(
-      `UPDATE receipt_scans SET outcome = $4, issue_label = $2, status = $3, flyer_id = $5, flyer_state = $6 WHERE id = $1`,
+      `UPDATE receipt_scans SET outcome = $4, issue_label = $2, status = $3, flyer_id = $5, flyer_state = $6,
+              obd_remarks_snapshot = $7, obd_check = $8 WHERE id = $1`,
       [
         found.scanId,
         describeIssues(parts),
@@ -1406,6 +1449,8 @@ export async function correctScanIssue(
         realIssue ? "issue" : "clear",
         correctFlyerId,
         correctFlyerState,
+        obd.remarks,
+        obdCheck,
       ],
     )
     const iron = await syncIronRecordsForScan(client, found.scanId, actor.id, "Changed at the scan bench")
@@ -1417,6 +1462,7 @@ export async function correctScanIssue(
       ironSendRecordsCancelled: iron.cancelled,
       flyerId: correctFlyerId,
       flyerState: correctFlyerState,
+      obdCheck,
     })
     await client.query("COMMIT")
     open = false

@@ -2,14 +2,19 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import { identifierFor } from "../lookup-import.js"
 import {
+  OBD_ISSUE_FAMILIES,
   REGISTER_CSV_HEADERS,
+  classifyObdRemarks,
   decideLookup,
   describeIssues,
+  isFlipkartMarketplace,
   isValidClientKey,
   legFor,
   mapRegisterRow,
   matchedFieldFor,
   normalizeTracking,
+  obdCheckFor,
+  obdInfoFor,
   productSkuFor,
   registerCsv,
   registerRecords,
@@ -584,4 +589,69 @@ test("[synthetic] the tracking sync is limited to the scan's own account, bound 
   const sql = calls[0].text.replace(/\s+/g, " ")
   assert.match(sql, /WHERE marketplace_id = \$6 AND \( tracking_id = \$4 .* OR \(order_id = \$5 AND \$5 <> ''\) \)/)
   assert.deepEqual(calls[0].values, [7, 3, "clear", "SYN-AWB-1", "SYN-ORDER-1", 42])
+})
+
+// ---- Flipkart Open Box Delivery remarks (synthetic remark texts) ----
+
+test("[synthetic] OBD remarks are classified conservatively", () => {
+  const cases: [string[], string, string[]][] = [
+    [[], "blank", []],
+    [["", "   "], "blank", []],
+    [["NoIssues"], "no_issue", []],
+    [["No Issue"], "no_issue", []],
+    [["-"], "no_issue", []],
+    [["NA", "none"], "no_issue", []],
+    [["SYN customer refused open box"], "unrecognized", []],
+    [["Damaged Product"], "recorded", ["damage"]],
+    [["Different Product"], "recorded", ["different_product"]],
+    [["Different Brand"], "recorded", ["different_product"]],
+    [["Missing Item"], "recorded", ["missing"]],
+    [["Product torn, item missing"], "recorded", ["damage", "missing"]],
+    [["NoIssues", "Wrong product received"], "recorded", ["different_product"]],
+    [["SYN Shorts returned"], "unrecognized", []],
+  ]
+  for (const [values, state, families] of cases) {
+    const result = classifyObdRemarks(values)
+    assert.equal(result.state, state, JSON.stringify(values))
+    assert.deepEqual([...result.families].sort(), [...families].sort(), JSON.stringify(values))
+  }
+})
+
+test("[synthetic] OBD info keeps the original text and applies to Flipkart only", () => {
+  assert.equal(isFlipkartMarketplace("Flipkart"), true)
+  assert.equal(isFlipkartMarketplace("Meesho"), false)
+  const info = obdInfoFor("Flipkart", ["  Damaged Product ", "", "  Damaged Product ", "Missing Item"])
+  assert.equal(info.applicable, true)
+  assert.equal(info.remarks, "  Damaged Product  | Missing Item")
+  assert.equal(info.state, "recorded")
+  assert.deepEqual(Object.keys(info.covers).sort(), Object.keys(OBD_ISSUE_FAMILIES).sort())
+  assert.equal(info.covers.damaged_product, true)
+  assert.equal(info.covers.missing_component, true)
+  assert.equal(info.covers.wrong_product, false)
+  const other = obdInfoFor("Myntra VB", ["Damaged Product"])
+  assert.deepEqual(other, {
+    applicable: false,
+    remarks: "",
+    state: "not_applicable",
+    covers: Object.fromEntries(Object.keys(OBD_ISSUE_FAMILIES).map((code) => [code, false])),
+  })
+})
+
+test("[synthetic] the OBD check compares the saved issues with the remarks", () => {
+  const damaged = obdInfoFor("Flipkart", ["Damaged Product"])
+  const blank = obdInfoFor("Flipkart", [""])
+  const noIssue = obdInfoFor("Flipkart", ["NoIssues"])
+  const odd = obdInfoFor("Flipkart", ["SYN customer refused open box"])
+  const different = obdInfoFor("Flipkart", ["Different Brand"])
+  assert.equal(obdCheckFor(damaged, ["damaged_product"]), "verified")
+  assert.equal(obdCheckFor(different, ["wrong_product", "sku_change", "size_change"]), "verified")
+  assert.equal(obdCheckFor(blank, ["wrong_product"]), "not_recorded")
+  assert.equal(obdCheckFor(noIssue, ["missing_component"]), "not_recorded")
+  assert.equal(obdCheckFor(odd, ["damaged_product"]), "unrecognized")
+  assert.equal(obdCheckFor(damaged, ["wrong_product"]), "mismatch")
+  assert.equal(obdCheckFor(damaged, ["damaged_product", "missing_component"]), "mismatch", "one uncovered issue is a mismatch")
+  // Issues OBD cannot back, and clear scans, are not checked.
+  assert.equal(obdCheckFor(blank, []), "not_applicable")
+  assert.equal(obdCheckFor(blank, ["iron_send", "other_issue"]), "not_applicable")
+  assert.equal(obdCheckFor(obdInfoFor("Meesho", ["Damaged Product"]), ["damaged_product"]), "not_applicable")
 })
