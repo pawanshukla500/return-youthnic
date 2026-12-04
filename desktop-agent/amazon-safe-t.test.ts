@@ -4,8 +4,11 @@ import {
   AMAZON_SAFE_T_ISSUE_LABELS,
   AMAZON_SAFE_T_LIMITS,
   AMAZON_DESCRIPTION_SELECTORS,
+  amazonDescriptionValueScript,
   amazonFormTextScript,
   amazonOrderBoundTriggerScript,
+  amazonRequiredFieldsScript,
+  amazonSubmitClickScript,
   detectAmazonEarlyBlocker,
   extractAmazonClaimId,
   isAmazonDescriptionVerified,
@@ -176,6 +179,24 @@ describe("Amazon SAFE-T order verification", () => {
   it("keeps the generic textarea as the last description candidate", () => {
     assert.equal(AMAZON_DESCRIPTION_SELECTORS[AMAZON_DESCRIPTION_SELECTORS.length - 1], "textarea")
     assert.ok(AMAZON_DESCRIPTION_SELECTORS[0].includes("description"))
+  })
+
+  it("probes visible fields inside the form for the description", () => {
+    const script = amazonDescriptionValueScript("textarea")
+    assert.ok(script.includes('[role="dialog"]'))
+    assert.ok(script.includes("return null"))
+  })
+
+  it("scopes the submit click to the order-verified form", () => {
+    const script = amazonSubmitClickScript("403-7281901-3315502")
+    assert.ok(script.includes("403-7281901-3315502"))
+    assert.ok(script.includes("scope.querySelectorAll"))
+  })
+
+  it("lists empty required controls before submit", () => {
+    const script = amazonRequiredFieldsScript()
+    assert.ok(script.includes("aria-required"))
+    assert.ok(script.includes("file"))
   })
 })
 

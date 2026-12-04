@@ -184,11 +184,23 @@ export function amazonFormTextScript(): string {
 
 /**
  * JavaScript click script for the enabled Amazon SAFE-T Submit/Confirm button.
- * Uses exact text matching without invalid pseudo-classes.
+ * The search is restricted to the verified form/dialog: the largest visible
+ * dialog/modal/form must name the job order, and only buttons inside it are
+ * clicked. Falls back to the document only when no form-like element exists
+ * (full-page form), so a control behind an opened modal can never be hit.
  */
-export function amazonSubmitClickScript(): string {
+export function amazonSubmitClickScript(orderNumber: string): string {
   return `(() => {
-    const candidates = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'));
+    const order = ${JSON.stringify(orderNumber)};
+    const scopeCands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
+      .filter((el) => el.getBoundingClientRect().width > 0);
+    let scope = document;
+    if (scopeCands.length > 0) {
+      scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
+      scope = scopeCands[0];
+      if (!(scope.innerText || '').includes(order)) return false;
+    }
+    const candidates = Array.from(scope.querySelectorAll('button, [role="button"], input[type="submit"]'));
     const match = candidates.find((el) => {
       const isInput = el instanceof HTMLInputElement;
       const text = (isInput ? el.value : (el.textContent || '')).trim().toLowerCase();
@@ -206,6 +218,71 @@ export function amazonSubmitClickScript(): string {
       return true;
     }
     return false;
+  })()`
+}
+
+/**
+ * JavaScript returning the value of the first visible, enabled description
+ * field inside the opened SAFE-T form (or the document when no form-like
+ * element exists), or null when no such field exists. Hidden fields never
+ * satisfy this probe, so typing must land on the visible form.
+ */
+export function amazonDescriptionValueScript(selector: string): string {
+  return `(() => {
+    let scope = document;
+    const scopeCands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
+      .filter((el) => el.getBoundingClientRect().width > 0);
+    if (scopeCands.length > 0) {
+      scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
+      scope = scopeCands[0];
+    }
+    const els = Array.from(scope.querySelectorAll(${JSON.stringify(selector)}));
+    for (const el of els) {
+      if (el.disabled) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (style && (style.visibility === 'hidden' || style.display === 'none')) continue;
+      return el.value || '';
+    }
+    return null;
+  })()`
+}
+
+/**
+ * JavaScript listing visible, enabled, still-empty required controls inside
+ * the opened SAFE-T form (or the document when no form-like element exists):
+ * required text inputs, textareas and selects that the bot does not fill
+ * itself (description and issue selection are already filled by then, and
+ * file inputs are handled as evidence). Any hit pauses for manual review.
+ */
+export function amazonRequiredFieldsScript(): string {
+  return `(() => {
+    let scope = document;
+    const scopeCands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
+      .filter((el) => el.getBoundingClientRect().width > 0);
+    if (scopeCands.length > 0) {
+      scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
+      scope = scopeCands[0];
+    }
+    const out = [];
+    const els = Array.from(scope.querySelectorAll('input, textarea, select'));
+    for (const el of els) {
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'input' && ['file', 'submit', 'button', 'hidden', 'radio', 'checkbox'].includes(el.type)) continue;
+      const required = el.required || el.getAttribute('aria-required') === 'true';
+      if (!required) continue;
+      if (el.disabled) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (style && (style.visibility === 'hidden' || style.display === 'none')) continue;
+      const value = (el.value || '').trim();
+      if (value) continue;
+      const label = (el.getAttribute('aria-label') || el.placeholder || el.name || el.id || tag).trim().slice(0, 80);
+      out.push(tag + ':' + label);
+    }
+    return out;
   })()`
 }
 
@@ -370,14 +447,15 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
 
     let descSelector: string | null = null
     for (const sel of AMAZON_DESCRIPTION_SELECTORS) {
-      if (await this.waitForSelector(sel, 800)) {
+      const probe = await this.browser.evaluate<string | null>(amazonDescriptionValueScript(sel)).catch(() => null)
+      if (probe !== null) {
         descSelector = sel
         break
       }
     }
     const descEntered = descSelector ? await this.humanType(descSelector, description) : false
     const descValue = descEntered && descSelector
-      ? await this.browser.evaluate<string>(`(() => { const el = document.querySelector(${JSON.stringify(descSelector)}); return el ? (el.value || '') : ''; })()`).catch(() => "")
+      ? (await this.browser.evaluate<string | null>(amazonDescriptionValueScript(descSelector)).catch(() => null)) ?? ""
       : ""
     if (!descEntered || !isAmazonDescriptionVerified(descValue, description)) {
       const shot = path.join(this.workDir, `description-failed-amazon-${this.job.jobId}.png`)
@@ -473,6 +551,19 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       }
     }
 
+    const unsupportedRequired = await this.browser.evaluate<string[]>(amazonRequiredFieldsScript()).catch(() => [])
+    if (unsupportedRequired.length > 0) {
+      const shot = path.join(this.workDir, `required-fields-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: shot,
+        checkpoint: "required_fields_unsupported",
+        manualActionReason: `Amazon SAFE-T form has required fields the bot does not fill (${unsupportedRequired.join(", ")}). The claim was not submitted; an operator must complete them and run the job again.`,
+      }
+    }
+
     await this.reportCheckpoint("details_filled", "Filled Amazon SAFE-T details and evidence.")
 
     // Step 7: Capture Prepared Screenshot
@@ -495,7 +586,7 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     const preSubmitText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
     const preSubmitUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
     logger.info(`Submitting Amazon SAFE-T claim (Job #${this.job.jobId})...`)
-    const submitted = await this.browser.evaluate<boolean>(amazonSubmitClickScript()).catch(() => false)
+    const submitted = await this.browser.evaluate<boolean>(amazonSubmitClickScript(this.job.claim.orderNumber)).catch(() => false)
     if (!submitted) {
       const shot = path.join(this.workDir, `submit-failed-amazon-${this.job.jobId}.png`)
       await this.browser.captureScreenshot(shot)
