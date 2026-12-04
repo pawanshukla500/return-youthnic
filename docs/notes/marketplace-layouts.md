@@ -105,8 +105,11 @@ The return-file layout above is import history; the claim side today is the
   to Main Product.
 - **SPF mapping:** Wrong → `I received a wrong product`, Missing →
   `Product was missing from the received return`, Damaged →
-  `I received a damaged product`. Duplicated/Used/wrong-barcode/Not-as-shown
-  are unchanged. Internal codes and portal labels are stored separately.
+  `I received a damaged product`. Used (`Used / Old Product Received`) and
+  wrong-barcode (`Wrong Item in RTO / Courier Label Tampered`) complete the
+  5 app-mapped codes. Duplicated and Not-as-shown are not app-mapped and
+  pause for manual review (`desktop-agent/src/marketplaces/flipkart.ts`).
+  Internal codes and portal labels are stored separately.
 - **Missing components:** Top, Bottom, Dupatta, Blouse, Saree, Complete
   Product, Other (multi-select, feeds the description; fixed names also set
   the amount — matched scan-item prices only, unmatched free text stores 0,
