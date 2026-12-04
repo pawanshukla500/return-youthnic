@@ -690,8 +690,12 @@ export function ScanReturns() {
       const box = scanInput.current
       if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
         const buffered = keyBuffer.current
-        if (target === box && box && printable && buffered.text && now - buffered.lastTime < SCANNER_GAP_MS) {
-          // The native setter keeps React's value tracker in step, so onChange sees the carried characters too.
+        const carry =
+          target === box && box && buffered.text &&
+          ((printable && now - buffered.lastTime < SCANNER_GAP_MS) || (event.key === "Enter" && now - buffered.lastTime <= SCANNER_ENTER_MS))
+        if (carry && box) {
+          // The native setter keeps React's value tracker in step, so onChange sees the carried characters too. On Enter
+          // the form submit reads the box, so a scan typed before focus arrived is looked up whole.
           box.value = buffered.text + box.value
           setTracking(box.value)
         }
@@ -702,10 +706,17 @@ export function ScanReturns() {
       if (event.key === "Enter") {
         const buffered = keyBuffer.current
         keyBuffer.current = { text: "", lastTime: 0 }
-        if (buffered.text.length >= 4 && now - buffered.lastTime <= SCANNER_ENTER_MS) {
+        // Focus left the scan box just before the Enter: the characters are still in the box.
+        const typed = !buffered.text && box?.value && now - lastScanBoxKey.current <= SCANNER_ENTER_MS ? box.value : ""
+        const code = buffered.text || typed
+        if (code.length >= 4 && now - (buffered.text ? buffered.lastTime : lastScanBoxKey.current) <= SCANNER_ENTER_MS) {
           event.preventDefault()
           event.stopPropagation()
-          handleBarcodeRef.current(buffered.text)
+          if (typed && box) {
+            box.value = ""
+            setTracking("")
+          }
+          handleBarcodeRef.current(code)
         }
         return
       }

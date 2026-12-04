@@ -327,6 +327,30 @@ describe("scan bench", () => {
     assert.equal(input.value, "")
   })
 
+  it("looks up a scan whole when focus reaches the scan box just before its Enter", async () => {
+    await mountBench()
+    const input = screen.getByLabelText("Tracking ID, AWB or Order ID") as HTMLInputElement
+    input.blur()
+    for (const key of "SYN-ONE") fireEvent.keyDown(document.body, { key })
+    input.focus()
+    fireEvent.keyDown(input, { key: "Enter" })
+    assert.equal(input.value, "SYN-ONE", "the buffered characters are in the box when the form submits")
+    fireEvent.submit(input.closest("form")!)
+    await waitFor(() => assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), ["SYN-ONE"]))
+  })
+
+  it("looks up a scan whole when focus leaves the scan box just before its Enter", async () => {
+    await mountBench()
+    const input = screen.getByLabelText("Tracking ID, AWB or Order ID") as HTMLInputElement
+    input.focus()
+    for (const key of "SYN-ONE") fireEvent.keyDown(input, { key })
+    fireEvent.change(input, { target: { value: "SYN-ONE" } })
+    input.blur()
+    fireEvent.keyDown(document.body, { key: "Enter" })
+    await waitFor(() => assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), ["SYN-ONE"]))
+    assert.equal(input.value, "")
+  })
+
   it("buffers a scan while Issue details is open, and runs it after the dialog closes", async () => {
     await mountBench()
     await scanInBox("SYN-ONE")
