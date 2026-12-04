@@ -129,6 +129,18 @@ describe("scan logic", () => {
     assert.equal(healthyQty(it3, line, CATEGORIES), 1)
   })
 
+  it("keeps each issue in place and gives a new issue the item's note", () => {
+    const it3 = item(1, 3)
+    let line = setCategoryQty(it3, { verified: false, received: "3", issues: [] }, byCode("damaged_product"), 1, CATEGORIES)
+    line = patchIssue(line, "damaged_product", { notes: "seam torn" })
+    line = setCategoryQty(it3, line, byCode("wrong_product"), 1, CATEGORIES)
+    line = setCategoryQty(it3, line, byCode("damaged_product"), 2, CATEGORIES)
+    assert.deepEqual(line.issues.map((issue) => [issue.categoryCode, issue.qty, issue.notes]), [
+      ["damaged_product", "2", "seam torn"],
+      ["wrong_product", "1", "seam torn"],
+    ])
+  })
+
   it("agrees with the server rules once sub-issues are filled", () => {
     const it2 = item(1, 2)
     let line = setCategoryQty(it2, { verified: false, received: "2", issues: [] }, byCode("missing_component"), 2, CATEGORIES)

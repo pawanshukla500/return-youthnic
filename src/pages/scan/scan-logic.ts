@@ -155,22 +155,20 @@ export function setCategoryQty(
   const next = Math.max(0, Math.min(max, Math.floor(qty)))
   const received = Number(line.received)
   const safeReceived = Number.isInteger(received) ? Math.max(0, Math.min(item.expectedQty, received)) : item.expectedQty
-  const existing = line.issues.find((issue) => issue.categoryCode === category.code)
-  const kept = line.issues.filter((issue) => issue.categoryCode !== category.code)
-  const issues =
-    next > 0
-      ? [
-          ...kept,
-          {
-            uid: existing?.uid ?? nextUid(),
-            categoryCode: category.code,
-            subIssueId: existing?.subIssueId ?? "",
-            qty: String(next),
-            ticketCode: existing?.ticketCode ?? "",
-            notes: existing?.notes ?? "",
-          },
-        ]
-      : kept
+  // The category keeps its place in the list (several entries of it merge into the first), and a new entry starts with
+  // the item's note, so the one note field of an item always matches what is saved.
+  const issues: IssueForm[] = []
+  let placed = false
+  for (const issue of line.issues) {
+    if (issue.categoryCode !== category.code) issues.push(issue)
+    else if (!placed && next > 0) {
+      issues.push({ ...issue, qty: String(next) })
+      placed = true
+    } else placed = true
+  }
+  if (!placed && next > 0) {
+    issues.push({ uid: nextUid(), categoryCode: category.code, subIssueId: "", qty: String(next), ticketCode: "", notes: line.issues[0]?.notes ?? "" })
+  }
   return { verified: true, received: String(category.isMissing ? item.expectedQty - next : safeReceived), issues }
 }
 

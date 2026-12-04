@@ -1,7 +1,7 @@
 import { Icon } from "../../ui"
 import type { IssueCategory, LookupShipment } from "../../types"
 import { chipLabel, orderedCategories, themeStyle } from "./issue-themes"
-import type { LineForm } from "./scan-logic"
+import { type LineForm, needsVerification } from "./scan-logic"
 
 // The bench's bottom bar: every issue button for a single-item return (one tap records it against the saved scan), or
 // the verification button for a multi-item return, plus the actions that apply right now. Always visible.
@@ -30,7 +30,7 @@ export function IssueTray({
   onEditVerification: () => void
   onNext: () => void
 }) {
-  const multi = Boolean(shipment && (shipment.items.length > 1 || shipment.items[0].expectedQty > 1))
+  const multi = Boolean(shipment && needsVerification(shipment))
   const current = line?.issues[0]?.categoryCode ?? ""
   const disabledReason = !shipment
     ? "Scan a return first"
@@ -93,7 +93,13 @@ export function IssueTray({
           </button>
         )}
         {paused && (
-          <button type="button" className="bench-btn primary" onClick={onNext} title="Continuous scan is off: go on to the next parcel">
+          <button
+            type="button"
+            className="bench-btn primary"
+            onClick={onNext}
+            disabled={busy}
+            title={busy ? "Saving this return…" : "Continuous scan is off: go on to the next parcel"}
+          >
             Next parcel{queued ? ` (${queued})` : ""} <Icon name="arrow" size={15} />
           </button>
         )}

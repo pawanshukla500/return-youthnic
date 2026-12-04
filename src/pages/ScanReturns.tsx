@@ -115,6 +115,9 @@ export function ScanReturns() {
   }
   const [accounts, setAccounts] = useState<AccountOption[]>([])
   const [account, setAccount] = useState("Auto detect")
+  // Read by buffered lookups, so a parcel waiting in the queue is looked up in the account selected now.
+  const accountRef = useRef(account)
+  accountRef.current = account
   const [candidates, setCandidates] = useState<{ trackingId: string; list: Extract<LookupResponse, { status: "choose" }>["candidates"] } | null>(null)
   const [shipment, setShipment] = useState<LookupShipment | null>(null)
   const shipmentRef = useRef<LookupShipment | null>(null)
@@ -134,7 +137,15 @@ export function ScanReturns() {
   const saveFlight = useRef<Promise<void> | null>(null)
   const draft = useRef<Draft | null>(null)
   const [failure, setFailure] = useState<Failure | null>(null)
-  const [dialog, setDialog] = useState<DialogState>(null)
+  const [dialog, setDialogState] = useState<DialogState>(null)
+  // The open dialog, for event handlers. While any window is open the bench is busy: scanned barcodes wait in the buffer.
+  const dialogRef = useRef<DialogState>(null)
+  const setDialog = (next: DialogState) => {
+    dialogRef.current = next
+    setDialogState(next)
+  }
+  // The lines first sent with each new scan key. A repeated key returns that first save, whatever a later body says.
+  const firstSent = useRef<{ key: string; lines: Record<number, LineForm> } | null>(null)
   const [alert, setAlert] = useState<BenchAlert | null>(null)
   const [toast, setToast] = useState<Toast | null>(null)
   const [notice, setNotice] = useState("")
@@ -316,10 +327,16 @@ export function ScanReturns() {
     if (next) {
       setQueueBoth(rest)
       setNotice((current) => (/NOT taken/.test(current) ? "" : current))
-      void runLookup(next, account, null)
+      void runLookup(next, accountRef.current, null)
     } else {
       transitionTo("READY")
     }
+  }
+
+  // A window closed without saving: go on with any buffered parcel, or stay paused on the saved one.
+  const afterDialogClosed = () => {
+    if (pausedRef.current) transitionTo("SAVED")
+    else processNextOrReady()
   }
 
   // After a save: continuous scan goes straight on; otherwise the bench pauses on the saved parcel.
@@ -333,6 +350,8 @@ export function ScanReturns() {
   }
 
   const resetForNext = () => {
+    // Never while a save is in flight: the save finishes first and then moves the bench on by itself.
+    if (savingRef.current) return
     clearBench()
     setAlert(null)
     setScannedAwb("")
@@ -400,11 +419,18 @@ export function ScanReturns() {
     if (next.path === "correct" && !bench.current) return
     draft.current = next
     savingRef.current = true
+    // Every save is tracked, so a lookup started meanwhile (a buffered parcel) waits for it to finish.
+    let finished = () => {}
+    const flight = new Promise<void>((resolve) => {
+      finished = resolve
+    })
+    saveFlight.current = flight
     setSaving(true)
     setFailure(null)
     transitionTo("SAVING")
     try {
       const key = next.path === "correct" ? bench.current!.key : clientKey.current
+      if (next.path === "complete" && firstSent.current?.key !== key) firstSent.current = { key, lines: next.lines }
       const evidence = camera.evidence()
       if (next.path === "complete" && next.origin === "verify" && camera.enabled) evidence.hasVideo = await camera.stopRecording()
       const body = JSON.stringify({
@@ -432,22 +458,32 @@ export function ScanReturns() {
       if (!result) return
       if (shipmentRef.current?.shipmentId !== target.shipmentId) return
       if (next.origin === "verify") for (const issue of Object.values(next.lines).flatMap((line) => line.issues)) recordIssueUsage(issue.categoryCode)
-      applySaved(result, target, next.lines, key)
+      // A replayed key means the first body was saved; show what the register holds, not what was sent this time.
+      const savedAs = result.replayed && next.path === "complete" && firstSent.current?.key === key ? firstSent.current.lines : next.lines
+      applySaved(result, target, savedAs, key)
+      if (savedAs !== next.lines) {
+        setToast((current) => current && { ...current, title: "Already saved with the first check — use Update issues to change it" })
+      }
       draft.current = null
       clearFlyer()
       setDialog(null)
       transitionTo("SAVED")
       continueAfterSave()
     } catch (err) {
+      if (shipmentRef.current?.shipmentId !== target.shipmentId) return
       if (handleAlreadyReceived(err, target)) return
       const message = err instanceof Error ? err.message : "Could not save this return"
       setFailure({ message, details: err instanceof ApiError ? err.details : [] })
       chime("error")
       transitionTo("SAVE_ERROR")
-      if (next.origin !== "verify") setDialog({ kind: "save-error" })
+      // The draft keeps the flyer and the OBD answer, so a retry resends exactly what failed.
+      if (next.origin === "verify") setDialog({ kind: "verify", mode: next.path === "correct" ? "correct" : "new", step: "verify" })
+      else setDialog({ kind: "save-error" })
     } finally {
       savingRef.current = false
       setSaving(false)
+      finished()
+      if (saveFlight.current === flight) saveFlight.current = null
     }
   }
 
@@ -485,11 +521,7 @@ export function ScanReturns() {
 
   // A single item with quantity 1 saves at once as a normal return; an issue tap then corrects the same scan.
   const autoSave = (target: LookupShipment) => {
-    const flight = commit({ lines: normalLines(target), path: "complete", origin: "auto", obdAck: true })
-    saveFlight.current = flight
-    void flight.finally(() => {
-      if (saveFlight.current === flight) saveFlight.current = null
-    })
+    void commit({ lines: normalLines(target), path: "complete", origin: "auto", obdAck: true })
   }
 
   const submitFlyer = (state: "scanned" | "unavailable", typed?: string) => {
@@ -509,11 +541,12 @@ export function ScanReturns() {
         flyerInputRef.current?.focus()
         return
       }
-      setFlyerError("")
+      // The flyer is captured: the next barcode is a parcel again, even while this save runs or if it fails.
+      clearFlyer()
       void commit({ ...pending, flyer: { id: value, state: "scanned" } })
       return
     }
-    setFlyerError("")
+    clearFlyer()
     void commit({ ...pending, flyer: { id: "", state: "unavailable" } })
   }
 
@@ -539,7 +572,9 @@ export function ScanReturns() {
         clientKey.current = crypto.randomUUID()
         shipmentRef.current = target
         setShipment(target)
-        void camera.beginReturn(target.trackingId)
+        // The previous parcel's photos and video flag are cleared before this return can be saved.
+        await camera.beginReturn(target.trackingId)
+        if (seq !== lookupSeq.current) return
         if (needsVerification(target)) {
           setLines(uncheckedLines(target))
           chime("success")
@@ -594,6 +629,9 @@ export function ScanReturns() {
         detail: err instanceof Error ? err.message : "Check the connection, then retry.",
         retry: scanned,
       })
+      // Listed, so the scan is not forgotten; buffered parcels wait until Retry lookup or Clear.
+      problemSeq.current += 1
+      pushRecent({ scanId: -problemSeq.current, awb: scanned, sku: "", outcome: "problem", label: "Lookup failed — scan again", time: IST_CLOCK.format(new Date()), obdWarning: false })
       transitionTo("LOOKUP_ERROR")
     }
   }
@@ -602,13 +640,14 @@ export function ScanReturns() {
   const handleBarcodeScan = (barcode: string) => {
     const clean = barcode.trim().toUpperCase()
     if (!clean) return
-    if (flyerAwaitingRef.current) {
+    if (flyerAwaitingRef.current && !savingRef.current) {
       setFlyerInput(clean)
       submitFlyer("scanned", clean)
       return
     }
     const state = stateRef.current
-    const idle = state === "READY" || state === "LOOKUP_ERROR" || state === "DUPLICATE" || (state === "SAVED" && !shipmentRef.current)
+    const idle =
+      !dialogRef.current && (state === "READY" || state === "LOOKUP_ERROR" || state === "DUPLICATE" || (state === "SAVED" && !shipmentRef.current))
     if (idle && !queueRef.current.length) {
       void runLookup(clean, account, null)
       return
@@ -685,23 +724,32 @@ export function ScanReturns() {
     return () => window.removeEventListener("keydown", onKeyDown, true)
   }, [])
 
-  // Enter without a text field: retry a failed save, clear a duplicate, or go on from a paused saved parcel.
-  const enterAction = useRef<() => void>(() => {})
+  // Enter without a text field: retry a failed save, clear a duplicate, or go on from a paused saved parcel. Returns
+  // whether it acted; otherwise Enter is left alone for the open dialog (the verification dialog saves on Enter).
+  const enterAction = useRef<() => boolean>(() => false)
   enterAction.current = () => {
-    if (dialog?.kind === "save-error") retrySave()
-    else if (!dialog && pausedRef.current) resetForNext()
-    else if (!dialog && stateRef.current === "DUPLICATE") {
-      setAlert(null)
-      transitionTo("READY")
+    if (dialog?.kind === "save-error") {
+      retrySave()
+      return true
     }
+    if (dialog) return false
+    if (pausedRef.current) {
+      resetForNext()
+      return true
+    }
+    if (stateRef.current === "DUPLICATE") {
+      setAlert(null)
+      processNextOrReady()
+      return true
+    }
+    return false
   }
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Enter" || event.defaultPrevented || event.ctrlKey || event.altKey || event.metaKey) return
       const target = event.target as HTMLElement | null
       if (target && ["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(target.tagName)) return
-      event.preventDefault()
-      enterAction.current()
+      if (enterAction.current()) event.preventDefault()
     }
     window.addEventListener("keydown", onKey)
     return () => window.removeEventListener("keydown", onKey)
@@ -758,7 +806,7 @@ export function ScanReturns() {
     draft.current = null
     setLines(savedLines.current)
     setDialog(null)
-    transitionTo(pausedRef.current ? "SAVED" : "READY")
+    afterDialogClosed()
   }
 
   const discardVerification = (mode: "new" | "correct") => {
@@ -771,7 +819,7 @@ export function ScanReturns() {
     setFailure(null)
     setLines(savedLines.current)
     setDialog(null)
-    transitionTo(pausedRef.current ? "SAVED" : "READY")
+    afterDialogClosed()
   }
 
   const toggleFullscreen = () => {
@@ -856,8 +904,8 @@ export function ScanReturns() {
             <i aria-hidden="true" /> {inputFocused ? "Listening" : dialog ? "Scans queue" : "Not listening — click"}
           </button>
           {queue.length > 0 && (
-            <span className={`bench-queue${scannerState === "SAVE_ERROR" ? " paused" : ""}`} title={queue.join(", ")}>
-              {queue.length} buffered{scannerState === "SAVE_ERROR" ? " · paused on error" : ""}
+            <span className={`bench-queue${scannerState === "SAVE_ERROR" || alert?.retry ? " paused" : ""}`} title={queue.join(", ")}>
+              {queue.length} buffered{scannerState === "SAVE_ERROR" || alert?.retry ? " · paused on error" : ""}
             </span>
           )}
           {toast ? (
@@ -915,7 +963,7 @@ export function ScanReturns() {
                     className="bench-btn"
                     onClick={() => {
                       setAlert(null)
-                      transitionTo("READY")
+                      processNextOrReady()
                     }}
                   >
                     Clear
@@ -937,7 +985,7 @@ export function ScanReturns() {
           shipment={shipment}
           line={firstItem ? lines[firstItem.itemId] : undefined}
           saved={Boolean(bench.current)}
-          busy={saving || scannerState === "LOOKUP" || (Boolean(shipment) && !bench.current && !needsVerificationSafe(shipment))}
+          busy={saving || scannerState === "LOOKUP" || Boolean(shipment && !bench.current && !needsVerification(shipment))}
           paused={paused}
           queued={queue.length}
           onTap={tapIssue}
@@ -1022,7 +1070,16 @@ export function ScanReturns() {
       {dialog?.kind === "flyer" && shipment && (
         <FlyerDialog trackingId={shipment.trackingId} saving={saving} onCancel={cancelPending} {...flyerProps} />
       )}
-      {dialog?.kind === "image" && <ImageDialog src={dialog.src} alt={dialog.alt} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "image" && (
+        <ImageDialog
+          src={dialog.src}
+          alt={dialog.alt}
+          onClose={() => {
+            setDialog(null)
+            if (!savingRef.current && stateRef.current === "READY") processNextOrReady()
+          }}
+        />
+      )}
       {dialog?.kind === "save-error" && shipment && failure && (
         <SaveErrorDialog
           trackingId={scannedAwb || shipment.trackingId}
@@ -1037,8 +1094,4 @@ export function ScanReturns() {
       )}
     </div>
   )
-}
-
-function needsVerificationSafe(target: LookupShipment | null): boolean {
-  return Boolean(target && needsVerification(target))
 }

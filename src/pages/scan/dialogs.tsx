@@ -108,7 +108,7 @@ export function IssueDetailDialog({
       eyebrow={chipLabel(category)}
       title={<span className="mono">{item.marketplaceSku || "This item"}</span>}
       subtitle={item.productName}
-      onClose={onCancel}
+      onClose={saving ? undefined : onCancel}
       footer={
         <>
           <span className="bench-foot-msg warn">{missingSub ? "Choose what is missing." : missingTicket ? `${category.label} needs a ticket ID.` : ""}</span>

@@ -89,6 +89,7 @@ const SHIPMENTS: Record<string, LookupShipment> = {
   "SYN-FK": shipment(13, "SYN-FK", "Flipkart", [item(301, 1)], OBD_NO_ISSUE),
   "SYN-FLAKY": shipment(14, "SYN-FLAKY", "Ajio", [item(401, 1)]),
   "SYN-NEXT": shipment(15, "SYN-NEXT", "Myntra VB", [item(501, 1)]),
+  "SYN-MEE": shipment(16, "SYN-MEE", "Meesho", [item(601, 1)]),
 }
 
 type Call = { method: string; path: string; body: Record<string, unknown> }
@@ -324,6 +325,50 @@ describe("scan bench", () => {
     await waitFor(() => assert.equal(posts("/api/scan/lookup").length, 1))
     assert.equal(posts("/api/scan/lookup")[0].body.tracking, "SYN-ONE")
     assert.equal(input.value, "")
+  })
+
+  it("buffers a scan while Issue details is open, and runs it after the dialog closes", async () => {
+    await mountBench()
+    await scanInBox("SYN-ONE")
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+    fireEvent.click(screen.getByRole("button", { name: "Missing Item" }))
+    await waitFor(() => assert.ok(screen.getByRole("dialog")))
+    scannerBurst("SYN-NEXT")
+    await act(async () => {})
+    assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), ["SYN-ONE"], "the open dialog keeps the next scan waiting")
+    assert.ok(screen.getByText(/1 buffered/))
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
+    await waitFor(() => assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), ["SYN-ONE", "SYN-NEXT"]))
+    assert.equal(posts("/api/scan/correct").length, 0)
+  })
+
+  it("saves the verification dialog with Enter once every item is checked", async () => {
+    await mountBench()
+    await scanInBox("SYN-MULTI")
+    await waitFor(() => assert.ok(screen.getByRole("dialog")))
+    fireEvent.click(screen.getByRole("button", { name: /Mark all healthy/ }))
+    await waitFor(() => assert.equal((screen.getByRole("button", { name: /Confirm & save/ }) as HTMLButtonElement).disabled, false))
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Enter" })
+    await waitFor(() => assert.equal(posts("/api/scan/complete").length, 1))
+  })
+
+  it("after a failed Meesho flyer save, the next scan is buffered, never saved as the flyer", async () => {
+    await mountBench()
+    await scanInBox("SYN-MEE")
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+    fireEvent.click(screen.getByRole("button", { name: "Damaged" }))
+    const flyer = await waitFor(() => screen.getByLabelText("Meesho flyer ID"))
+    failNext["/api/scan/correct"] = 2
+    fireEvent.change(flyer, { target: { value: "SYN-FLYER1" } })
+    fireEvent.keyDown(flyer, { key: "Enter" })
+    await waitFor(() => assert.ok(screen.getByText(/Issue change not saved/)), { timeout: 3000 })
+    scannerBurst("SYN-NEXT")
+    await act(async () => {})
+    assert.ok(screen.getByText(/1 buffered/))
+    assert.deepEqual(posts("/api/scan/correct").map((call) => call.body.flyerId), ["SYN-FLYER1", "SYN-FLYER1"])
+    fireEvent.click(screen.getByRole("button", { name: "Keep as saved" }))
+    await waitFor(() => assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), ["SYN-MEE", "SYN-NEXT"]))
+    assert.deepEqual(posts("/api/scan/correct").map((call) => call.body.flyerId), ["SYN-FLYER1", "SYN-FLYER1"])
   })
 
   it("going back from the OBD warning saves nothing and keeps the return as saved", async () => {

@@ -1221,6 +1221,7 @@ export async function recordScan(
       flyerId,
       flyerState,
       obdCheck,
+      obdRemarks: obd.remarks,
     })
     // Return tracking is secondary: an error there must never lose the scan, its items or its audit row.
     await runSecondaryWrite(client, "[Return Tracking Sync Warning] Non-fatal tracking sync error:", () =>
@@ -1254,8 +1255,9 @@ export async function recordScan(
   }
 }
 
-// Records an issue on a clear scan that was just saved from the bench. The scan row stays. Issue rows are only
-// added, and only when the scan is still clear, so a second correction cannot overwrite the first.
+// Changes the issues of a scan this user saved at the bench (found by its client key). The scan row stays. All issues
+// and bench tickets are replaced; what is replaced goes to the audit log first (scan.issues_replaced). It may be called
+// again, and a body without issues turns the scan back into a normal return.
 export async function correctScanIssue(
   db: pg.Pool,
   actor: Actor,
@@ -1463,6 +1465,7 @@ export async function correctScanIssue(
       flyerId: correctFlyerId,
       flyerState: correctFlyerState,
       obdCheck,
+      obdRemarks: obd.remarks,
     })
     await client.query("COMMIT")
     open = false

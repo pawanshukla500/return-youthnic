@@ -27,6 +27,7 @@ export function useEvidenceCamera() {
   const [lastAwb, setLastAwb] = useState("")
   const [hasLastVideo, setHasLastVideo] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
+  const mounted = useRef(true)
   const stream = useRef<MediaStream | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
   const chunks = useRef<Blob[]>([])
@@ -44,7 +45,9 @@ export function useEvidenceCamera() {
   }, [status])
 
   useEffect(() => {
+    mounted.current = true
     return () => {
+      mounted.current = false
       if (recorder.current?.state === "recording") recorder.current.stop()
       stream.current?.getTracks().forEach((track) => track.stop())
       if (lastUrl.current) URL.revokeObjectURL(lastUrl.current)
@@ -70,6 +73,12 @@ export function useEvidenceCamera() {
     setStatus("connecting")
     try {
       const media = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false })
+      // The page was left, or recording switched off, while the browser was asking: release the camera at once.
+      if (!mounted.current || !enabledRef.current) {
+        media.getTracks().forEach((track) => track.stop())
+        if (mounted.current) setStatus("idle")
+        return
+      }
       stream.current = media
       if (videoRef.current) {
         videoRef.current.srcObject = media
@@ -146,8 +155,11 @@ export function useEvidenceCamera() {
   const beginReturn = useCallback(
     async (awb: string) => {
       if (!enabledRef.current) return
-      await stopRecording()
+      // Cleared before any await, so nothing of the previous parcel can be counted for this one.
+      photosRef.current = []
       setPhotos([])
+      videoReady.current = false
+      await stopRecording()
       videoReady.current = false
       startRecording(awb)
     },
@@ -192,7 +204,6 @@ export function useEvidenceCamera() {
     beginReturn,
     capturePhoto,
     evidence,
-    clearPhotos: () => setPhotos([]),
   }
 }
 

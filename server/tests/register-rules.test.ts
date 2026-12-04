@@ -609,6 +609,18 @@ test("[synthetic] OBD remarks are classified conservatively", () => {
     [["Product torn, item missing"], "recorded", ["damage", "missing"]],
     [["NoIssues", "Wrong product received"], "recorded", ["different_product"]],
     [["SYN Shorts returned"], "unrecognized", []],
+    // Negated issue words record no issue: a damage claim against "No damage" is not OBD-backed.
+    [["No damage"], "no_issue", []],
+    [["Not damaged"], "no_issue", []],
+    [["No damage found"], "no_issue", []],
+    [["Box not damaged, product ok"], "no_issue", []],
+    [["Nothing missing"], "no_issue", []],
+    [["No missing item"], "no_issue", []],
+    [["No damage but item missing"], "recorded", ["missing"]],
+    [["Item not received"], "recorded", ["missing"]],
+    // Words that only contain a keyword are not issues.
+    [["Stainless steel ok"], "unrecognized", []],
+    [["Partially opened"], "unrecognized", []],
   ]
   for (const [values, state, families] of cases) {
     const result = classifyObdRemarks(values)

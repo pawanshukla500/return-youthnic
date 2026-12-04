@@ -102,11 +102,18 @@ const OBD_NO_ISSUE_VALUES = new Set(["noissue", "noissues", "noissuefound", "non
 
 // Keyword patterns on the normalized text (lowercase, non-alphanumerics as single spaces). Kept narrow on purpose: an
 // unknown remark is reported as unrecognized instead of being guessed into a family.
-const OBD_FAMILY_PATTERNS: [ObdFamily, RegExp][] = [
-  ["damage", /\b(damag\w*|broken|torn|tear|defect\w*|scratch\w*|stain\w*|dent\w*|crack\w*|burn\w*|hole\w*)\b/],
-  ["missing", /\b(missing|empty|not received|not inside|not found inside|short|less qty|less quantity|partial\w*)\b/],
-  ["different_product", /\b(different|wrong|mismatch\w*|not matching|incorrect|replaced|fake|other brand|other product)\b/],
+// Phrases are matched as written ("not received" is itself a missing remark). A single keyword counts only when none of
+// the two words before it negates it, so "No damage", "Box not damaged" and "Nothing missing" record no issue.
+const OBD_FAMILY_PHRASES: [ObdFamily, RegExp][] = [
+  ["missing", /\b(not received|not inside|not found inside|short (qty|quantity)|less (qty|quantity)|partial (qty|quantity|item|items|delivery))\b/],
+  ["different_product", /\b(not matching|other brand|other product)\b/],
 ]
+const OBD_FAMILY_WORDS: [ObdFamily, RegExp][] = [
+  ["damage", /^(damag\w*|broken|torn|tear|tears|defect\w*|scratch\w*|stain|stains|stained|dent|dents|dented|crack\w*|burn\w*|hole|holes)$/],
+  ["missing", /^(missing|empty)$/],
+  ["different_product", /^(different|wrong|mismatch\w*|incorrect|replaced|fake)$/],
+]
+const OBD_NEGATORS = new Set(["no", "not", "nothing", "without", "never", "zero", "nil"])
 
 export function classifyObdRemarks(values: string[]): { state: ObdRemarkState; families: ObdFamily[] } {
   const families = new Set<ObdFamily>()
@@ -121,7 +128,20 @@ export function classifyObdRemarks(values: string[]): { state: ObdRemarkState; f
       noIssue += 1
       continue
     }
-    for (const [family, pattern] of OBD_FAMILY_PATTERNS) if (pattern.test(text)) families.add(family)
+    const found = new Set<ObdFamily>()
+    for (const [family, pattern] of OBD_FAMILY_PHRASES) if (pattern.test(text)) found.add(family)
+    const words = text.split(" ")
+    let negated = false
+    words.forEach((word, index) => {
+      for (const [family, pattern] of OBD_FAMILY_WORDS) {
+        if (!pattern.test(word)) continue
+        if (OBD_NEGATORS.has(words[index - 1] ?? "") || OBD_NEGATORS.has(words[index - 2] ?? "")) negated = true
+        else found.add(family)
+      }
+    })
+    for (const family of found) families.add(family)
+    // Only negated issue words ("No damage found"): OBD recorded no issue.
+    if (!found.size && negated) noIssue += 1
   }
   const found = [...families]
   if (found.length) return { state: "recorded", families: found }

@@ -489,7 +489,7 @@ The shift counts today's scans of the user's accounts, in IST. Only active categ
 
 ### `POST /api/scan/correct`
 
-Adds an issue to a clear scan that this user just saved, using the same body as `POST /api/scan/complete`. The scan row is kept. The Flipkart OBD check (`obd` in the response) is recomputed from the saved remarks for the new issues. A second correction is refused, because the first issue stays on the record. The user's account scope still applies.
+Changes the issues of a scan this user saved, using the same body as `POST /api/scan/complete` (the scan is found by `clientScanKey` and `shipmentId`). The scan row is kept. The call replaces all issues and bench tickets of the scan; the replaced ones are written first to `register_audit_log` (`scan.issues_replaced`). It can be repeated, and a body with no issues turns the scan back into a normal return. The Flipkart OBD check (`obd` in the response) is recomputed from the upload rows behind the scan's lookup row, for the new issues. Refused with 409 when the Inward Team has already received ironed units for the return. The user's account scope still applies.
 
 ### `POST /api/scan/complete`
 
