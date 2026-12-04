@@ -241,9 +241,10 @@ SELECT NULL, 'claim_template_field.flipkart_two_section', 'claim_template_field'
 FROM relabelled r;
 
 -- Existing Amazon databases: narrow the Standard Claim Template to the SAFE-T 3-category store above.
--- Switched off, never deleted. The mobile app only shows the 3 SAFE-T keys, so every old slot is
--- switched off even when an Admin edited it before; an audited required slot left active would
--- block the server Ready gate on evidence the app can never capture.
+-- Switched off, never deleted. The mobile app only shows the 3 SAFE-T keys, so the five legacy
+-- slots are switched off even when an Admin edited them before; an audited required slot left
+-- active would block the server Ready gate on evidence the app can never capture. Admin-added
+-- custom fields are left untouched on reapply (the gate and app ignore them for Amazon).
 WITH amazon_narrowed AS (
   UPDATE claim_template_fields f
   SET is_active = false
@@ -253,7 +254,7 @@ WITH amazon_narrowed AS (
     AND m.name = 'Amazon'
     AND t.name = 'Standard Claim Template'
     AND t.created_by IS NULL
-    AND f.field_key NOT IN ('return_contents', 'return_package_with_shipping_label', 'item_serial_number')
+    AND f.field_key IN ('product_images', 'barcode_image', 'reverse_waybill', 'unboxing_video', 'attachments')
     AND f.is_active = true
   RETURNING f.id, f.field_key
 )
