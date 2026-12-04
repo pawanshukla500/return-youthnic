@@ -35,6 +35,9 @@ export function sizeFromSku(...values: string[]): string {
     if (/\b(free\s*size|freesize)\b/i.test(text)) return "Free Size"
     const match = text.match(/[_\-\s](xs|s|m|l|xl|xxl|2xl|3xl|xxxl|4xl|5xl|6xl)(?:[_\-\s]|$)/i)
     if (match) return SIZE_TOKENS[match[1].toLowerCase()] ?? ""
+    // "Size: XXL" in a title, as extractGarmentSize also reads it.
+    const labelled = text.match(/\bsize[:\s-]+([a-z0-9]+)\b/i)
+    if (labelled && SIZE_TOKENS[labelled[1].toLowerCase()]) return SIZE_TOKENS[labelled[1].toLowerCase()]
   }
   return ""
 }
@@ -122,6 +125,19 @@ export function linePlan(
     problems.push(`${label}: other issues cover ${otherQty} unit(s), which is more than the ${received} received.`)
   }
   return { problems, missing }
+}
+
+// Ticket IDs used more than once anywhere in the save; the server refuses them (validateScanSubmission).
+export function duplicateTickets(ready: Record<number, LineForm>): string[] {
+  const seen = new Set<string>()
+  const repeated = new Set<string>()
+  for (const issue of Object.values(ready).flatMap((line) => line.issues)) {
+    const code = issue.ticketCode.trim()
+    if (!code) continue
+    if (seen.has(code)) repeated.add(code)
+    seen.add(code)
+  }
+  return [...repeated].map((code) => `The ticket ${code} is used more than once.`)
 }
 
 export function categoryQty(line: LineForm, code: string): number {

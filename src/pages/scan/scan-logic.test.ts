@@ -2,6 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import {
   categoryQty,
+  duplicateTickets,
   healthyQty,
   issueReady,
   linePlan,
@@ -99,6 +100,7 @@ describe("scan logic", () => {
     assert.equal(sizeFromSku("SYN-SCARF-FREESIZE"), "Free Size")
     assert.equal(sizeFromSku("SYN-PLAIN", "SYN-OTHER-M"), "M")
     assert.equal(sizeFromSku("SYNXLNOSEP"), "")
+    assert.equal(sizeFromSku("SYN-PLAIN", "", "SYN Kurta Set (Size: XXL)"), "XXL")
   })
 
   it("auto-saves only a single SKU with quantity 1", () => {
@@ -139,6 +141,13 @@ describe("scan logic", () => {
       ["damaged_product", "2", "seam torn"],
       ["wrong_product", "1", "seam torn"],
     ])
+  })
+
+  it("reports a ticket ID used twice anywhere in the save, as the server does", () => {
+    const one = { verified: true, received: "1", issues: [{ uid: "a", categoryCode: "wrong_product", subIssueId: "", qty: "1", ticketCode: "SYN-T1", notes: "" }] }
+    const two = { verified: true, received: "1", issues: [{ uid: "b", categoryCode: "wrong_product", subIssueId: "", qty: "1", ticketCode: " SYN-T1 ", notes: "" }] }
+    assert.deepEqual(duplicateTickets({ 1: one, 2: two }), ["The ticket SYN-T1 is used more than once."])
+    assert.deepEqual(duplicateTickets({ 1: one }), [])
   })
 
   it("agrees with the server rules once sub-issues are filled", () => {

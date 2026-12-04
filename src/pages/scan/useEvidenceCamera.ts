@@ -28,6 +28,8 @@ export function useEvidenceCamera() {
   const [hasLastVideo, setHasLastVideo] = useState(false)
   const videoRef = useRef<HTMLVideoElement>(null)
   const mounted = useRef(true)
+  // Each connect attempt has a number; only the newest one may keep its camera stream.
+  const connectSeq = useRef(0)
   const stream = useRef<MediaStream | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
   const chunks = useRef<Blob[]>([])
@@ -70,13 +72,15 @@ export function useEvidenceCamera() {
   )
 
   const connect = useCallback(async () => {
+    const seq = ++connectSeq.current
     setStatus("connecting")
+    let media: MediaStream | null = null
     try {
-      const media = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false })
-      // The page was left, or recording switched off, while the browser was asking: release the camera at once.
-      if (!mounted.current || !enabledRef.current) {
+      media = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false })
+      // The page was left, recording switched off, or a newer connect started while the browser was asking:
+      // release this camera stream at once.
+      if (!mounted.current || !enabledRef.current || seq !== connectSeq.current) {
         media.getTracks().forEach((track) => track.stop())
-        if (mounted.current) setStatus("idle")
         return
       }
       stream.current = media
@@ -86,12 +90,17 @@ export function useEvidenceCamera() {
       }
       setStatus("ready")
     } catch {
-      setStatus("error")
+      // A camera that opened but could not play is released too, so a retry never leaves tracks running.
+      media?.getTracks().forEach((track) => track.stop())
+      if (stream.current === media) stream.current = null
+      if (videoRef.current && videoRef.current.srcObject === media) videoRef.current.srcObject = null
+      if (mounted.current && seq === connectSeq.current) setStatus("error")
     }
   }, [])
 
   // Stops the webcam. A recording in progress is finished first, so its video is kept.
   const disconnect = useCallback(async () => {
+    connectSeq.current += 1
     await stopRecording()
     stream.current?.getTracks().forEach((track) => track.stop())
     stream.current = null

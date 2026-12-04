@@ -114,6 +114,9 @@ const OBD_FAMILY_WORDS: [ObdFamily, RegExp][] = [
   ["different_product", /^(different|wrong|mismatch\w*|incorrect|replaced|fake)$/],
 ]
 const OBD_NEGATORS = new Set(["no", "not", "nothing", "without", "never", "zero", "nil"])
+// Words that may sit around a negated issue word and still leave a plain "no issue" remark ("Box not damaged, product ok").
+// Any other word ("No damage, customer refused open box") makes the remark unrecognized: it says something else too.
+const OBD_FILLERS = new Set(["found", "seen", "observed", "ok", "okay", "fine", "intact", "good", "product", "item", "items", "box", "packet", "package", "parcel", "and", "is", "was", "the", "in", "of"])
 
 export function classifyObdRemarks(values: string[]): { state: ObdRemarkState; families: ObdFamily[] } {
   const families = new Set<ObdFamily>()
@@ -132,16 +135,20 @@ export function classifyObdRemarks(values: string[]): { state: ObdRemarkState; f
     for (const [family, pattern] of OBD_FAMILY_PHRASES) if (pattern.test(text)) found.add(family)
     const words = text.split(" ")
     let negated = false
+    let other = false
     words.forEach((word, index) => {
+      let keyword = false
       for (const [family, pattern] of OBD_FAMILY_WORDS) {
         if (!pattern.test(word)) continue
+        keyword = true
         if (OBD_NEGATORS.has(words[index - 1] ?? "") || OBD_NEGATORS.has(words[index - 2] ?? "")) negated = true
         else found.add(family)
       }
+      if (!keyword && !OBD_NEGATORS.has(word) && !OBD_FILLERS.has(word)) other = true
     })
     for (const family of found) families.add(family)
-    // Only negated issue words ("No damage found"): OBD recorded no issue.
-    if (!found.size && negated) noIssue += 1
+    // Only negated issue words ("No damage found"): OBD recorded no issue. Anything else in the text stays unrecognized.
+    if (!found.size && negated && !other) noIssue += 1
   }
   const found = [...families]
   if (found.length) return { state: "recorded", families: found }
@@ -161,7 +168,8 @@ export function obdInfoFor(marketplace: string, values: string[]): ObdInfo {
 
 // The OBD check for the issues saved on a scan. Only 'verified' means every OBD-checked issue was recorded at OBD.
 export function obdCheckFor(info: ObdInfo, issueCodes: string[]): ObdCheck {
-  const relevant = [...new Set(issueCodes)].filter((code) => code in OBD_ISSUE_FAMILIES)
+  // Own keys only: an admin-made category code such as "constructor" must not match an inherited object property.
+  const relevant = [...new Set(issueCodes)].filter((code) => Object.prototype.hasOwnProperty.call(OBD_ISSUE_FAMILIES, code))
   if (!info.applicable || relevant.length === 0) return "not_applicable"
   if (info.state === "blank" || info.state === "no_issue" || info.state === "not_applicable") return "not_recorded"
   if (info.state === "unrecognized") return "unrecognized"

@@ -618,6 +618,8 @@ test("[synthetic] OBD remarks are classified conservatively", () => {
     [["No missing item"], "no_issue", []],
     [["No damage but item missing"], "recorded", ["missing"]],
     [["Item not received"], "recorded", ["missing"]],
+    // A negated issue with other words is not a plain "no issue": it stays unrecognized.
+    [["No damage, customer refused open box"], "unrecognized", []],
     // Words that only contain a keyword are not issues.
     [["Stainless steel ok"], "unrecognized", []],
     [["Partially opened"], "unrecognized", []],
@@ -666,4 +668,10 @@ test("[synthetic] the OBD check compares the saved issues with the remarks", () 
   assert.equal(obdCheckFor(blank, []), "not_applicable")
   assert.equal(obdCheckFor(blank, ["iron_send", "other_issue"]), "not_applicable")
   assert.equal(obdCheckFor(obdInfoFor("Meesho", ["Damaged Product"]), ["damaged_product"]), "not_applicable")
+})
+
+test("[synthetic] the OBD check ignores issue codes that are only inherited object keys", () => {
+  const info = obdInfoFor("Flipkart", ["Damaged Product"])
+  assert.equal(obdCheckFor(info, ["constructor"]), "not_applicable")
+  assert.equal(obdCheckFor(info, ["constructor", "damaged_product"]), "verified")
 })

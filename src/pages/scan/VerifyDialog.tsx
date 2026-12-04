@@ -5,6 +5,7 @@ import { chipLabel, orderedCategories, recordIssueUsage, themeStyle } from "./is
 import {
   type LineForm,
   categoryQty,
+  duplicateTickets,
   healthyQty,
   linePlan,
   normalLine,
@@ -73,9 +74,12 @@ export function VerifyDialog({
   const line = lines[item.itemId] ?? { verified: false, received: String(item.expectedQty), issues: [] }
   const issueCategories = useMemo(() => orderedCategories(categories).filter((category) => !category.isClear), [categories])
   const totals = shipmentTotals(shipment, lines, categories)
-  const problems = items.flatMap((entry, position) =>
-    linePlan(entry, lines[entry.itemId] ?? { verified: false, received: "", issues: [] }, categories, `Item ${position + 1}`).problems,
-  )
+  const problems = [
+    ...items.flatMap((entry, position) =>
+      linePlan(entry, lines[entry.itemId] ?? { verified: false, received: "", issues: [] }, categories, `Item ${position + 1}`).problems,
+    ),
+    ...duplicateTickets(lines),
+  ]
   const canSave = problems.length === 0 && !saving && categories.length > 0
   const selectedLabels = [
     ...new Set(
