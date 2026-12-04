@@ -11,9 +11,8 @@
 import type pg from "pg"
 import { accountCondition, allowsAccount, type AccountScope } from "./access.js"
 import { ServiceError, type Actor } from "./register-service.js"
-import { isFirebaseConfigured } from "./firebase-storage.js"
+import { deleteFromFirebaseStorage, isFirebaseConfigured } from "./firebase-storage.js"
 import { addDays, istDate, normalizeMeeshoPacketState, prepareMeeshoClaim } from "./meesho-claims.js"
-import { claimOutcomeOf, claimStatusesFor } from "./dashboard.js"
 
 export const CLAIM_STATUSES = [
   "pending_evidence",
@@ -81,6 +80,8 @@ export type ClaimMediaRow = {
   uploadedAt: string
   active: boolean
   retentionUntil: string
+  // Set when the file was deleted from storage because the claim was filed (purgeFiledClaimEvidence).
+  purgedAt: string | null
 }
 
 export type ClaimStatusHistoryRow = {
@@ -108,6 +109,8 @@ export type ClaimRow = {
   trackingId: string
   orderId: string
   mediaCount: number
+  // Evidence files deleted from storage after filing (purgeFiledClaimEvidence).
+  purgedCount: number
   marketplaceIssueCode: string
   marketplaceIssueLabel: string
   subOrderId: string
@@ -140,9 +143,16 @@ export type ClaimDetail = ClaimRow & {
   missingEvidence: string[]
 }
 
-// The claim queue's tabs. "open" is the review outcome: still with the bot or the marketplace.
-export const CLAIM_QUEUE_TABS = ["open", "needs_action", "approved", "rejected"] as const
+// The claim queue's four tabs. "open" is not filed yet (with the bot, or a person must file it); "submitted" is
+// filed, with the marketplace ticket still open and tracked. The overview's outcomes (dashboard.ts) stay separate.
+export const CLAIM_QUEUE_TABS = ["open", "submitted", "approved", "rejected"] as const
 export type ClaimQueueTab = (typeof CLAIM_QUEUE_TABS)[number]
+export const CLAIM_QUEUE_TAB_STATUSES: Record<ClaimQueueTab, readonly ClaimStatus[]> = {
+  open: ["pending_evidence", "ready_for_claim", "waiting_for_approval", "processing", "failed", "manual_action_required"],
+  submitted: ["submitted", "under_review", "escalated", "reclaim"],
+  approved: ["approved", "reconciled", "paid"],
+  rejected: ["rejected"],
+}
 export type ClaimTabCounts = Record<ClaimQueueTab | "all", number>
 
 export type ClaimListResult = {
@@ -156,18 +166,18 @@ export type ClaimListResult = {
 
 // Adds each status's count to its tab. Pure, so the split is tested without a database.
 export function countClaimTabs(rows: { status: string; count: number | string }[]): ClaimTabCounts {
-  const counts: ClaimTabCounts = { all: 0, open: 0, needs_action: 0, approved: 0, rejected: 0 }
+  const counts: ClaimTabCounts = { all: 0, open: 0, submitted: 0, approved: 0, rejected: 0 }
   for (const row of rows) {
     const n = Number(row.count)
     counts.all += n
-    const outcome = claimOutcomeOf(row.status)
-    if (outcome) counts[outcome === "review" ? "open" : outcome] += n
+    const tab = CLAIM_QUEUE_TABS.find((key) => CLAIM_QUEUE_TAB_STATUSES[key].includes(row.status as ClaimStatus))
+    if (tab) counts[tab] += n
   }
   return counts
 }
 
 function statusesForTab(tab: ClaimQueueTab): string[] {
-  return claimStatusesFor(tab === "open" ? "review" : tab)
+  return [...CLAIM_QUEUE_TAB_STATUSES[tab]]
 }
 
 export function marketplaceClaimTatDays(marketplaceName: string): number {
@@ -744,6 +754,7 @@ export async function listClaims(
             CASE WHEN c.claim_due_date IS NULL THEN NULL
                  ELSE c.claim_due_date - (now() AT TIME ZONE 'Asia/Kolkata')::date END AS days_remaining,
             (SELECT COUNT(*)::int FROM claim_media cm WHERE cm.claim_id = c.id AND cm.is_active = true) AS media_count,
+            (SELECT COUNT(*)::int FROM claim_media cm WHERE cm.claim_id = c.id AND cm.purged_at IS NOT NULL) AS purged_count,
             j.id AS automation_job_id, j.attempts AS automation_attempts, j.max_attempts AS automation_max_attempts,
             COALESCE(NULLIF(j.manual_action_reason, ''), j.failure_reason, '') AS manual_action_reason,
             COALESCE(j.marketplace_claim_id, '') AS marketplace_claim_id
@@ -783,6 +794,7 @@ export async function listClaims(
       trackingId: String(row.tracking_id || ""),
       orderId: String(row.order_number || ""),
       mediaCount: Number(row.media_count || 0),
+      purgedCount: Number(row.purged_count || 0),
       marketplaceIssueCode: String(row.marketplace_issue_code || ""),
       marketplaceIssueLabel: String(row.marketplace_issue_label || ""),
       subOrderId: String(row.sub_order_id_snapshot || ""),
@@ -848,7 +860,7 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
     db.query(
       `SELECT cm.id, cm.field_key, cm.storage_object_path, cm.content_hash, cm.size_bytes,
               cm.mime_type, cm.original_filename, cm.captured_at, cm.uploaded_at,
-              u.name AS uploaded_by, cm.is_active, cm.retention_until
+              u.name AS uploaded_by, cm.is_active, cm.retention_until, cm.purged_at
        FROM claim_media cm
        JOIN users u ON u.id = cm.uploaded_by
        WHERE cm.claim_id = $1
@@ -905,6 +917,7 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
     trackingId: String(row.tracking_id || ""),
     orderId: String(row.order_number || ""),
     mediaCount: mediaResult.rows.filter((r: Record<string, unknown>) => Boolean(r.is_active)).length,
+    purgedCount: mediaResult.rows.filter((r: Record<string, unknown>) => r.purged_at instanceof Date).length,
     marketplaceIssueCode: String(row.marketplace_issue_code || ""),
     marketplaceIssueLabel: String(row.marketplace_issue_label || ""),
     subOrderId: String(row.sub_order_id_snapshot || ""),
@@ -935,6 +948,7 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
       uploadedAt: r.uploaded_at instanceof Date ? r.uploaded_at.toISOString() : String(r.uploaded_at || ""),
       active: Boolean(r.is_active),
       retentionUntil: String(r.retention_until || ""),
+      purgedAt: r.purged_at instanceof Date ? r.purged_at.toISOString() : null,
     })),
     history: historyResult.rows.map((r: Record<string, unknown>) => ({
       fromStatus: String(r.from_status || ""),
@@ -1441,6 +1455,85 @@ export async function deactivateClaimMedia(
     throw error
   } finally {
     client.release()
+  }
+}
+
+// Evidence is only needed to file a claim, so once it is filed the files are deleted from storage. Ajio can ask for
+// the evidence again until it approves, so an Ajio claim keeps it until approved. Pure, so the rule is tested alone.
+const FILED_CLAIM_STATUSES: readonly string[] = ["submitted", "under_review", "escalated", "reclaim", "approved", "rejected", "reconciled", "paid"]
+const APPROVED_CLAIM_STATUSES: readonly string[] = ["approved", "reconciled", "paid"]
+
+export function evidencePurgeDue(marketplace: string, status: string): boolean {
+  if (marketplace.trim().toLowerCase() === "ajio") return APPROVED_CLAIM_STATUSES.includes(status)
+  return FILED_CLAIM_STATUSES.includes(status)
+}
+
+// Deletes a filed claim's evidence files from storage. The claim_media rows stay as the record (inactive, with
+// purged_at) and the purge is audited. A file storage could not delete stays active, so the next status change retries
+// it. Called after the change that filed or approved the claim has committed; it never throws, because that change
+// already stands. Returns how many files were deleted.
+export async function purgeFiledClaimEvidence(
+  db: pg.Pool,
+  claimId: number,
+  actorId: number | null = null,
+  deleteObject: (objectPath: string) => Promise<boolean> = deleteFromFirebaseStorage,
+): Promise<number> {
+  try {
+    const { rows } = await db.query(
+      `SELECT cm.id, cm.storage_object_path, c.status, m.name AS marketplace
+       FROM claim_media cm
+       JOIN claims c ON c.id = cm.claim_id
+       JOIN marketplaces m ON m.id = c.marketplace_id
+       WHERE cm.claim_id = $1 AND cm.purged_at IS NULL`,
+      [claimId],
+    )
+    if (!rows[0] || !evidencePurgeDue(String(rows[0].marketplace), String(rows[0].status))) return 0
+    // A user-removed file and its re-upload can share one object path, so each path is deleted once.
+    const paths = [...new Set(rows.map((row) => String(row.storage_object_path)))]
+    const deletedPaths = new Set<string>()
+    await Promise.all(paths.map(async (objectPath) => {
+      if (await deleteObject(objectPath)) deletedPaths.add(objectPath)
+    }))
+    const purgedIds = rows.filter((row) => deletedPaths.has(String(row.storage_object_path))).map((row) => Number(row.id))
+    if (!purgedIds.length) return 0
+    const client = await db.connect()
+    try {
+      await client.query("BEGIN")
+      await client.query(
+        "UPDATE claim_media SET is_active = false, purged_at = now() WHERE id = ANY($1::int[]) AND purged_at IS NULL",
+        [purgedIds],
+      )
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES ($1, 'claim.media_purged', 'claim', $2, $3::jsonb)`,
+        [actorId, String(claimId), JSON.stringify({ mediaIds: purgedIds, status: String(rows[0].status), marketplace: String(rows[0].marketplace) })],
+      )
+      await client.query("COMMIT")
+    } catch (error) {
+      await client.query("ROLLBACK")
+      throw error
+    } finally {
+      client.release()
+    }
+    return purgedIds.length
+  } catch (error) {
+    console.warn(`[claims] evidence purge failed for claim ${claimId}:`, error instanceof Error ? error.message : error)
+    return 0
+  }
+}
+
+// The automation routes know a job or follow-up id, not the claim id.
+export async function purgeFiledClaimEvidenceFor(
+  db: pg.Pool,
+  source: "claim_automation_jobs" | "claim_automation_follow_ups",
+  id: number,
+): Promise<number> {
+  try {
+    const { rows } = await db.query(`SELECT claim_id FROM ${source} WHERE id = $1`, [id])
+    return rows[0] ? await purgeFiledClaimEvidence(db, Number(rows[0].claim_id)) : 0
+  } catch (error) {
+    console.warn(`[claims] evidence purge lookup failed for ${source} ${id}:`, error instanceof Error ? error.message : error)
+    return 0
   }
 }
 

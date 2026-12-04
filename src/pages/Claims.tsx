@@ -23,6 +23,7 @@ import { DataTable, Icon, MarketplaceBadge, Modal, StatCard, Badge } from "../ui
 import { isSupervisorOrAdminUser } from "../access"
 import {
   CLAIM_QUEUE_TABS,
+  canEnterManualTicket,
   type ClaimQueueTab,
   statusesForQueueTab,
   isUnclearReading,
@@ -73,23 +74,6 @@ function claimDonutBackground(slices: ClaimsData["slices"]): string {
   })
   return `conic-gradient(${stops.join(", ")})`
 }
-
-const STATUS_VALUES: ClaimStatus[] = [
-  "pending_evidence",
-  "ready_for_claim",
-  "waiting_for_approval",
-  "processing",
-  "submitted",
-  "under_review",
-  "approved",
-  "rejected",
-  "reconciled",
-  "paid",
-  "reclaim",
-  "escalated",
-  "failed",
-  "manual_action_required",
-]
 
 const NEXT_STATUSES: Record<ClaimStatus, ClaimStatus[]> = {
   pending_evidence: [],
@@ -357,7 +341,7 @@ function ClaimQueue() {
   const loadClaims = () => {
     setLoading(true)
     const params = new URLSearchParams()
-    if (queueTab !== "all") params.set("tab", queueTab)
+    params.set("tab", queueTab)
     if (statusFilter) params.set("status", statusFilter)
     if (marketplaceFilter) params.set("marketplaceId", marketplaceFilter)
     if (search) params.set("search", search)
@@ -380,8 +364,7 @@ function ClaimQueue() {
 
   const exportQueue = async (format: "csv" | "xlsx") => {
     try {
-      const params = new URLSearchParams({ format })
-      if (queueTab !== "all") params.set("tab", queueTab)
+      const params = new URLSearchParams({ format, tab: queueTab })
       if (statusFilter) params.set("status", statusFilter)
       if (marketplaceFilter) params.set("marketplaceId", marketplaceFilter)
       if (search) params.set("search", search)
@@ -453,7 +436,7 @@ function ClaimQueue() {
             aria-label="Status within this tab"
           >
             <option value="">All statuses</option>
-            {statusesForQueueTab(queueTab, STATUS_VALUES).map((s) => (
+            {statusesForQueueTab(queueTab).map((s) => (
               <option key={s} value={s}>{CLAIM_STATUS_LABELS[s as ClaimStatus]}</option>
             ))}
           </select>
@@ -519,11 +502,16 @@ function ClaimQueue() {
             {
               key: "mediaCount",
               header: "Evidence",
-              render: (row) => (
-                <span className="badge neutral">
-                  📎 {row.mediaCount} file{row.mediaCount === 1 ? "" : "s"}
-                </span>
-              ),
+              render: (row) =>
+                row.mediaCount === 0 && row.purgedCount > 0 ? (
+                  <span className="badge neutral" title="The evidence files were deleted from storage after the claim was filed">
+                    🗑 Deleted after filing
+                  </span>
+                ) : (
+                  <span className="badge neutral">
+                    📎 {row.mediaCount} file{row.mediaCount === 1 ? "" : "s"}
+                  </span>
+                ),
             },
             {
               key: "createdAt",
@@ -545,9 +533,7 @@ function ClaimQueue() {
           empty={
             statusFilter || search || marketplaceFilter || dateFrom || dateTo
               ? "No claims match these filters."
-              : queueTab === "all"
-                ? "No claims yet."
-                : `No ${CLAIM_QUEUE_TABS.find((t) => t.key === queueTab)?.label.toLowerCase()} claims.`
+              : `No ${CLAIM_QUEUE_TABS.find((t) => t.key === queueTab)?.label.toLowerCase()} claims.`
           }
         />
 
@@ -621,8 +607,8 @@ function ClaimDetailModal({
   const [uploadingField, setUploadingField] = useState("")
   const [refImage, setRefImage] = useState<string | null>(null)
   const [automationJob, setAutomationJob] = useState<AutomationJob | null>(null)
-  const [manualModalOpen, setManualModalOpen] = useState(false)
   const [manualClaimRef, setManualClaimRef] = useState("")
+  const [savingManual, setSavingManual] = useState(false)
   const [approving, setApproving] = useState(false)
   const [previewMediaUrl, setPreviewMediaUrl] = useState<string | null>(null)
   const [copiedKey, setCopiedKey] = useState("")
@@ -743,18 +729,28 @@ function ClaimDetailModal({
   }
 
   const handleManualResolve = async () => {
-    if (!manualClaimRef.trim()) return
+    const ticket = manualClaimRef.trim()
+    if (!ticket || !claim) return
+    const files = claim.media.filter((m) => m.active).length
+    const keeps = claim.marketplace.toLowerCase() === "ajio"
+    const question =
+      `Save ticket ${ticket} for claim #${claimId}? The claim moves to Claim Submitted and its ticket is tracked.` +
+      (files && !keeps ? ` Its ${files} evidence file${files === 1 ? " is" : "s are"} then deleted from storage: download the ZIP first if you need ${files === 1 ? "it" : "them"}.` : "")
+    if (!window.confirm(question)) return
+    setSavingManual(true)
+    setError("")
     try {
       await api(`/api/claims/${claimId}/manual-resolve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ marketplaceClaimId: manualClaimRef.trim() }),
+        body: JSON.stringify({ marketplaceClaimId: ticket }),
       })
-      setManualModalOpen(false)
       setManualClaimRef("")
       load()
-    } catch (err: any) {
-      setError(err.message || "Failed to resolve claim manually.")
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save the ticket ID.")
+    } finally {
+      setSavingManual(false)
     }
   }
 
@@ -806,12 +802,17 @@ function ClaimDetailModal({
   const whenText = (value: string | null) =>
     value ? new Date(value).toLocaleString("en-IN", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—"
   const templateFields = (templates.find((t) => t.id === claim.claimTemplateId)?.fields || []).filter((f) => f.active)
+  const activeMedia = claim.media.filter((m) => m.active)
+  const purgedMedia = claim.media.filter((m) => m.purgedAt)
+  const evidencePurged = activeMedia.length === 0 && purgedMedia.length > 0
+  const keepsEvidence = claim.marketplace.toLowerCase() === "ajio"
+  const manualTicketBlocked = !canApprove ? "Only a supervisor or administrator can record a ticket ID." : !manualClaimRef.trim() ? "Enter the ticket ID from the marketplace portal." : ""
 
   return (
     <>
       <Modal onClose={onClose} wide>
         {/* Header */}
-        <div className="modal-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+        <div className="modal-head claim-modal-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
               <h2 style={{ margin: 0 }}>Claim #{claim.id}</h2>
@@ -844,7 +845,7 @@ function ClaimDetailModal({
                   📋 SubOrder: <strong>{claim.subOrderId || claim.orderId}</strong> {copiedKey === "order" && <span style={{ color: "var(--green)" }}>✓ Copied</span>}
                 </button>
               )}
-              {claim.packetId && claim.packetId !== claim.trackingId && (
+              {claim.packetId && claim.packetId !== claim.trackingId && claim.packetId.toUpperCase() !== "NA" && (
                 <span className="claim-copy-pill" style={{ cursor: "default" }}>
                   📦 Packet: {claim.packetId}
                 </span>
@@ -881,7 +882,7 @@ function ClaimDetailModal({
                   <span className="val">{claim.subOrderId}</span>
                 </div>
               )}
-              {claim.packetId && (
+              {claim.packetId && claim.packetId.toUpperCase() !== "NA" && (
                 <div className="claim-detail-row">
                   <span className="label">Packet ID</span>
                   <span className="val">{claim.packetId}</span>
@@ -896,7 +897,9 @@ function ClaimDetailModal({
                         ? "success"
                         : claim.packetState === "Tampered"
                           ? "warning"
-                          : "danger"
+                          : claim.packetState
+                            ? "danger"
+                            : "neutral"
                     }
                   >
                     {claim.packetState || "Unknown"}
@@ -958,13 +961,36 @@ function ClaimDetailModal({
             </div>
           </div>
 
-          {/* Desktop Automation Status Card (or Manual Resolve Action if no job yet) */}
-          {!automationJob && (claim.status === "manual_action_required" || claim.status === "failed") && canApprove && (
-            <div style={{ background: "#fffbeb", border: "1px solid #fde68a", padding: 14, borderRadius: 10, display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-              <span style={{ color: "#92400e", fontSize: 13 }}>
-                ⚠️ <strong>Manual filing required.</strong> Once filed on the marketplace portal, enter the Ticket ID to mark Done.
-              </span>
-              <button className="btn primary small" onClick={() => setManualModalOpen(true)}>Enter Ticket ID</button>
+          {/* Filed by hand: the ticket ID moves the claim to Claim Submitted and starts tracking it */}
+          {canEnterManualTicket(claim.status) && (
+            <div className="claim-manual-ticket">
+              <div>
+                <strong>🎫 Filed this claim on the marketplace portal yourself?</strong>
+                <p>
+                  Enter the marketplace ticket ID. The claim moves to Claim Submitted and its ticket is checked every two days.{" "}
+                  {keepsEvidence
+                    ? "Ajio keeps the evidence until the claim is approved."
+                    : "The evidence files are then deleted from storage, so download the ZIP first if you need them."}
+                </p>
+              </div>
+              <form
+                className="claim-manual-ticket-form"
+                onSubmit={(e) => { e.preventDefault(); void handleManualResolve() }}
+              >
+                <input
+                  type="text"
+                  aria-label="Marketplace ticket ID"
+                  placeholder="Marketplace ticket ID"
+                  maxLength={100}
+                  value={manualClaimRef}
+                  disabled={!canApprove || savingManual}
+                  title={canApprove ? "" : manualTicketBlocked}
+                  onChange={(e) => setManualClaimRef(e.target.value)}
+                />
+                <button type="submit" className="btn primary" disabled={Boolean(manualTicketBlocked) || savingManual} title={manualTicketBlocked || "Save the ticket ID and mark the claim submitted"}>
+                  {savingManual ? "Saving…" : "Save ticket ID"}
+                </button>
+              </form>
             </div>
           )}
 
@@ -988,13 +1014,7 @@ function ClaimDetailModal({
                     </button>
                   )}
                   {(automationJob.stage === "failed" || automationJob.stage === "manual_intervention_required") && (
-                    <>
-                      <button className="btn secondary small" onClick={handleRetryAutomation}>Retry Automation</button>
-                      <button className="btn secondary small" onClick={() => setManualModalOpen(true)}>Record Manual Claim</button>
-                    </>
-                  )}
-                  {automationJob.stage === "not_eligible" && (
-                    <button className="btn secondary small" onClick={() => setManualModalOpen(true)}>Record Manual Claim</button>
+                    <button className="btn secondary small" onClick={handleRetryAutomation}>Retry Automation</button>
                   )}
                 </div>
               </div>
@@ -1118,10 +1138,21 @@ function ClaimDetailModal({
 
           {/* Product Reference & Captured Evidence Visual Gallery */}
           <div className="claim-gallery-section">
-            <h3 style={{ margin: "0 0 16px", display: "flex", alignItems: "center", gap: 8, fontSize: 15 }}>
-              <Icon name="box" size={18} /> Product Reference & Captured Evidence Gallery ({claim.media.length} files)
-            </h3>
-            
+            <div className="claim-gallery-head">
+              <h3>
+                <Icon name="box" size={18} /> Evidence ({activeMedia.length} file{activeMedia.length === 1 ? "" : "s"})
+              </h3>
+              {activeMedia.length > 0 ? (
+                <a className="btn secondary small" href={`/api/claims/${claim.id}/media/zip`} download title="Download every evidence file of this claim as one ZIP">
+                  ⬇ Download all (ZIP)
+                </a>
+              ) : (
+                <button type="button" className="btn secondary small" disabled title="This claim has no evidence files to download">
+                  ⬇ Download all (ZIP)
+                </button>
+              )}
+            </div>
+
             <div className="claim-gallery-layout">
               {/* Left Catalog Photo Box */}
               <div className="claim-catalog-box">
@@ -1146,7 +1177,17 @@ function ClaimDetailModal({
                 )}
               </div>
 
-              {/* Right: Slot-by-Slot Evidence Grid */}
+              {/* Right: Slot-by-Slot Evidence Grid, or the note that the files were deleted after filing */}
+              {evidencePurged ? (
+                <div className="claim-purged-note">
+                  <strong>🗑 Evidence deleted after filing</strong>
+                  <p>
+                    {purgedMedia.length} evidence file{purgedMedia.length === 1 ? " was" : "s were"} deleted from storage on{" "}
+                    {whenText(purgedMedia[0].purgedAt)}, once the claim was {keepsEvidence ? "approved" : "filed"}. The claim, its ticket and its
+                    history are kept.
+                  </p>
+                </div>
+              ) : (
               <div className="claim-evidence-grid">
                 {templateFields.map((field) => {
                   const slotMedia = claim.media.filter((m) => m.active && m.fieldKey === field.fieldKey)
@@ -1234,8 +1275,27 @@ function ClaimDetailModal({
                   )
                 })}
               </div>
+              )}
             </div>
           </div>
+
+          {/* Status history: every change, newest first */}
+          {claim.history.length > 0 && (
+            <details className="claim-detail-card claim-history">
+              <summary><h4>🕒 Status history ({claim.history.length})</h4></summary>
+              <ol>
+                {[...claim.history].reverse().map((h, i) => (
+                  <li key={`${h.changedAt}-${i}`}>
+                    <Badge tone={CLAIM_STATUS_TONES[h.toStatus as ClaimStatus] || "neutral"}>
+                      {CLAIM_STATUS_LABELS[h.toStatus as ClaimStatus] || h.toStatus}
+                    </Badge>
+                    <span className="claim-history-when">{whenText(h.changedAt)}{h.changedBy ? ` · ${h.changedBy}` : ""}</span>
+                    {h.reason && <span className="claim-history-reason">{h.reason}</span>}
+                  </li>
+                ))}
+              </ol>
+            </details>
+          )}
 
           {/* Supervisor Status Transition Footer */}
           {canApprove && (
@@ -1277,33 +1337,6 @@ function ClaimDetailModal({
           )}
         </div>
 
-        {/* Manual Claim Submission Dialog */}
-        {manualModalOpen && (
-          <Modal onClose={() => setManualModalOpen(false)}>
-            <div style={{ padding: 10 }}>
-              <h3>Record Marketplace Claim Submission</h3>
-              <p style={{ fontSize: 13, color: "var(--muted)" }}>
-                If you submitted this claim manually through the seller portal, enter the marketplace confirmation number below.
-              </p>
-              <div style={{ margin: "16px 0" }}>
-                <label style={{ fontSize: 13, fontWeight: 600 }}>Marketplace Claim Reference / Ticket ID</label>
-                <input
-                  type="text"
-                  placeholder="e.g. MCL-8492049, SPF-92049"
-                  value={manualClaimRef}
-                  onChange={(e) => setManualClaimRef(e.target.value)}
-                  style={{ width: "100%", marginTop: 6 }}
-                />
-              </div>
-              <div style={{ display: "flex", justifyContent: "flex-end", gap: 10 }}>
-                <button className="btn secondary" onClick={() => setManualModalOpen(false)}>Cancel</button>
-                <button className="btn primary" disabled={!manualClaimRef.trim()} onClick={handleManualResolve}>
-                  Save & Mark Submitted
-                </button>
-              </div>
-            </div>
-          </Modal>
-        )}
       </Modal>
 
       {/* Lightbox Modal */}

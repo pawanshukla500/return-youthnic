@@ -68,25 +68,33 @@ export function teachDisabledReason(
   return ""
 }
 
-// Claim queue tabs (src/pages/Claims.tsx). The server decides which statuses a tab lists (CLAIM_OUTCOMES in
-// server/dashboard.ts); this copy only narrows the status dropdown to the selected tab.
-export type ClaimQueueTab = "all" | "open" | "needs_action" | "approved" | "rejected"
+// Claim queue tabs (src/pages/Claims.tsx). The server decides which statuses a tab lists (CLAIM_QUEUE_TAB_STATUSES in
+// server/claims-service.ts); this copy only narrows the status dropdown to the selected tab.
+export type ClaimQueueTab = "open" | "submitted" | "approved" | "rejected"
 
 export const CLAIM_QUEUE_TABS: { key: ClaimQueueTab; label: string; hint: string; statuses: string[] }[] = [
-  { key: "all", label: "All", hint: "Every claim", statuses: [] },
   {
     key: "open",
     label: "Open",
-    hint: "With the bot or waiting on the marketplace",
-    statuses: ["pending_evidence", "ready_for_claim", "waiting_for_approval", "processing", "submitted", "under_review", "reclaim", "escalated"],
+    hint: "Not filed yet: with the bot, or a person must file it and enter the ticket ID",
+    statuses: ["pending_evidence", "ready_for_claim", "waiting_for_approval", "processing", "failed", "manual_action_required"],
   },
-  { key: "needs_action", label: "Needs action", hint: "Automation failed or a person must file it", statuses: ["failed", "manual_action_required"] },
+  {
+    key: "submitted",
+    label: "Claim Submitted",
+    hint: "Filed with the marketplace; the ticket is checked every two days until it is decided",
+    statuses: ["submitted", "under_review", "escalated", "reclaim"],
+  },
   { key: "approved", label: "Approved", hint: "Approved, reconciled or paid", statuses: ["approved", "reconciled", "paid"] },
   { key: "rejected", label: "Rejected", hint: "Rejected by the marketplace", statuses: ["rejected"] },
 ]
 
-/** The statuses the dropdown offers on a tab ("all" offers every status). */
-export function statusesForQueueTab(tab: ClaimQueueTab, allStatuses: readonly string[]): string[] {
-  const entry = CLAIM_QUEUE_TABS.find((candidate) => candidate.key === tab)
-  return entry && entry.statuses.length ? entry.statuses : [...allStatuses]
+/** The statuses the dropdown offers on a tab. */
+export function statusesForQueueTab(tab: ClaimQueueTab): string[] {
+  return CLAIM_QUEUE_TABS.find((candidate) => candidate.key === tab)?.statuses ?? []
+}
+
+/** Unfiled claims a supervisor can file by hand: entering the marketplace ticket ID marks them submitted. */
+export function canEnterManualTicket(status: string): boolean {
+  return CLAIM_QUEUE_TABS[0].statuses.includes(status)
 }

@@ -11,7 +11,7 @@ import assert from "node:assert/strict"
 import pg from "pg"
 import { applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
-import { addClaimMedia, deactivateClaimMedia } from "../claims-service.js"
+import { addClaimMedia, deactivateClaimMedia, purgeFiledClaimEvidence } from "../claims-service.js"
 import { ServiceError, type Actor } from "../register-service.js"
 import type { AccountScope } from "../access.js"
 
@@ -83,6 +83,65 @@ test("deactivateClaimMedia on a claim outside the scope is 404 and writes nothin
   const { pool, queries } = fakePool(false)
   await assert.rejects(deactivateClaimMedia(pool, FAKE_ACTOR, FAKE_SCOPE, 5, 11), (err) => err instanceof ServiceError && err.status === 404)
   assert.equal(indexOf(queries, "UPDATE claim_media"), -1)
+})
+
+// A pool whose claim has two active files and one the user removed earlier that shares a path with one of them.
+function purgePool(marketplace: string, status: string): { pool: pg.Pool; queries: Captured[] } {
+  const queries: Captured[] = []
+  const rows = [
+    { id: 21, storage_object_path: "SYN/claims/5/a.jpg", status, marketplace },
+    { id: 22, storage_object_path: "SYN/claims/5/b.jpg", status, marketplace },
+    { id: 23, storage_object_path: "SYN/claims/5/a.jpg", status, marketplace },
+  ]
+  const client = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      return { rows: [], rowCount: 0 }
+    },
+    release: () => undefined,
+  }
+  const pool = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      return { rows: sql.includes("FROM claim_media cm") ? rows : [], rowCount: 0 }
+    },
+    connect: async () => client,
+  }
+  return { pool: pool as unknown as pg.Pool, queries }
+}
+
+test("a filed claim's files are deleted once each, and only rows whose file was deleted are marked purged", async () => {
+  const { pool, queries } = purgePool("Meesho", "submitted")
+  const deleted: string[] = []
+  const purged = await purgeFiledClaimEvidence(pool, 5, 1, async (objectPath) => {
+    deleted.push(objectPath)
+    return objectPath.endsWith("a.jpg") // b.jpg fails, so its row stays active for the next status change to retry
+  })
+  assert.equal(purged, 2)
+  assert.deepEqual(deleted.sort(), ["SYN/claims/5/a.jpg", "SYN/claims/5/b.jpg"])
+  const update = queries.find((q) => q.sql.includes("UPDATE claim_media"))
+  assert.deepEqual(update?.params, [[21, 23]])
+  const audit = queries.find((q) => q.sql.includes("claim.media_purged"))
+  assert.equal(audit?.params[0], 1)
+  assert.ok(queries.some((q) => q.sql === "COMMIT"))
+})
+
+test("an unfiled claim, and a filed Ajio claim before approval, keep their files", async () => {
+  for (const [marketplace, status] of [["Meesho", "ready_for_claim"], ["Ajio", "submitted"], ["Ajio", "rejected"]]) {
+    const { pool, queries } = purgePool(marketplace, status)
+    let calls = 0
+    const purged = await purgeFiledClaimEvidence(pool, 5, 1, async () => { calls += 1; return true })
+    assert.equal(purged, 0, `${marketplace} ${status}`)
+    assert.equal(calls, 0, `${marketplace} ${status} deletes nothing from storage`)
+    assert.ok(!queries.some((q) => q.sql.includes("UPDATE claim_media")))
+  }
+  const { pool } = purgePool("Ajio", "approved")
+  assert.equal(await purgeFiledClaimEvidence(pool, 5, 1, async () => true), 3)
+})
+
+test("a storage failure never throws: the filing it follows has already committed", async () => {
+  const { pool } = purgePool("Flipkart", "submitted")
+  assert.equal(await purgeFiledClaimEvidence(pool, 5, 1, async () => { throw new Error("SYN storage down") }), 0)
 })
 
 // ---- Real PostgreSQL ----
@@ -176,6 +235,33 @@ function media(fieldKey: string, label: string) {
     capturedAt: null,
   }
 }
+
+test("db: filing a claim deletes its evidence files and keeps the rows as the record", { skip: skip || false }, async () => {
+  const claimId = await makePendingClaim("PURGE")
+  await addClaimMedia(pool, actor, scope, claimId, media("product_images", "PIMG"))
+  await addClaimMedia(pool, actor, scope, claimId, media("unboxing_video", "PVID"))
+  const deleted: string[] = []
+  const fakeDelete = async (objectPath: string) => { deleted.push(objectPath); return true }
+
+  assert.equal(await purgeFiledClaimEvidence(pool, claimId, actor.id, fakeDelete), 0, "a claim that is not filed keeps its files")
+  assert.equal(deleted.length, 0)
+
+  await pool.query(`UPDATE claims SET status = 'submitted' WHERE id = $1`, [claimId])
+  assert.equal(await purgeFiledClaimEvidence(pool, claimId, actor.id, fakeDelete), 2)
+  assert.equal(deleted.length, 2)
+  const rows = await pool.query(`SELECT is_active, purged_at FROM claim_media WHERE claim_id = $1`, [claimId])
+  assert.equal(rows.rows.length, 2, "the media rows are kept")
+  for (const row of rows.rows) {
+    assert.equal(row.is_active, false)
+    assert.ok(row.purged_at instanceof Date)
+  }
+  const audit = await pool.query(
+    `SELECT count(*)::int AS n FROM register_audit_log WHERE action = 'claim.media_purged' AND entity_id = $1`,
+    [String(claimId)],
+  )
+  assert.equal(Number(audit.rows[0].n), 1)
+  assert.equal(await purgeFiledClaimEvidence(pool, claimId, actor.id, fakeDelete), 0, "a second call finds nothing left")
+})
 
 async function waitForLockWaiters(count: number): Promise<void> {
   const deadline = Date.now() + 10_000
