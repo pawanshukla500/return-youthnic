@@ -912,8 +912,16 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
         // Pre-fill Support Form Inputs (Sub Order / Order Item ID, AWB = Tracking ID, Packet ID = Flyer ID or NA)
         // Amazon has no sub-orders: the lookup's Order Item ID must never overwrite the form's Order ID.
-        if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) && data.orderId.isNotBlank()) amazonOrderId = data.orderId
-        val resolvedSubOrder = if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) && data.orderId.isNotBlank()) data.orderId else data.subOrderId.ifBlank { data.orderId }
+        // A lookup with no Order ID never fills the field with the item ID; Proceed stays blocked.
+        if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) {
+            if (data.orderId.isNotBlank()) amazonOrderId = data.orderId
+            else {
+                amazonOrderId = ""
+                showMessage("Amazon Order ID not found for this return. Search again by Order ID or AWB before proceeding.")
+            }
+        }
+        val resolvedSubOrder = if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) data.orderId
+            else data.subOrderId.ifBlank { data.orderId }
         val resolvedAwb = data.awb.ifBlank { data.trackingNumber }
         val resolvedPacketId = data.packetId.takeIf { it.isNotBlank() && it != "NA" }
             ?: existing?.packetId?.takeIf { it.isNotBlank() && it != "NA" }

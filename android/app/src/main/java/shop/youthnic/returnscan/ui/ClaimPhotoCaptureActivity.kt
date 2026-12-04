@@ -115,8 +115,10 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
         // slot still needing photos instead of dead-ending every shutter press.
         val initialKey = intent.getStringExtra(EXTRA_INITIAL_FIELD_KEY).orEmpty()
         val tappedIndex = slots.indexOfFirst { it.fieldKey == initialKey }
-        activeSlotIndex = tappedIndex.takeIf { it >= 0 && slots[it].canAddMore }
-            ?: slots.indexOfFirst { it.canAddMore }.takeIf { it >= 0 }
+        // Replaceable singleton slots (serial) stay shootable when full: retaking replaces in place.
+        val shootable = { s: ClaimPhotoQuality.PhotoSlotSpec -> EvidenceUploads.canCapture(s.fieldKey, s.capturedCount, s.maxCount) }
+        activeSlotIndex = tappedIndex.takeIf { it >= 0 && shootable(slots[it]) }
+            ?: slots.indexOfFirst { shootable(it) }.takeIf { it >= 0 }
             ?: tappedIndex.takeIf { it >= 0 }
             ?: slots.indexOfFirst { it.needsMoreRequired }.takeIf { it >= 0 }
             ?: 0
