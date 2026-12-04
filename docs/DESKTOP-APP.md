@@ -210,7 +210,7 @@ Submit the desktop records the `submitting_clicked` checkpoint on the server
 holds an approved submission lease). From then on the job is never queued
 again on its own: a crash, a reported failure, a lease expiry or a claim edit
 sends it to **Manual required** ("verify whether the marketplace created a
-ticket"), and only an operator's **Retry** files it again.
+ticket"; the claim is not marked ready either), and only an operator's **Retry** or **Approve** files it again. Retry and Approve refuse a job on a marketplace the desktop no longer files.
 
 **Which marketplaces the server queues for the desktop** is the
 `CLAIM_AUTOMATION_MARKETPLACES` server setting (lower-case marketplace names,

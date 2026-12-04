@@ -16,6 +16,8 @@ import {
   isMeeshoAccountName,
   resolveClaimScanId,
   updateJobProgress,
+  retryAutomationJob,
+  approveJobForSubmission,
 } from "../claim-automation-service.js"
 import { ServiceError } from "../register-service.js"
 import type pg from "pg"
@@ -514,14 +516,33 @@ test("pollNextAutomationJob: backfills missing queued jobs for scoped ready Mees
   assert.match(backfill.sql, /NOT EXISTS/)
   assert.match(backfill.sql, /FOR UPDATE OF c SKIP LOCKED/)
   assert.match(backfill.sql, /c\.status IN \('ready_for_claim', 'reclaim', 'escalated'\)/)
-  assert.deepEqual(backfill.params, [["meesho"], [4]])
+  assert.deepEqual(backfill.params, [automationMarketplaces(), [4]])
   const uncertain = queries.find((q) => q.sql.includes("WHERE (stage = 'submitting'"))
   assert.ok(uncertain, "expired submissions are parked")
   assert.match(uncertain.sql, /checkpoint = \$1\)\)/)
   assert.deepEqual(uncertain.params, ["submitting_clicked"])
   const lease = queries.find((q) => q.sql.includes("WHERE j.stage IN ('queued', 'approved')"))
   assert.ok(lease)
-  assert.deepEqual(lease.params.slice(-1), [["meesho"]])
+  assert.deepEqual(lease.params.slice(-1), [automationMarketplaces()])
+})
+
+test("retry and approve refuse a job on a marketplace the desktop no longer files", async () => {
+  const writes: string[] = []
+  const client = {
+    query: async (sql: string) => {
+      if (sql.includes("FROM claim_automation_jobs j")) {
+        return { rows: [{ id: 7, claim_id: 12, stage: "failed", claim_status: "failed", marketplace_id: 3, marketplace: "SYN-Switched-Off" }] }
+      }
+      if (/^\s*(UPDATE|INSERT)/.test(sql)) writes.push(sql)
+      return { rows: [] }
+    },
+    release: () => undefined,
+  }
+  const pool = { connect: async () => client } as unknown as pg.Pool
+  const actor = { id: 1, name: "SYN Operator", email: "syn@example.test", role: "Admin" }
+  assert.equal(await serviceErrorCode(retryAutomationJob(pool, actor, { all: true }, 7)), 409)
+  assert.equal(await serviceErrorCode(approveJobForSubmission(pool, actor, { all: true }, 7)), 409)
+  assert.deepEqual(writes, [], "nothing is re-armed")
 })
 
 test("getJobExecutionBundle: resolves returnType from receipt_scan_items/expected_returns when snapshot is empty", async () => {

@@ -402,6 +402,7 @@ test("[synthetic] updateExistingClaimForSubmission updates wrong_return to missi
   let jobRow = {
     id: 501,
     stage: "failed",
+    checkpoint: "",
     marketplace_claim_id: "",
     lease_expires_at: null as string | null,
   }
@@ -543,6 +544,17 @@ test("[synthetic] updateExistingClaimForSubmission updates wrong_return to missi
   assert.equal(updated.claim.status, "ready_for_claim")
   assert.equal(updated.claim.marketplaceIssueCode, "missing_items")
   assert.equal(jobRow.stage, "queued")
+
+  // A job whose Submit may already have filed the claim stays with the operator: an edit neither re-queues the job
+  // nor marks the claim ready.
+  claimRow.status = "manual_action_required"
+  jobRow = { ...jobRow, stage: "manual_intervention_required", checkpoint: "submitting_clicked" }
+  const held = await updateExistingClaimForSubmission(fakePool, actor, { all: false, marketplaceIds: [2] }, 951, {
+    claimDescription: "SYN corrected notes after a lost Submit",
+  })
+  assert.equal(held.claim.status, "manual_action_required")
+  assert.equal(jobRow.stage, "manual_intervention_required")
+  jobRow = { ...jobRow, checkpoint: "" }
 
   // Portal-submitted claim refuses issue modification with 409 Conflict
   claimRow.status = "submitted"

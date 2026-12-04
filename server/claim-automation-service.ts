@@ -360,6 +360,14 @@ export function automationMarketplaces(env: NodeJS.ProcessEnv = process.env): st
   return names.length ? names : ["meesho"]
 }
 
+/** Retry and Approve arm a job only the desktop can run: refuse one on a marketplace it no longer files. */
+function assertDesktopFiles(marketplace: unknown): void {
+  const name = String(marketplace || "").trim()
+  if (!automationMarketplaces().includes(name.toLowerCase())) {
+    throw new ServiceError(409, `Desktop filing is switched off for ${name || "this marketplace"}; file this claim by hand.`)
+  }
+}
+
 /**
  * Standing submission authorization for a new credential (M9: a saved login
  * never authorizes; this flag is the authorization). Meesho runs full-auto
@@ -1602,14 +1610,16 @@ export async function approveJobForSubmission(
     const scopeParams: unknown[] = [jobId]
     const scopeCondition = accountCondition(scope, "c.marketplace_id", scopeParams)
     const res = await client.query(
-      `SELECT j.id, j.claim_id, j.stage, c.status AS claim_status, c.marketplace_id
+      `SELECT j.id, j.claim_id, j.stage, c.status AS claim_status, c.marketplace_id, m.name AS marketplace
        FROM claim_automation_jobs j
        JOIN claims c ON c.id = j.claim_id
+       JOIN marketplaces m ON m.id = c.marketplace_id
        WHERE j.id = $1 AND ${scopeCondition}
        FOR UPDATE OF j`,
       scopeParams,
     )
     if (!res.rows[0]) throw new ServiceError(404, "Automation job not found.")
+    assertDesktopFiles(res.rows[0].marketplace)
     const jobStage = String(res.rows[0].stage || "")
     const claimStatus = String(res.rows[0].claim_status || "")
     // Approval arms a submission: never approve finished, mid-flight, ruled-out or already-recorded work.
@@ -1683,9 +1693,10 @@ export async function retryAutomationJob(
     const guardParams: unknown[] = [jobId]
     const guardScope = accountCondition(scope, "c.marketplace_id", guardParams)
     const current = await client.query(
-      `SELECT j.id, j.claim_id, j.stage, c.status AS claim_status, c.marketplace_id
+      `SELECT j.id, j.claim_id, j.stage, c.status AS claim_status, c.marketplace_id, m.name AS marketplace
        FROM claim_automation_jobs j
        JOIN claims c ON c.id = j.claim_id
+       JOIN marketplaces m ON m.id = c.marketplace_id
        WHERE j.id = $1 AND ${guardScope}
        FOR UPDATE OF j`,
       guardParams,
@@ -1694,6 +1705,7 @@ export async function retryAutomationJob(
       await client.query("ROLLBACK")
       throw new ServiceError(404, "Automation job not found.")
     }
+    assertDesktopFiles(current.rows[0].marketplace)
     const jobStage = String(current.rows[0].stage || "")
     const claimId = Number(current.rows[0].claim_id)
     const claimStatus = String(current.rows[0].claim_status || "")
@@ -2855,8 +2867,10 @@ export async function updateExistingClaimForSubmission(
       mediaCheck.rows.every((m) => Number(m.uploaded_count) >= Math.max(1, Number(m.min_count)))
 
     const requeueableStatuses = new Set(["waiting_for_approval", "failed", "manual_action_required", "processing"])
+    // Submit may already have filed it: the claim stays with the operator (not "ready") until Retry.
+    const submitMayHaveHappened = jobStage === "submitting" || String(latestJob?.checkpoint || "") === SUBMIT_CLICKED_CHECKPOINT
     let nextStatus = currentStatus
-    if (evidenceComplete && (currentStatus === "pending_evidence" || requeueableStatuses.has(currentStatus))) {
+    if (!submitMayHaveHappened && evidenceComplete && (currentStatus === "pending_evidence" || requeueableStatuses.has(currentStatus))) {
       nextStatus = "ready_for_claim"
     }
 
@@ -2945,8 +2959,7 @@ export async function updateExistingClaimForSubmission(
     if (
       automationMarketplaces().includes(mktLower) &&
       latestJob &&
-      jobStage !== "submitting" &&
-      String(latestJob.checkpoint || "") !== SUBMIT_CLICKED_CHECKPOINT &&
+      !submitMayHaveHappened &&
       (updatedIssue || requeueableStatuses.has(currentStatus) || ["prepared", "approved", "failed", "manual_intervention_required", "not_eligible"].includes(jobStage))
     ) {
       if (jobStage === "queued" || jobStage === "approved" || jobStage === "prepared" || jobStage === "failed" || jobStage === "manual_intervention_required" || jobStage === "not_eligible" || (LEASED_JOB_STAGES.has(jobStage) && !leaseValid)) {
