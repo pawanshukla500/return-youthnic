@@ -8,10 +8,15 @@ import kotlin.math.roundToInt
  */
 object EvidencePhotoSizing {
 
-    /** Long edge of a stored camera photo: a label stays readable, and a 12 MP capture is about 6x fewer pixels. */
+    /**
+     * Long edge of a stored camera photo. 1600 keeps Amazon at 1600x1200 (above the 1440x1080
+     * minimum) and Myntra at the same 4:3, while a 12 MP capture is about 6x fewer pixels.
+     * A 1440x1080 capture is left untouched and never upscaled.
+     */
     const val MAX_LONG_EDGE = 1600
 
-    const val JPEG_QUALITY = 80
+    /** Amazon/Myntra HQ evidence keeps barcode and label readability without excessive compression. */
+    const val JPEG_QUALITY = 90
 
     /** Requested size for the 56dp evidence-card thumbnail (224 px at xxxhdpi). */
     const val THUMBNAIL_PX = 256

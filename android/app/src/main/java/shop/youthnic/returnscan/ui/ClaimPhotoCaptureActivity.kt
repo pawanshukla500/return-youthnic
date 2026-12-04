@@ -67,7 +67,8 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
     private var guidedMode: Boolean = false
     private val isFlipkartFast: Boolean get() = marketplaceName.equals("Flipkart", ignoreCase = true)
     private val isAmazonFast: Boolean get() = marketplaceName.equals("Amazon", ignoreCase = true)
-    private val isFastCapture: Boolean get() = isFlipkartFast || isAmazonFast
+    private val isMyntraFast: Boolean get() = marketplaceName.contains("myntra", ignoreCase = true)
+    private val isFastCapture: Boolean get() = isFlipkartFast || isAmazonFast || isMyntraFast
     private val slots = mutableListOf<ClaimPhotoQuality.PhotoSlotSpec>()
     private var activeSlotIndex = 0
 

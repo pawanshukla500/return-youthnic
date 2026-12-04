@@ -68,14 +68,39 @@ object ClaimMarketplaceConfig {
         IssueOption("used_product", "I have received used product as return")
     )
 
+    /**
+     * Centralized Myntra issue config shared by VB and EJ (one list for both seller accounts).
+     * Mobile labels are operator-facing; [MYNTRA_PORTAL_LABELS] maps each code to the exact Myntra SPF portal category.
+     */
     val MYNTRA_ISSUES: List<IssueOption> = listOf(
-        IssueOption("wrong_return", "Wrong Customer Return"),
-        IssueOption("missing_items", "Missing Item / Components"),
-        IssueOption("wrong_barcode_rto", "Wrong-Barcoded RTO"),
-        IssueOption("non_barcode_rto", "Non-Barcoded RTO"),
-        IssueOption("damaged_return", "Damaged Return"),
-        IssueOption("used_product", "Used Product / Tag Loop Broken")
+        IssueOption("wrong_return_other_seller", "Wrong Product — Other Seller"),
+        IssueOption("wrong_return_own_product", "Wrong Product — Own Product"),
+        IssueOption("damaged_return", "Damaged Product"),
+        IssueOption("stained_product", "Stained Product"),
+        IssueOption("damaged_packaging", "Damaged Packaging"),
+        IssueOption("shortage_in_return", "Quantity Shortage"),
+        IssueOption("empty_box", "Empty Parcel"),
+        IssueOption("fake_product", "Fake Product"),
+        IssueOption("missing_items", "Missing Components"),
+        IssueOption("used_product", "Used Product")
     )
+
+    /** Exact Myntra SPF portal category for each mobile [MYNTRA_ISSUES] code (verified against live portal). */
+    val MYNTRA_PORTAL_LABELS: Map<String, String> = mapOf(
+        "wrong_return_other_seller" to "Wrong Returns-Received other seller's product",
+        "wrong_return_own_product" to "Wrong Returns-Received own product",
+        "damaged_return" to "Damaged Returns",
+        "stained_product" to "Stained Returns",
+        "damaged_packaging" to "Box Damaged",
+        "shortage_in_return" to "Shortage in Return",
+        "empty_box" to "Empty Box",
+        "fake_product" to "Fake Returns",
+        "missing_items" to "Partial Return",
+        "used_product" to "Used Returns"
+    )
+
+    /** Fixed Myntra missing components (Top + Dupatta etc.) feeding the Partial Return / Shortage description. */
+    val MYNTRA_MISSING_COMPONENTS: List<String> = listOf("Top", "Bottom", "Dupatta", "Blouse", "Saree", "Complete Product", "Other")
 
     // SPF display labels (internal codes unchanged, stored separately). Used and wrong-barcode keep their portal wording.
     val FLIPKART_ISSUES: List<IssueOption> = listOf(
@@ -121,6 +146,10 @@ object ClaimMarketplaceConfig {
 
     /** True for the Amazon 3-category SAFE-T Claim Image Store (Contents + Package/Label + Serial, no video). */
     fun isThreeSection(spec: MarketplaceSpec): Boolean = spec.key == Key.AMAZON
+
+    /** True for Myntra VB/EJ (Shipping Label + Product & Outer Packing + damaged video, 10 issues). */
+    fun isMyntraSection(spec: MarketplaceSpec): Boolean =
+        spec.key == Key.MYNTRA_VB || spec.key == Key.MYNTRA_EJ
 
     val AMAZON_ISSUES: List<IssueOption> = listOf(
         IssueOption("wrong_return", "Wrong / Different Item Returned"),
@@ -295,17 +324,34 @@ object ClaimMarketplaceConfig {
     fun mapDetectedIssueIndex(spec: MarketplaceSpec, issueCode: String?): Int {
         val raw = issueCode.orEmpty().trim().lowercase(Locale.US)
         if (raw.isBlank()) return 0
+        // Legacy Myntra codes (wrong_return / wrong_barcode_rto / non_barcode_rto) resolve to the closest new code.
+        // Non-Myntra marketplaces keep their original canonical codes.
         val canonical = when (raw) {
             "missing", "missing_items", "missing_component", "missing_product" -> "missing_items"
-            "wrong", "wrong_return", "wrong_product" -> "wrong_return"
+            "wrong", "wrong_return", "wrong_product" ->
+                if (isMyntraSection(spec)) "wrong_return_other_seller" else "wrong_return"
+            "sku_change", "wrong_barcode_rto" ->
+                if (isMyntraSection(spec)) "wrong_return_other_seller" else "wrong_barcode_rto"
+            "non_barcode_rto" ->
+                if (isMyntraSection(spec)) "wrong_return_other_seller" else "non_barcode_rto"
             "damaged", "damaged_return", "damaged_product" -> "damaged_return"
             "used", "used_product" -> "used_product"
-            "sku_change", "wrong_barcode_rto" -> "wrong_barcode_rto"
-            "non_barcode_rto" -> "non_barcode_rto"
             else -> raw
         }
         val idx = spec.issues.indexOfFirst { it.code == canonical }
-        return if (idx >= 0) idx else 0
+        if (idx >= 0) return idx
+        // Fallback: legacy Myntra issue codes already saved on claims.
+        if (isMyntraSection(spec)) {
+            val legacy = when (raw) {
+                "wrong_return", "wrong_barcode_rto", "non_barcode_rto" -> "wrong_return_other_seller"
+                else -> null
+            }
+            if (legacy != null) {
+                val legacyIdx = spec.issues.indexOfFirst { it.code == legacy }
+                if (legacyIdx >= 0) return legacyIdx
+            }
+        }
+        return 0
     }
 
     /**
@@ -342,12 +388,44 @@ object ClaimMarketplaceConfig {
         )
     )
 
+    /** Myntra SPF evidence: Shipping Label (1, 5 MB) + Product & Outer Packing (10, 3 MB) + damaged video (1, 200 MB). */
+    val MYNTRA_EVIDENCE_FIELDS: List<ClaimFieldTemplate> = listOf(
+        ClaimFieldTemplate(
+            fieldKey = "shipping_label",
+            fieldLabel = "Shipping Label",
+            fieldType = "image",
+            required = true,
+            minCount = 1,
+            maxCount = 1,
+            maxFileSizeMb = 5
+        ),
+        ClaimFieldTemplate(
+            fieldKey = "product_outer_packing",
+            fieldLabel = "Product & Outer Packing",
+            fieldType = "image",
+            required = true,
+            minCount = 1,
+            maxCount = 10,
+            maxFileSizeMb = 3
+        ),
+        ClaimFieldTemplate(
+            fieldKey = "damaged_product_outer_packaging_video",
+            fieldLabel = "Damaged Product or Outer Packaging",
+            fieldType = "video",
+            required = true,
+            minCount = 1,
+            maxCount = 1,
+            maxFileSizeMb = 200
+        )
+    )
+
     /**
      * Standard evidence fields matching the server's seeded templates:
      *  - Meesho: schema-meesho-claims.sql (5 slots, 25 MB video limit)
      *  - Flipkart: 2-section store — Evidence Images min 4 + Shipping Label (no video), schema-claim-automation.sql
      *  - Amazon: 3-category SAFE-T — Contents (max 2) + Package/Label (max 2) + Serial (max 1, optional, no video), schema-claim-automation.sql
-     *  - Myntra VB, Myntra EJ, Ajio: schema-claim-automation.sql 5 slots (100 MB video limit; mobile records 480p SD <= 25 MB)
+     *  - Myntra VB/EJ: Shipping Label + Product & Outer Packing + damaged video (5 MB / 3 MB / 200 MB)
+     *  - Ajio: schema-claim-automation.sql 5 slots (100 MB video limit)
      */
     fun defaultEvidenceFieldsFor(spec: MarketplaceSpec): List<ClaimFieldTemplate> {
         if (spec.key == Key.MEESHO) {
@@ -423,6 +501,9 @@ object ClaimMarketplaceConfig {
         }
         if (spec.key == Key.AMAZON) {
             return AMAZON_SAFE_FIELDS
+        }
+        if (isMyntraSection(spec)) {
+            return MYNTRA_EVIDENCE_FIELDS
         }
         return listOf(
             ClaimFieldTemplate(
@@ -658,6 +739,38 @@ object ClaimMarketplaceConfig {
             return TitleAndDescription(title, desc)
         }
 
+        // Myntra SPF: prefilled issue, editable — description regenerates from the latest choice.
+        // Shows Order Release/Line ID, tracking, Master SKU, qty. No State of the Packet (Meesho only).
+        if (isMyntraSection(spec)) {
+            val orderId = subOrder.ifBlank { awb }
+            val sku = masterSku.ifBlank { "NA" }
+            val portal = MYNTRA_PORTAL_LABELS[issueCode.trim()] ?: issueLabel
+            val cleanDamage = damageDetails.trim()
+            val damageLine = if (cleanDamage.isNotEmpty()) "Damage details: $cleanDamage\n" else ""
+            val components = (if (missingComponents.isNotEmpty()) missingComponents else lookup?.missingItems?.map { it.label }.orEmpty())
+                .map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+            val compLine = if (components.isNotEmpty() && (issueCode == "missing_items" || issueCode == "shortage_in_return" || issueCode == "empty_box")) {
+                "Missing components: ${components.joinToString(", ")}\n"
+            } else ""
+            val qty = lookup?.items?.firstOrNull()?.quantity ?: 1
+            val serverBodyM = serverReason?.suggestedContent?.takeIf { it.isNotBlank() }
+            val descM = if (serverBodyM != null && missingComponents.isEmpty() && damageDetails.isBlank()) {
+                serverBodyM
+            } else {
+                "Team,\n\n" +
+                    "Issue: $portal ($issueLabel) for ${spec.displayName} Order $orderId$damageLine" +
+                    compLine +
+                    "Affected quantity: $qty. Master SKU: $sku. Tracking ID: $awb.\n\n" +
+                    "Please verify the attached Shipping Label, Product & Outer Packing photos and damaged-product video and approve the SPF claim.\n\n" +
+                    "Order ID: $orderId\n" +
+                    "AWB Number: $awb\n" +
+                    "SKU: $sku\n\n" +
+                    "Regards,\n" +
+                    "Return Team (${spec.displayName})"
+            }
+            return TitleAndDescription(title, descM)
+        }
+
         // Amazon SAFE-T: no State of the Packet, no video — the three categorized photographs only.
         if (spec.key == Key.AMAZON) {
             val serverBody = serverReason?.suggestedContent?.takeIf { it.isNotBlank() }
@@ -712,8 +825,9 @@ object ClaimMarketplaceConfig {
                 "• Images of received product and reverse waybill are mandatory."
         Key.MYNTRA_VB, Key.MYNTRA_EJ ->
             "For ${spec.displayName} SPF Claims:\n" +
-                "• Capture clear photos of the received product, brand tag/VMS loop, outer package, and reverse waybill.\n" +
-                "• Record the 480p SD unpacking video showing the sealed parcel before opening.\n" +
+                "• Capture Shipping Label (1, 5 MB) and Product & Outer Packing (up to 10, 3 MB each) in 4:3.\n" +
+                "• Record the 720p 4:3 damaged-product video under 200 MB.\n" +
+                "• Issue is prefilled from the scan; change it in the dropdown before submitting.\n" +
                 "• Standard TAT is 7 calendar days from return receipt."
         Key.AMAZON ->
             "For Amazon SAFE-T Claims:\n" +

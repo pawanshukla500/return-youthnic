@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -32,15 +33,21 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
     private var outputFile: File? = null
     private val handler = Handler(Looper.getMainLooper())
     private var startedAt = 0L
+    private var useHd: Boolean = false
+    private var maxBytes: Long = MAX_BYTES
+    private var stopAtBytes: Long = STOP_AT_BYTES
 
     private val monitor = object : Runnable {
         override fun run() {
             val file = outputFile ?: return
             val elapsed = System.currentTimeMillis() - startedAt
             val sizeMb = file.length().toDouble() / (1024.0 * 1024.0)
-            binding.tvVideoStatus.text = "Recording 480p SD MP4 · ${TimeUnit.MILLISECONDS.toSeconds(elapsed)}s"
-            binding.tvVideoSize.text = String.format("%.1f / 25 MB", sizeMb)
-            if (file.length() >= STOP_AT_BYTES || elapsed >= MAX_DURATION_MS) {
+            // HUD labels intent, not a verified resolution: HD is preferred (4:3 target) but SD remains the fallback.
+            val label = if (useHd) "video (HD preferred)" else "480p SD MP4"
+            val limitMb = maxBytes / (1024 * 1024)
+            binding.tvVideoStatus.text = "Recording $label · ${TimeUnit.MILLISECONDS.toSeconds(elapsed)}s"
+            binding.tvVideoSize.text = String.format("%.1f / %d MB", sizeMb, limitMb)
+            if (file.length() >= stopAtBytes || elapsed >= MAX_DURATION_MS) {
                 recording?.stop()
             } else {
                 handler.postDelayed(this, 250)
@@ -52,6 +59,10 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         binding = ActivityClaimVideoBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        useHd = intent.getBooleanExtra(EXTRA_HD, false)
+        val maxMb = intent.getIntExtra(EXTRA_MAX_MB, 25).coerceIn(1, 200)
+        maxBytes = maxMb.toLong() * 1024L * 1024L
+        stopAtBytes = (maxBytes * 95 / 100).coerceAtLeast(1024L)
         binding.btnStopVideo.setOnClickListener { recording?.stop() }
         startCamera()
     }
@@ -67,13 +78,22 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
             }
             val recorder = Recorder.Builder()
                 .setQualitySelector(
-                    QualitySelector.fromOrderedList(
-                        listOf(Quality.SD, Quality.LOWEST),
-                        FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
-                    )
+                    if (useHd) {
+                        QualitySelector.fromOrderedList(
+                            listOf(Quality.HD, Quality.SD, Quality.LOWEST),
+                            FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
+                        )
+                    } else {
+                        QualitySelector.fromOrderedList(
+                            listOf(Quality.SD, Quality.LOWEST),
+                            FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                        )
+                    }
                 )
                 .build()
-            val capture = VideoCapture.withOutput(recorder)
+            // Myntra HD enforces 4:3 (960x720 / 720x960); Meesho SD keeps the camera default aspect.
+            val capture = if (useHd) VideoCapture.Builder(recorder).setTargetAspectRatio(AspectRatio.RATIO_4_3).build()
+            else VideoCapture.withOutput(recorder)
             provider.unbindAll()
             provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture)
             startRecording(capture)
@@ -108,9 +128,10 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
             file?.delete()
             return
         }
-        if (file == null || event.hasError() || !file.exists() || file.length() == 0L || file.length() > MAX_BYTES) {
+        if (file == null || event.hasError() || !file.exists() || file.length() == 0L || file.length() > maxBytes) {
             file?.delete()
-            Snackbar.make(binding.root, "Video could not be saved under 25 MB. Please record again.", Snackbar.LENGTH_LONG).show()
+            val limitMb = maxBytes / (1024 * 1024)
+            Snackbar.make(binding.root, "Video could not be saved under $limitMb MB. Please record again.", Snackbar.LENGTH_LONG).show()
             binding.root.postDelayed({ startCamera() }, 1800)
             return
         }
@@ -130,6 +151,9 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
 
     companion object {
         const val EXTRA_FILE_PATH = "claim_video_file_path"
+        const val EXTRA_FIELD_KEY = "claim_video_field_key"
+        const val EXTRA_MAX_MB = "claim_video_max_mb"
+        const val EXTRA_HD = "claim_video_hd"
         const val MAX_BYTES = 25L * 1024L * 1024L
         private const val STOP_AT_BYTES = 24L * 1024L * 1024L
         private const val MAX_DURATION_MS = 150_000L
