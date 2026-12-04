@@ -1,0 +1,340 @@
+// DOM tests of the scan bench (src/pages/ScanReturns.tsx) with a stubbed API. Synthetic SYN- data only.
+import "../../../desktop/renderer/test-setup/register-dom.ts"
+import { after, afterEach, before, describe, it } from "node:test"
+import assert from "node:assert/strict"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import type { IssueCategory, LookupItem, LookupShipment, ObdInfo, ScanReceipt } from "../../types"
+import { WorkspaceContext, type WorkspaceValue } from "../../workspace"
+import { ScanReturns } from "../ScanReturns"
+import { OBD_MESSAGE, OBD_TITLE } from "./steps"
+
+// Live sync opens a socket and polls on timers that never stop; track every timer so the file can end cleanly.
+const timers = new Set<ReturnType<typeof setTimeout>>()
+const realSetInterval = globalThis.setInterval
+const realSetTimeout = globalThis.setTimeout
+const realFetch = globalThis.fetch
+
+const CATEGORIES: IssueCategory[] = [
+  { code: "no_issue", label: "No Issue", isClear: true, isMissing: false, requiresTicket: false, allowsSubIssue: false, requiresSubIssue: false },
+  { code: "iron_send", label: "Iron Send", isClear: false, isMissing: false, requiresTicket: false, allowsSubIssue: false, requiresSubIssue: false, isOperational: true },
+  { code: "damaged_product", label: "Damaged Product", isClear: false, isMissing: false, requiresTicket: false, allowsSubIssue: false, requiresSubIssue: false },
+  { code: "wrong_product", label: "Wrong Product", isClear: false, isMissing: false, requiresTicket: false, allowsSubIssue: false, requiresSubIssue: false },
+  { code: "missing_component", label: "Missing Item", isClear: false, isMissing: true, requiresTicket: false, allowsSubIssue: true, requiresSubIssue: true },
+]
+
+function item(itemId: number, expectedQty: number): LookupItem {
+  return {
+    itemId,
+    orderItemId: `SYN-OI-${itemId}`,
+    displayIdentifierKind: "order_line",
+    marketplaceSku: `SYN-SKU-${itemId}-XL`,
+    productSku: `SYN-MASTER-${itemId}-XL`,
+    productSkuSource: "product_master",
+    marketplaceSkuIdentifier: "",
+    marketplaceSkuIdentifierKind: "",
+    productName: `SYN product ${itemId}`,
+    expectedQty,
+    imageUrl: "",
+    colorName: "",
+    keyDetail: "",
+    brandLabel: "",
+    setContents: "",
+  }
+}
+
+function shipment(shipmentId: number, trackingId: string, marketplace: string, items: LookupItem[], obd?: ObdInfo): LookupShipment {
+  return {
+    shipmentId,
+    trackingId,
+    csvTrackingId: trackingId,
+    urlTrackingId: "",
+    altTrackingId: "",
+    forwardTrackingId: "",
+    returnEventId: "",
+    trackingSource: "tracking_id",
+    trackingValidation: "not_applicable",
+    scannedTracking: trackingId,
+    matchedTrackingField: "tracking_id",
+    matchedLeg: "return",
+    marketplace,
+    marketplaceId: 2,
+    orderId: `SYN-ORDER-${shipmentId}`,
+    courier: "SYN Courier",
+    logisticPartner: "SYN Logistics",
+    partnerMethod: "",
+    returnType: "Customer Return",
+    returnTypeRaw: "customer_return",
+    returnReason: "",
+    matchedFrom: "tracking_id",
+    sourceFile: "SYN.csv",
+    sourceBatchId: 1,
+    productTitle: "",
+    itemSummary: "",
+    isMulti: items.length > 1,
+    items,
+    obd,
+  }
+}
+
+const OBD_NO_ISSUE: ObdInfo = {
+  applicable: true,
+  remarks: "NoIssues",
+  state: "no_issue",
+  covers: { wrong_product: false, sku_change: false, size_change: false, missing_component: false, damaged_product: false },
+}
+
+const SHIPMENTS: Record<string, LookupShipment> = {
+  "SYN-ONE": shipment(11, "SYN-ONE", "Myntra VB", [item(101, 1)]),
+  "SYN-MULTI": shipment(12, "SYN-MULTI", "Myntra VB", [item(201, 1), item(202, 2)]),
+  "SYN-FK": shipment(13, "SYN-FK", "Flipkart", [item(301, 1)], OBD_NO_ISSUE),
+  "SYN-FLAKY": shipment(14, "SYN-FLAKY", "Ajio", [item(401, 1)]),
+  "SYN-NEXT": shipment(15, "SYN-NEXT", "Myntra VB", [item(501, 1)]),
+}
+
+type Call = { method: string; path: string; body: Record<string, unknown> }
+let calls: Call[] = []
+let failNext: Record<string, number> = {}
+let nextScanId = 9000
+
+function receipt(body: Record<string, unknown>): ScanReceipt {
+  const ship = Object.values(SHIPMENTS).find((entry) => entry.shipmentId === body.shipmentId)!
+  const items = body.items as { issues: { categoryCode: string }[] }[]
+  const issueCount = items.flatMap((entry) => entry.issues).filter((issue) => issue.categoryCode !== "iron_send").length
+  return {
+    replayed: false,
+    scan: {
+      id: nextScanId++,
+      scannedAt: new Date().toISOString(),
+      timeLabel: "10:00 am",
+      status: issueCount ? "Draft" : "Clear",
+      marketplace: ship.marketplace,
+      trackingId: ship.trackingId,
+      originalTrackingId: ship.trackingId,
+      urlTrackingId: "",
+      orderId: ship.orderId,
+      scannedTracking: String(body.scannedTracking ?? ""),
+      matchedTrackingField: "tracking_id",
+      matchedLeg: "return",
+      logisticPartner: ship.logisticPartner,
+      sourceFile: ship.sourceFile,
+      sourceBatchId: 1,
+    },
+    itemCount: ship.items.length,
+    issueCount,
+    ironSendQty: 0,
+    shift: { scanned: "1", correct: "1", issues: "0", ironSend: "0", accuracy: "100%", progress: 1, targetLabel: "1 of 400" },
+    claimsBadge: "0",
+  }
+}
+
+function json(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } })
+}
+
+before(() => {
+  ;(globalThis as { WebSocket?: unknown }).WebSocket = undefined
+  globalThis.setInterval = ((handler: () => void, ms?: number) => {
+    const id = realSetInterval(handler, ms)
+    timers.add(id)
+    return id
+  }) as typeof setInterval
+  globalThis.setTimeout = ((handler: () => void, ms?: number) => {
+    const id = realSetTimeout(handler, ms)
+    timers.add(id)
+    return id
+  }) as typeof setTimeout
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const raw = typeof input === "string" ? input : input instanceof URL ? input.href : input.url
+    const url = new URL(raw, "http://localhost")
+    const method = (init?.method ?? "GET").toUpperCase()
+    const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {}
+    calls.push({ method, path: url.pathname, body })
+    if (failNext[url.pathname]) {
+      failNext[url.pathname] -= 1
+      return json(503, { error: "SYN database busy" })
+    }
+    if (url.pathname === "/api/scan/session") {
+      return json(200, {
+        shift: { scanned: "0", correct: "0", issues: "0", ironSend: "0", accuracy: "—", progress: 0, targetLabel: "0 of 400" },
+        accounts: [],
+        issueCategories: CATEGORIES,
+        subIssues: [{ id: 7, label: "SYN whole item", categoryCode: "missing_component" }],
+      })
+    }
+    if (url.pathname === "/api/accounts") return json(200, { accounts: [{ id: 2, name: "Flipkart" }] })
+    if (url.pathname === "/api/sync/state") return json(200, { cursor: 1 })
+    if (url.pathname === "/api/scan/lookup") {
+      const tracking = String(body.tracking).toUpperCase()
+      const found = SHIPMENTS[tracking]
+      return json(200, found ? { status: "found", trackingId: tracking, shipment: found } : { status: "not_found", trackingId: tracking })
+    }
+    if (url.pathname === "/api/scan/complete" || url.pathname === "/api/scan/correct") return json(200, receipt(body))
+    return json(404, { error: "not stubbed" })
+  }) as typeof fetch
+})
+
+afterEach(() => {
+  cleanup()
+  calls = []
+  failNext = {}
+})
+
+after(() => {
+  for (const id of timers) {
+    clearTimeout(id)
+    clearInterval(id)
+  }
+  globalThis.setInterval = realSetInterval
+  globalThis.setTimeout = realSetTimeout
+  globalThis.fetch = realFetch
+})
+
+const workspace: WorkspaceValue = {
+  user: { id: 7, initials: "SA", name: "SYN Admin", email: "syn@example.test", role: "Admin", sidebarLabel: "", assignedMarketplaces: "", scansToday: "0", status: "", lastActive: "" },
+  claimsBadge: "0",
+  headerDate: "",
+  openPage: () => {},
+  setClaimsBadge: () => {},
+}
+
+async function mountBench() {
+  render(
+    <WorkspaceContext.Provider value={workspace}>
+      <ScanReturns />
+    </WorkspaceContext.Provider>,
+  )
+  await waitFor(() => assert.ok(screen.getAllByRole("button", { name: /Damaged/ }).length > 0))
+}
+
+async function scanInBox(code: string) {
+  const input = screen.getByLabelText("Tracking ID, AWB or Order ID")
+  fireEvent.change(input, { target: { value: code } })
+  fireEvent.submit(input.closest("form")!)
+}
+
+// A hardware scanner while focus is not in a text field: characters in a burst, then Enter, on the focused element.
+function scannerBurst(code: string) {
+  const target = (document.activeElement as HTMLElement | null) ?? document.body
+  for (const key of code) fireEvent.keyDown(target, { key })
+  fireEvent.keyDown(target, { key: "Enter" })
+}
+
+const posts = (path: string) => calls.filter((call) => call.method === "POST" && call.path === path)
+
+describe("scan bench", () => {
+  it("auto-saves a single SKU with quantity 1 as a normal return, with no dialog", async () => {
+    await mountBench()
+    await scanInBox("syn-one")
+    await waitFor(() => assert.equal(posts("/api/scan/complete").length, 1))
+    const [save] = posts("/api/scan/complete")
+    assert.equal(save.body.shipmentId, 11)
+    assert.equal(save.body.scannedTracking, "SYN-ONE")
+    assert.deepEqual(save.body.items, [{ itemId: 101, receivedQty: 1, verified: true, issues: [] }])
+    assert.equal(document.querySelector("[data-scan-dialog]"), null)
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+    assert.equal(screen.getByTestId("marketplace-sku").textContent, "SYN-SKU-101-XL")
+    assert.equal(screen.getByTestId("master-sku").textContent, "SYN-MASTER-101-XL")
+  })
+
+  it("never saves the verification dialog from a scanner's Enter; the barcode waits in the buffer", async () => {
+    await mountBench()
+    await scanInBox("SYN-MULTI")
+    await waitFor(() => assert.ok(screen.getByRole("dialog")))
+    scannerBurst("SYN-NEXT")
+    await act(async () => {})
+    assert.equal(posts("/api/scan/complete").length, 0, "a scan must not save the dialog")
+    assert.ok(screen.getByText(/1 buffered/))
+    // Confirm stays off until every item is checked.
+    const confirm = screen.getByRole("button", { name: /Confirm & save/ }) as HTMLButtonElement
+    assert.equal(confirm.disabled, true)
+    fireEvent.click(screen.getByRole("button", { name: /Mark all healthy/ }))
+    await waitFor(() => assert.equal((screen.getByRole("button", { name: /Confirm & save/ }) as HTMLButtonElement).disabled, false))
+    // Two quick clicks on the same button are one save.
+    const ready = screen.getByRole("button", { name: /Confirm & save/ })
+    fireEvent.click(ready)
+    fireEvent.click(ready)
+    await waitFor(() => assert.equal(posts("/api/scan/complete").length, 2))
+    const [multi, next] = posts("/api/scan/complete")
+    assert.equal(multi.body.shipmentId, 12)
+    assert.deepEqual(
+      (multi.body.items as { itemId: number; receivedQty: number; verified: boolean }[]).map((entry) => [entry.itemId, entry.receivedQty, entry.verified]),
+      [
+        [201, 1, true],
+        [202, 2, true],
+      ],
+    )
+    // The buffered barcode ran after the save, as its own return.
+    assert.equal(next.body.shipmentId, 15)
+    assert.equal(posts("/api/scan/lookup").map((call) => call.body.tracking).join(","), "SYN-MULTI,SYN-NEXT")
+  })
+
+  it("resends the same scan key once after a server error, so a lost answer never makes two scans", async () => {
+    await mountBench()
+    failNext["/api/scan/complete"] = 1
+    await scanInBox("SYN-FLAKY")
+    await waitFor(() => assert.equal(posts("/api/scan/complete").length, 2), { timeout: 3000 })
+    const [first, second] = posts("/api/scan/complete")
+    assert.equal(first.body.clientScanKey, second.body.clientScanKey)
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+  })
+
+  it("shows the Flipkart OBD warning before recording an issue the remarks do not cover, then records it for review", async () => {
+    await mountBench()
+    await scanInBox("SYN-FK")
+    await waitFor(() => assert.equal(posts("/api/scan/complete").length, 1))
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+    assert.equal(screen.getByTestId("obd-remarks").querySelector("strong")?.textContent, "NoIssues")
+    fireEvent.click(screen.getByRole("button", { name: "Damaged" }))
+    await waitFor(() => assert.ok(screen.getByRole("dialog")))
+    assert.ok(screen.getByText(OBD_TITLE))
+    assert.ok(screen.getByText(OBD_MESSAGE))
+    assert.equal(posts("/api/scan/correct").length, 0, "nothing is saved before the warning is answered")
+    fireEvent.click(screen.getByRole("button", { name: "Record for review" }))
+    await waitFor(() => assert.equal(posts("/api/scan/correct").length, 1))
+    const [correction] = posts("/api/scan/correct")
+    assert.equal(correction.body.clientScanKey, posts("/api/scan/complete")[0].body.clientScanKey, "the issue is recorded against the same saved scan")
+    assert.deepEqual((correction.body.items as { issues: { categoryCode: string; qty: number }[] }[])[0].issues.map((issue) => [issue.categoryCode, issue.qty]), [
+      ["damaged_product", 1],
+    ])
+  })
+
+  it("keeps a scan's first characters when focus reaches the scan box mid-scan", async () => {
+    await mountBench()
+    const input = screen.getByLabelText("Tracking ID, AWB or Order ID") as HTMLInputElement
+    input.blur()
+    fireEvent.keyDown(document.body, { key: "S" })
+    fireEvent.keyDown(document.body, { key: "Y" })
+    input.focus()
+    fireEvent.keyDown(input, { key: "N" })
+    assert.equal(input.value, "SY", "the characters typed before focus arrived are put in the box")
+    fireEvent.change(input, { target: { value: "SYN-ONE" } })
+    fireEvent.submit(input.closest("form")!)
+    await waitFor(() => assert.equal(posts("/api/scan/lookup").length, 1))
+    assert.equal(posts("/api/scan/lookup")[0].body.tracking, "SYN-ONE")
+  })
+
+  it("carries a scan on when focus leaves the scan box mid-scan", async () => {
+    await mountBench()
+    const input = screen.getByLabelText("Tracking ID, AWB or Order ID") as HTMLInputElement
+    input.focus()
+    for (const key of "SYN-") fireEvent.keyDown(input, { key })
+    fireEvent.change(input, { target: { value: "SYN-" } })
+    input.blur()
+    scannerBurst("ONE")
+    await waitFor(() => assert.equal(posts("/api/scan/lookup").length, 1))
+    assert.equal(posts("/api/scan/lookup")[0].body.tracking, "SYN-ONE")
+    assert.equal(input.value, "")
+  })
+
+  it("going back from the OBD warning saves nothing and keeps the return as saved", async () => {
+    await mountBench()
+    await scanInBox("SYN-FK")
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+    fireEvent.click(screen.getByRole("button", { name: "Wrong Product" }))
+    await waitFor(() => assert.ok(screen.getByRole("dialog")))
+    fireEvent.click(screen.getByRole("button", { name: "Go back" }))
+    await waitFor(() => assert.equal(document.querySelector("[data-scan-dialog]"), null))
+    assert.equal(posts("/api/scan/correct").length, 0)
+    assert.ok(screen.getByText("Healthy"))
+  })
+})

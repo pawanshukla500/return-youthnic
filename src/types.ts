@@ -179,7 +179,21 @@ export type LookupShipment = {
   itemSummary: string
   isMulti: boolean
   items: LookupItem[]
+  // Flipkart Open Box Delivery remarks for this tracking ID (server/register-rules.ts obdInfoFor). Optional: older
+  // servers do not send it.
+  obd?: ObdInfo
 }
+
+// The uploaded Flipkart "OBD Remarks" text, exactly as in the file, and which issue categories it covers.
+export type ObdInfo = {
+  applicable: boolean
+  remarks: string
+  state: "not_applicable" | "blank" | "no_issue" | "recorded" | "unrecognized"
+  covers: Record<string, boolean>
+}
+
+// The server's OBD result for a saved scan. Advisory: a return is always saved; only "verified" counts as OBD-verified.
+export type ObdCheck = "not_applicable" | "verified" | "not_recorded" | "unrecognized" | "mismatch"
 
 export type LookupCandidate = {
   shipmentId: number | null
@@ -225,6 +239,7 @@ export type ScanReceipt = {
   ironSendQty?: number
   flyerId?: string
   flyerState?: string
+  obd?: { check: ObdCheck; remarks: string }
   shift: ShiftCard
   claimsBadge: string
 }

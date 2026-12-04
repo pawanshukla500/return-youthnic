@@ -1,0 +1,199 @@
+import { useCallback, useEffect, useRef, useState } from "react"
+
+export type CameraStatus = "idle" | "connecting" | "ready" | "recording" | "error"
+
+const STORAGE_KEY = "scanner_video_recording_enabled"
+
+function storedEnabled(): boolean {
+  try {
+    return localStorage.getItem(STORAGE_KEY) === "true"
+  } catch {
+    return false
+  }
+}
+
+// The workstation webcam for unboxing evidence. The video stays on this workstation; only the photo count and whether
+// a video exists are saved with the return. Recording uses refs, not React state, so callbacks see the live recorder.
+export function useEvidenceCamera() {
+  const [enabled, setEnabledState] = useState<boolean>(storedEnabled)
+  const enabledRef = useRef(enabled)
+  enabledRef.current = enabled
+  const [status, setStatus] = useState<CameraStatus>("idle")
+  const [seconds, setSeconds] = useState(0)
+  const [photos, setPhotos] = useState<string[]>([])
+  const photosRef = useRef(photos)
+  photosRef.current = photos
+  const [savedCount, setSavedCount] = useState(0)
+  const [lastAwb, setLastAwb] = useState("")
+  const [hasLastVideo, setHasLastVideo] = useState(false)
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const stream = useRef<MediaStream | null>(null)
+  const recorder = useRef<MediaRecorder | null>(null)
+  const chunks = useRef<Blob[]>([])
+  const activeAwb = useRef("")
+  const lastUrl = useRef("")
+  // True when the recording for the current return produced a video. Read when that return is saved.
+  const videoReady = useRef(false)
+  // Resolves a pending stop request once the recorder has written its last chunk.
+  const stopResolver = useRef<((hasVideo: boolean) => void) | null>(null)
+
+  useEffect(() => {
+    if (status !== "recording") return
+    const timer = window.setInterval(() => setSeconds((value) => value + 1), 1000)
+    return () => window.clearInterval(timer)
+  }, [status])
+
+  useEffect(() => {
+    return () => {
+      if (recorder.current?.state === "recording") recorder.current.stop()
+      stream.current?.getTracks().forEach((track) => track.stop())
+      if (lastUrl.current) URL.revokeObjectURL(lastUrl.current)
+    }
+  }, [])
+
+  // Stops the current recording, if any. Resolves once the video is stored, with whether the current return has one.
+  const stopRecording = useCallback(
+    () =>
+      new Promise<boolean>((resolve) => {
+        const current = recorder.current
+        if (!current || current.state !== "recording") {
+          resolve(videoReady.current)
+          return
+        }
+        stopResolver.current = resolve
+        current.stop()
+      }),
+    [],
+  )
+
+  const connect = useCallback(async () => {
+    setStatus("connecting")
+    try {
+      const media = await navigator.mediaDevices.getUserMedia({ video: { width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false })
+      stream.current = media
+      if (videoRef.current) {
+        videoRef.current.srcObject = media
+        await videoRef.current.play()
+      }
+      setStatus("ready")
+    } catch {
+      setStatus("error")
+    }
+  }, [])
+
+  // Stops the webcam. A recording in progress is finished first, so its video is kept.
+  const disconnect = useCallback(async () => {
+    await stopRecording()
+    stream.current?.getTracks().forEach((track) => track.stop())
+    stream.current = null
+    if (videoRef.current) videoRef.current.srcObject = null
+    setStatus("idle")
+  }, [stopRecording])
+
+  const setEnabled = useCallback(
+    (value: boolean) => {
+      setEnabledState(value)
+      try {
+        localStorage.setItem(STORAGE_KEY, String(value))
+      } catch {
+        // Storage blocked: the choice lasts for this page only.
+      }
+      if (!value) void disconnect()
+    },
+    [disconnect],
+  )
+
+  // Starts recording for one return.
+  const startRecording = useCallback((awb: string) => {
+    if (!enabledRef.current) return
+    const media = stream.current
+    if (!media || !media.active) return
+    if (recorder.current?.state === "recording") return
+    try {
+      chunks.current = []
+      activeAwb.current = awb
+      videoReady.current = false
+      setSeconds(0)
+      const next = new MediaRecorder(media)
+      next.ondataavailable = (event) => {
+        if (event.data.size) chunks.current.push(event.data)
+      }
+      next.onstop = () => {
+        const blob = new Blob(chunks.current, { type: next.mimeType || "video/webm" })
+        if (blob.size) {
+          videoReady.current = true
+          if (lastUrl.current) URL.revokeObjectURL(lastUrl.current)
+          lastUrl.current = URL.createObjectURL(blob)
+          setHasLastVideo(true)
+          setLastAwb(activeAwb.current)
+          setSavedCount((count) => count + 1)
+        }
+        setStatus("ready")
+        setSeconds(0)
+        const resolve = stopResolver.current
+        stopResolver.current = null
+        resolve?.(videoReady.current)
+      }
+      recorder.current = next
+      next.start(1000)
+      setStatus("recording")
+    } catch {
+      setStatus("error")
+    }
+  }, [])
+
+  // A new return: finish the previous recording, forget its photos and start recording this one.
+  const beginReturn = useCallback(
+    async (awb: string) => {
+      if (!enabledRef.current) return
+      await stopRecording()
+      setPhotos([])
+      videoReady.current = false
+      startRecording(awb)
+    },
+    [startRecording, stopRecording],
+  )
+
+  const capturePhoto = useCallback(() => {
+    const video = videoRef.current
+    if (!video || !video.videoWidth) return
+    const canvas = document.createElement("canvas")
+    canvas.width = video.videoWidth
+    canvas.height = video.videoHeight
+    canvas.getContext("2d")?.drawImage(video, 0, 0)
+    setPhotos((list) => [...list, canvas.toDataURL("image/jpeg", 0.86)].slice(-4))
+  }, [])
+
+  // What a save reports about evidence for the current return.
+  const evidence = useCallback(
+    () => ({
+      photoCount: enabledRef.current ? photosRef.current.length : 0,
+      hasVideo: enabledRef.current && (recorder.current?.state === "recording" || videoReady.current),
+    }),
+    [],
+  )
+
+  const recordingTime = `${String(Math.floor(seconds / 60)).padStart(2, "0")}:${String(seconds % 60).padStart(2, "0")}`
+
+  return {
+    enabled,
+    setEnabled,
+    status,
+    recordingTime,
+    photos,
+    savedCount,
+    lastAwb,
+    hasLastVideo,
+    videoRef,
+    activeAwb,
+    connect,
+    disconnect,
+    stopRecording,
+    beginReturn,
+    capturePhoto,
+    evidence,
+    clearPhotos: () => setPhotos([]),
+  }
+}
+
+export type EvidenceCamera = ReturnType<typeof useEvidenceCamera>
