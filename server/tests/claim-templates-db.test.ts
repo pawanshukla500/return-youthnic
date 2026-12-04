@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url"
 import pg from "pg"
 import { SCHEMA_FILES, applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
-import { addClaimMedia, createClaim, getClaim, prepareClaimMediaUpload, resolveClaimTemplateId, updateClaimTemplate } from "../claims-service.js"
+import { addClaimMedia, createClaim, deactivateTemplateField, getClaim, prepareClaimMediaUpload, resolveClaimTemplateId, updateClaimTemplate } from "../claims-service.js"
 import {
   createOrQueueAutomationJob,
   lookupReturnForClaim,
@@ -442,6 +442,22 @@ test("db: an Admin-added custom required Amazon field does not block Ready (app 
   assert.equal(detail.evidenceComplete, true, "SAFE-T evidence completes despite the custom required field")
   assert.equal(detail.status, "ready_for_claim", `${detail.status} must be ready_for_claim`)
   await pool.query(`UPDATE claim_template_fields SET is_active = false WHERE template_id = $1 AND field_key = 'syn_custom_required'`, [amazonTemplate])
+})
+
+test("db: the two required Amazon SAFE-T categories cannot be switched off", { skip: skip || false }, async () => {
+  const amazon = await marketplaceId("Amazon")
+  const amazonTemplate = await templateId(pool, amazon, "Standard Claim Template")
+  for (const key of ["return_contents", "return_package_with_shipping_label"]) {
+    const field = await pool.query(`SELECT id FROM claim_template_fields WHERE template_id = $1 AND field_key = $2`, [amazonTemplate, key])
+    await assert.rejects(
+      deactivateTemplateField(pool, admin, Number(field.rows[0].id)),
+      (err: unknown) => err instanceof ServiceError && err.status === 400,
+    )
+  }
+  const serial = await pool.query(`SELECT id FROM claim_template_fields WHERE template_id = $1 AND field_key = 'item_serial_number'`, [amazonTemplate])
+  await deactivateTemplateField(pool, admin, Number(serial.rows[0].id))
+  assert.equal((await pool.query(`SELECT is_active FROM claim_template_fields WHERE id = $1`, [serial.rows[0].id])).rows[0].is_active, false)
+  await pool.query(`UPDATE claim_template_fields SET is_active = true, required = false WHERE id = $1`, [serial.rows[0].id])
 })
 
 test("db: updating an existing claim issue from wrong_return to missing_items updates claim fields, re-queues job, and blocks post-submit edits", { skip: skip || false }, async () => {

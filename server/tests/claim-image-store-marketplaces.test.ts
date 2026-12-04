@@ -117,9 +117,9 @@ test("[synthetic] schema-claim-automation.sql narrows Amazon to the SAFE-T 3-cat
     "Amazon seeds Serial Number as optional single",
   )
   assert.ok(
-    sql.includes("f.field_key IN ('product_images', 'barcode_image', 'reverse_waybill', 'unboxing_video', 'attachments')") &&
+    sql.includes("f.field_key NOT IN ('return_contents', 'return_package_with_shipping_label', 'item_serial_number')") &&
       sql.includes("AND m.name = 'Amazon'"),
-    "Amazon switches the 5 generic slots off, never deleted",
+    "Amazon switches every non-SAFE-T slot off, never deleted",
   )
   assert.ok(sql.includes("claim_template_field.amazon_safe_t"), "Amazon narrowing is audited once per field")
   assert.ok(!/\b(DROP\s+TABLE|TRUNCATE|DELETE\s+FROM)\b/i.test(sql), "schema remains strictly additive")

@@ -612,6 +612,22 @@ export async function deactivateTemplateField(db: pg.Pool, actor: Actor, fieldId
   const client = await db.connect()
   try {
     await client.query("BEGIN")
+    const owner = await client.query<{ field_key: string; marketplace: string }>(
+      `SELECT f.field_key, m.name AS marketplace
+       FROM claim_template_fields f
+       JOIN claim_templates t ON t.id = f.template_id
+       JOIN marketplaces m ON m.id = t.marketplace_id
+       WHERE f.id = $1`,
+      [fieldId],
+    )
+    const owned = owner.rows[0]
+    if (
+      owned &&
+      owned.marketplace === "Amazon" &&
+      (owned.field_key === "return_contents" || owned.field_key === "return_package_with_shipping_label")
+    ) {
+      throw new ServiceError(400, `Amazon SAFE-T requires ${owned.field_key}; this category cannot be switched off.`)
+    }
     const result = await client.query(
       "UPDATE claim_template_fields SET is_active = false WHERE id = $1 AND is_active = true RETURNING template_id, field_key",
       [fieldId],
@@ -1443,11 +1459,11 @@ async function evidenceReadiness(
      FROM claim_template_fields f
      JOIN claims c ON c.claim_template_id = f.template_id
      JOIN claim_templates t ON t.id = c.claim_template_id
-     JOIN marketplaces m ON m.id = t.marketplace_id
+     LEFT JOIN marketplaces m ON m.id = t.marketplace_id
      LEFT JOIN claim_media cm ON cm.claim_id = c.id AND cm.field_key = f.field_key AND cm.is_active = true
      WHERE c.id = $1
        AND f.is_active = true AND f.required = true
-       AND (m.name <> 'Amazon' OR f.field_key IN ('return_contents', 'return_package_with_shipping_label', 'item_serial_number'))
+       AND (m.name IS DISTINCT FROM 'Amazon' OR f.field_key IN ('return_contents', 'return_package_with_shipping_label', 'item_serial_number'))
      GROUP BY f.id, f.field_label, f.min_count
      ORDER BY f.sort_order, f.id`,
     [claimId],
