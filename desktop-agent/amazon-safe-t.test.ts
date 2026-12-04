@@ -3,8 +3,11 @@ import assert from "node:assert/strict"
 import {
   AMAZON_SAFE_T_ISSUE_LABELS,
   AMAZON_SAFE_T_LIMITS,
+  amazonOrderBoundTriggerScript,
   detectAmazonEarlyBlocker,
   extractAmazonClaimId,
+  isAmazonDescriptionVerified,
+  isAmazonOrderVerified,
   isFreshAmazonClaimId,
   resolveAmazonIssueLabel,
   resolveAmazonUploadField,
@@ -139,5 +142,39 @@ describe("Amazon SAFE-T Claim ID freshness", () => {
 
   it("returns false for a missing candidate", () => {
     assert.equal(isFreshAmazonClaimId(null, "SAFE-T form", "https://sellercentral.amazon.in/form"), false)
+  })
+})
+
+describe("Amazon SAFE-T order verification", () => {
+  it("verifies a page naming the job order", () => {
+    assert.equal(isAmazonOrderVerified("Order 403-7281901-3315502 Shipped", "403-7281901-3315502"), true)
+  })
+
+  it("fails for a different order, empty page, or empty order number", () => {
+    assert.equal(isAmazonOrderVerified("Order 403-9999999-1111111 Shipped", "403-7281901-3315502"), false)
+    assert.equal(isAmazonOrderVerified("", "403-7281901-3315502"), false)
+    assert.equal(isAmazonOrderVerified("Order 403-7281901-3315502", ""), false)
+    assert.equal(isAmazonOrderVerified("Order 403-7281901-3315502", "   "), false)
+  })
+
+  it("binds the SAFE-T trigger to a row naming the order", () => {
+    const script = amazonOrderBoundTriggerScript("403-7281901-3315502")
+    assert.ok(script.includes("403-7281901-3315502"))
+    assert.ok(script.includes("safe-t"))
+    assert.ok(script.includes("closest"))
+  })
+})
+
+describe("Amazon SAFE-T description verification", () => {
+  it("accepts a field holding the intended text", () => {
+    assert.equal(isAmazonDescriptionVerified("Team, Order ID: 403-7281901-3315502", "Team, Order ID: 403-7281901-3315502"), true)
+    assert.equal(isAmazonDescriptionVerified(" prefix Team, Order ID: 403-7281901-3315502 suffix", "Team, Order ID: 403-7281901-3315502"), true)
+  })
+
+  it("fails for blank fields or mismatched text (unrelated textarea)", () => {
+    assert.equal(isAmazonDescriptionVerified("", "Team, Order ID: 1"), false)
+    assert.equal(isAmazonDescriptionVerified("   ", "Team, Order ID: 1"), false)
+    assert.equal(isAmazonDescriptionVerified("Type a search term", "Team, Order ID: 1"), false)
+    assert.equal(isAmazonDescriptionVerified("Team, Order ID: 1", ""), false)
   })
 })
