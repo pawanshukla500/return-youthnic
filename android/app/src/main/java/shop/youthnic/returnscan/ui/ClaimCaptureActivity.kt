@@ -68,6 +68,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
      * another way. The claim for that return is filed on this scan, whatever scan the lookup names.
      */
     private var benchScan: BenchScan? = null
+    /** The true Amazon Order ID from the launch intent; blank while the lookup has not supplied one. */
+    private var amazonOrderId = ""
     private var selectedTemplate: ClaimTemplate? = null
     private var currentStep = 1 // 1: Return Details, 2: Click Claim Images
 
@@ -296,6 +298,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         //    in field by field; the server lookup below fills in the rest, and Proceed and Submit wait for it.
         val awb = intent.getStringExtra(EXTRA_TRACKING_AWB).orEmpty().trim()
         val order = intent.getStringExtra(EXTRA_ORDER_ID).orEmpty().trim()
+        amazonOrderId = order
         val rawSubOrder = intent.getStringExtra(EXTRA_SUB_ORDER_ID).orEmpty().trim().ifBlank { order }
         // Amazon has no sub-orders: the Order Item ID (e.g. TXzm0GGYs) must never stand in for the Order ID
         // (e.g. 171-4677350-6199535) on the form, the lookup, or the description.
@@ -909,6 +912,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
         // Pre-fill Support Form Inputs (Sub Order / Order Item ID, AWB = Tracking ID, Packet ID = Flyer ID or NA)
         // Amazon has no sub-orders: the lookup's Order Item ID must never overwrite the form's Order ID.
+        if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) && data.orderId.isNotBlank()) amazonOrderId = data.orderId
         val resolvedSubOrder = if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) && data.orderId.isNotBlank()) data.orderId else data.subOrderId.ifBlank { data.orderId }
         val resolvedAwb = data.awb.ifBlank { data.trackingNumber }
         val resolvedPacketId = data.packetId.takeIf { it.isNotBlank() && it != "NA" }
@@ -1581,6 +1585,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
     private fun validateStep1(): Boolean {
         val isFlipkart = ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)
         val subOrder = binding.etSubOrderNumber.text?.toString()?.trim().orEmpty()
+        // Amazon files only on a true Order ID: the Order Item ID must never be filed as one.
+        if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) && amazonOrderId.isBlank()) {
+            showMessage("Amazon Order ID is required. Look the return up again (by Order ID or AWB) before proceeding.")
+            binding.etSubOrderNumber.requestFocus()
+            return false
+        }
         if (subOrder.isBlank()) {
             showMessage("Sub Order Number is required.")
             binding.etSubOrderNumber.requestFocus()
