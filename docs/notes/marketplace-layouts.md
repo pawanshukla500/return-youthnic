@@ -89,6 +89,90 @@ That rule assumes each file is the complete list of open returns. These files do
   - return type: `courier_return` becomes "RTO", `customer_return` becomes "Customer Return"
   - reason = the reason code made readable, plus " · " and the sub-reason
 
+### Flipkart claim flow (as shipped, APK v1.0.118 / desktop 1.3.32, 2026-12-03)
+
+The return-file layout above is import history; the claim side today is the
+2-section Image Store. Exact behaviour lives in
+`android/.../claim/ClaimMarketplaceConfig.kt` (mobile),
+`server/claim-automation-service.ts` (server), and
+`desktop-agent/src/marketplaces/flipkart.ts` (desktop bot).
+
+- **Capture:** exactly two slots — Shipping Label (1 image) and Evidence
+  Images (min 4, max 10). One shutter: capture, save, immediately ready for
+  the next. Label auto-switches to Evidence. No Auto-Snap, Done, or video.
+- **UI:** no Accept/tabs; tapping File Claim opens the form straight at
+  step 2 with SKU/Order/Item/AWB/qty/deadline/issue/description prefilled. State of
+  Packet, Packet ID, Claim Title and video are hidden. Issue Area defaults
+  to Main Product.
+- **SPF mapping:** Wrong → `I received a wrong product`, Missing →
+  `Product was missing from the received return`, Damaged →
+  `I received a damaged product`. Used (`Used / Old Product Received`) and
+  wrong-barcode (`Wrong Item in RTO / Courier Label Tampered`) complete the
+  5 app-mapped codes. Duplicated and Not-as-shown are not app-mapped and
+  pause for manual review (`desktop-agent/src/marketplaces/flipkart.ts`).
+  Internal codes and portal labels are stored separately.
+- **Missing components:** Top, Bottom, Dupatta, Blouse, Saree, Complete
+  Product, Other (multi-select, feeds the description; fixed names also set
+  the amount — matched scan-item prices only; unmatched free text stores 0).
+- **Description:** exact Wrong/Missing/Damaged templates below (mobile
+  `ClaimMarketplaceConfig.kt`; `{{order_id}}`/`{{master_sku}}` filled, contact
+  `9662362543 / 9426279142`, Ethnic Junction sign-off). OBD line only when
+  confirmed; damage line only when present. Missing list falls back to
+  lookup missing-item labels, else the word `components`. Editable,
+  validated to the portal limit, stored verbatim for the desktop bot.
+  - Wrong (`wrong_return`):
+    ```
+    Team,
+
+    We have received an incorrect product against the below-mentioned return order.
+
+    Kindly review the attached evidence, verify the issue and approve the SPF claim.
+
+    Order ID: {{order_id}}
+    SKU: {{master_sku}}
+
+    Please contact us at 9662362543 / 9426279142 if you have any queries.
+
+    Regards,
+    Ethnic Junction Claim Team
+    ```
+    When OBD is confirmed, the first paragraph reads `We have received an incorrect product against the below-mentioned return order. We have also reported the issue during Open Box Delivery (OBD).` (`ClaimMarketplaceConfig.kt`: sentence appended, then paragraph break).
+  - Missing (`missing_items`):
+    ```
+    Team,
+
+    We have received an incomplete product in the return shipment. The following components are missing: {{missing_components}}.
+
+    Kindly review the attached evidence, verify the issue and approve the SPF claim.
+
+    Order ID: {{order_id}}
+    SKU: {{master_sku}}
+
+    Please contact us at 9662362543 / 9426279142 if you have any queries.
+
+    Regards,
+    Ethnic Junction Claim Team
+    ```
+  - Damaged (`damaged_return`):
+    ```
+    Team,
+
+    We have received a damaged product against the below-mentioned return order.
+
+    Kindly review the attached evidence, verify the damage and approve the SPF claim.
+
+    Order ID: {{order_id}}
+    SKU: {{master_sku}}
+
+    Please contact us at 9662362543 / 9426279142 if you have any queries.
+
+    Regards,
+    Ethnic Junction Claim Team
+    ```
+    When damage details are present, `Damage details: {{damage_details}}` is inserted as its own paragraph after the first paragraph.
+- **Camera:** 4:3 output and a 4:3 preview that prefers 640×480 (shared
+  with other marketplaces; falls back to the closest supported size).
+
 ## Meesho (verified on the file)
 
 - **Rows:** 1,708 data rows, 22 columns.
