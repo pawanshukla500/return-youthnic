@@ -628,12 +628,19 @@ class ClaimCaptureActivity : AppCompatActivity() {
             binding.tvLabelStateOfPacket.visibility = View.GONE
             binding.spinnerStateOfPacket.visibility = View.GONE
             // Keep Packet ID (Amazon LPN) and the claim title for Amazon; Flipkart hides both.
+            // Explicitly restore for Amazon so a prior Flipkart selection cannot leave them hidden.
             if (ClaimMarketplaceConfig.isTwoSection(spec)) {
                 binding.tvLabelPacketId.visibility = View.GONE
                 binding.layoutPacketIdRow.visibility = View.GONE
                 binding.tvPacketIdHelp.visibility = View.GONE
                 binding.tvLabelClaimTitle.visibility = View.GONE
                 binding.layoutClaimTitle.visibility = View.GONE
+            } else {
+                binding.tvLabelPacketId.visibility = View.VISIBLE
+                binding.layoutPacketIdRow.visibility = View.VISIBLE
+                binding.tvPacketIdHelp.visibility = View.VISIBLE
+                binding.tvLabelClaimTitle.visibility = View.VISIBLE
+                binding.layoutClaimTitle.visibility = View.VISIBLE
             }
             // Hidden defaults so the server contract still gets packet/state/title.
             if (binding.etPacketId.text.isNullOrBlank()) binding.etPacketId.setText("NA")
@@ -647,6 +654,9 @@ class ClaimCaptureActivity : AppCompatActivity() {
             binding.tvPacketIdHelp.visibility = View.VISIBLE
             binding.tvLabelClaimTitle.visibility = View.VISIBLE
             binding.layoutClaimTitle.visibility = View.VISIBLE
+            // Keep the spinner in step with the submitted value when switching back to a packet marketplace.
+            val stateIdx = packetStates.indexOfFirst { it.first == selectedPacketState }
+            if (stateIdx >= 0) binding.spinnerStateOfPacket.setSelection(stateIdx, false)
         }
         renderMissingComponentSelector()
     }
