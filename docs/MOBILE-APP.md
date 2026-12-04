@@ -62,7 +62,7 @@ flowchart LR
 
 ### Guided Step 2 Readiness & Simple Submit
 - Step 2 (`Click Images` in [ClaimCaptureActivity](file:///d:/Return%20APP%20-%20New/android/app/src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt)) displays `cardGuidedCaptureBanner` with live `requiredDone / requiredTotal` progress, a single-tap **`Auto-Capture Next: <Slot> →`** CTA that launches into the next missing required slot, video routing when only an unpacking video remains, and a prominent Emerald Submit button once all required evidence is verified.
-- **Flipkart fast path (APK v1.0.118):** File a Claim auto-opens after scan (no Accept/tabs, never auto-submits), with State/Packet/Title/video hidden and Issue Area defaulting to Main Product. Capture runs in a single-shutter fast mode (1 Shipping Label, then min 4 Evidence; auto-save per click, no Auto-Snap/Done/review) with 4:3 preview. Other marketplaces keep the guided studio.
+- **Flipkart fast path (APK v1.0.118):** Tapping File Claim on the verification sheet opens the claim form straight at step 2 (no Accept/tabs, never auto-submits), with State/Packet/Title/video hidden and Issue Area defaulting to Main Product. Capture runs in a single-shutter fast mode (1 Shipping Label, then min 4 Evidence; auto-save per click, no Auto-Snap/Done/review) with 4:3 preview. Other marketplaces keep the guided studio.
 
 ## 3. Post-Capture Issue Switching & Safe Re-Queueing
 
