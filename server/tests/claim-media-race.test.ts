@@ -96,7 +96,8 @@ function purgePool(marketplace: string, status: string): { pool: pg.Pool; querie
   const client = {
     query: async (sql: string, params: unknown[] = []) => {
       queries.push({ sql, params })
-      return { rows: [], rowCount: 0 }
+      const ids = sql.includes("UPDATE claim_media") ? (params[0] as number[]) : []
+      return { rows: ids.map((id) => ({ id })), rowCount: ids.length }
     },
     release: () => undefined,
   }

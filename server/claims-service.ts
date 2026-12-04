@@ -1497,17 +1497,22 @@ export async function purgeFiledClaimEvidence(
     const purgedIds = rows.filter((row) => deletedPaths.has(String(row.storage_object_path))).map((row) => Number(row.id))
     if (!purgedIds.length) return 0
     const client = await db.connect()
+    let markedIds: number[] = []
     try {
       await client.query("BEGIN")
-      await client.query(
-        "UPDATE claim_media SET is_active = false, purged_at = now() WHERE id = ANY($1::int[]) AND purged_at IS NULL",
+      // RETURNING keeps a purge that runs at the same moment from auditing the same files twice.
+      const marked = await client.query(
+        "UPDATE claim_media SET is_active = false, purged_at = now() WHERE id = ANY($1::int[]) AND purged_at IS NULL RETURNING id",
         [purgedIds],
       )
-      await client.query(
-        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
-         VALUES ($1, 'claim.media_purged', 'claim', $2, $3::jsonb)`,
-        [actorId, String(claimId), JSON.stringify({ mediaIds: purgedIds, status: String(rows[0].status), marketplace: String(rows[0].marketplace) })],
-      )
+      markedIds = marked.rows.map((row) => Number(row.id))
+      if (markedIds.length) {
+        await client.query(
+          `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+           VALUES ($1, 'claim.media_purged', 'claim', $2, $3::jsonb)`,
+          [actorId, String(claimId), JSON.stringify({ mediaIds: markedIds, status: String(rows[0].status), marketplace: String(rows[0].marketplace) })],
+        )
+      }
       await client.query("COMMIT")
     } catch (error) {
       await client.query("ROLLBACK")
@@ -1515,7 +1520,7 @@ export async function purgeFiledClaimEvidence(
     } finally {
       client.release()
     }
-    return purgedIds.length
+    return markedIds.length
   } catch (error) {
     console.warn(`[claims] evidence purge failed for claim ${claimId}:`, error instanceof Error ? error.message : error)
     return 0

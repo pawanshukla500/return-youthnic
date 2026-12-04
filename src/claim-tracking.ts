@@ -94,7 +94,8 @@ export function statusesForQueueTab(tab: ClaimQueueTab): string[] {
   return CLAIM_QUEUE_TABS.find((candidate) => candidate.key === tab)?.statuses ?? []
 }
 
-/** Unfiled claims a supervisor can file by hand: entering the marketplace ticket ID marks them submitted. */
+/** Unfiled claims a supervisor can file by hand: entering the marketplace ticket ID marks them submitted. Not while the
+ * bot is filing it (processing), or the marketplace would get the claim twice. */
 export function canEnterManualTicket(status: string): boolean {
-  return CLAIM_QUEUE_TABS[0].statuses.includes(status)
+  return status !== "processing" && CLAIM_QUEUE_TABS[0].statuses.includes(status)
 }

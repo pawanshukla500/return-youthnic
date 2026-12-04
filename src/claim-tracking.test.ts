@@ -72,6 +72,6 @@ test("the four queue tabs list the server's statuses, and every status sits in e
 
 test("a ticket ID can be entered by hand only on a claim that is not filed yet", () => {
   for (const status of ["ready_for_claim", "pending_evidence", "failed", "manual_action_required"]) assert.equal(canEnterManualTicket(status), true, status)
-  for (const status of ["submitted", "under_review", "approved", "rejected", "paid"]) assert.equal(canEnterManualTicket(status), false, status)
+  for (const status of ["processing", "submitted", "under_review", "approved", "rejected", "paid"]) assert.equal(canEnterManualTicket(status), false, status)
 })
 
