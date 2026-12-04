@@ -109,7 +109,7 @@ class ClaimImageStoreFlowTest {
                         val scopedTo = url?.queryParameter("marketplaceId")
                         lookupRequests += Pair(scopedTo, request.getHeader("Authorization"))
                         // Like the server: a lookup scoped to another account finds nothing.
-                        val account = (sixMarketplaces + shopifyAccount).firstOrNull { it.subOrder == url?.queryParameter("query") }
+                        val account = (sixMarketplaces + shopifyAccount).firstOrNull { it.subOrder == url?.queryParameter("query") || "SYN-ORD-${it.id}" == url?.queryParameter("query") }
                         val found = account != null && (scopedTo == null || scopedTo == account.id.toString())
                         jsonResponse(if (found) lookupJson(account!!) else "{\"found\":false}")
                     }
@@ -168,12 +168,14 @@ class ClaimImageStoreFlowTest {
             )
 
             // Step 1 as an operator does it: search the return, check the details it loads, then Proceed.
+            // Amazon has no sub-orders: the operator searches by Order ID and the form shows the Order ID.
+            val searchedFor = if (account.name == "SYN-Amazon") "SYN-ORD-${account.id}" else account.subOrder
             onMain {
-                capture.findViewById<EditText>(R.id.etClaimSearch).setText(account.subOrder)
+                capture.findViewById<EditText>(R.id.etClaimSearch).setText(searchedFor)
                 capture.findViewById<View>(R.id.btnClaimSearch).performClick()
             }
             val subOrderField = onMain { capture.findViewById<EditText>(R.id.etSubOrderNumber) }
-            waitUntil("${account.name} return lookup") { subOrderField.text.toString() == account.subOrder }
+            waitUntil("${account.name} return lookup") { subOrderField.text.toString() == searchedFor }
             assertEquals(account.awb, onMain { capture.findViewById<EditText>(R.id.etAwbNumber).text.toString() })
             screenshot("%02d-claim-details-%s".format(index * 3 + 2, account.slug))
 
@@ -191,7 +193,7 @@ class ClaimImageStoreFlowTest {
 
             val camera = startAndWait<ClaimPhotoCaptureActivity> { onMain { guided.performClick() } }
             assertEquals(account.spec.displayName, camera.intent.getStringExtra(ClaimPhotoCaptureActivity.EXTRA_MARKETPLACE))
-            assertEquals(account.subOrder, camera.intent.getStringExtra(ClaimPhotoCaptureActivity.EXTRA_SUB_ORDER))
+            assertEquals(searchedFor, camera.intent.getStringExtra(ClaimPhotoCaptureActivity.EXTRA_SUB_ORDER))
             assertLogo(account.logo, onMain { camera.findViewById<ImageView>(R.id.ivPhotoMarketplaceLogo) }, "${account.name} camera")
             val header = onMain { camera.findViewById<TextView>(R.id.tvPhotoMarketplace).text.toString() }
             assertTrue("Camera header '$header' must name ${account.spec.displayName}", header.startsWith(account.spec.displayName))

@@ -332,4 +332,19 @@ class ClaimPayloadTest {
         assertEquals("ClaimCaptureActivity reads remembered values: $reads", emptyList<String>(), reads)
         assertFalse("ClaimCaptureActivity builds its own ClaimReturnLookup", source.contains("ClaimReturnLookup("))
     }
+
+    @Test
+    fun amazonConfirmationKeysOnTheOrderIdNeverTheOrderItemId() {
+        val amazonLookup = lookup.copy(marketplace = "Amazon", orderId = "SYN-ORD-101", subOrderId = "SYN-ITEM-101")
+        // The form now carries the Order ID: confirmation must accept it and reject the Order Item ID.
+        assertNotNull(ClaimPayload.confirmedLookup(amazonLookup, "SYN-ORD-101", "SYN-AWB-0001"))
+        assertNull(ClaimPayload.confirmedLookup(amazonLookup, "SYN-ITEM-101", "SYN-AWB-0001"))
+        val bench = BenchScan(scanId = 300, subOrderId = "SYN-ORD-101", awb = "SYN-AWB-0001", expectedReturnId = 0)
+        assertTrue(bench.isFor(amazonLookup))
+        assertFalse(BenchScan(scanId = 300, subOrderId = "SYN-ITEM-101", awb = "SYN-AWB-0001", expectedReturnId = 0).isFor(amazonLookup))
+        // A blank Order ID never resolves to the Order Item ID (only the AWB leg can still match).
+        val noOrder = amazonLookup.copy(orderId = "")
+        assertNull(ClaimPayload.confirmedLookup(noOrder, "SYN-ITEM-101", "SYN-AWB-0001"))
+        assertNotNull(ClaimPayload.confirmedLookup(noOrder, "", "SYN-AWB-0001"))
+    }
 }

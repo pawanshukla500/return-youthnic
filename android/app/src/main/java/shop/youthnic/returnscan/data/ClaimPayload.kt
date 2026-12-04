@@ -28,7 +28,13 @@ data class BenchScan(val scanId: Int, val subOrderId: String, val awb: String, v
      */
     fun isFor(lookup: ClaimReturnLookup): Boolean {
         if (expectedReturnId > 0 && lookup.expectedReturnId > 0) return expectedReturnId == lookup.expectedReturnId
-        val theirSubOrder = lookup.subOrderId.ifBlank { lookup.orderId }
+        // Amazon has no sub-orders: match on the Order ID, never the Order Item ID.
+        // A blank Order ID never resolves to the item ID (the AWB leg below decides instead).
+        val theirSubOrder = if (lookup.marketplace.contains("amazon", ignoreCase = true)) {
+            lookup.orderId
+        } else {
+            lookup.subOrderId.ifBlank { lookup.orderId }
+        }
         if (subOrderId.isNotBlank() && theirSubOrder.isNotBlank()) return same(subOrderId, theirSubOrder)
         return same(awb, lookup.awb) || same(awb, lookup.trackingNumber)
     }
@@ -50,9 +56,16 @@ object ClaimPayload {
     /** What the claim form identifies its return by: the sub order, or the AWB when there is none. */
     private fun formKey(subOrderId: String, awb: String): String = subOrderId.trim().ifBlank { awb.trim() }
 
-    /** The same key for a lookup: the sub order (or order) it fills in, or its AWB when there is none. */
-    fun returnKey(lookup: ClaimReturnLookup): String =
-        formKey(lookup.subOrderId.ifBlank { lookup.orderId }, lookup.awb.ifBlank { lookup.trackingNumber })
+    /** The same key for a lookup: the sub order (or order) it fills in, or its AWB when there is none. Amazon keys on the Order ID. */
+    fun returnKey(lookup: ClaimReturnLookup): String {
+        // Amazon keys on the Order ID only; a blank Order ID never resolves to the Order Item ID.
+        val primary = if (lookup.marketplace.contains("amazon", ignoreCase = true)) {
+            lookup.orderId
+        } else {
+            lookup.subOrderId.ifBlank { lookup.orderId }
+        }
+        return formKey(primary, lookup.awb.ifBlank { lookup.trackingNumber })
+    }
 
     /** True when [lookup] is the return [key] ([returnKey]) names, such as the one saved evidence was captured for. */
     fun isReturn(key: String, lookup: ClaimReturnLookup): Boolean =

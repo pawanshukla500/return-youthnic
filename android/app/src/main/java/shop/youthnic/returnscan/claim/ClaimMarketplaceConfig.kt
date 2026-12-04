@@ -658,6 +658,22 @@ object ClaimMarketplaceConfig {
             return TitleAndDescription(title, desc)
         }
 
+        // Amazon SAFE-T: no State of the Packet, no video — the three categorized photographs only.
+        if (spec.key == Key.AMAZON) {
+            val serverBody = serverReason?.suggestedContent?.takeIf { it.isNotBlank() }
+            val desc = when {
+                serverBody != null -> serverBody
+                else -> "Team,\n\n" +
+                    "${spec.displayName} SAFE-T reclaim for Order $subOrder${if (masterSku.isNotBlank()) " (SKU: $masterSku)" else ""}: $issueLabel.\n" +
+                    "Please review the attached photographs of the return contents, the returned package with its shipping label, and the item serial number where applicable.\n\n" +
+                    "Order ID: $subOrder\n" +
+                    "AWB Number: $awb\n\n" +
+                    "Regards,\n" +
+                    "Return Team"
+            }
+            return TitleAndDescription(title, desc)
+        }
+
         val skuStr = if (masterSku.isNotBlank()) " (SKU: $masterSku)" else ""
         val serverBody = serverReason?.suggestedContent?.takeIf { it.isNotBlank() }
         val evidenceSentence = "Please review the attached product images, reverse waybill, and unpacking video.\n\n"
@@ -701,8 +717,7 @@ object ClaimMarketplaceConfig {
                 "• Standard TAT is 7 calendar days from return receipt."
         Key.AMAZON ->
             "For Amazon SAFE-T Claims:\n" +
-                "• Capture the return shipping label / LPN barcode, returned item photos, and unpacking video.\n" +
-                "• Select the actual outer packet state (Intact or Tampered) before uploading evidence.\n" +
+                "• Capture the three categorised photos: return contents, returned package with shipping label, and serial number (optional).\n" +
                 "• Standard SAFE-T claim window is 15 calendar days."
         Key.AJIO ->
             "For Ajio Return Claims:\n" +

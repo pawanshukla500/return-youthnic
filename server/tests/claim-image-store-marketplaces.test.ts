@@ -64,7 +64,17 @@ test("[synthetic] buildMarketplaceStandardReasons builds tailored reasons and pr
     assert.equal(reasons.length, expectedCount, `${mkt} issue count`)
     assert.equal(reasons[0].code, "damaged_return", `${mkt} detected issue is sorted first`)
     assert.ok(reasons[0].suggestedTitle.includes(expectedTitleToken), `${mkt} title contains ${expectedTitleToken}`)
-    assert.ok(reasons[0].suggestedContent.includes("SYN-SUB-101"), `${mkt} content includes order/sub-order`)
+    if (mkt === "Amazon") {
+      assert.ok(reasons[0].suggestedTitle.includes("SYN-ORD-101"), "Amazon title uses the Order ID, never the Order Item ID")
+      assert.ok(reasons[0].suggestedContent.includes("SYN-ORD-101"), "Amazon content uses the Order ID, never the Order Item ID")
+      assert.ok(!reasons[0].suggestedContent.includes("SYN-SUB-101"), "Amazon content omits the Order Item ID")
+      assert.ok(!reasons[0].suggestedContent.includes("Packet"), "Amazon content carries no packet references")
+      const blankOrder = buildMarketplaceStandardReasons("Amazon", { ...base, orderId: "" })
+      assert.ok(!blankOrder[0].suggestedTitle.includes("SYN-SUB-101"), "blank Amazon Order ID never falls back to the item ID in titles")
+      assert.ok(!blankOrder[0].suggestedContent.includes("SYN-SUB-101"), "blank Amazon Order ID never falls back to the item ID in content")
+    } else {
+      assert.ok(reasons[0].suggestedContent.includes("SYN-SUB-101"), `${mkt} content includes order/sub-order`)
+    }
     if (mkt === "Flipkart") {
       assert.ok(!reasons[0].suggestedContent.includes("SYN-AWB-101"), "Flipkart SPF body omits AWB per exact template")
       assert.ok(!reasons[0].suggestedContent.toLowerCase().includes("packet"), "Flipkart SPF body omits packet refs")

@@ -68,6 +68,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
      * another way. The claim for that return is filed on this scan, whatever scan the lookup names.
      */
     private var benchScan: BenchScan? = null
+    /** The true Amazon Order ID from the launch intent; blank while the lookup has not supplied one. */
+    private var amazonOrderId = ""
     private var selectedTemplate: ClaimTemplate? = null
     private var currentStep = 1 // 1: Return Details, 2: Click Claim Images
 
@@ -296,7 +298,11 @@ class ClaimCaptureActivity : AppCompatActivity() {
         //    in field by field; the server lookup below fills in the rest, and Proceed and Submit wait for it.
         val awb = intent.getStringExtra(EXTRA_TRACKING_AWB).orEmpty().trim()
         val order = intent.getStringExtra(EXTRA_ORDER_ID).orEmpty().trim()
-        val subOrder = intent.getStringExtra(EXTRA_SUB_ORDER_ID).orEmpty().trim().ifBlank { order }
+        amazonOrderId = order
+        val rawSubOrder = intent.getStringExtra(EXTRA_SUB_ORDER_ID).orEmpty().trim().ifBlank { order }
+        // Amazon has no sub-orders: the Order Item ID (e.g. TXzm0GGYs) must never stand in for the Order ID
+        // (e.g. 171-4677350-6199535) on the form, the lookup, or the description — blank stays blank.
+        val subOrder = if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) order else rawSubOrder
         val packetId = intent.getStringExtra(EXTRA_PACKET_ID).orEmpty().trim()
         val title = intent.getStringExtra(EXTRA_PRODUCT_TITLE).orEmpty().trim()
         val sku = intent.getStringExtra(EXTRA_PRODUCT_SKU).orEmpty().trim()
@@ -618,15 +624,27 @@ class ClaimCaptureActivity : AppCompatActivity() {
     }
 
     private fun applyFlipkartChrome(spec: ClaimMarketplaceConfig.MarketplaceSpec) {
-        if (ClaimMarketplaceConfig.isTwoSection(spec)) {
+        // Flipkart (2-section) and Amazon (SAFE-T 3-section) drop the Accept/File tabs: File a Claim is
+        // already active. State of the Packet is a Meesho-only field: hidden for both.
+        if (ClaimMarketplaceConfig.isTwoSection(spec) || ClaimMarketplaceConfig.isThreeSection(spec)) {
             binding.layoutClaimTabs.visibility = View.GONE
             binding.tvLabelStateOfPacket.visibility = View.GONE
             binding.spinnerStateOfPacket.visibility = View.GONE
-            binding.tvLabelPacketId.visibility = View.GONE
-            binding.layoutPacketIdRow.visibility = View.GONE
-            binding.tvPacketIdHelp.visibility = View.GONE
-            binding.tvLabelClaimTitle.visibility = View.GONE
-            binding.layoutClaimTitle.visibility = View.GONE
+            // Keep Packet ID (Amazon LPN) and the claim title for Amazon; Flipkart hides both.
+            // Explicitly restore for Amazon so a prior Flipkart selection cannot leave them hidden.
+            if (ClaimMarketplaceConfig.isTwoSection(spec)) {
+                binding.tvLabelPacketId.visibility = View.GONE
+                binding.layoutPacketIdRow.visibility = View.GONE
+                binding.tvPacketIdHelp.visibility = View.GONE
+                binding.tvLabelClaimTitle.visibility = View.GONE
+                binding.layoutClaimTitle.visibility = View.GONE
+            } else {
+                binding.tvLabelPacketId.visibility = View.VISIBLE
+                binding.layoutPacketIdRow.visibility = View.VISIBLE
+                binding.tvPacketIdHelp.visibility = View.VISIBLE
+                binding.tvLabelClaimTitle.visibility = View.VISIBLE
+                binding.layoutClaimTitle.visibility = View.VISIBLE
+            }
             // Hidden defaults so the server contract still gets packet/state/title.
             if (binding.etPacketId.text.isNullOrBlank()) binding.etPacketId.setText("NA")
             selectedPacketState = "Unknown"
@@ -639,6 +657,9 @@ class ClaimCaptureActivity : AppCompatActivity() {
             binding.tvPacketIdHelp.visibility = View.VISIBLE
             binding.tvLabelClaimTitle.visibility = View.VISIBLE
             binding.layoutClaimTitle.visibility = View.VISIBLE
+            // Keep the spinner in step with the submitted value when switching back to a packet marketplace.
+            val stateIdx = packetStates.indexOfFirst { it.first == selectedPacketState }
+            if (stateIdx >= 0) binding.spinnerStateOfPacket.setSelection(stateIdx, false)
         }
         renderMissingComponentSelector()
     }
@@ -890,7 +911,17 @@ class ClaimCaptureActivity : AppCompatActivity() {
         }
 
         // Pre-fill Support Form Inputs (Sub Order / Order Item ID, AWB = Tracking ID, Packet ID = Flyer ID or NA)
-        val resolvedSubOrder = data.subOrderId.ifBlank { data.orderId }
+        // Amazon has no sub-orders: the lookup's Order Item ID must never overwrite the form's Order ID.
+        // A lookup with no Order ID never fills the field with the item ID; Proceed stays blocked.
+        if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) {
+            if (data.orderId.isNotBlank()) amazonOrderId = data.orderId
+            else {
+                amazonOrderId = ""
+                showMessage("Amazon Order ID not found for this return. Search again by Order ID or AWB before proceeding.")
+            }
+        }
+        val resolvedSubOrder = if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) data.orderId
+            else data.subOrderId.ifBlank { data.orderId }
         val resolvedAwb = data.awb.ifBlank { data.trackingNumber }
         val resolvedPacketId = data.packetId.takeIf { it.isNotBlank() && it != "NA" }
             ?: existing?.packetId?.takeIf { it.isNotBlank() && it != "NA" }
@@ -1562,6 +1593,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
     private fun validateStep1(): Boolean {
         val isFlipkart = ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)
         val subOrder = binding.etSubOrderNumber.text?.toString()?.trim().orEmpty()
+        // Amazon files only on a true Order ID: the Order Item ID must never be filed as one.
+        if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) && amazonOrderId.isBlank()) {
+            showMessage("Amazon Order ID is required. Look the return up again (by Order ID or AWB) before proceeding.")
+            binding.etSubOrderNumber.requestFocus()
+            return false
+        }
         if (subOrder.isBlank()) {
             showMessage("Sub Order Number is required.")
             binding.etSubOrderNumber.requestFocus()
@@ -1652,6 +1689,10 @@ class ClaimCaptureActivity : AppCompatActivity() {
             binding.tvStep2SubOrderAwb.text = "$orderTag: $subOrder · AWB: $awb"
             if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
                 binding.tvStep2PacketInfo.visibility = View.GONE
+            } else if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) {
+                // Amazon: Packet ID only (LPN); State of the Packet is Meesho-only.
+                binding.tvStep2PacketInfo.visibility = View.VISIBLE
+                binding.tvStep2PacketInfo.text = "Packet ID: $packetId"
             } else {
                 binding.tvStep2PacketInfo.visibility = View.VISIBLE
                 binding.tvStep2PacketInfo.text = "State: $selectedPacketState · Packet ID: $packetId"
@@ -1671,7 +1712,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             subOrderId = formOrder,
             awb = binding.etAwbNumber.text?.toString()?.trim().orEmpty(),
             packetId = if (isFlipkart) "NA" else binding.etPacketId.text?.toString()?.trim().orEmpty().ifBlank { "NA" },
-            packetState = if (isFlipkart) "Unknown" else selectedPacketState,
+            packetState = if (isFlipkart || ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) "Unknown" else selectedPacketState,
             issueCode = selectedIssueCode,
             issueLabel = selectedIssueLabel,
             title = if (isFlipkart) "$selectedIssueLabel - Order $formOrder".take(200) else binding.etClaimTitle.text?.toString()?.trim().orEmpty(),
