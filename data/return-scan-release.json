@@ -1,11 +1,11 @@
 {
-  "versionCode": 10143,
-  "versionName": "1.0.143",
+  "versionCode": 10155,
+  "versionName": "1.0.155",
   "minRequiredVersionCode": 10001,
-  "sha256": "fb91bae00c3e2280e9c1d920a6384927e4677caab8e792af39db18a7ea631157",
+  "sha256": "80af7f4079d2838c526318297521e0a5c479825f0bcf06222f51388b99ff5b04",
   "sizeBytes": 3922977,
-  "notes": "Official Android Release APK for Return Scanning App (v1.0.143). Amazon SAFE-T 3-category claim capture + filing bot. Built from commit a84a301e5cfec997ad09d404472addd765648106.",
-  "publishedAt": "2026-12-04T10:13:07Z",
-  "downloadUrl": "https://github.com/pawanshukla500/return-youthnic/releases/download/v1.0.143/ReturnScan-v1.0.143.apk",
+  "notes": "Official Android Release APK for Return Scanning App (v1.0.155). Amazon SAFE-T bug fixes: Order ID, category routing, Packet/Accept removed. Built from commit 3fe9a2ed58d79eff07237c9282a9e2fec4855314.",
+  "publishedAt": "2026-12-04T12:58:13Z",
+  "downloadUrl": "https://github.com/pawanshukla500/return-youthnic/releases/download/v1.0.155/ReturnScan-v1.0.155.apk",
   "pageUrl": "https://github.com/pawanshukla500/return-youthnic/releases"
 }
