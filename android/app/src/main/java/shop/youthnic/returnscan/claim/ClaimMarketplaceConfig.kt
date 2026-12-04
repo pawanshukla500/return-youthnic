@@ -667,8 +667,7 @@ object ClaimMarketplaceConfig {
                     "${spec.displayName} SAFE-T reclaim for Order $subOrder${if (masterSku.isNotBlank()) " (SKU: $masterSku)" else ""}: $issueLabel.\n" +
                     "Please review the attached photographs of the return contents, the returned package with its shipping label, and the item serial number where applicable.\n\n" +
                     "Order ID: $subOrder\n" +
-                    "AWB Number: $awb\n" +
-                    "Packet ID: $cleanPacketId\n\n" +
+                    "AWB Number: $awb\n\n" +
                     "Regards,\n" +
                     "Return Team"
             }

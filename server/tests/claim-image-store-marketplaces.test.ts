@@ -68,6 +68,7 @@ test("[synthetic] buildMarketplaceStandardReasons builds tailored reasons and pr
       assert.ok(reasons[0].suggestedTitle.includes("SYN-ORD-101"), "Amazon title uses the Order ID, never the Order Item ID")
       assert.ok(reasons[0].suggestedContent.includes("SYN-ORD-101"), "Amazon content uses the Order ID, never the Order Item ID")
       assert.ok(!reasons[0].suggestedContent.includes("SYN-SUB-101"), "Amazon content omits the Order Item ID")
+      assert.ok(!reasons[0].suggestedContent.includes("Packet"), "Amazon content carries no packet references")
     } else {
       assert.ok(reasons[0].suggestedContent.includes("SYN-SUB-101"), `${mkt} content includes order/sub-order`)
     }

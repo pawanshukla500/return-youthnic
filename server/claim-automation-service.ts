@@ -2085,7 +2085,10 @@ export function buildMarketplaceStandardReasons(
   const refOrder = lower === "amazon" ? input.orderId || input.subOrderId : input.subOrderId || input.orderId
   const skuNote = input.masterSku ? ` (SKU: ${input.masterSku})` : ""
   const masterSkuForBody = input.masterSku || "NA"
-  const tail = `\n\nOrder ID: ${refOrder}\nAWB Number: ${input.awb}\nPacket ID: ${input.packetId || "NA"}\n\nRegards,\nReturn Team`
+  // Amazon SAFE-T text carries no packet references (the LPN still rides the packetId field).
+  const tail = lower === "amazon"
+    ? `\n\nOrder ID: ${refOrder}\nAWB Number: ${input.awb}\n\nRegards,\nReturn Team`
+    : `\n\nOrder ID: ${refOrder}\nAWB Number: ${input.awb}\nPacket ID: ${input.packetId || "NA"}\n\nRegards,\nReturn Team`
 
   const catalog: Array<{ code: string; label: string; title: string; body: string }> =
     lower.startsWith("myntra")
