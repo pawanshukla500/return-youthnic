@@ -718,8 +718,7 @@ object ClaimMarketplaceConfig {
                 "• Standard TAT is 7 calendar days from return receipt."
         Key.AMAZON ->
             "For Amazon SAFE-T Claims:\n" +
-                "• Capture the return shipping label / LPN barcode, returned item photos, and unpacking video.\n" +
-                "• Select the actual outer packet state (Intact or Tampered) before uploading evidence.\n" +
+                "• Capture the three categorised photos: return contents, returned package with shipping label, and serial number (optional).\n" +
                 "• Standard SAFE-T claim window is 15 calendar days."
         Key.AJIO ->
             "For Ajio Return Claims:\n" +
