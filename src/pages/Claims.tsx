@@ -734,7 +734,7 @@ function ClaimDetailModal({
     const files = claim.media.filter((m) => m.active).length
     const keeps = claim.marketplace.toLowerCase() === "ajio"
     const question =
-      `Save ticket ${ticket} for claim #${claimId}? The claim moves to Claim Submitted and its ticket is tracked.` +
+      `Save ticket ${ticket} for claim #${claimId}? The claim moves to Claim Submitted.` +
       (files && !keeps ? ` Its ${files} evidence file${files === 1 ? " is" : "s are"} then deleted from storage: download the ZIP first if you need ${files === 1 ? "it" : "them"}.` : "")
     if (!window.confirm(question)) return
     setSavingManual(true)
@@ -967,7 +967,8 @@ function ClaimDetailModal({
               <div>
                 <strong>🎫 Filed this claim on the marketplace portal yourself?</strong>
                 <p>
-                  Enter the marketplace ticket ID. The claim moves to Claim Submitted and its ticket is checked every two days.{" "}
+                  Enter the marketplace ticket ID. The claim moves to Claim Submitted. The bot checks the ticket every two days only on
+                  marketplaces whose tickets it can read: Ticket tracking then shows whether it is tracked, or check it on the portal.{" "}
                   {keepsEvidence
                     ? "Ajio keeps the evidence until the claim is approved."
                     : "The evidence files are then deleted from storage, so download the ZIP first if you need them."}

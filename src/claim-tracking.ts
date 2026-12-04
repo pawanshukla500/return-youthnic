@@ -82,7 +82,7 @@ export const CLAIM_QUEUE_TABS: { key: ClaimQueueTab; label: string; hint: string
   {
     key: "submitted",
     label: "Claim Submitted",
-    hint: "Filed with the marketplace; the ticket is checked every two days until it is decided",
+    hint: "Filed with the marketplace and waiting for its decision. The bot checks the ticket only on marketplaces whose tickets it can read; check the others on the portal",
     statuses: ["submitted", "under_review", "escalated", "reclaim"],
   },
   { key: "approved", label: "Approved", hint: "Approved, reconciled or paid", statuses: ["approved", "reconciled", "paid"] },
