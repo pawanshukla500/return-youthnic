@@ -1169,7 +1169,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             val isVideo = field.fieldType == "video"
             if (isVideo) {
                 val isMyntraVideo = field.fieldKey == "damaged_product_outer_packaging_video"
-                card.btnCapturePrimary.text = if (isMyntraVideo) "Record Video (720p)" else "Record Video (480p SD)"
+                card.btnCapturePrimary.text = if (isMyntraVideo) "Record Video" else "Record Video (480p SD)"
                 card.btnCapturePrimary.setOnClickListener {
                     if (!startCaptureFor(field.fieldKey)) return@setOnClickListener
                     // The unpacking video has no sound track, so only the camera permission is needed.

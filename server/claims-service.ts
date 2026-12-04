@@ -43,6 +43,13 @@ export const MAX_FIELD_LABEL = 100
 export const MAX_TEMPLATE_NAME = 120
 export const MAX_FIELD_KEY = 60
 export const MAX_ORIGINAL_FILENAME = 255
+
+// Single-file slots: a retake replaces the previous active file instead of hitting max_count 409.
+// Must match EvidenceUploads.REPLACED_SLOTS (Android) — the app already replaces the local file.
+export const REPLACED_EVIDENCE_SLOTS: ReadonlySet<string> = new Set([
+  "unboxing_video", "reverse_waybill", "barcode_image", "item_serial_number",
+  "shipping_label", "damaged_product_outer_packaging_video",
+])
 export const MAX_STATUS_REASON = 500
 
 export type ClaimTemplateField = {
@@ -1317,6 +1324,22 @@ export async function addClaimMedia(
     const claim = await lockScopedClaim(client, scope, claimId)
     if (!claim) throw new ServiceError(404, "Claim not found.")
 
+    // Replaced slots: a retake deactivates the previous active file(s) so the slot still holds one.
+    if (REPLACED_EVIDENCE_SLOTS.has(input.fieldKey)) {
+      const replaced = await client.query<{ id: number }>(
+        `UPDATE claim_media SET is_active = false
+         WHERE claim_id = $1 AND field_key = $2 AND is_active = true AND content_hash <> $3
+         RETURNING id`,
+        [claimId, input.fieldKey, input.contentHash],
+      )
+      for (const r of replaced.rows) {
+        await auditClaimChange(client, actor.id, "claim.media_replace", String(claimId), {
+          fieldKey: input.fieldKey,
+          mediaId: Number(r.id),
+        })
+      }
+    }
+
     const result = await client.query<{ id: number }>(
       `INSERT INTO claim_media (claim_id, field_key, storage_object_path, content_hash, size_bytes, mime_type, original_filename, captured_at, uploaded_by, uploaded_at, is_active, retention_until)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, now(), true, (current_date + INTERVAL '${RETENTION_MONTHS} months')::date)
@@ -1515,7 +1538,7 @@ export async function prepareClaimMediaUpload(
   if (row.duplicate_media_id) {
     return { duplicateMediaId: Number(row.duplicate_media_id), objectPath: "", fieldType: String(row.field_type) }
   }
-  if (Number(row.field_count) >= Number(row.max_count)) {
+  if (Number(row.field_count) >= Number(row.max_count) && !REPLACED_EVIDENCE_SLOTS.has(input.fieldKey)) {
     throw new ServiceError(409, `This evidence field already has its maximum of ${row.max_count} file(s).`)
   }
   if (input.sizeBytes > Number(row.max_file_size_mb) * 1024 * 1024) {

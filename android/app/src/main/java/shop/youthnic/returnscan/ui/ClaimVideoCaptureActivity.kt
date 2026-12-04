@@ -42,7 +42,8 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
             val file = outputFile ?: return
             val elapsed = System.currentTimeMillis() - startedAt
             val sizeMb = file.length().toDouble() / (1024.0 * 1024.0)
-            val label = if (useHd) "720p 4:3 MP4" else "480p SD MP4"
+            // HUD labels intent, not a verified resolution: HD is preferred (4:3 target) but SD remains the fallback.
+            val label = if (useHd) "video (HD preferred)" else "480p SD MP4"
             val limitMb = maxBytes / (1024 * 1024)
             binding.tvVideoStatus.text = "Recording $label · ${TimeUnit.MILLISECONDS.toSeconds(elapsed)}s"
             binding.tvVideoSize.text = String.format("%.1f / %d MB", sizeMb, limitMb)
