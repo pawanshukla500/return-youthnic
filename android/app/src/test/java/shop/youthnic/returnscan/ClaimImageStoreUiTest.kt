@@ -89,6 +89,9 @@ class ClaimImageStoreUiTest {
     @Test
     fun claimScreenMarketplacePickerShowsBrandLogoOnEveryRow() {
         val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
+        assertTrue("Amazon must never show the Order Item ID as its Order ID", capture.contains("isThreeSection(selectedMarketplace) && order.isNotBlank()"))
+        assertTrue("Amazon must drop the Accept/File tabs and State of the Packet", capture.contains("isTwoSection(spec) || ClaimMarketplaceConfig.isThreeSection(spec)"))
+        assertTrue("Amazon must keep Packet ID (LPN) while Packet State stays Meesho-only", capture.contains("Packet ID:"))
         assertTrue(
             "Select Marketplace spinner must use the logo adapter",
             capture.contains("binding.spinnerMarketplace.adapter = MarketplaceBrandUi.logoSpinnerAdapter(this, marketplaces)")
@@ -238,8 +241,12 @@ class ClaimImageStoreUiTest {
         val studio = read("src/main/java/shop/youthnic/returnscan/ui/ClaimPhotoCaptureActivity.kt")
         assertTrue("Amazon must run the shared fast capture", studio.contains("marketplaceName.equals(\"Amazon\", ignoreCase = true)"))
         assertTrue("Amazon must auto-switch when a category is full", studio.contains("slots.indexOfFirst { it.canAddMore }"))
+        assertTrue("Fast studio must open on the tapped category, never jump to another slot", studio.contains("The camera opens on the category the operator tapped"))
         assertTrue("Amazon must keep the system-camera fallback as its CameraX recovery path", studio.contains("if (isFlipkartFast) binding.btnSystemCameraFallback.visibility = View.GONE"))
         assertTrue("Guided studio must enforce 4:3 capture", studio.contains("setTargetAspectRatio(AspectRatio.RATIO_4_3)"))
+
+        val config = read("src/main/java/shop/youthnic/returnscan/claim/ClaimMarketplaceConfig.kt")
+        assertTrue("Amazon description must have no State of the Packet or video references", config.contains("Amazon SAFE-T: no State of the Packet, no video"))
 
         val uploads = read("src/main/java/shop/youthnic/returnscan/claim/EvidenceUploads.kt")
         assertTrue("Serial slot must replace like other singletons", uploads.contains("\"item_serial_number\""))

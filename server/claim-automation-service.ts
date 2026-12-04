@@ -2081,7 +2081,8 @@ export function buildMarketplaceStandardReasons(
   },
 ): MarketplaceStandardReason[] {
   const lower = marketplaceName.trim().toLowerCase()
-  const refOrder = input.subOrderId || input.orderId
+  // Amazon has no sub-orders: its Order Item ID must never stand in for the Order ID in titles/content.
+  const refOrder = lower === "amazon" ? input.orderId || input.subOrderId : input.subOrderId || input.orderId
   const skuNote = input.masterSku ? ` (SKU: ${input.masterSku})` : ""
   const masterSkuForBody = input.masterSku || "NA"
   const tail = `\n\nOrder ID: ${refOrder}\nAWB Number: ${input.awb}\nPacket ID: ${input.packetId || "NA"}\n\nRegards,\nReturn Team`

@@ -296,7 +296,10 @@ class ClaimCaptureActivity : AppCompatActivity() {
         //    in field by field; the server lookup below fills in the rest, and Proceed and Submit wait for it.
         val awb = intent.getStringExtra(EXTRA_TRACKING_AWB).orEmpty().trim()
         val order = intent.getStringExtra(EXTRA_ORDER_ID).orEmpty().trim()
-        val subOrder = intent.getStringExtra(EXTRA_SUB_ORDER_ID).orEmpty().trim().ifBlank { order }
+        val rawSubOrder = intent.getStringExtra(EXTRA_SUB_ORDER_ID).orEmpty().trim().ifBlank { order }
+        // Amazon has no sub-orders: the Order Item ID (e.g. TXzm0GGYs) must never stand in for the Order ID
+        // (e.g. 171-4677350-6199535) on the form, the lookup, or the description.
+        val subOrder = if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) && order.isNotBlank()) order else rawSubOrder
         val packetId = intent.getStringExtra(EXTRA_PACKET_ID).orEmpty().trim()
         val title = intent.getStringExtra(EXTRA_PRODUCT_TITLE).orEmpty().trim()
         val sku = intent.getStringExtra(EXTRA_PRODUCT_SKU).orEmpty().trim()
@@ -618,15 +621,20 @@ class ClaimCaptureActivity : AppCompatActivity() {
     }
 
     private fun applyFlipkartChrome(spec: ClaimMarketplaceConfig.MarketplaceSpec) {
-        if (ClaimMarketplaceConfig.isTwoSection(spec)) {
+        // Flipkart (2-section) and Amazon (SAFE-T 3-section) drop the Accept/File tabs: File a Claim is
+        // already active. State of the Packet is a Meesho-only field: hidden for both.
+        if (ClaimMarketplaceConfig.isTwoSection(spec) || ClaimMarketplaceConfig.isThreeSection(spec)) {
             binding.layoutClaimTabs.visibility = View.GONE
             binding.tvLabelStateOfPacket.visibility = View.GONE
             binding.spinnerStateOfPacket.visibility = View.GONE
-            binding.tvLabelPacketId.visibility = View.GONE
-            binding.layoutPacketIdRow.visibility = View.GONE
-            binding.tvPacketIdHelp.visibility = View.GONE
-            binding.tvLabelClaimTitle.visibility = View.GONE
-            binding.layoutClaimTitle.visibility = View.GONE
+            // Keep Packet ID (Amazon LPN) and the claim title for Amazon; Flipkart hides both.
+            if (ClaimMarketplaceConfig.isTwoSection(spec)) {
+                binding.tvLabelPacketId.visibility = View.GONE
+                binding.layoutPacketIdRow.visibility = View.GONE
+                binding.tvPacketIdHelp.visibility = View.GONE
+                binding.tvLabelClaimTitle.visibility = View.GONE
+                binding.layoutClaimTitle.visibility = View.GONE
+            }
             // Hidden defaults so the server contract still gets packet/state/title.
             if (binding.etPacketId.text.isNullOrBlank()) binding.etPacketId.setText("NA")
             selectedPacketState = "Unknown"
@@ -1652,6 +1660,10 @@ class ClaimCaptureActivity : AppCompatActivity() {
             binding.tvStep2SubOrderAwb.text = "$orderTag: $subOrder · AWB: $awb"
             if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
                 binding.tvStep2PacketInfo.visibility = View.GONE
+            } else if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) {
+                // Amazon: Packet ID only (LPN); State of the Packet is Meesho-only.
+                binding.tvStep2PacketInfo.visibility = View.VISIBLE
+                binding.tvStep2PacketInfo.text = "Packet ID: $packetId"
             } else {
                 binding.tvStep2PacketInfo.visibility = View.VISIBLE
                 binding.tvStep2PacketInfo.text = "State: $selectedPacketState · Packet ID: $packetId"
@@ -1671,7 +1683,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             subOrderId = formOrder,
             awb = binding.etAwbNumber.text?.toString()?.trim().orEmpty(),
             packetId = if (isFlipkart) "NA" else binding.etPacketId.text?.toString()?.trim().orEmpty().ifBlank { "NA" },
-            packetState = if (isFlipkart) "Unknown" else selectedPacketState,
+            packetState = if (isFlipkart || ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) "Unknown" else selectedPacketState,
             issueCode = selectedIssueCode,
             issueLabel = selectedIssueLabel,
             title = if (isFlipkart) "$selectedIssueLabel - Order $formOrder".take(200) else binding.etClaimTitle.text?.toString()?.trim().orEmpty(),

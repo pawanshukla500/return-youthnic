@@ -292,7 +292,7 @@ class ClaimMarketplaceConfigTest {
         assertTrue(meeshoMissing.description.contains("Total claim amount: ₹150.00"))
         assertTrue(meeshoMissing.description.contains("State of the packet: Tampered"))
 
-        // Server-supplied standardReason wins for Amazon while still attaching packet state
+        // Server-supplied standardReason wins for Amazon verbatim (no packet-state references)
         val amazonLookup = ClaimReturnLookup(
             found = true,
             scanId = 200,
@@ -322,7 +322,8 @@ class ClaimMarketplaceConfigTest {
         )
         assertEquals("Amazon SAFE-T: Wrong Item Returned - Order SYN-AMZ-1", amazonText.title)
         assertTrue(amazonText.description.contains("SYN server SAFE-T body"))
-        assertTrue(amazonText.description.contains("State of the packet: Intact"))
+        assertFalse("Amazon SAFE-T text carries no packet condition", amazonText.description.contains("State of the packet"))
+        assertFalse("Amazon SAFE-T text carries no video reference", amazonText.description.contains("unpacking video"))
 
         // Offline local fallback for Flipkart without server lookup (SPF template, no packet refs)
         val flipkartFallback = ClaimMarketplaceConfig.buildTitleAndDescription(

@@ -658,6 +658,23 @@ object ClaimMarketplaceConfig {
             return TitleAndDescription(title, desc)
         }
 
+        // Amazon SAFE-T: no State of the Packet, no video — the three categorized photographs only.
+        if (spec.key == Key.AMAZON) {
+            val serverBody = serverReason?.suggestedContent?.takeIf { it.isNotBlank() }
+            val desc = when {
+                serverBody != null -> serverBody
+                else -> "Team,\n\n" +
+                    "${spec.displayName} SAFE-T reclaim for Order $subOrder${if (masterSku.isNotBlank()) " (SKU: $masterSku)" else ""}: $issueLabel.\n" +
+                    "Please review the attached photographs of the return contents, the returned package with its shipping label, and the item serial number where applicable.\n\n" +
+                    "Order ID: $subOrder\n" +
+                    "AWB Number: $awb\n" +
+                    "Packet ID: $cleanPacketId\n\n" +
+                    "Regards,\n" +
+                    "Return Team"
+            }
+            return TitleAndDescription(title, desc)
+        }
+
         val skuStr = if (masterSku.isNotBlank()) " (SKU: $masterSku)" else ""
         val serverBody = serverReason?.suggestedContent?.takeIf { it.isNotBlank() }
         val evidenceSentence = "Please review the attached product images, reverse waybill, and unpacking video.\n\n"

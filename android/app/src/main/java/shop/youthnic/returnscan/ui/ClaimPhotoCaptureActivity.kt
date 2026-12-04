@@ -109,14 +109,12 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
         if (isFlipkartFast) {
             slots.sortBy { if (it.fieldKey == "reverse_waybill") 0 else 1 }
         }
+        // The camera opens on the category the operator tapped (initialKey). Never silently start on
+        // another category: that saved the photo under a category the operator never chose.
         val initialKey = intent.getStringExtra(EXTRA_INITIAL_FIELD_KEY).orEmpty()
         activeSlotIndex = slots.indexOfFirst { it.fieldKey == initialKey }.takeIf { it >= 0 }
             ?: slots.indexOfFirst { it.needsMoreRequired }.takeIf { it >= 0 }
             ?: 0
-        if (isFastCapture) {
-            // Starts on the first slot that needs more, or straight on the next category when it is already filled (resumed claim).
-            activeSlotIndex = slots.indexOfFirst { it.needsMoreRequired }.takeIf { it >= 0 } ?: activeSlotIndex
-        }
 
         setupHeaderAndControls()
         renderActiveSlotUi()
@@ -454,11 +452,14 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
     private fun processCapturedFile(slot: ClaimPhotoQuality.PhotoSlotSpec, file: File) {
         lifecycleScope.launch {
             val maxBytes = minOf(slot.maxFileSizeMb.toLong() * 1024L * 1024L, MAX_IMAGE_BYTES)
+            // Fast capture never shows a preview in the studio: skip the 1024px decode entirely so
+            // capture -> ready stays responsive instead of holding the shutter off the main thread.
+            val decodePreview = !isFastCapture
             val (verdict, sizeOk, previewBmp) = withContext(Dispatchers.IO) {
                 EvidencePhoto.downscaleInPlace(file)
                 val v = EvidencePhotoQualityCheck.evaluateJpegFile(file)
                 val ok = file.isFile && file.length() in 1L..maxBytes
-                val bmp = if (ok) ImageCache.decodeSampledBitmap(file.absolutePath, 1024, 1024) else null
+                val bmp = if (decodePreview && ok) ImageCache.decodeSampledBitmap(file.absolutePath, 1024, 1024) else null
                 Triple(v, ok, bmp)
             }
 
