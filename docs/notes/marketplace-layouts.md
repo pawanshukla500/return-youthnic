@@ -114,11 +114,64 @@ The return-file layout above is import history; the claim side today is the
   Product, Other (multi-select, feeds the description; fixed names also set
   the amount — matched scan-item prices only, unmatched free text stores 0,
   per the CodeAnt instruction above).
-- **Description:** exact Wrong/Missing/Damaged templates with
-  `{{order_id}}`/`{{master_sku}}` filled, contact
-  `9662362543 / 9426279142`, Ethnic Junction sign-off. OBD line only when
-  confirmed; damage line only when present. Editable, validated to the
-  portal limit, stored verbatim for the desktop bot.
+- **Description:** exact Wrong/Missing/Damaged templates below (mobile
+  `ClaimMarketplaceConfig.kt`; `{{order_id}}`/`{{master_sku}}` filled, contact
+  `9662362543 / 9426279142`, Ethnic Junction sign-off). OBD line only when
+  confirmed; damage line only when present. Missing list falls back to
+  lookup missing-item labels, else the word `components`. Editable,
+  validated to the portal limit, stored verbatim for the desktop bot.
+  - Wrong (`wrong_return`):
+    ```
+    Team,
+
+    We have received an incorrect product against the below-mentioned return order. [We have also reported the issue during Open Box Delivery (OBD).]
+
+    Kindly review the attached evidence, verify the issue and approve the SPF claim.
+
+    Order ID: {{order_id}}
+    SKU: {{master_sku}}
+
+    Please contact us at 9662362543 / 9426279142 if you have any queries.
+
+    Regards,
+    Ethnic Junction Claim Team
+    ```
+    Bracketed line only when OBD is confirmed.
+  - Missing (`missing_items`):
+    ```
+    Team,
+
+    We have received an incomplete product in the return shipment. The following components are missing: {{missing_components}}.
+
+    Kindly review the attached evidence, verify the issue and approve the SPF claim.
+
+    Order ID: {{order_id}}
+    SKU: {{master_sku}}
+
+    Please contact us at 9662362543 / 9426279142 if you have any queries.
+
+    Regards,
+    Ethnic Junction Claim Team
+    ```
+  - Damaged (`damaged_return`):
+    ```
+    Team,
+
+    We have received a damaged product against the below-mentioned return order.
+
+    Damage details: {{damage_details}}
+
+    Kindly review the attached evidence, verify the damage and approve the SPF claim.
+
+    Order ID: {{order_id}}
+    SKU: {{master_sku}}
+
+    Please contact us at 9662362543 / 9426279142 if you have any queries.
+
+    Regards,
+    Ethnic Junction Claim Team
+    ```
+    `Damage details` line omitted when empty.
 - **Camera:** 4:3 output and 640×480 4:3 preview (shared with other
   marketplaces).
 
