@@ -1100,6 +1100,17 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       }
     }
 
+    // The server records "submitting_clicked" before Submit is pressed: if this run stops after the click, the claim
+    // goes to a person instead of being filed a second time. No record, no click.
+    if (!(await this.reportCheckpoint("submitting_clicked", "Pressing Submit on the Meesho form; a retry must not file it again."))) {
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        checkpoint: "submit_not_recorded",
+        screenshotPath: prepScreenshot,
+        manualActionReason: "The server did not confirm the submit step, so Submit was not pressed. Retry this claim.",
+      }
+    }
     logger.info(`Submitting Meesho ticket (Job #${this.job.jobId})...`)
     let submitted = await this.browser.evaluate<boolean>(meeshoSubmitClickScript()).catch(() => false)
 

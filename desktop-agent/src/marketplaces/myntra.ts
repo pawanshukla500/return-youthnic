@@ -5,7 +5,7 @@ import {
   type ClaimStatusCheckResult,
   type MarketplaceAutomationResult,
 } from "./base-automation.js"
-import { isPortalLoggedIn, resolvePortalLoginUrl } from "../portal-login.js"
+import { completePortalLogin, resolvePortalLoginUrl } from "../portal-login.js"
 import { logger } from "../logger.js"
 
 /**
@@ -181,49 +181,27 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     const portalUrl = resolvePortalLoginUrl(this.marketplaceName, this.job.portalUrl || defaultPortal)
     logger.info(`Starting ${this.marketplaceName} SPF automation for Job #${this.job.jobId} (Order: ${this.job.claim.orderNumber}, Action: ${action})...`)
 
-    await this.browser.navigate(portalUrl)
-    await this.delay(2000)
-
-    // Check challenge (OTP / CAPTCHA)
-    const challenge = await this.browser.detectCaptchaOrOtp()
-    if (challenge.challengeDetected) {
-      const shot = path.join(this.workDir, `challenge-myntra-${this.job.jobId}.png`)
+    // Fill-only login through the shared flow: the saved ID and password are typed, a person clicks Log in, and the
+    // held claim continues once the panel opens (same as Meesho).
+    const hasSavedCreds = Boolean(this.job.credentials.username && this.job.credentials.password)
+    const login = await completePortalLogin(this.browser, {
+      marketplace: this.marketplaceName,
+      portalUrl,
+      username: this.job.credentials.username,
+      password: this.job.credentials.password,
+      failFastOnManualPrompt: true,
+      waitMs: hasSavedCreds ? 25000 : 8000,
+    })
+    if (!login.ok) {
+      const shot = path.join(this.workDir, `login-needed-myntra-${this.job.jobId}.png`)
       await this.browser.captureScreenshot(shot)
       return {
         success: false,
         stage: "manual_intervention_required",
         screenshotPath: shot,
-        loginRequired: true,
+        loginRequired: login.loginRequired !== false,
         checkpoint: "login_required",
-        manualActionReason: challenge.reason || `CAPTCHA or 2FA detected on ${this.marketplaceName} partner portal.`,
-      }
-    }
-
-    // Check login state
-    const currentUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
-    const bodyText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-    const hasPassword = await this.browser.evaluate<boolean>(`Boolean(document.querySelector('input[type="password"]'))`).catch(() => false)
-    const loggedIn = isPortalLoggedIn(this.marketplaceName, currentUrl, bodyText, hasPassword)
-
-    if (!loggedIn) {
-      if (this.job.credentials.username && this.job.credentials.password) {
-        logger.info(`Attempting auto-fill of ${this.marketplaceName} credentials...`)
-        const userSelector = 'input[type="text"][name*="email" i], input[type="text"][name*="user" i], input[name="username" i], input[type="text"]'
-        await this.humanType(userSelector, this.job.credentials.username)
-        await this.humanType('input[type="password"]', this.job.credentials.password)
-        await this.humanClick('button[type="submit"]')
-        await this.delay(5000)
-      } else {
-        const shot = path.join(this.workDir, `login-needed-myntra-${this.job.jobId}.png`)
-        await this.browser.captureScreenshot(shot)
-        return {
-          success: false,
-          stage: "manual_intervention_required",
-          screenshotPath: shot,
-          loginRequired: true,
-          checkpoint: "login_required",
-          manualActionReason: `Please sign in to ${this.marketplaceName} Partner Portal in the open browser window.`,
-        }
+        manualActionReason: login.message,
       }
     }
 
@@ -301,15 +279,18 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     const imageFiles = allFiles.filter((f) => /\.(jpe?g|png|webp)$/i.test(f))
     const videoFiles = allFiles.filter((f) => /\.(mp4|webm|mov)$/i.test(f))
 
-    const fileInputs = await this.browser.evaluate<string[]>(`
-      Array.from(document.querySelectorAll('input[type="file"]')).map(el => el.id || el.name || 'file-input')
+    // Each file box gets its own marker, so a box known only by name (or not at all) is still addressed exactly.
+    const fileInputs = await this.browser.evaluate<Array<{ key: string; selector: string }>>(`
+      Array.from(document.querySelectorAll('input[type="file"]')).map((el, index) => {
+        el.setAttribute('data-return-app-upload', String(index))
+        return { key: el.id || el.name || 'file-input', selector: 'input[type="file"][data-return-app-upload="' + index + '"]' }
+      })
     `).catch(() => [])
 
     if (fileInputs.length > 0 && allFiles.length > 0) {
       logger.info(`Attaching evidence to ${fileInputs.length} Myntra upload boxes...`)
-      for (const inputKey of fileInputs) {
-        const selector = inputKey.startsWith("#") ? inputKey : (inputKey === "file-input" ? 'input[type="file"]' : `#${inputKey}`)
-        const field = resolveMyntraUploadField(inputKey)
+      for (const input of fileInputs) {
+        const field = resolveMyntraUploadField(input.key)
         const chosen = field === "unboxing_video"
           ? (this.evidenceFilesMap.get("unboxing_video") || videoFiles)
           : field === "tag_loop"
@@ -319,7 +300,17 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
               : (this.evidenceFilesMap.get("product_images") || imageFiles)
 
         if (chosen.length > 0) {
-          await this.uploadFiles(selector, chosen)
+          if (!(await this.uploadFiles(input.selector, chosen))) {
+            const uploadShot = path.join(this.workDir, `upload-failed-myntra-${this.job.jobId}.png`)
+            await this.browser.captureScreenshot(uploadShot)
+            return {
+              success: false,
+              stage: "manual_intervention_required",
+              screenshotPath: uploadShot,
+              checkpoint: "evidence_upload_failed",
+              manualActionReason: `${this.marketplaceName} did not take the evidence files. Attach them in the open browser, or retry this claim.`,
+            }
+          }
           await this.delay(1000)
         }
       }
@@ -341,9 +332,31 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
       }
     }
 
-    // Step 8: Submission
+    // Step 8: Submission. The server records "submitting_clicked" before Submit is pressed: if this run stops
+    // after the click, the claim goes to a person instead of being filed a second time. No record, no click.
+    const preUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
+    const preText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
+    const shownBefore = extractMyntraTicketId(preUrl, preText, this.job.claim.orderNumber)
+    if (!(await this.reportCheckpoint("submitting_clicked", `Pressing Submit on the ${this.marketplaceName} SPF form; a retry must not file it again.`))) {
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: prepScreenshot,
+        checkpoint: "submit_not_recorded",
+        manualActionReason: "The server did not confirm the submit step, so Submit was not pressed. Retry this claim.",
+      }
+    }
     logger.info(`Submitting ${this.marketplaceName} SPF claim (Job #${this.job.jobId})...`)
     const submitted = await this.browser.evaluate<boolean>(myntraSubmitClickScript()).catch(() => false)
+    if (!submitted) {
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: prepScreenshot,
+        checkpoint: "submit_button_missing",
+        manualActionReason: `${this.marketplaceName} showed no Submit button to press. Check the form in the open browser.`,
+      }
+    }
     await this.delay(3000)
 
     const confScreenshot = path.join(this.workDir, `submitted-myntra-${this.job.jobId}.png`)
@@ -351,7 +364,9 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
 
     const postUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
     const postText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-    const ticketId = extractMyntraTicketId(postUrl, postText, this.job.claim.orderNumber)
+    const found = extractMyntraTicketId(postUrl, postText, this.job.claim.orderNumber)
+    // An ID that was already on the page before Submit belongs to an earlier claim.
+    const ticketId = found && found !== shownBefore ? found : null
 
     if (ticketId) {
       logger.info(`${this.marketplaceName} SPF claim successfully submitted! Ticket ID: ${ticketId}`)

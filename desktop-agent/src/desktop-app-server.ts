@@ -480,7 +480,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
               stage: jobHeader.stage === "submitting" ? "submitting" : "filling_form",
               checkpoint,
               logMessage: message || `Checkpoint: ${checkpoint}`,
-            }).catch(() => undefined)
+            })
           },
         )
       }

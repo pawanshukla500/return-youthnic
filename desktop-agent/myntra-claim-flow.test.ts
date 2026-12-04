@@ -117,6 +117,7 @@ describe("MyntraAutomation execution flow", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-myntra-ej-"))
     const bundle = makeJob("Myntra EJ", false)
     const evidence = makeEvidenceSet(tmpDir)
+    let submitPressed = false
 
     const mockBrowser: SupplierBrowserApi = {
       profileDirectory: tmpDir,
@@ -124,15 +125,21 @@ describe("MyntraAutomation execution flow", () => {
       async send() { return {} },
       async navigate() {},
       async evaluate<T>(script: string): Promise<T> {
+        // The confirmation appears only after Submit is pressed, as on the real portal.
+        if (script.includes("isSubmitText")) {
+          submitPressed = true
+          return true as unknown as T
+        }
         if (script.includes("Boolean(document.querySelector")) return true as unknown as T
         if (script.includes("window.location.href")) {
-          return "https://partners.myntrainfo.com/returns/spf/confirmation" as unknown as T
+          return (submitPressed ? "https://partners.myntrainfo.com/returns/spf/confirmation" : "https://partners.myntrainfo.com/returns") as unknown as T
         }
         if (script.includes("document.body.innerText") || script.includes("document.body ? document.body.innerText : ''")) {
-          return "SPF Claim Submitted. Ticket ID: MYN-SPF-554433. Our team will review your claim." as unknown as T
+          return (submitPressed
+            ? "SPF Claim Submitted. Ticket ID: MYN-SPF-554433. Our team will review your claim."
+            : "Partner Portal Returns Raise SPF") as unknown as T
         }
         if (script.includes('input[type="password"]')) return false as unknown as T
-        if (script.includes("isSubmitText")) return true as unknown as T
         return false as unknown as T
       },
       async captureScreenshot(outputPath: string) {

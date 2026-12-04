@@ -128,23 +128,32 @@ describe("FlipkartAutomation execution flow", () => {
     const bundle = makeBundle({}, false)
     const evidence = makeEvidenceSet(tmpDir)
 
+    let submitPressed = false
+    const checkpoints: string[] = []
     const mockBrowser: SupplierBrowserApi = {
       profileDirectory: tmpDir,
       async connectToPage() {},
       async send() { return {} },
       async navigate() {},
       async evaluate<T>(script: string): Promise<T> {
+        if (script.includes("isSubmitText")) {
+          submitPressed = true
+          return true as unknown as T
+        }
         if (script.includes("Boolean(document.querySelector")) {
           return true as unknown as T
         }
         if (script.includes("window.location.href")) {
-          return "https://seller.flipkart.com/index.html#dashboard/returns-v2/claim-success" as unknown as T
+          return (submitPressed
+            ? "https://seller.flipkart.com/index.html#dashboard/returns-v2/claim-success"
+            : "https://seller.flipkart.com/index.html#dashboard/returns-v2") as unknown as T
         }
         if (script.includes("document.body.innerText") || script.includes("document.body ? document.body.innerText : ''")) {
-          return "SPF Claim Submitted. Incident ID: IN202611229988. Our team will review within 48 hours." as unknown as T
+          return (submitPressed
+            ? "SPF Claim Submitted. Incident ID: IN202611229988. Our team will review within 48 hours."
+            : "Seller Hub Returns OD9876543210123 Raise SPF") as unknown as T
         }
         if (script.includes('input[type="password"]')) return false as unknown as T
-        if (script.includes("isSubmitText")) return true as unknown as T
         return false as unknown as T
       },
       async captureScreenshot(outputPath: string) {
@@ -165,11 +174,96 @@ describe("FlipkartAutomation execution flow", () => {
     }
 
     const fk = new FlipkartAutomation(mockBrowser, bundle, evidence, tmpDir)
+    fk.setProgressReporter(async (chk) => { checkpoints.push(chk) })
     const result = await fk.execute("submit")
 
     assert.equal(result.success, true)
     assert.equal(result.stage, "completed")
     assert.equal(result.marketplaceClaimId, "IN202611229988")
+    assert.ok(checkpoints.indexOf("submitting_clicked") >= 0, "the submit step is recorded before Submit is pressed")
+  })
+
+  it("does not press Submit when the server did not record the submit step", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-norecord-"))
+    let submitPressed = false
+    const mockBrowser = {
+      profileDirectory: tmpDir,
+      async connectToPage() {},
+      async send() { return {} },
+      async navigate() {},
+      async evaluate(script: string) {
+        if (script.includes("isSubmitText")) {
+          submitPressed = true
+          return true
+        }
+        if (script.includes("Boolean(document.querySelector")) return true
+        if (script.includes("window.location.href")) return "https://seller.flipkart.com/index.html#dashboard/returns-v2"
+        if (script.includes("document.body")) return "Seller Hub Returns OD9876543210123 Raise SPF"
+        return false
+      },
+      async captureScreenshot(outputPath: string) {
+        fs.writeFileSync(outputPath, Buffer.alloc(100))
+        return outputPath
+      },
+      async detectCaptchaOrOtp() { return { challengeDetected: false } },
+      async delay() {},
+      async humanType() { return true },
+      async humanClick() { return true },
+      async clickByTextIncludes() { return true },
+      async clickByExactText() { return true },
+      async clickVisibleLabel() { return true },
+      async clickLabelInDom() { return { clicked: true, href: "" } },
+      async uploadViaChooser() { return true },
+      async setFileInputFiles() { return true },
+      async close() {},
+    } as unknown as SupplierBrowserApi
+    const fk = new FlipkartAutomation(mockBrowser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir)
+    fk.setProgressReporter(async (chk) => {
+      if (chk === "submitting_clicked") throw new Error("SYN progress POST failed")
+    })
+    const result = await fk.execute("submit")
+    assert.equal(result.success, false)
+    assert.equal(result.checkpoint, "submit_not_recorded")
+    assert.equal(submitPressed, false, "Submit must not be pressed without the server's record")
+  })
+
+  it("fills the saved login and leaves the Log in click to a person", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-login-"))
+    const typed: string[] = []
+    const scripts: string[] = []
+    let shown = false
+    const mockBrowser = {
+      profileDirectory: tmpDir,
+      async connectToPage() {},
+      async send() { return {} },
+      async navigate() {},
+      async evaluate(script: string) {
+        scripts.push(script)
+        if (script.includes("isPortalLoggedIn")) return false
+        if (script.includes('input[type="password"]')) return true
+        if (script.includes("Boolean(document.querySelector")) return true
+        return false
+      },
+      async captureScreenshot(outputPath: string) {
+        fs.writeFileSync(outputPath, Buffer.alloc(100))
+        return outputPath
+      },
+      async detectCaptchaOrOtp() { return { challengeDetected: false } },
+      async showForManualStep() { shown = true },
+      async delay() {},
+      async humanType(selector: string) { typed.push(selector); return true },
+      async humanClick() { throw new Error("the login click belongs to a person") },
+      async close() {},
+    } as unknown as SupplierBrowserApi
+    const fk = new FlipkartAutomation(mockBrowser, makeBundle({}, true), makeEvidenceSet(tmpDir), tmpDir)
+    const result = await fk.execute("prepare")
+    assert.equal(result.success, false)
+    assert.equal(result.loginRequired, true)
+    assert.equal(result.checkpoint, "login_required")
+    assert.equal(typed.length, 2, "ID and password are typed")
+    assert.ok(typed[1].includes('type="password"'))
+    assert.equal(shown, true, "the browser is shown for the person to click Log in")
+    assert.equal(scripts.some((s) => /\.click\(\)/.test(s)), false, "no script clicks a button on the login page")
   })
 
   it("identifies not_eligible returns when portal shows early blocker", async () => {

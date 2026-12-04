@@ -57,8 +57,10 @@ export function resolvePortalLoginUrl(accountName: string, portalUrl: string): s
 }
 
 export function portalLoginSavePayload(row: PortalLoginRow, username?: string, password?: string): Record<string, unknown> {
-  const autoSubmit = !requireApprovalBeforeSubmitForMarketplace(row.accountName)
-  const portalUrl = autoSubmit ? resolvePortalLoginUrl(row.accountName, row.portalUrl) : row.portalUrl
+  const meeshoFullAuto = !requireApprovalBeforeSubmitForMarketplace(row.accountName)
+  // Other accounts keep the approval setting an Admin chose: a desktop save must not switch it back on.
+  const autoSubmit = meeshoFullAuto || row.requireApprovalBeforeSubmit === false
+  const portalUrl = meeshoFullAuto ? resolvePortalLoginUrl(row.accountName, row.portalUrl) : row.portalUrl
   const payload: Record<string, unknown> = {
     id: row.id,
     marketplaceId: row.marketplaceId,
@@ -247,8 +249,8 @@ export async function completePortalLogin(
   const username = input.username || envSecret?.username || ""
   const password = input.password || envSecret?.password || ""
 
-  let typed = false
-  let typedAt = 0
+  let typedUser = false
+  let typedPassword = false
   let announcedOtp = false
   let shownManualPrompt = false
   const startedAt = Date.now()
@@ -264,6 +266,7 @@ export async function completePortalLogin(
 
     if (meesho) {
       const landing = await browser.evaluate<boolean>(`Boolean(document.querySelector('#loginbutton, a[href*="/login"]'))`)
+      // The landing page's Log in link only opens the login form (no credentials are sent), so the bot may click it.
       // Wait briefly before clicking #loginbutton on initial load so a valid cookie redirect settles untouched.
       if (landing && Date.now() - startedAt >= 2000) {
         const alreadyAfterGrace = await loggedIn(browser, input.marketplace)
@@ -280,69 +283,48 @@ export async function completePortalLogin(
       return { ok: true, message: `${input.marketplace} is signed in and the cookies are saved on this PC.` }
     }
 
+    // Fill-only login: the bot types the saved ID and password, and a person clicks Log in (and enters any code).
+    // An automated login click is what supplier portals answer with captcha and bot checks, so it is never made.
+    // Two-step logins (ID, then Next, then password) get the ID first and the password once the person clicks Next.
     const hasPasswordBox = await browser.evaluate<boolean>(`Boolean(document.querySelector('input[type="password"], input[name="password"]'))`)
-    if (!typed && hasPasswordBox && username && password) {
-      const userSelector = meesho
-        ? 'input[name="emailOrPhone"]'
-        : 'input[name="emailOrPhone"], input[type="email"], input[name="username"], input[type="text"]'
-      logger.info(`Typing the saved ${input.marketplace} bot login (${username.length} characters in the ID).`)
-      const typedUser = await browser.humanType(userSelector, username)
-      if (typedUser) {
+    const userSelector = meesho
+      ? 'input[name="emailOrPhone"]'
+      : 'input[name="emailOrPhone"], input[type="email"], input[name="username"], input[type="text"]'
+    const hasUserBox = !typedUser && username && password
+      ? await browser.evaluate<boolean>(`Boolean(document.querySelector(${JSON.stringify(userSelector)}))`).catch(() => false)
+      : false
+    let filledNow = false
+    if (!typedPassword && hasPasswordBox && username && password) {
+      if (!typedUser && hasUserBox) {
+        logger.info(`Filling the saved ${input.marketplace} bot login (${username.length} characters in the ID).`)
+        typedUser = await browser.humanType(userSelector, username)
         await browser.delay(800)
-        await browser.humanType('input[type="password"], input[name="password"]', password)
-        await browser.delay(800)
-        await browser.evaluate(`
-          (() => {
-            const btn = Array.from(document.querySelectorAll('button, input[type="submit"]')).find((el) => {
-              const label = ((el.textContent || el.value || '') + '').trim().toLowerCase();
-              return label === 'log in' || label === 'login' || label === 'sign in' || label === 'continue' || label === 'submit';
-            }) || document.querySelector('button[type="submit"]');
-            if (btn) btn.click();
-          })()
-        `)
-        typed = true
-        typedAt = Date.now()
-        await browser.delay(3000)
-
-        // Inspect for early portal authentication rejection (e.g. incorrect password, invalid phone/email)
-        const earlyAuthError = await browser.evaluate<string>(`
-          (() => {
-            const candidates = Array.from(document.querySelectorAll('span, p, div')).filter((el) => {
-              if (el.childElementCount > 0) return false;
-              const text = (el.textContent || '').trim();
-              if (!text || text.length < 5 || text.length > 200) return false;
-              const rect = el.getBoundingClientRect();
-              if (rect.width === 0 || rect.height === 0) return false;
-              const lowered = text.toLowerCase();
-              return (
-                lowered.includes('please enter the correct') ||
-                lowered.includes('invalid email or phone') ||
-                lowered.includes('invalid password') ||
-                lowered.includes('incorrect password') ||
-                lowered.includes('invalid credentials') ||
-                lowered.includes('user does not exist') ||
-                lowered.includes('account is locked') ||
-                lowered.includes('account is blocked') ||
-                ((el.className || '').toLowerCase().includes('error') && (lowered.includes('invalid') || lowered.includes('incorrect')))
-              );
-            });
-            return candidates.length > 0 ? (candidates[0].textContent || '').trim() : '';
-          })()
-        `).catch(() => '')
-        if (earlyAuthError) {
-          logger.warn(`${input.marketplace} showed login error: ${earlyAuthError}`)
-          if (input.failFastOnManualPrompt) {
-            clearSessionMarker(resolvedSessionDir)
-            await browser.showForManualStep?.()
-            return {
-              ok: false,
-              loginRequired: true,
-              message: `${input.marketplace} rejected login: "${earlyAuthError}". Check the saved credentials in Settings.`,
-            }
-          }
-        }
-        continue
       }
+      typedPassword = await browser.humanType('input[type="password"], input[name="password"]', password)
+      filledNow = typedPassword
+    } else if (!typedUser && !hasPasswordBox && hasUserBox) {
+      logger.info(`Filling the saved ${input.marketplace} bot ID; the password is filled after Next is clicked.`)
+      typedUser = await browser.humanType(userSelector, username)
+      filledNow = typedUser
+    }
+    if (filledNow) {
+      if (!shownManualPrompt) {
+        shownManualPrompt = true
+        await browser.showForManualStep?.()
+      }
+      if (input.failFastOnManualPrompt) {
+        clearSessionMarker(resolvedSessionDir)
+        return {
+          ok: false,
+          loginRequired: true,
+          message: typedPassword
+            ? `${input.marketplace} needs a login: the saved ID and password are filled in. Click Log in in the Browsers tab (and enter any code); the claim continues automatically.`
+            : `${input.marketplace} needs a login: the saved ID is filled in. Click Next, then Log in, in the Browsers tab; the claim continues automatically.`,
+        }
+      }
+      logger.info(`${input.marketplace}: the saved login is filled in. Click ${typedPassword ? "Log in" : "Next"} in the supplier window; the cookies are saved once the panel opens.`)
+      await browser.delay(2500)
+      continue
     }
 
     const challenge = await browser.detectCaptchaOrOtp()
@@ -378,14 +360,6 @@ export async function completePortalLogin(
           message: `${input.marketplace} session expired. Log in to ${input.marketplace} in the app and the claim will continue automatically.`,
         }
       }
-    } else if (input.failFastOnManualPrompt && typed && typedAt > 0 && Date.now() - typedAt >= 10000) {
-      clearSessionMarker(resolvedSessionDir)
-      await browser.showForManualStep?.()
-      return {
-        ok: false,
-        loginRequired: true,
-        message: `${input.marketplace} needs you to finish logging in inside the Browsers tab before continuing the claim.`,
-      }
     }
 
     await browser.delay(2500)
@@ -409,7 +383,7 @@ export async function completePortalLogin(
   return {
     ok: false,
     loginRequired: true,
-    message: `${input.marketplace} did not finish signing in. The saved bot ID was used. Open the supplier browser window and complete the login so the cookies can be saved.`,
+    message: `${input.marketplace} did not finish signing in. The saved login was filled in; click Log in in the supplier browser window so the cookies can be saved.`,
   }
 }
 
@@ -688,6 +662,9 @@ export async function requeueMarketplaceJobs(accountName: string): Promise<numbe
     const marketplace = String(row.marketplace || "").toLowerCase()
     if (!marketplace.includes(wanted) && !wanted.includes(marketplace)) continue
     if (String(row.stage) !== "manual_intervention_required") continue
+    // Only claims that stopped at the login go back in the queue. A claim that stopped after Submit (ticket ID
+    // missing, form error) may already be filed, so a person decides it.
+    if (String(row.checkpoint || "") !== "login_required") continue
     const id = Number(row.id || row.jobId || 0)
     if (!id) continue
     const retry = await fetch(`${backend()}/api/automation/jobs/${id}/retry`, { method: "POST", headers })
