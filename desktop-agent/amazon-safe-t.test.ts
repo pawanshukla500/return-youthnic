@@ -8,6 +8,7 @@ import {
   amazonDescriptionValueScript,
   amazonFileInputsScript,
   amazonFormTextScript,
+  amazonIssueSelectScript,
   amazonOrderBoundTriggerScript,
   amazonRequiredFieldsScript,
   amazonSubmitClickScript,
@@ -208,10 +209,18 @@ describe("Amazon SAFE-T order verification", () => {
     assert.ok(script.includes("document.body"))
   })
 
-  it("enumerates upload inputs only inside the verified form", () => {
+  it("enumerates upload inputs only inside the verified form with stable slots", () => {
     const script = amazonFileInputsScript()
     assert.ok(script.includes('[role="dialog"]'))
     assert.ok(script.includes("scope.querySelectorAll"))
+    assert.ok(script.includes("data-amazon-slot"))
+  })
+
+  it("selects the issue inside the verified form only", () => {
+    const script = amazonIssueSelectScript("Wrong / Different Item Returned")
+    assert.ok(script.includes('[role="dialog"]'))
+    assert.ok(script.includes("scope.querySelectorAll"))
+    assert.ok(script.includes("sel.value === matches[0].value"))
   })
 
   it("checks how many files an upload input actually holds", () => {

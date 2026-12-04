@@ -252,9 +252,45 @@ export function amazonDescriptionValueScript(selector: string): string {
 }
 
 /**
+ * JavaScript selecting the SAFE-T issue category inside the verified form.
+ * Only visible selects in the largest visible dialog/modal/form (or the
+ * document when none exists) are considered, and success requires the
+ * chosen value to be set on that select.
+ */
+export function amazonIssueSelectScript(issueLabel: string): string {
+  return `(() => {
+    let scope = document;
+    const scopeCands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
+      .filter((el) => el.getBoundingClientRect().width > 0);
+    if (scopeCands.length > 0) {
+      scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
+      scope = scopeCands[0];
+    }
+    const selects = Array.from(scope.querySelectorAll('select')).filter((s) => {
+      if (s.disabled) return false;
+      const rect = s.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    });
+    const sel = selects.find((s) =>
+      Array.from(s.options || []).some((o) => o.text.toLowerCase().includes('damaged') || o.text.toLowerCase().includes('wrong') || o.text.toLowerCase().includes('missing'))
+    );
+    if (!sel) return false;
+    const wanted = ${JSON.stringify(issueLabel.toLowerCase())};
+    const matches = Array.from(sel.options || []).filter((o) => o.text.trim().toLowerCase().includes(wanted));
+    if (matches.length !== 1) return false;
+    sel.value = matches[0].value;
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return sel.value === matches[0].value && sel.value !== '';
+  })()`
+}
+
+/**
  * JavaScript enumerating the file inputs inside the verified SAFE-T form
  * (largest visible dialog/modal/form, or the document when none exists).
- * Background forms must never contribute evidence to the active claim.
+ * Each enumerated input is tagged with its slot index so upload and
+ * verification later address that exact element, never the first input
+ * matching a global selector. Background forms must never contribute
+ * evidence to the active claim.
  */
 export function amazonFileInputsScript(): string {
   return `(() => {
@@ -265,11 +301,15 @@ export function amazonFileInputsScript(): string {
       scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
       scope = scopeCands[0];
     }
-    return Array.from(scope.querySelectorAll('input[type="file"]')).map(el => ({
-      id: el.id || '',
-      name: el.name || '',
-      label: (el.getAttribute('aria-label') || el.placeholder || (el.closest('label') ? el.closest('label').textContent : '') || (el.parentElement ? el.parentElement.textContent : '') || '').trim().slice(0, 160),
-    }));
+    return Array.from(scope.querySelectorAll('input[type="file"]')).map((el, slot) => {
+      el.setAttribute('data-amazon-slot', String(slot));
+      return {
+        slot,
+        id: el.id || '',
+        name: el.name || '',
+        label: (el.getAttribute('aria-label') || el.placeholder || (el.closest('label') ? el.closest('label').textContent : '') || (el.parentElement ? el.parentElement.textContent : '') || '').trim().slice(0, 160),
+      };
+    });
   })()`
 }
 
@@ -517,21 +557,7 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     }
     await this.delay(500)
 
-    const issueSelected = await this.browser.evaluate<boolean>(`
-      (() => {
-        const selects = Array.from(document.querySelectorAll('select'));
-        const sel = selects.find(s =>
-          Array.from(s.options || []).some(o => o.text.toLowerCase().includes('damaged') || o.text.toLowerCase().includes('wrong') || o.text.toLowerCase().includes('missing'))
-        );
-        if (!sel) return false;
-        const wanted = ${JSON.stringify(issueLabel.toLowerCase())};
-        const matches = Array.from(sel.options || []).filter(o => o.text.trim().toLowerCase().includes(wanted));
-        if (matches.length !== 1) return false;
-        sel.value = matches[0].value;
-        sel.dispatchEvent(new Event('change', { bubbles: true }));
-        return true;
-      })()
-    `).catch(() => false)
+    const issueSelected = await this.browser.evaluate<boolean>(amazonIssueSelectScript(issueLabel)).catch(() => false)
     if (!issueSelected) {
       const shot = path.join(this.workDir, `issue-select-amazon-${this.job.jobId}.png`)
       await this.browser.captureScreenshot(shot)
@@ -548,14 +574,14 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     const safeFiles = (field: AmazonSafeTUploadField) =>
       (this.evidenceFilesMap.get(field) || []).filter((f) => /\.(jpe?g|png)$/i.test(f))
 
-    const fileInputs = await this.browser.evaluate<Array<{ id: string; name: string; label: string }>>(amazonFileInputsScript()).catch(() => [])
+    const fileInputs = await this.browser.evaluate<Array<{ slot: number; id: string; name: string; label: string }>>(amazonFileInputsScript()).catch(() => [])
 
     const attached = new Set<string>()
     if (fileInputs.length > 0) {
       logger.info(`Attaching SAFE-T evidence to ${fileInputs.length} Amazon upload boxes...`)
       for (const input of fileInputs) {
         const key = input.id || input.name || "file-input"
-        const selector = input.id ? `input[id="${input.id.replace(/"/g, '\\"')}"]` : input.name ? `input[name="${input.name.replace(/"/g, '\\"')}"]` : 'input[type="file"]'
+        const selector = `input[data-amazon-slot="${input.slot}"]`
         const field = resolveAmazonUploadField(`${input.id} ${input.name} ${input.label} ${key}`)
         if (!field) {
           const shot = path.join(this.workDir, `unknown-upload-amazon-${this.job.jobId}.png`)
