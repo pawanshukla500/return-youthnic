@@ -844,9 +844,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             selectedMissingLabels = data.missingItems
                 .flatMap { item -> ClaimMarketplaceConfig.MYNTRA_MISSING_COMPONENTS.filter { item.label.contains(it, ignoreCase = true) } }
                 .toSet()
-            if (selectedMissingLabels.isEmpty() && data.missingItems.isNotEmpty()) {
-                selectedMissingLabels = data.missingItems.map { it.label }.toSet()
-            }
+            // Unmapped scanned labels stay in lookup.missingItems; the description falls back to them when no box is checked.
         } else {
             selectedMissingLabels = data.missingItems.map { it.label }.toSet()
         }
@@ -1106,8 +1104,12 @@ class ClaimCaptureActivity : AppCompatActivity() {
             packetId = packetId,
             packetState = selectedPacketState,
             lookup = data,
-            missingComponents = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) || ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) selectedMissingComponents() else emptyList(),
-            damageDetails = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) || ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) binding.etDamageDetails.text?.toString()?.trim().orEmpty() else "",
+            missingComponents = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) ||
+                (ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace) && code in setOf("missing_items", "shortage_in_return", "empty_box")))
+                selectedMissingComponents() else emptyList(),
+            damageDetails = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace) ||
+                (ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace) && code in setOf("damaged_return", "stained_product", "damaged_packaging")))
+                binding.etDamageDetails.text?.toString()?.trim().orEmpty() else "",
             obdReported = if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) binding.checkFlipkartObd.isChecked else false
         )
         binding.etClaimTitle.setText(text.title)

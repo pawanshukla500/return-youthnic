@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -89,7 +90,9 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
                     }
                 )
                 .build()
-            val capture = VideoCapture.withOutput(recorder)
+            // Myntra HD enforces 4:3 (960x720 / 720x960); Meesho SD keeps the camera default aspect.
+            val capture = if (useHd) VideoCapture.Builder(recorder).setTargetAspectRatio(AspectRatio.RATIO_4_3).build()
+            else VideoCapture.withOutput(recorder)
             provider.unbindAll()
             provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture)
             startRecording(capture)

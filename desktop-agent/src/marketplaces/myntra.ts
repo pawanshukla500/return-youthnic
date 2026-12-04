@@ -23,10 +23,10 @@ export const MYNTRA_SPF_ISSUE_LABELS: Record<string, string> = {
   fake_product: "Fake Returns",
   missing_items: "Partial Return",
   used_product: "Used Returns",
-  // Legacy aliases from the old 6-code set.
+  // Legacy aliases from the old 6-code set (must match Android mapDetectedIssueIndex).
   wrong_return: "Wrong Returns-Received other seller's product",
   wrong_barcode_rto: "Wrong Returns-Received other seller's product",
-  non_barcode_rto: "Empty Box",
+  non_barcode_rto: "Wrong Returns-Received other seller's product",
 }
 
 export function resolveMyntraIssueLabel(issueCode: string): string | null {
