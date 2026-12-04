@@ -480,7 +480,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
               stage: jobHeader.stage === "submitting" ? "submitting" : "filling_form",
               checkpoint,
               logMessage: message || `Checkpoint: ${checkpoint}`,
-            }).catch(() => undefined)
+            })
           },
         )
       }
@@ -1547,7 +1547,7 @@ catch (e) { document.documentElement.setAttribute('data-theme', 'light'); }
 
     <section class="panel" id="portal-setup" style="padding: 16px 18px;">
       <div class="panel-title" style="margin-bottom: 6px;">Supplier login, then one claim</div>
-      <p style="color: var(--muted); font-size: 12px; line-height: 1.5; margin-bottom: 12px;">Do one marketplace at a time. Leave the ID and password blank to use the bot login already saved on the web. Test login opens the supplier browser window built into this app (no Edge or Chrome needed), signs in, and stores the cookies on this PC. If a code appears, type it in that window before closing it.</p>
+      <p style="color: var(--muted); font-size: 12px; line-height: 1.5; margin-bottom: 12px;">Do one marketplace at a time. Leave the ID and password blank to use the bot login already saved on the web. Test login opens the supplier browser window built into this app (no Edge or Chrome needed) with the saved ID and password filled in. Click Log in there (and type any code) within about 3 minutes; the cookies are then stored on this PC.</p>
       <div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: end;">
         <label style="font-size: 12px; font-weight: 600;">Marketplace<br>
           <select id="portal-marketplace" class="form-control" style="min-width: 140px; margin-top: 4px;">

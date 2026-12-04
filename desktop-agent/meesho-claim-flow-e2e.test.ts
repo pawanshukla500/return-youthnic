@@ -383,6 +383,7 @@ describe("Meesho end-to-end claim automation flow", () => {
 
     // Stub backend tracking paused -> queued -> completed
     let jobStage = "manual_intervention_required"
+    let retriedAfterSubmit = 0
     let savedTicket = ""
     const server = http.createServer((req, res) => {
       let body = ""
@@ -397,7 +398,18 @@ describe("Meesho end-to-end claim automation flow", () => {
           return send(200, { token: "SYN-OP-TOK", user: { name: "SYN Op", email: "syn@example.com", role: "Admin" } })
         }
         if (url.pathname === "/api/automation/agent/jobs") {
-          return send(200, { rows: [{ id: 701, jobId: 701, marketplace: "Meesho", stage: jobStage }], total: 1 })
+          return send(200, {
+            rows: [
+              { id: 701, jobId: 701, marketplace: "Meesho", stage: jobStage, checkpoint: "login_required" },
+              // Stopped after Submit (ticket ID not read): it may already be filed, so it is never re-queued.
+              { id: 702, jobId: 702, marketplace: "Meesho", stage: "manual_intervention_required", checkpoint: "ticket_id_missing" },
+            ],
+            total: 2,
+          })
+        }
+        if (url.pathname === "/api/automation/jobs/702/retry" && req.method === "POST") {
+          retriedAfterSubmit += 1
+          return send(200, { ok: true })
         }
         if (url.pathname === "/api/automation/jobs/701/retry" && req.method === "POST") {
           jobStage = "queued"
@@ -488,6 +500,7 @@ describe("Meesho end-to-end claim automation flow", () => {
       clearPanelHold("meesho")
       const requeued = await requeueMarketplaceJobs("Meesho")
       assert.equal(requeued, 1, "paused job moved back into queue")
+      assert.equal(retriedAfterSubmit, 0, "a job that stopped after Submit is never re-queued by a login")
       assert.equal(jobStage, "queued")
       assert.equal(getPanelStatuses(userDataDir).find((p) => p.key === "meesho")?.reloginRequired, false)
 

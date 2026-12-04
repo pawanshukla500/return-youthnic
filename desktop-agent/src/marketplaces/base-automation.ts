@@ -56,9 +56,13 @@ export abstract class BaseMarketplaceAutomation {
     this.progressReporter = reporter
   }
 
-  protected async reportCheckpoint(checkpoint: string, message?: string): Promise<void> {
-    if (!this.progressReporter) return
-    await this.progressReporter(checkpoint, message).catch(() => undefined)
+  /** Reports a checkpoint to the server. Returns false when the server did not record it. */
+  protected async reportCheckpoint(checkpoint: string, message?: string): Promise<boolean> {
+    if (!this.progressReporter) return true
+    return this.progressReporter(checkpoint, message).then(
+      () => true,
+      () => false,
+    )
   }
 
   abstract execute(action: "prepare" | "submit"): Promise<MarketplaceAutomationResult>
