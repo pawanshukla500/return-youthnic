@@ -2165,31 +2165,31 @@ export function buildMarketplaceStandardReasons(
                 code: "wrong_return",
                 label: "Wrong / Different Item Returned",
                 title: `Amazon SAFE-T: Wrong Item Returned - Order ${refOrder}`,
-                body: `Customer return contained a materially different item than shipped for Amazon Order ${refOrder}${skuNote}. Attached photos of returned item, shipping label, and unpacking video.`,
+                body: `Customer return contained a materially different item than shipped for Amazon Order ${refOrder}${skuNote}. Attached photographs of the return contents and of the returned package with its shipping label.`,
               },
               {
                 code: "missing_items",
                 label: "Missing Item / Empty Package",
                 title: `Amazon SAFE-T: Missing Item / Empty Box - Order ${refOrder}`,
-                body: `Amazon return package arrived empty or missing parts${skuNote} (Expected qty: ${input.quantity}). Attached unpacking video and label proof for SAFE-T reimbursement.`,
+                body: `Amazon return package arrived empty or missing parts${skuNote} (Expected qty: ${input.quantity}). Attached photographs of the return contents and of the returned package with its shipping label.`,
               },
               {
                 code: "damaged_return",
                 label: "Damaged / Defective Return",
                 title: `Amazon SAFE-T: Damaged Return - Order ${refOrder}`,
-                body: `Amazon return arrived damaged in unsellable condition${skuNote}. Attached close-up damage photos, waybill, and unpacking video.`,
+                body: `Amazon return arrived damaged in unsellable condition${skuNote}. Attached photographs of the damaged contents and of the returned package with its shipping label.`,
               },
               {
                 code: "used_product",
                 label: "Used / Unsellable Item Returned",
                 title: `Amazon SAFE-T: Used / Unsellable Return - Order ${refOrder}`,
-                body: `Amazon return was received used/soiled/without original tags${skuNote}. Evidence images and unpacking video attached.`,
+                body: `Amazon return was received used/soiled/without original tags${skuNote}. Evidence photographs attached: return contents, package with shipping label, and item serial number where applicable.`,
               },
               {
                 code: "wrong_barcode_rto",
                 label: "Wrong Barcode / LPN Mismatch",
                 title: `Amazon SAFE-T: LPN / Barcode Mismatch - Order ${refOrder}`,
-                body: `Returned parcel barcode/LPN does not match Amazon Order ${refOrder}${skuNote}. Attached label and unpacking evidence.`,
+                body: `Returned parcel barcode/LPN does not match Amazon Order ${refOrder}${skuNote}. Attached photographs of the returned package with its shipping label showing the barcode mismatch.`,
               },
             ]
           : [

@@ -75,11 +75,11 @@ test("[synthetic] buildMarketplaceStandardReasons builds tailored reasons and pr
   }
 })
 
-test("[synthetic] schema-claim-automation.sql enables Amazon's 5-slot template additively and respects Admin edits", () => {
+test("[synthetic] schema-claim-automation.sql enables Amazon's SAFE-T 3-category template additively and respects Admin edits", () => {
   const sql = fs.readFileSync(path.join(root, "server", "schema-claim-automation.sql"), "utf8")
   assert.ok(
     sql.includes("WHERE m.name = 'Amazon' AND t.name = 'Standard Claim Template' AND t.created_by IS NULL"),
-    "Amazon seeds the 5 standard evidence slots only on its seeded Standard Claim Template",
+    "Amazon seeds the SAFE-T 3-category slots only on its seeded Standard Claim Template",
   )
   assert.ok(sql.includes("claim_template.amazon_image_store_enable"), "Amazon reactivation is audited once")
   assert.ok(sql.includes("'claim_template.update'"), "Amazon reactivation never overrides an explicit Admin update")
@@ -99,6 +99,29 @@ test("[synthetic] schema-claim-automation.sql narrows Flipkart to the 2-section 
   )
   assert.ok(sql.includes("WHERE m.name = 'Flipkart' AND t.created_by IS NULL"), "Flipkart seeds never touch Admin-created templates")
   assert.ok(sql.includes("claim_template_field.flipkart_two_section"), "Flipkart narrowing is audited once per field")
+  assert.ok(!/\b(DROP\s+TABLE|TRUNCATE|DELETE\s+FROM)\b/i.test(sql), "schema remains strictly additive")
+})
+
+test("[synthetic] schema-claim-automation.sql narrows Amazon to the SAFE-T 3-category store additively", () => {
+  const sql = fs.readFileSync(path.join(root, "server", "schema-claim-automation.sql"), "utf8")
+  assert.ok(
+    sql.includes("('return_contents', 'Contents of the Return', 'image', true, 1, 2, 25, 1)"),
+    "Amazon seeds Contents of the Return with maximum 2",
+  )
+  assert.ok(
+    sql.includes("('return_package_with_shipping_label', 'Returned Package with Shipping Label', 'image', true, 1, 2, 25, 2)"),
+    "Amazon seeds Returned Package with Shipping Label with maximum 2",
+  )
+  assert.ok(
+    sql.includes("('item_serial_number', 'Serial Number of the Item', 'image', false, 0, 1, 25, 3)"),
+    "Amazon seeds Serial Number as optional single",
+  )
+  assert.ok(
+    sql.includes("f.field_key IN ('product_images', 'barcode_image', 'reverse_waybill', 'unboxing_video', 'attachments')") &&
+      sql.includes("AND m.name = 'Amazon'"),
+    "Amazon switches the 5 generic slots off, never deleted",
+  )
+  assert.ok(sql.includes("claim_template_field.amazon_safe_t"), "Amazon narrowing is audited once per field")
   assert.ok(!/\b(DROP\s+TABLE|TRUNCATE|DELETE\s+FROM)\b/i.test(sql), "schema remains strictly additive")
 })
 

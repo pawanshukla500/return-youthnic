@@ -157,16 +157,15 @@ WHERE m.name IN ('Myntra VB', 'Myntra EJ', 'Ajio')
 ON CONFLICT (template_id, field_key) DO NOTHING;
 
 -- Standard evidence field slots for Amazon's seeded Standard Claim Template only (never touches Admin-created templates)
+-- Amazon SAFE-T 3-category Image Store: Contents + Package/Label (max 2 each) + Serial (max 1, optional). No video slot.
 INSERT INTO claim_template_fields (template_id, field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
 SELECT t.id, v.field_key, v.field_label, v.field_type, v.required, v.min_count, v.max_count, v.max_file_size_mb, v.sort_order
 FROM claim_templates t
 JOIN marketplaces m ON m.id = t.marketplace_id
 CROSS JOIN (VALUES
-  ('product_images', 'Image of product received', 'image', true, 1, 10, 25, 1),
-  ('barcode_image', 'Barcode Image', 'image', false, 0, 1, 25, 2),
-  ('reverse_waybill', 'Reverse Waybill', 'image', true, 1, 1, 25, 3),
-  ('unboxing_video', 'Unpacking Video', 'video', true, 1, 1, 100, 4),
-  ('attachments', 'Attachments', 'document', false, 0, 5, 25, 5)
+  ('return_contents', 'Contents of the Return', 'image', true, 1, 2, 25, 1),
+  ('return_package_with_shipping_label', 'Returned Package with Shipping Label', 'image', true, 1, 2, 25, 2),
+  ('item_serial_number', 'Serial Number of the Item', 'image', false, 0, 1, 25, 3)
 ) AS v(field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
 WHERE m.name = 'Amazon' AND t.name = 'Standard Claim Template' AND t.created_by IS NULL
 ON CONFLICT (template_id, field_key) DO NOTHING;
@@ -241,12 +240,40 @@ SELECT NULL, 'claim_template_field.flipkart_two_section', 'claim_template_field'
        )
 FROM relabelled r;
 
+-- Existing Amazon databases: narrow the Standard Claim Template to the SAFE-T 3-category store above.
+-- Switched off, never deleted; existing rows are otherwise left as they are. Seeded rows only, once:
+-- a field an Admin already edited (any audit row for it) is left as it is.
+WITH amazon_narrowed AS (
+  UPDATE claim_template_fields f
+  SET is_active = false
+  FROM claim_templates t
+  JOIN marketplaces m ON m.id = t.marketplace_id
+  WHERE f.template_id = t.id
+    AND m.name = 'Amazon'
+    AND t.name = 'Standard Claim Template'
+    AND t.created_by IS NULL
+    AND f.field_key IN ('product_images', 'barcode_image', 'reverse_waybill', 'unboxing_video', 'attachments')
+    AND f.is_active = true
+    AND NOT EXISTS (
+      SELECT 1 FROM register_audit_log a
+      WHERE a.entity_type = 'claim_template_field' AND a.entity_id = f.id::text
+    )
+  RETURNING f.id, f.field_key
+)
+INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+SELECT NULL, 'claim_template_field.amazon_safe_t', 'claim_template_field', n.id::text,
+       jsonb_build_object(
+         'fieldKey', n.field_key, 'isActive', false,
+         'reason', 'Amazon SAFE-T 3-category Claim Image Store: Contents + Package/Label (max 2 each) + Serial (max 1, optional). The row is kept.'
+       )
+FROM amazon_narrowed n;
+
 -- One claim template per marketplace (owner decision 2026-11-20; Amazon enabled for Claim Image Store 2026-12-02).
 -- Switched off, never deleted; fields are not touched.
 --  - Myntra VB, Myntra EJ, Ajio, Flipkart: the older 'Default claim template' (schema-claims.sql) is switched off so the
 --    'Standard Claim Template' above is the one they use, but only while that Standard template is active and has an
 --    active required field.
---  - Amazon: populated with the 5 standard evidence fields above and enabled once (unless an Admin explicitly edited it).
+--  - Amazon: populated with the SAFE-T 3-category evidence fields above and enabled once (unless an Admin explicitly edited it).
 --  - Meesho is not touched.
 -- Only seeded rows are touched (created_by NULL), and only once: a template with any Admin edit audit row is left as it is.
 WITH switched AS (
