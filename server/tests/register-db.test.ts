@@ -17,6 +17,7 @@ import {
   ServiceError,
   exportRegister,
   listRegister,
+  correctScanIssue,
   lookupShipment,
   recordScan,
   ticketHistory,
@@ -593,4 +594,190 @@ test("persistence: a new connection and a second schema run keep every scan", { 
   const after = await listRegister(pool, { tracking: TRACK.multi }, 1, 50, {}, ALL_ACCOUNTS)
   assert.equal(after.total, before.total)
   assert.deepEqual(after.rows.map((line) => line.scanId), before.rows.map((line) => line.scanId))
+})
+
+// ---- Flipkart Open Box Delivery (OBD) remarks. The "OBD Remarks" column reaches upload_rows.row_data as obd_remarks.
+
+const OBD = { damaged: `SYN-${run}-OBD-DMG`, blank: `SYN-${run}-OBD-BLANK`, fix: `SYN-${run}-OBD-FIX` }
+
+function flipkartRow(trackingId: string, line: string, remarks: string): ParsedRow {
+  return row({
+    trackingId,
+    marketplace: "Flipkart",
+    channelListingId: `SYN-FK-${line}`,
+    sku: `SYN-FK-${line}`,
+    orderLineId: `SYN-FK-${run}-${line}`,
+    raw: { tracking_id: trackingId, obd_remarks: remarks },
+  })
+}
+
+async function obdColumns(scanId: number): Promise<{ check: string; remarks: string }> {
+  const result = await pool.query("SELECT obd_check, obd_remarks_snapshot FROM receipt_scans WHERE id = $1", [scanId])
+  return { check: String(result.rows[0].obd_check), remarks: String(result.rows[0].obd_remarks_snapshot) }
+}
+
+test("Flipkart OBD: lookup shows the remarks as uploaded, and the save stores the server's advisory check", { skip: skip || false }, async () => {
+  // Production switches the ticket requirement off on every start; earlier checks here turned it on.
+  await pool.query(
+    "UPDATE receipt_issue_categories SET requires_ticket = false WHERE code IN ('missing_component', 'wrong_product', 'damaged_product')",
+  )
+  await upload(
+    "Flipkart",
+    [flipkartRow(OBD.damaged, "D1", "Damaged Product"), flipkartRow(OBD.blank, "B1", ""), flipkartRow(OBD.fix, "F1", "Missing Item")],
+    "FK-OBD-1",
+  )
+
+  const damaged = await found(OBD.damaged, "Flipkart")
+  assert.equal(damaged.obd.applicable, true)
+  assert.equal(damaged.obd.remarks, "Damaged Product")
+  assert.equal(damaged.obd.state, "recorded")
+  assert.equal(damaged.obd.covers.damaged_product, true)
+  assert.equal(damaged.obd.covers.wrong_product, false)
+
+  const verified = await recordScan(pool, actor, {
+    submission: submission(damaged.shipmentId, `${KEY_PREFIX}-OBD-DMG`, [
+      { itemId: damaged.items[0].itemId, receivedQty: 1, verified: true, issues: [{ categoryCode: "damaged_product", subIssueId: null, qty: 1, ticketCode: "", notes: "" }] },
+    ]),
+    photoCount: 0,
+    hasVideo: false,
+  }, ALL_ACCOUNTS)
+  assert.deepEqual(verified.obd, { check: "verified", remarks: "Damaged Product" })
+  assert.deepEqual(await obdColumns(verified.scan.id), { check: "verified", remarks: "Damaged Product" })
+
+  // Blank remarks: the issue is still recorded for review, but the scan is not OBD-backed.
+  const blank = await found(OBD.blank, "Flipkart")
+  assert.equal(blank.obd.state, "blank")
+  const notRecorded = await recordScan(pool, actor, {
+    submission: submission(blank.shipmentId, `${KEY_PREFIX}-OBD-BLANK`, [
+      { itemId: blank.items[0].itemId, receivedQty: 1, verified: true, issues: [{ categoryCode: "wrong_product", subIssueId: null, qty: 1, ticketCode: "", notes: "" }] },
+    ]),
+    photoCount: 0,
+    hasVideo: false,
+  }, ALL_ACCOUNTS)
+  assert.ok(notRecorded.scan.id > 0)
+  assert.equal(notRecorded.scan.outcome, "issue")
+  assert.equal(notRecorded.obd.check, "not_recorded")
+  const audit = await pool.query(
+    "SELECT details->>'obdCheck' AS obd FROM register_audit_log WHERE action = 'scan.record' AND entity_id = $1",
+    [String(notRecorded.scan.id)],
+  )
+  assert.equal(audit.rows[0]?.obd, "not_recorded")
+})
+
+test("Flipkart OBD: a bench correction re-checks the issues, and a later upload never changes a saved scan's remarks", { skip: skip || false }, async () => {
+  const fix = await found(OBD.fix, "Flipkart")
+  const key = `${KEY_PREFIX}-OBD-FIX`
+  const itemId = fix.items[0].itemId
+  const clear = await recordScan(pool, actor, {
+    submission: submission(fix.shipmentId, key, [{ itemId, receivedQty: 1, verified: true, issues: [] }]),
+    photoCount: 0,
+    hasVideo: false,
+  }, ALL_ACCOUNTS)
+  assert.equal(clear.obd.check, "not_applicable", "a clear scan has nothing to check")
+  assert.equal(clear.obd.remarks, "Missing Item")
+
+  const sub = await pool.query(
+    `INSERT INTO missing_component_options (label, active, sort_order, category_code)
+     VALUES ($1, true, 901, 'missing_component') RETURNING id`,
+    [`SYN-OBD-SUB-${run}`],
+  )
+  const missing = (subIssueId: number) =>
+    submission(fix.shipmentId, key, [
+      { itemId, receivedQty: 0, verified: true, issues: [{ categoryCode: "missing_component", subIssueId, qty: 1, ticketCode: "", notes: "" }] },
+    ])
+  const corrected = await correctScanIssue(pool, actor, missing(Number(sub.rows[0].id)), ALL_ACCOUNTS)
+  assert.equal(corrected.scan.id, clear.scan.id, "a correction keeps the same scan")
+  assert.equal(corrected.obd.check, "verified")
+
+  const mismatch = await correctScanIssue(pool, actor, submission(fix.shipmentId, key, [
+    { itemId, receivedQty: 1, verified: true, issues: [{ categoryCode: "damaged_product", subIssueId: null, qty: 1, ticketCode: "", notes: "" }] },
+  ]), ALL_ACCOUNTS)
+  assert.equal(mismatch.obd.check, "mismatch")
+
+  // A new Flipkart file with other remarks: saved scans keep the remarks of the file they were matched against.
+  await upload(
+    "Flipkart",
+    [flipkartRow(OBD.damaged, "D1", "NoIssues"), flipkartRow(OBD.fix, "F1", "NoIssues")],
+    "FK-OBD-2",
+  )
+  const damagedScan = await pool.query(
+    "SELECT rs.id FROM receipt_scans rs JOIN expected_returns er ON er.id = rs.expected_return_id WHERE er.tracking_id = $1",
+    [OBD.damaged],
+  )
+  assert.deepEqual(await obdColumns(Number(damagedScan.rows[0].id)), { check: "verified", remarks: "Damaged Product" })
+  const again = await correctScanIssue(pool, actor, missing(Number(sub.rows[0].id)), ALL_ACCOUNTS)
+  assert.deepEqual(again.obd, { check: "verified", remarks: "Missing Item" })
+
+  const reverted = await correctScanIssue(pool, actor, submission(fix.shipmentId, key, [{ itemId, receivedQty: 1, verified: true, issues: [] }]), ALL_ACCOUNTS)
+  assert.equal(reverted.obd.check, "not_applicable")
+})
+
+test("volume: two workstations scan the same 1,000 returns at once; each return is saved exactly once", { skip: skip || false }, async () => {
+  const COUNT = 1000
+  const awbs = Array.from({ length: COUNT }, (_, index) => `SYN-${run}-VOL-${String(index).padStart(4, "0")}`)
+  await upload(
+    "Ajio",
+    awbs.map((trackingId, index) =>
+      row({ trackingId, marketplace: "Ajio", channelListingId: `SYN-VOL-${index}`, sku: `SYN-VOL-${index}`, orderLineId: `SYN-VOL-${run}-${index}` }),
+    ),
+    "AJ-VOL",
+  )
+  const second = await pool.query(
+    `INSERT INTO users (initials, name, email, password_hash, role, sidebar_label, has_all_marketplaces)
+     VALUES ('S2', 'SYN Scanner 2', $1, 'SYN-HASH', 'Scanner', 'Scanner', true)
+     RETURNING id`,
+    [`syn-scanner-2-${run}@example.test`],
+  )
+  const benches: Actor[] = [actor, { id: Number(second.rows[0].id), name: "SYN Scanner 2" }]
+  // Each save holds one connection and reads its receipt on a second one, so the pool has room for every bench.
+  const settings = connectionSettingsFor(rawUrl)
+  const wide = new pg.Pool({ connectionString: settings.connectionString, ssl: settings.ssl, connectionTimeoutMillis: 15000, max: 24 })
+  const tally = { saved: 0, replayed: 0, duplicateLookup: 0, alreadyReceived: 0, other: [] as string[] }
+  async function bench(scanner: Actor, benchNo: number) {
+    let next = 0
+    const worker = async () => {
+      while (next < awbs.length) {
+        const tracking = awbs[next++]
+        try {
+          const looked = await lookupShipment(wide, { tracking, marketplace: "Ajio", shipmentId: null }, ALL_ACCOUNTS, scanner)
+          if (looked.status === "duplicate") {
+            tally.duplicateLookup += 1
+            continue
+          }
+          if (looked.status !== "found") throw new Error(`lookup ${looked.status}`)
+          const items = looked.shipment.items.map((item) => ({ itemId: item.itemId, receivedQty: item.expectedQty, verified: true, issues: [] }))
+          const receipt = await recordScan(wide, scanner, {
+            submission: submission(looked.shipment.shipmentId, `${KEY_PREFIX}-VOL-${benchNo}-${tracking.slice(-4)}`, items),
+            photoCount: 0,
+            hasVideo: false,
+          }, ALL_ACCOUNTS)
+          if (receipt.replayed) tally.replayed += 1
+          else tally.saved += 1
+        } catch (error) {
+          if (error instanceof ServiceError && error.status === 409 && /already been received/.test(error.message)) tally.alreadyReceived += 1
+          else tally.other.push(`${tracking}: ${String(error)}`)
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: 4 }, worker))
+  }
+  try {
+    await Promise.all(benches.map((scanner, index) => bench(scanner, index + 1)))
+  } finally {
+    await wide.end()
+  }
+  assert.deepEqual(tally.other, [], "no save may fail with anything but a duplicate refusal")
+  assert.equal(tally.saved, COUNT, "every return is saved once")
+  assert.equal(tally.replayed, 0)
+  assert.equal(tally.duplicateLookup + tally.alreadyReceived, COUNT, "every second attempt is refused as a duplicate")
+  const perReturn = await pool.query(
+    `SELECT COUNT(*)::int AS returns, COALESCE(MAX(n), 0)::int AS most
+     FROM (SELECT er.id, COUNT(rs.id) AS n FROM expected_returns er
+           LEFT JOIN receipt_scans rs ON rs.expected_return_id = er.id
+           WHERE er.tracking_id = ANY($1::text[]) GROUP BY er.id) counts
+     WHERE n = 1`,
+    [awbs],
+  )
+  assert.equal(perReturn.rows[0].returns, COUNT, "exactly one scan per return")
+  assert.equal(perReturn.rows[0].most, 1)
 })

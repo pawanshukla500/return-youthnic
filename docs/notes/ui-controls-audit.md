@@ -65,34 +65,43 @@ The figures on this page are read from `GET /api/dashboard`, limited to the acco
 | Close modal (× / ESC) | ClaimDetailModal | Closes the details modal | Local |
 
 
-## Scan returns (`src/pages/ScanReturns.tsx`)
+## Scan returns (`src/pages/ScanReturns.tsx`, parts in `src/pages/scan/`)
+
+Redesigned 2026-12-04 (`web-app`). One screen with no page scroll from 1280×720 up: scan line, status strip, the returned product, the issue tray, and a right column (shift, workstation, recent scans, unboxing camera). Only one dialog is open at a time (`ScanDialog`), and a dialog never opens on top of another: the OBD warning and the Meesho flyer are steps inside the verification dialog when they start there.
 
 | Control | Where | Calls or effect | Status |
 |---|---|---|---|
-| Marketplace account | Scan controls | `Auto detect`, or an account from `GET /api/accounts`. Sent with the lookup | Works (code) |
-| Scan input | Scan controls | Typed or scanned AWB. Autofocus. Enter searches | Works (code) |
-| Look up | Scan controls | `POST /api/scan/lookup` | Works (code) |
-| Use {account} | Choose panel, one per candidate | `POST /api/scan/lookup` with the chosen `shipmentId` | Works (code) |
-| Already received | Choose panel | Shows when and by whom the AWB was received | Label |
-| Clear & scan next | Duplicate panel | Clears the lookup. Nothing is sent | Local |
-| Open uploads | Not-found panel | Opens Data uploads | Local |
-| Item N of M | Item buttons | Selects the item to verify | Local |
-| Issue chips | Item form | One tap sets the physical check and the quantity for the whole expected amount. Normal Return clears issues. Inactive categories are not offered | Local |
-| Missing-item chips | Item form, after Missing Item | The sub-issue, from `GET /api/scan/session` | Local |
-| Ticket ID | Item form, only when that category still requires one | Sent with the save. Damaged, Wrong product and Missing item do not require one after a server start | Local |
-| Received as expected | Action row | Marks every item checked, with the expected quantity, and clears its issues | Local |
-| Cancel | Action row | Clears the lookup. Nothing is saved | Local |
-| Notes for the claim team | Notes area | Sent with the save | Local |
-| Save return | Action row | A found return is saved at once as a normal return (`POST /api/scan/complete`). The button retries only when that save failed. An issue tap on a clear scan calls `POST /api/scan/correct` | Works (code) |
-| Multi return popup | After lookup, when the return has more than one piece (two items, or one item with quantity 2 or more) | Opens for 2 seconds, then closes. The return is already saved | Local |
-| Catalog photo | Item, when the product master has an image link | Click opens the larger photo. The words "Catalog image" and "Enlarge" are not shown | Local |
-| Close (×) | Image modal | Closes the modal | Local |
-| Connect webcam | Evidence panel | Asks the browser for camera access | Local |
-| Capture photo | Evidence panel, while recording | Takes a still image on this workstation | Local |
-| Stop recording | Evidence panel, while recording | Stops the recorder. The video stays on this workstation | Local |
-| Disconnect camera | Evidence panel | Stops the camera | Local |
+| Marketplace account | Scan line | `Auto detect`, or an account from `GET /api/accounts`. Sent with the lookup | Works (browser, mock API) |
+| Scan input | Scan line | Typed or scanned AWB / Order ID. Autofocus. Enter looks up. Cleared only when submitted, so the next barcode is never cut | Works (browser, mock API) |
+| Look up | Scan line | `POST /api/scan/lookup` | Works (browser, mock API) |
+| Continuous | Scan line | On (default, `scanner_continuous_mode`): the bench goes to the next parcel after each save. Off: it pauses on the saved parcel; Enter, an empty Look up, or Next parcel continues | Works (browser, mock API) |
+| Sound | Scan line | Mutes or turns on the tones (`scanner_sound_enabled`) | Local |
+| Fullscreen | Scan line | Browser fullscreen | Local |
+| Listening / Scans queue | Status strip | Click focuses the scan box. "Scans queue" while a dialog is open: barcodes wait in the buffer (10 max; a full buffer says which barcode was not taken) | Local |
+| Product photo | Product | Click zooms in place; the search icon opens the photo full size | Local |
+| ‹ Item N of M › | Product, multi-item returns | Shows another item of the return | Local |
+| Issue buttons | Tray, single item with quantity 1 | The return is already saved as normal; one tap records the issue on the same scan (`POST /api/scan/correct`). Missing Item (needs what is missing) and any ticket category open Issue details first. Normal Return reverts an issue. Flipkart: an issue the OBD remarks do not record opens the OBD warning first. Meesho: a real issue opens the flyer step first | Works (browser, mock API) |
+| Issue details | Tray, after an issue | What is missing, ticket, note on the issue, note for the claim team; saves through `/api/scan/correct` | Works (browser, mock API) |
+| Verify items / Update issues | Tray, multi-SKU or quantity > 1 | Opens the verification dialog (new return, or the saved one) | Works (browser, mock API) |
+| Next parcel | Tray, Continuous off | Goes on to the next buffered parcel or back to ready | Local |
+| Item rail, ‹ › and ← → | Verification dialog | Moves between items | Local |
+| − / + per issue | Verification dialog | Units of this item with that issue. Missing lowers Received; every other issue takes healthy units. Never more than the item's quantity | Local |
+| Detail / Choose what is missing | Verification dialog, issue with units | Sub-issue for the category | Local |
+| Item healthy | Verification dialog | All units of this item received with no issue; moves to the next unchecked item | Local |
+| Mark all healthy | Verification dialog footer | Every item healthy | Local |
+| Confirm & save / Save changes | Verification dialog footer | `POST /api/scan/complete` (new) or `/api/scan/correct` (saved). Off until every item is checked. Enter saves, but a scanner's Enter never does | Works (browser, mock API) |
+| Cancel / × / Esc | Verification dialog | Asks once: Discard (nothing saved) or Keep verifying | Local |
+| Record for review / Record for review & save | OBD warning | Saves the issue; the server stores the scan as not OBD-verified | Works (browser, mock API) |
+| Go back / Back to items | OBD warning, flyer step | Nothing saved; the screen returns to what is saved | Local |
+| Save with flyer / Flyer unavailable | Meesho flyer step | The next barcode fills the flyer field and saves; or saves with flyer unavailable | Works (browser, mock API) |
+| Use {account} / Cancel | Choose dialog | Lookup again with the chosen `shipmentId`; Cancel scans the next parcel | Works (browser, mock API) |
+| Retry save (Enter) / Set aside, scan next / Keep as saved | Save failed dialog | Retries with the same scan key; or leaves the parcel (a failed issue change keeps the saved return as it is) | Works (browser, mock API) |
+| Retry lookup / Open uploads / Clear | Alert card (lookup failed, not found, duplicate) | Not blocking: the next barcode replaces it. Duplicates and not-found scans also stay in Recent scans | Local |
+| Unboxing evidence switch | Right column | On: camera preview and Connect webcam, Photo, Stop, Disconnect. Off: the card collapses to one line | Local |
 
 The evidence panel says that the video is recorded on this workstation only. Only the number of photos, and whether a video exists, is sent with the save. The video is not uploaded, and it is not linked to the return.
+
+"Works (browser, mock API)" means checked in headless Chromium against a local mock of the scan API with SYN- data (2026-12-04), not against a real database; the database side is covered by `server/tests/register-db.test.ts` in CI.
 
 ## Return register (`src/pages/Reports.tsx`)
 
