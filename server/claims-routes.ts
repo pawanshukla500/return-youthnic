@@ -8,6 +8,7 @@
 //  POST   /api/claims/:id/teach-status   say what the last ticket text means; moves the claim and learns the phrase (audited)
 //  POST   /api/claims/:id/media/upload   validate and upload one evidence file to Firebase (streamed via a temp file)
 //  GET    /api/claims/:id/media/:mediaId secure scoped file retrieval (streams from Firebase with Range/206, no public link)
+//  GET    /api/claims/:id/media/zip      every active evidence file of one claim as one streamed ZIP (scoped)
 //  PATCH  /api/claims/:id/media/:mediaId  deactivate media (soft delete, audited)
 //  GET    /api/claims/templates          list claim templates (scoped, any signed-in user)
 //  POST   /api/admin/claims/templates     create a template (Admin only)
@@ -17,14 +18,17 @@
 //
 // Every route passes the signed-in user's account scope, so the restriction is applied in SQL.
 // Admin routes require requireAdmin. No direct public media links are returned.
+// A route that files or approves a claim then deletes its evidence files (purgeFiledClaimEvidence: Ajio keeps them
+// until approved).
 
 import path from "node:path"
 import type { Express, RequestHandler } from "express"
 import * as XLSX from "xlsx"
-import { uploadFileToFirebaseStorage } from "./firebase-storage.js"
+import { openFirebaseStorageDownload, uploadFileToFirebaseStorage } from "./firebase-storage.js"
 import { evidenceUpload, removeEvidenceTempFile, sendStoredEvidence, type EvidenceTempFile } from "./evidence-stream.js"
 import { getPool } from "./db.js"
 import { publishChange } from "./live.js"
+import { writeZip } from "./zip-stream.js"
 import { actorOf, requireAdmin, requireSupervisorOrAdmin, scopeOf, sendError } from "./http.js"
 import {
   addClaimMedia,
@@ -41,6 +45,7 @@ import {
   listClaimTemplates,
   listClaims,
   prepareClaimMediaUpload,
+  purgeFiledClaimEvidence,
   searchClaimScans,
   updateClaimStatus,
   updateClaimTemplate,
@@ -240,6 +245,7 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
           console.warn("[claims-status] createOrQueueAutomationJob warning:", err)
         }
       }
+      await purgeFiledClaimEvidence(getPool(), result.id, actorOf(req).id)
       publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actorOf(req).id })
       res.json(result)
     } catch (error) {
@@ -259,6 +265,7 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
         notes: text(body.notes),
         screenshotPath: text(body.screenshotPath),
       })
+      await purgeFiledClaimEvidence(getPool(), id, actorOf(req).id)
       publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actorOf(req).id })
       res.json({ ok: true, ...result })
     } catch (error) {
@@ -272,6 +279,7 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
       if (!id) throw new ServiceError(404, "Claim not found.")
       const body = (req.body ?? {}) as Record<string, unknown>
       const result = await trackClaimTicket(getPool(), actorOf(req), scopeOf(req), id, text(body.ticketId))
+      await purgeFiledClaimEvidence(getPool(), id, actorOf(req).id)
       publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actorOf(req).id })
       res.json({ ok: true, ...result })
     } catch (error) {
@@ -285,6 +293,7 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
       if (!id) throw new ServiceError(404, "Claim not found.")
       const body = (req.body ?? {}) as Record<string, unknown>
       const result = await teachClaimStatus(getPool(), actorOf(req), scopeOf(req), id, text(body.verdict))
+      await purgeFiledClaimEvidence(getPool(), id, actorOf(req).id)
       publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actorOf(req).id })
       res.json({ ok: true, ...result })
     } catch (error) {
@@ -338,6 +347,37 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
       sendError(res, error, next)
     } finally {
       removeEvidenceTempFile(file)
+    }
+  })
+
+  // Every active evidence file of one claim as one ZIP, streamed from storage file by file (nothing held in memory).
+  app.get("/api/claims/:id(\\d+)/media/zip", requireUser, async (req, res, next) => {
+    try {
+      const id = positiveId(req.params.id)
+      if (!id) return next()
+      const claim = await getClaim(getPool(), scopeOf(req), id)
+      const media = claim.media.filter((m) => m.active)
+      if (!media.length) throw new ServiceError(404, "This claim has no evidence files to download.")
+      if (!isEvidenceStorageConfigured()) {
+        throw new ServiceError(503, "Evidence storage is not configured. Set up Firebase credentials to retrieve media.")
+      }
+      const metas = await Promise.all(media.map((m) => getClaimMediaMeta(getPool(), scopeOf(req), id, m.id)))
+      const awb = claim.trackingId.replace(/[^A-Za-z0-9_-]+/g, "").slice(0, 40)
+      res.setHeader("Content-Type", "application/zip")
+      res.setHeader("Content-Disposition", `attachment; filename="claim-${id}${awb ? `-${awb}` : ""}-evidence.zip"`)
+      res.setHeader("Cache-Control", "private, no-store")
+      await writeZip(
+        res,
+        media.map((m, i) => ({
+          name: `${i + 1}-${m.fieldKey}${fileExtension(m.originalFilename) || `.${(m.mimeType.split("/")[1] || "bin").replace("jpeg", "jpg")}`}`,
+          open: async () => (await openFirebaseStorageDownload(metas[i].storageObjectPath))?.body ?? null,
+        })),
+      )
+      res.end()
+    } catch (error) {
+      // Once the ZIP has started, an error can only cut the download short.
+      if (res.headersSent) res.destroy(error instanceof Error ? error : new Error(String(error)))
+      else sendError(res, error, next)
     }
   })
 

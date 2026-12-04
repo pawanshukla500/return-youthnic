@@ -1,8 +1,9 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { claimStatusesFor } from "../server/dashboard.js"
+import { CLAIM_QUEUE_TAB_STATUSES, CLAIM_STATUSES } from "../server/claims-service.js"
 import {
   CLAIM_QUEUE_TABS,
+  canEnterManualTicket,
   statusesForQueueTab,
   isLearnableText,
   isTicketNumber,
@@ -56,14 +57,21 @@ test("teaching needs six real words, the right role and a move the claim rules a
   assert.equal(teachDisabledReason(true, text, "submitted", "rejected", ["under_review", "approved", "rejected"]), "")
 })
 
-test("the queue tabs list the same statuses as the server's outcomes, and each status sits in one tab", () => {
-  const server = { open: "review", needs_action: "needs_action", approved: "approved", rejected: "rejected" } as const
-  for (const tab of CLAIM_QUEUE_TABS.filter((candidate) => candidate.key !== "all")) {
-    assert.deepEqual([...tab.statuses].sort(), [...claimStatusesFor(server[tab.key as keyof typeof server])].sort(), tab.key)
+test("the four queue tabs list the server's statuses, and every status sits in exactly one tab", () => {
+  assert.deepEqual(CLAIM_QUEUE_TABS.map((tab) => tab.key), ["open", "submitted", "approved", "rejected"])
+  for (const tab of CLAIM_QUEUE_TABS) {
+    assert.deepEqual(tab.statuses, [...CLAIM_QUEUE_TAB_STATUSES[tab.key]], tab.key)
   }
   const placed = CLAIM_QUEUE_TABS.flatMap((tab) => tab.statuses)
   assert.equal(new Set(placed).size, placed.length, "no status is in two tabs")
-  assert.deepEqual(statusesForQueueTab("rejected", ["a", "b"]), ["rejected"])
-  assert.deepEqual(statusesForQueueTab("all", ["a", "b"]), ["a", "b"])
+  assert.deepEqual([...placed].sort(), [...CLAIM_STATUSES].sort(), "every status has a tab")
+  assert.deepEqual(statusesForQueueTab("rejected"), ["rejected"])
+  // Claim Submitted is exactly the statuses whose ticket is tracked.
+  assert.deepEqual(statusesForQueueTab("submitted"), [...TRACKABLE_CLAIM_STATUSES])
+})
+
+test("a ticket ID can be entered by hand only on a claim that is not filed yet", () => {
+  for (const status of ["ready_for_claim", "pending_evidence", "failed", "manual_action_required"]) assert.equal(canEnterManualTicket(status), true, status)
+  for (const status of ["processing", "submitted", "under_review", "approved", "rejected", "paid"]) assert.equal(canEnterManualTicket(status), false, status)
 })
 

@@ -159,6 +159,8 @@ CREATE INDEX IF NOT EXISTS claim_media_field_idx ON claim_media (claim_id, field
 CREATE INDEX IF NOT EXISTS claim_media_active_idx ON claim_media (claim_id) WHERE is_active = true;
 CREATE UNIQUE INDEX IF NOT EXISTS claim_media_active_hash_uidx
   ON claim_media (claim_id, content_hash) WHERE is_active = true AND content_hash <> '';
+-- When the file was deleted from storage because the claim was filed (Ajio: approved). The row stays as the record.
+ALTER TABLE claim_media ADD COLUMN IF NOT EXISTS purged_at timestamptz;
 
 -- ---------------------------------------------------------------------------------------------------------------
 -- Claim status history: every status change is kept, oldest first. The first row has an empty from_status.
