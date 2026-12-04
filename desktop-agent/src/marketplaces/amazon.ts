@@ -199,6 +199,8 @@ export function amazonSubmitClickScript(orderNumber: string): string {
       scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
       scope = scopeCands[0];
       if (!(scope.innerText || '').includes(order)) return false;
+    } else if (!(document.body ? document.body.innerText : '').includes(order)) {
+      return false;
     }
     const candidates = Array.from(scope.querySelectorAll('button, [role="button"], input[type="submit"]'));
     const match = candidates.find((el) => {
@@ -267,9 +269,10 @@ export function amazonRequiredFieldsScript(): string {
     }
     const out = [];
     const els = Array.from(scope.querySelectorAll('input, textarea, select'));
+    const radioGroups = new Map();
     for (const el of els) {
       const tag = el.tagName.toLowerCase();
-      if (tag === 'input' && ['file', 'submit', 'button', 'hidden', 'radio', 'checkbox'].includes(el.type)) continue;
+      if (tag === 'input' && ['file', 'submit', 'button', 'hidden'].includes(el.type)) continue;
       const required = el.required || el.getAttribute('aria-required') === 'true';
       if (!required) continue;
       if (el.disabled) continue;
@@ -277,10 +280,27 @@ export function amazonRequiredFieldsScript(): string {
       if (rect.width <= 0 || rect.height <= 0) continue;
       const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
       if (style && (style.visibility === 'hidden' || style.display === 'none')) continue;
+      if (tag === 'input' && el.type === 'radio') {
+        const key = el.name || el.id || 'radio';
+        const group = radioGroups.get(key) || { checked: false, label: '' };
+        if (el.checked) group.checked = true;
+        if (!group.label) group.label = (el.getAttribute('aria-label') || el.name || el.id || 'radio').trim().slice(0, 80);
+        radioGroups.set(key, group);
+        continue;
+      }
+      if (tag === 'input' && el.type === 'checkbox') {
+        if (el.checked) continue;
+        const label = (el.getAttribute('aria-label') || el.name || el.id || 'checkbox').trim().slice(0, 80);
+        out.push('checkbox:' + label);
+        continue;
+      }
       const value = (el.value || '').trim();
       if (value) continue;
       const label = (el.getAttribute('aria-label') || el.placeholder || el.name || el.id || tag).trim().slice(0, 80);
       out.push(tag + ':' + label);
+    }
+    for (const [key, group] of radioGroups) {
+      if (!group.checked) out.push('radio:' + group.label);
     }
     return out;
   })()`
@@ -551,7 +571,18 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       }
     }
 
-    const unsupportedRequired = await this.browser.evaluate<string[]>(amazonRequiredFieldsScript()).catch(() => [])
+    const unsupportedRequired = await this.browser.evaluate<string[]>(amazonRequiredFieldsScript()).catch(() => null)
+    if (unsupportedRequired === null) {
+      const shot = path.join(this.workDir, `required-inspect-failed-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: shot,
+        checkpoint: "required_fields_uninspectable",
+        manualActionReason: "The Amazon SAFE-T form's required fields could not be inspected automatically. The claim was not submitted; an operator must review it manually.",
+      }
+    }
     if (unsupportedRequired.length > 0) {
       const shot = path.join(this.workDir, `required-fields-amazon-${this.job.jobId}.png`)
       await this.browser.captureScreenshot(shot)
@@ -583,8 +614,19 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     // Step 8: Submission. The Claim ID is only trusted when it is new: it must not
     // already be present in the page text or the URL before this submission (a stale
     // case ID must never be filed as this claim's ticket).
-    const preSubmitText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-    const preSubmitUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
+    const preSubmitText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => null)
+    const preSubmitUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => null)
+    if (preSubmitText === null || preSubmitUrl === null) {
+      const shot = path.join(this.workDir, `pre-submit-inspect-failed-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: shot,
+        checkpoint: "pre_submit_uninspectable",
+        manualActionReason: "The Amazon SAFE-T page could not be inspected before submission. The claim was not submitted; an operator must review it manually.",
+      }
+    }
     logger.info(`Submitting Amazon SAFE-T claim (Job #${this.job.jobId})...`)
     const submitted = await this.browser.evaluate<boolean>(amazonSubmitClickScript(this.job.claim.orderNumber)).catch(() => false)
     if (!submitted) {

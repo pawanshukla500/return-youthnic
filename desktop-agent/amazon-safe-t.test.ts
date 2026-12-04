@@ -193,10 +193,17 @@ describe("Amazon SAFE-T order verification", () => {
     assert.ok(script.includes("scope.querySelectorAll"))
   })
 
-  it("lists empty required controls before submit", () => {
+  it("lists empty required controls including radios and checkboxes before submit", () => {
     const script = amazonRequiredFieldsScript()
     assert.ok(script.includes("aria-required"))
+    assert.ok(script.includes("radio"))
+    assert.ok(script.includes("checkbox"))
     assert.ok(script.includes("file"))
+  })
+
+  it("re-verifies the order when the submit scope falls back to the document", () => {
+    const script = amazonSubmitClickScript("403-7281901-3315502")
+    assert.ok(script.includes("document.body"))
   })
 })
 
