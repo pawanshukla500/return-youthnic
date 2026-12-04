@@ -555,8 +555,8 @@ export async function addTemplateField(
   if (typeErr) throw new ServiceError(400, typeErr)
   const countErr = fieldCountError(input.minCount, input.maxCount)
   if (countErr) throw new ServiceError(400, countErr)
-  if (!Number.isInteger(input.maxFileSizeMb) || input.maxFileSizeMb < 1 || input.maxFileSizeMb > 100) {
-    throw new ServiceError(400, "The file size limit must be a whole number from 1 to 100 MB.")
+  if (!Number.isInteger(input.maxFileSizeMb) || input.maxFileSizeMb < 1 || input.maxFileSizeMb > 200) {
+    throw new ServiceError(400, "The file size limit must be a whole number from 1 to 200 MB.")
   }
 
   const client = await db.connect()

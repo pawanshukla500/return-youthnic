@@ -90,7 +90,7 @@ object ClaimPhotoQuality {
                             minCount = o.optInt("minCount", 1).coerceAtLeast(0),
                             maxCount = o.optInt("maxCount", 5).coerceAtLeast(1),
                             capturedCount = o.optInt("capturedCount", 0).coerceAtLeast(0),
-                            maxFileSizeMb = o.optInt("maxFileSizeMb", 25).coerceIn(1, 100)
+                            maxFileSizeMb = o.optInt("maxFileSizeMb", 25).coerceIn(1, 200)
                         )
                     }
                 } catch (_: Exception) {

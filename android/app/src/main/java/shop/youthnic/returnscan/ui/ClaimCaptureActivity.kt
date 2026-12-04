@@ -1728,8 +1728,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
             binding.tvStep2SubOrderAwb.text = "$orderTag: $subOrder · AWB: $awb"
             if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
                 binding.tvStep2PacketInfo.visibility = View.GONE
-            } else if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) {
-                // Amazon: Packet ID only (LPN); State of the Packet is Meesho-only.
+            } else if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) || ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) {
+                // Amazon/Myntra: Packet ID only; State of the Packet is Meesho-only (control hidden above).
                 binding.tvStep2PacketInfo.visibility = View.VISIBLE
                 binding.tvStep2PacketInfo.text = "Packet ID: $packetId"
             } else {
@@ -1751,7 +1751,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             subOrderId = formOrder,
             awb = binding.etAwbNumber.text?.toString()?.trim().orEmpty(),
             packetId = if (isFlipkart) "NA" else binding.etPacketId.text?.toString()?.trim().orEmpty().ifBlank { "NA" },
-            packetState = if (isFlipkart || ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) "Unknown" else selectedPacketState,
+            packetState = if (isFlipkart || ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) || ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) "Unknown" else selectedPacketState,
             issueCode = selectedIssueCode,
             issueLabel = selectedIssueLabel,
             title = if (isFlipkart) "$selectedIssueLabel - Order $formOrder".take(200) else binding.etClaimTitle.text?.toString()?.trim().orEmpty(),
