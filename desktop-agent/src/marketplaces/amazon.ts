@@ -54,9 +54,6 @@ export function resolveAmazonUploadField(inputIdOrLabel: string): AmazonSafeTUpl
     return "return_package_with_shipping_label"
   }
   if (norm.includes("contents") || norm.includes("content")) return "return_contents"
-  if (norm.includes("product") || norm.includes("item") || norm.includes("photo") || norm.includes("evidence")) {
-    return "return_contents"
-  }
   return null
 }
 
@@ -193,25 +190,46 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
 
     await this.reportCheckpoint("portal_authenticated", "Signed in to Amazon Seller Central.")
 
-    // Step 2: Search the return order
+    // Step 2: Search the return order (required: never file against an unverified order)
     logger.info(`Searching for Amazon order ${this.job.claim.orderNumber}...`)
     const searchSelector = 'input[placeholder*="Order" i], input[placeholder*="Tracking" i], input[placeholder*="Return" i], input[type="search"]'
     const hasSearch = await this.waitForSelector(searchSelector, 10000)
-    if (hasSearch) {
-      await this.humanType(searchSelector, this.job.claim.orderNumber)
-      await this.delay(1000)
-      await this.browser.evaluate(`
-        (() => {
-          const inp = document.querySelector(${JSON.stringify(searchSelector)});
-          if (inp) {
-            inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-            inp.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
-          }
-          const btn = Array.from(document.querySelectorAll('button')).find(b => /search|find/i.test(b.textContent || ''));
-          if (btn) btn.click();
-        })()
-      `)
-      await this.delay(2500)
+    if (!hasSearch) {
+      const shot = path.join(this.workDir, `search-missing-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: shot,
+        checkpoint: "search_missing",
+        manualActionReason: "Amazon order search was not found. Filing without verifying the order could target the wrong return; an operator must search it and run the job again.",
+      }
+    }
+    await this.humanType(searchSelector, this.job.claim.orderNumber)
+    await this.delay(1000)
+    await this.browser.evaluate(`
+      (() => {
+        const inp = document.querySelector(${JSON.stringify(searchSelector)});
+        if (inp) {
+          inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          inp.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
+        }
+        const btn = Array.from(document.querySelectorAll('button')).find(b => /search|find/i.test(b.textContent || ''));
+        if (btn) btn.click();
+      })()
+    `)
+    await this.delay(2500)
+    const searchText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
+    if (!searchText.includes(this.job.claim.orderNumber)) {
+      const shot = path.join(this.workDir, `order-unverified-amazon-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        screenshotPath: shot,
+        checkpoint: "order_unverified",
+        manualActionReason: `Amazon order ${this.job.claim.orderNumber} was not found in the search results. The claim must never be filed against a different order; an operator must open it and run the job again.`,
+      }
     }
 
     // Step 3: Check eligibility / early blockers
@@ -307,8 +325,12 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     const safeFiles = (field: AmazonSafeTUploadField) =>
       (this.evidenceFilesMap.get(field) || []).filter((f) => /\.(jpe?g|png)$/i.test(f))
 
-    const fileInputs = await this.browser.evaluate<Array<{ id: string; name: string }>>(`
-      Array.from(document.querySelectorAll('input[type="file"]')).map(el => ({ id: el.id || "", name: el.name || "" }))
+    const fileInputs = await this.browser.evaluate<Array<{ id: string; name: string; label: string }>>(`
+      Array.from(document.querySelectorAll('input[type="file"]')).map(el => ({
+        id: el.id || "",
+        name: el.name || "",
+        label: (el.getAttribute("aria-label") || el.placeholder || (el.closest("label") ? el.closest("label").textContent : "") || (el.parentElement ? el.parentElement.textContent : "") || "").trim().slice(0, 160),
+      }))
     `).catch(() => [])
 
     const attached = new Set<string>()
@@ -317,7 +339,7 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       for (const input of fileInputs) {
         const key = input.id || input.name || "file-input"
         const selector = input.id ? `input[id="${input.id.replace(/"/g, '\\"')}"]` : input.name ? `input[name="${input.name.replace(/"/g, '\\"')}"]` : 'input[type="file"]'
-        const field = resolveAmazonUploadField(`${input.id} ${input.name} ${key}`)
+        const field = resolveAmazonUploadField(`${input.id} ${input.name} ${input.label} ${key}`)
         if (!field) {
           const shot = path.join(this.workDir, `unknown-upload-amazon-${this.job.jobId}.png`)
           await this.browser.captureScreenshot(shot)

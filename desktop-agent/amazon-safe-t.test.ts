@@ -65,6 +65,8 @@ describe("Amazon SAFE-T upload field mapping", () => {
     assert.equal(resolveAmazonUploadField(""), null)
     assert.equal(resolveAmazonUploadField("invoice-pdf-upload"), null)
     assert.equal(resolveAmazonUploadField("gst-invoice"), null)
+    assert.equal(resolveAmazonUploadField("evidence-upload-2"), null, "generic evidence terms must not guess contents")
+    assert.equal(resolveAmazonUploadField("product-photo-1"), null, "generic photo terms must not guess contents")
   })
 })
 
