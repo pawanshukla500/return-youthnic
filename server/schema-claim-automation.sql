@@ -241,8 +241,9 @@ SELECT NULL, 'claim_template_field.flipkart_two_section', 'claim_template_field'
 FROM relabelled r;
 
 -- Existing Amazon databases: narrow the Standard Claim Template to the SAFE-T 3-category store above.
--- Switched off, never deleted; existing rows are otherwise left as they are. Seeded rows only, once:
--- a field an Admin already edited (any audit row for it) is left as it is.
+-- Switched off, never deleted. The mobile app only shows the 3 SAFE-T keys, so every old slot is
+-- switched off even when an Admin edited it before; an audited required slot left active would
+-- block the server Ready gate on evidence the app can never capture.
 WITH amazon_narrowed AS (
   UPDATE claim_template_fields f
   SET is_active = false
@@ -254,10 +255,6 @@ WITH amazon_narrowed AS (
     AND t.created_by IS NULL
     AND f.field_key IN ('product_images', 'barcode_image', 'reverse_waybill', 'unboxing_video', 'attachments')
     AND f.is_active = true
-    AND NOT EXISTS (
-      SELECT 1 FROM register_audit_log a
-      WHERE a.entity_type = 'claim_template_field' AND a.entity_id = f.id::text
-    )
   RETURNING f.id, f.field_key
 )
 INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)

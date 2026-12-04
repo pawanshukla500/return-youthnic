@@ -298,6 +298,16 @@ test("db: the switch-off touches only seeded, unedited templates and never chang
     )
     const inactiveAmazon = await fresh("Amazon", "Standard Claim Template", [])
     await client.query(`UPDATE claim_templates SET is_active = false WHERE id = $1`, [inactiveAmazon])
+    const videoRow = await client.query(
+      `INSERT INTO claim_template_fields (template_id, field_key, field_label, required)
+       VALUES ($1, 'unboxing_video', 'SYN video', true) RETURNING id`,
+      [inactiveAmazon],
+    )
+    await client.query(
+      `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+       VALUES ($1, 'claim_template_field.edit', 'claim_template_field', $2, '{}'::jsonb)`,
+      [admin.id, String(videoRow.rows[0].id)],
+    )
     const fieldsBefore = await client.query(`SELECT * FROM claim_template_fields WHERE template_id = $1 ORDER BY id`, [seeded])
 
     await client.query(sql)
@@ -306,6 +316,7 @@ test("db: the switch-off touches only seeded, unedited templates and never chang
     assert.equal(await isActive(client, seeded), false, "a seeded Default is switched off")
     assert.equal(await switchOffAudits(client, seeded), 1, "once, with one audit row")
     assert.equal(await isActive(client, inactiveAmazon), true, "an unedited inactive Amazon Standard template is enabled with its 5 slots")
+    assert.equal((await client.query(`SELECT is_active FROM claim_template_fields WHERE id = $1`, [videoRow.rows[0].id])).rows[0].is_active, false, "an audited old Amazon slot is switched off so the Ready gate matches the app")
     assert.equal(await isActive(client, adminAddedField), true, "a template whose fields an Admin changed stays on")
     assert.equal(await isActive(client, adminDeactivatedField), true, "a template with an Admin field change stays on")
     // The seeds may add missing slots to any template; the rows that were there are never changed.

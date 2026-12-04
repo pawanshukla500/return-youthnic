@@ -1084,7 +1084,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             // disabling a category must stick); only legacy templates with no
             // SAFE-T field at all fall back to the full 3-category default.
             val serverSafe = ClaimMarketplaceConfig.AMAZON_SAFE_FIELDS.mapNotNull { safe ->
-                baseFields.find { it.fieldKey == safe.fieldKey }?.copy(minCount = safe.minCount, maxCount = safe.maxCount)
+                baseFields.find { it.fieldKey == safe.fieldKey }
             }
             if (serverSafe.isEmpty()) ClaimMarketplaceConfig.AMAZON_SAFE_FIELDS else serverSafe
         } else {

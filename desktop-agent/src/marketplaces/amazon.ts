@@ -527,7 +527,7 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     await this.reportCheckpoint("category_opened", `Opened Amazon SAFE-T claim section. Category: ${issueLabel}`)
 
     // Step 5: Fill description and select the issue category when the form offers one
-    const description = this.job.claim.claimDescription ||
+    const description = this.job.claim.claimDescription || this.job.claim.claimContent ||
       `Team,\n\nOrder ID: ${this.job.claim.orderNumber}\nSKU: ${this.job.claim.sku || "NA"}\n` +
       `Issue: ${issueLabel}\nPlease approve SAFE-T reimbursement. ` +
       `Photographs: return contents, returned package with shipping label, and item serial number where applicable.\n\nRegards,\nReturn Team`
