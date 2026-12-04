@@ -554,7 +554,7 @@ class ClaimPhotoCaptureActivity : AppCompatActivity() {
         if (isFlipkartFast && slot.fieldKey == "reverse_waybill") {
             val evidenceIndex = slots.indexOfFirst { it.fieldKey == "product_images" }
             if (evidenceIndex >= 0) activeSlotIndex = evidenceIndex
-        } else if (isAmazonFast && !slot.canAddMore) {
+        } else if (isAmazonFast && !slots[activeSlotIndex].canAddMore) {
             // Switch to the next category only when this one is full (limit reached), in field order.
             val nextIndex = slots.indexOfFirst { it.canAddMore }
             if (nextIndex >= 0) activeSlotIndex = nextIndex

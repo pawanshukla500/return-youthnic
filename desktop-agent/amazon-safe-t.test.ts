@@ -61,6 +61,13 @@ describe("Amazon SAFE-T upload field mapping", () => {
     assert.equal(resolveAmazonUploadField("item serial"), "item_serial_number")
   })
 
+  it("returns null for ambiguous label/package wording without shipping context", () => {
+    assert.equal(resolveAmazonUploadField("product-label-upload"), null)
+    assert.equal(resolveAmazonUploadField("label-upload"), null)
+    assert.equal(resolveAmazonUploadField("package-photo"), null)
+    assert.equal(resolveAmazonUploadField("waybill-image"), null)
+  })
+
   it("returns null for unrecognized inputs so wrong evidence is never filed", () => {
     assert.equal(resolveAmazonUploadField(""), null)
     assert.equal(resolveAmazonUploadField("invoice-pdf-upload"), null)

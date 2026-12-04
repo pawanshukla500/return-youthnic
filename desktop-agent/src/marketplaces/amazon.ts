@@ -44,13 +44,7 @@ export function resolveAmazonUploadField(inputIdOrLabel: string): AmazonSafeTUpl
   const norm = (inputIdOrLabel || "").toLowerCase()
   if (!norm) return null
   if (norm.includes("serial")) return "item_serial_number"
-  if (
-    norm.includes("shipping label") ||
-    norm.includes("package") ||
-    norm.includes("label") ||
-    norm.includes("waybill") ||
-    norm.includes("awb")
-  ) {
+  if (norm.includes("shipping label") || norm.includes("returned package")) {
     return "return_package_with_shipping_label"
   }
   if (norm.includes("contents") || norm.includes("content")) return "return_contents"
