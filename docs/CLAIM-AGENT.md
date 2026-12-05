@@ -25,7 +25,9 @@ Two routes, authenticated like the follow-up routes (`X-Agent-UUID` and `X-Agent
 agent) and limited to the accounts of the user who registered that agent:
 
 - `GET /api/automation/claim-agent/pending?limit=5` returns `{ tickets, budget, spent }`. A ticket is one reading with
-  no decision yet, or whose decision asked for a retry that is now due: the claim record, the ticket history, up to 3
+  no decision yet, or whose decision asked for a retry that is now due: the claim record, the evidence sent with the
+  claim counted by kind from `claim_media` ("photo x4, unboxing_video x1"; files purged after filing still count,
+  files replaced before filing do not), the ticket history, up to 3
   operator-approved procedures for the marketplace (`ai_memory_procedures`, status `approved`, the one matching the
   ticket wording first) and up to 4 settled claims on the same marketplace (same issue first, then PostgreSQL
   full-text ranking) with the last draft written for each. New readings come before retries, oldest first; at most 20.
@@ -115,6 +117,12 @@ desktop engine the same day: the container, the `agent-dist.js` bundle and the d
 to the server were removed. Deploys after this change delete the old `agent.env` and any model key line from the
 server's `.env`, and `--remove-orphans` takes the old container down. All state was already in PostgreSQL, so
 nothing was lost: readings left undecided are decided by the desktop on its first pass.
+
+The server agent read evidence from `claims.evidence_summary`, which nothing writes, so every model saw "Evidence on
+file: none recorded" and handed each rejected ticket to a person (claims 92, 94, 331, 364, 367, 372, 374, 383, 397,
+417 and likely 357, 411 on 2026-12-05). Evidence now comes from `claim_media`. A guarded one-time update in
+`server/schema-claim-agent.sql` queues exactly those decisions again (matched by the server agent's own
+`ai_agent_runs` row, stage `server`), so the desktop decides them with the real evidence.
 
 ## What was left out, and why
 

@@ -55,14 +55,6 @@ export function budgetFromEnv(env: NodeJS.ProcessEnv = process.env): { dailyUsd:
   return { dailyUsd: read("AGENT_DAILY_BUDGET_USD", 0.5), monthlyUsd: read("AGENT_MONTHLY_BUDGET_USD", 10) }
 }
 
-function evidenceText(summary: unknown): string {
-  if (!summary || typeof summary !== "object") return ""
-  return Object.entries(summary as Record<string, unknown>)
-    .map(([key, value]) => `${key}: ${typeof value === "object" ? JSON.stringify(value) : String(value)}`)
-    .join("; ")
-    .slice(0, 500)
-}
-
 /**
  * Ticket readings to decide: the latest successful reading has no decision, or its decision is waiting for a retry
  * that is due. New readings come before retries, oldest first. Only claims inside the agent's account scope.
@@ -74,7 +66,13 @@ export async function listUndecidedTickets(db: pg.Pool, scope: AccountScope, lim
     `SELECT f.id AS follow_up_id, f.claim_id, f.check_count, f.marketplace_claim_id, f.history,
             COALESCE(m.name, '') AS marketplace, c.status AS claim_status, c.claim_reason, c.claim_title,
             c.claim_description, c.marketplace_issue_label, c.claim_amount::text AS claim_amount, c.sku_snapshot,
-            c.evidence_summary, COALESCE(c.claim_due_date::text, '') AS claim_due_date,
+            COALESCE(c.claim_due_date::text, '') AS claim_due_date,
+            -- Evidence sent with the claim, by kind ("photo x4, unboxing_video x1"): active files, and files purged
+            -- after filing (they went to the marketplace). Files replaced or removed before filing do not count.
+            COALESCE((SELECT string_agg(e.field_key || ' x' || e.n, ', ' ORDER BY e.field_key)
+                      FROM (SELECT field_key, count(*) AS n FROM claim_media
+                            WHERE claim_id = c.id AND (is_active OR purged_at IS NOT NULL)
+                            GROUP BY field_key) e), '') AS evidence,
             (SELECT count(*) FROM claim_agent_decisions d WHERE d.follow_up_id = f.id AND d.action = 'appeal')::int AS prior_appeals
      FROM claim_automation_follow_ups f
      JOIN claims c ON c.id = f.claim_id
@@ -105,7 +103,7 @@ export async function listUndecidedTickets(db: pg.Pool, scope: AccountScope, lim
       claimAmount: Number(row.claim_amount) || 0,
       sku: String(row.sku_snapshot || ""),
       dueDate: String(row.claim_due_date || ""),
-      evidence: evidenceText(row.evidence_summary),
+      evidence: String(row.evidence || "").slice(0, 500),
       statusText: String(last.statusText || ""),
       normalizedStatus: String(last.normalizedStatus || "unknown"),
       history,

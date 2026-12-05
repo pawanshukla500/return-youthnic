@@ -4,7 +4,8 @@
 //
 // What these checks cover, against a real PostgreSQL:
 //  - An undecided reading is handed out with its claim record, approved procedures, similar settled cases, the
-//    budget and today's spend; an agent whose scope lacks the account sees none of it.
+//    budget and today's spend; an agent whose scope lacks the account sees none of it. Its evidence is counted from
+//    claim_media by kind: active files and files purged after filing count, files replaced before filing do not.
 //  - A posted model reply stores the decision, the model and the cost; its usage row carries the claim id taken from
 //    the database (not the body) and the agent run is logged as a desktop run. A second post for the same reading is
 //    ignored, adds no usage row, and the reading is no longer handed out.
@@ -14,6 +15,8 @@
 //  - A post for a follow-up outside the agent's scope is refused (404); a reading that does not exist yet, 409; a
 //    reading a newer one replaced is ignored and stores nothing.
 //  - The console read is scoped: a user with no account sees no decision.
+//  - The one-time re-queue in schema-claim-agent.sql hands the server agent's blind "operator" decisions out again,
+//    leaves a desktop decision alone, and does not fire again once the desktop has decided.
 // The decide step itself runs in the desktop engine and is tested in desktop-agent/claim-agent.test.ts.
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
@@ -116,12 +119,22 @@ after(async () => {
 
 test("an undecided reading is handed out with its memory, budget and spend, inside the agent's scope only", { skip: skip || false }, async () => {
   const { claimId, followUpId } = await ticket("PEND", [{ text: "Action Required: please share the unboxing video", normalized: "under_review" }])
+  const media = (fieldKey: string, isActive: boolean, purged: boolean) => pool.query(
+    `INSERT INTO claim_media (claim_id, field_key, storage_object_path, uploaded_by, is_active, purged_at)
+     VALUES ($1, $2, $3, $4, $5, CASE WHEN $6 THEN now() END)`,
+    [claimId, fieldKey, `SYN/${run}/${fieldKey}/${Math.random()}`, userId, isActive, purged],
+  )
+  await media("photo", true, false)
+  await media("photo", true, false)
+  await media("unboxing_video", false, true)
+  await media("invoice", false, false)
   const batch = await pendingBatch(pool, ALL, 20)
   const mine = batch.tickets.find((t) => t.followUpId === followUpId)
   assert.ok(mine, "the reading is handed out")
   assert.equal(mine.claimId, claimId)
   assert.equal(mine.marketplace, "Meesho")
   assert.equal(mine.statusText, "Action Required: please share the unboxing video")
+  assert.equal(mine.evidence, "photo x2, unboxing_video x1", "active and purged files count; a replaced file does not")
   assert.ok(Array.isArray(mine.procedures) && Array.isArray(mine.cases))
   assert.equal(typeof batch.budget.dailyUsd, "number")
   assert.equal(typeof batch.spent.day, "number")
@@ -196,4 +209,30 @@ test("console read is scoped to the user's accounts", { skip: skip || false }, a
   assert.equal((await latestAgentDecision(pool, { all: true }, claimId))?.action, "wait")
   assert.equal(await latestAgentDecision(pool, { all: false, marketplaceIds: [] }, claimId), null)
   assert.equal((await latestAgentDecision(pool, { all: false, marketplaceIds: [meeshoId] }, claimId))?.action, "wait")
+})
+
+test("the schema re-queues the server agent's blind operator decisions once, and only those", { skip: skip || false }, async () => {
+  const blind = await ticket("BLIND", [{ text: "Rejected | Reason: SYN no proof", normalized: "rejected" }])
+  const desktop = await ticket("DESK", [{ text: "Rejected | Reason: SYN no proof", normalized: "rejected" }])
+  for (const [t, stage] of [[blind, "server"], [desktop, "desktop"]] as const) {
+    await pool.query(
+      `INSERT INTO claim_agent_decisions (follow_up_id, claim_id, check_count, normalized_status, action, decided_by, provider, model, created_at)
+       VALUES ($1, $2, 1, 'rejected', 'operator', 'model', 'deepseek', 'deepseek-flash', now() - interval '1 hour')`,
+      [t.followUpId, t.claimId],
+    )
+    await pool.query(
+      `INSERT INTO ai_agent_runs (claim_id, marketplace, agent_function, provider, model, stage, result, created_at)
+       VALUES ($1, 'Meesho', 'claim-agent:rejection', 'deepseek', 'deepseek-flash', $2, 'operator', now() - interval '1 hour')`,
+      [t.claimId, stage],
+    )
+  }
+  await applySchema(pool)
+  assert.ok((await decisions(blind.followUpId))[0].retry_at, "the server's blind decision is queued again")
+  assert.equal((await decisions(desktop.followUpId))[0].retry_at, null, "a desktop decision is left alone")
+  assert.equal(await undecided(blind.followUpId), true)
+
+  // The desktop decides it again; the next start-up must not queue the new decision.
+  assert.equal((await storeDecision(pool, ALL, post(blind.followUpId, 1, { ...modelReply, action: "operator", task: "rejection", normalizedStatus: "rejected", usage: [] }))).saved, true)
+  await applySchema(pool)
+  assert.equal((await decisions(blind.followUpId))[0].retry_at, null)
 })
