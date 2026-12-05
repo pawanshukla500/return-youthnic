@@ -82,6 +82,23 @@ const CLAIMS: Record<number, ClaimDetail> = {
   12: claim(12, "submitted", [media(3, { active: false, purgedAt: "2026-12-04T12:00:00.000Z" })]),
 }
 
+function metrics(raised: number, approved: number, rejected: number, submitted: number, open: number, value: number) {
+  const decided = approved + rejected
+  return { raised, approved, rejected, submitted, open, approvalRate: decided ? Math.round((approved / decided) * 1000) / 10 : null, claimValue: value, approvedValue: 0, recoveredValue: 0 }
+}
+
+function analytics(params: URLSearchParams) {
+  const months = Number(params.get("months")) === 12 ? 12 : 6
+  return {
+    range: { from: params.get("from"), to: params.get("to"), previousFrom: "2026-11-01", previousTo: "2026-11-05" },
+    marketplaceId: params.get("marketplaceId") ? Number(params.get("marketplaceId")) : null,
+    current: metrics(12, 6, 2, 3, 1, 12000),
+    previous: metrics(8, 3, 3, 1, 1, 8000),
+    months: Array.from({ length: months }, (_, i) => ({ month: `2026-${String(i + 1).padStart(2, "0")}`, ...metrics(i, i ? 1 : 0, 0, 0, i ? i - 1 : 0, 100 * i) })),
+    marketplaces: [{ marketplaceId: 6, name: "Amazon", previousRaised: 8, ...metrics(12, 6, 2, 3, 1, 12000) }],
+  }
+}
+
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } })
 }
@@ -106,6 +123,7 @@ before(() => {
     const body = typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {}
     calls.push({ method, path: url.pathname, search: url.search, body })
     if (url.pathname === "/api/claims") return json(200, { stats: [], total: "0", slices: [], rows: [] })
+    if (url.pathname === "/api/claims/analytics") return json(200, analytics(url.searchParams))
     if (url.pathname === "/api/claims/queue") {
       const rows = Object.values(CLAIMS)
       return json(200, { rows, total: rows.length, page: 1, pageSize: 25, tabCounts: { all: 2, open: 1, submitted: 1, approved: 0, rejected: 0 } })
@@ -200,3 +218,48 @@ describe("claim queue", () => {
     assert.equal(zip.disabled, true)
   })
 })
+
+describe("claims overview", () => {
+  it("compares the period with the previous one and follows the period and marketplace filters", async () => {
+    await mountQueue()
+    fireEvent.click(screen.getByRole("button", { name: /Overview & Analytics/ }))
+    await waitFor(() => assert.ok(screen.getByText("Claims overview")))
+    await waitFor(() => assert.ok(screen.getByText("Claims raised")))
+    const first = calls.find((c) => c.path === "/api/claims/analytics")
+    assert.ok(first?.search.includes("months=6"), "six months by default")
+    assert.match(first?.search ?? "", /from=\d{4}-\d{2}-01&to=\d{4}-\d{2}-\d{2}/, "this month by default")
+    // Approved went 3 -> 6, rejected 3 -> 2: both read as good news.
+    assert.ok(screen.getAllByText("+3 (+100%)").some((el) => el.closest(".ov-change.good")))
+    assert.ok(screen.getAllByText("−1 (−33%)").some((el) => el.closest(".ov-change.good")))
+    assert.ok(screen.getAllByText("75.0%").some((el) => el.classList.contains("ov-tile-value")), "approval rate tile: 6 of 8 decided")
+
+    calls = []
+    fireEvent.click(screen.getByRole("button", { name: "Last 6 months" }))
+    await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/claims/analytics")))
+    assert.match(calls.at(-1)?.search ?? "", /from=\d{4}-\d{2}-01&to=\d{4}-\d{2}-(28|29|30|31)/, "whole months")
+
+    calls = []
+    fireEvent.change(screen.getByLabelText("Marketplace"), { target: { value: "6" } })
+    await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/claims/analytics" && c.search.includes("marketplaceId=6"))))
+
+    calls = []
+    fireEvent.click(screen.getByRole("button", { name: "12 months" }))
+    await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/claims/analytics" && c.search.includes("months=12"))))
+    await waitFor(() => assert.ok(screen.getByText("Total, 12 months")))
+  })
+
+  it("asks for both custom dates before it loads anything", async () => {
+    await mountQueue()
+    fireEvent.click(screen.getByRole("button", { name: /Overview & Analytics/ }))
+    await waitFor(() => assert.ok(screen.getByText("Claims raised")))
+    fireEvent.click(screen.getByRole("button", { name: "Custom" }))
+    calls = []
+    fireEvent.change(screen.getByLabelText("From date"), { target: { value: "2026-12-09" } })
+    fireEvent.change(screen.getByLabelText("To date"), { target: { value: "2026-12-01" } })
+    await waitFor(() => assert.ok(screen.getByRole("alert").textContent?.includes("on or before")))
+    assert.equal(calls.filter((c) => c.path === "/api/claims/analytics").length, 0, "a backwards range is never sent")
+    const download = screen.getByRole("button", { name: /Download summary/ }) as HTMLButtonElement
+    assert.equal(download.disabled, true)
+  })
+})
+
