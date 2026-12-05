@@ -406,10 +406,78 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     }
   }
 
-  async checkClaimStatus(_marketplaceClaimId: string): Promise<ClaimStatusCheckResult> {
-    return {
-      supported: false,
-      reason: `Automated ticket status check is not implemented for ${this.marketplaceName} yet (live verification pending).`,
+  /** Reads one SPF ticket from its own page on the Partner Portal: the status sits right under "Ticket Number". */
+  async checkClaimStatus(marketplaceClaimId: string): Promise<ClaimStatusCheckResult> {
+    const ticket = (marketplaceClaimId || "").trim()
+    if (!ticket) return { supported: true, statusText: "", note: "Empty Myntra ticket reference; nothing to read." }
+    try {
+      let text = await this.openTicketPage(ticket)
+      // Signed in, an unknown ticket shows "No orders found"; only a page with neither means the session is gone.
+      if (!text.includes("Ticket Number") && !/No orders found/i.test(text)) {
+        const login = await completePortalLogin(this.browser, {
+          marketplace: this.marketplaceName,
+          portalUrl: resolvePortalLoginUrl(this.marketplaceName, this.job.portalUrl || "https://partners.myntrainfo.com/"),
+          username: this.job.credentials?.username || "",
+          password: this.job.credentials?.password || "",
+          failFastOnManualPrompt: true,
+          waitMs: 8000,
+        })
+        if (!login.ok) {
+          return { supported: true, statusText: "", loginRequired: true, note: `${this.marketplaceName} session expired; sign in again to check ticket status.` }
+        }
+        text = await this.openTicketPage(ticket)
+      }
+      const read = readMyntraSpfTicketStatus(text, ticket)
+      if (!read.status) {
+        return {
+          supported: true,
+          statusText: "",
+          note: read.shown
+            ? `${this.marketplaceName} ticket ${ticket} shows "${read.shown}" where its status should be; check it on the SPF page.`
+            : `No SPF ticket ${ticket} on this ${this.marketplaceName} account.`,
+        }
+      }
+      const shot = path.join(this.workDir, `spf-ticket-${ticket.replace(/[^0-9a-z]+/gi, "")}.png`)
+      await this.browser.captureScreenshot(shot)
+      return { supported: true, statusText: read.status, screenshotPath: shot, note: `Ticket ${ticket} read from its ${this.marketplaceName} SPF page.` }
+    } catch (err) {
+      return { supported: true, statusText: "", note: `${this.marketplaceName} ticket status check failed: ${err instanceof Error ? err.message : String(err)}` }
     }
   }
+
+  /** Opens the ticket's page and waits (up to about 15 s) for its "Ticket Number" heading; returns the page text. */
+  private async openTicketPage(ticket: string): Promise<string> {
+    await this.browser.navigate(myntraSpfTicketUrl(ticket))
+    let text = ""
+    for (let i = 0; i < 15; i++) {
+      await this.delay(1000)
+      text = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
+      if (text.includes("Ticket Number") || /No orders found/i.test(text)) break
+    }
+    return text
+  }
+}
+
+/** Status words on the Partner Portal's SPF page and its claim tracker (seen 2026-12-05). */
+export const MYNTRA_SPF_STATUSES = [
+  "In Review",
+  "Rejected",
+  "Approved",
+  "Paid",
+  "Awaiting Seller Response",
+  "Awaiting Agent Response",
+  "Dispute Opened",
+] as const
+
+export function myntraSpfTicketUrl(ticket: string): string {
+  return `https://partners.myntrainfo.com/SPF?ticketId=${encodeURIComponent(ticket)}`
+}
+
+/** The line under "Ticket Number: <ticket>": a known status word, or what the page shows there instead. */
+export function readMyntraSpfTicketStatus(text: string, ticket: string): { status: string | null; shown: string | null } {
+  const escaped = ticket.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+  const shown = text.match(new RegExp(`Ticket Number:\\s*${escaped}\\s*\\n\\s*([^\\n]+)`, "i"))?.[1]?.trim() || null
+  if (!shown) return { status: null, shown: null }
+  const status = MYNTRA_SPF_STATUSES.find((word) => word.toLowerCase() === shown.toLowerCase()) || null
+  return { status, shown }
 }

@@ -55,7 +55,7 @@ describe("ticket status reader contract", () => {
   // Until a marketplace implements checkClaimStatus(), the engine must say so
   // rather than guess a ticket state. The server stops the follow-up on that
   // answer, so a wrong "supported: true" would silently close live tickets.
-  for (const marketplace of ["Flipkart", "Amazon", "Myntra VB", "Myntra EJ", "Ajio"]) {
+  for (const marketplace of ["Amazon", "Ajio"]) {
     it(`${marketplace} does not advertise a status reader it has not built`, async () => {
       const engine = getAutomationEngine(
         marketplace,
@@ -86,4 +86,22 @@ describe("ticket status reader contract", () => {
     assert.equal(empty.supported, true)
     assert.equal(empty.statusText, "")
   })
+
+  // Built from the live SPF pages on 2026-12-05 (desktop-agent/spf-status-readers.test.ts).
+  for (const marketplace of ["Flipkart", "Myntra VB", "Myntra EJ"]) {
+    it(`${marketplace} overrides checkClaimStatus with its SPF page reader`, async () => {
+      const { BaseMarketplaceAutomation } = await import("./src/marketplaces/base-automation.js")
+      const engine = getAutomationEngine(
+        marketplace,
+        {} as never,
+        followUpExecutionBundle({ claimId: 1, marketplace, accountName: "SYN", portalUrl: "" }),
+        new Map(),
+        ".",
+      )
+      assert.notEqual(Object.getPrototypeOf(engine).checkClaimStatus, BaseMarketplaceAutomation.prototype.checkClaimStatus)
+      const empty = await engine.checkClaimStatus("")
+      assert.equal(empty.supported, true)
+      assert.equal(empty.statusText, "")
+    })
+  }
 })
