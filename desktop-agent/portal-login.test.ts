@@ -19,6 +19,14 @@ test("a saved supplier session is read back from the profile folder", () => {
   assert.equal(readSessionSavedAt(dir), "2026-10-16T12:00:00.000Z")
 })
 
+test("isPortalLoggedIn: Myntra's public landing page on the portal host is not a signed-in panel", () => {
+  const landing = "Sell On Myntra\nSuccess Stories\nServices\nFAQs\nLOGIN\nREGISTER\nENROLL NOW"
+  assert.equal(isPortalLoggedIn("Myntra VB", "https://partners.myntrainfo.com/", landing, false), false)
+  assert.equal(isPortalLoggedIn("Myntra EJ", "https://partners.myntrainfo.com/SPF?ticketId=10000001", landing, false), false)
+  const dashboard = "FBM/PPMP/MDirect\nPartner Portal\nHome\nOrders & Returns\nSeller Protection Fund"
+  assert.equal(isPortalLoggedIn("Myntra VB", "https://partners.myntrainfo.com/Dashboard?tab=overview", dashboard, false), true)
+})
+
 test("isPortalLoggedIn correctly recognizes Meesho supplier panel states", () => {
   // Logged-in Meesho experiences
   assert.equal(

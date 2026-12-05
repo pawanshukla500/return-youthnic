@@ -53,7 +53,8 @@ export function resolvePortalLoginUrl(accountName: string, portalUrl: string): s
   if (accountName.toLowerCase().includes("meesho")) {
     if (!url || url.includes("/panel/v2/new/returns/claims")) return MEESHO_LOGIN_URL
   }
-  return url
+  // Older Flipkart logins saved "#dashboard/returns-v2", a 404 on the live Seller Hub; Test Login uses this too.
+  return url.replace("#dashboard/returns-v2", "#dashboard/returnsV2")
 }
 
 export function portalLoginSavePayload(row: PortalLoginRow, username?: string, password?: string): Record<string, unknown> {
@@ -438,7 +439,9 @@ export function isPortalLoggedIn(marketplace: string, url: string, text: string 
       !lowerUrl.includes("accounts.myntra.com")
     const hasPartnerContext =
       text.includes("Partner Portal") || text.includes("Returns") || text.includes("Services") || text.includes("Dashboard")
-    return inPanel || hasPartnerContext
+    // A signed-out visit lands on the public landing page on the same host: LOGIN and REGISTER buttons, no portal header.
+    const publicLanding = /\bLOGIN\b/.test(text) && /\bREGISTER\b/.test(text) && !text.includes("Partner Portal")
+    return (inPanel || hasPartnerContext) && !publicLanding
   }
   return text.length > 80
 }

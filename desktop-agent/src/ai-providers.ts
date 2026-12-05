@@ -1,7 +1,7 @@
 /**
  * AI Center provider catalog + adapters (M6).
  *
- * Six independent LLM providers reachable directly from the privileged desktop
+ * Seven independent LLM providers reachable directly from the privileged desktop
  * process — no Vercel hosting, no paid gateway required. The existing
  * authenticated gateway (`GatewayProvider` in ai-assistant.ts) stays as an
  * optional seventh mode.
@@ -21,7 +21,7 @@
  * provider confirmation via Test Connection / model discovery.
  */
 
-export type ProviderId = "meta" | "openai" | "kimi" | "anthropic" | "google" | "zai" | "gateway"
+export type ProviderId = "meta" | "openai" | "kimi" | "anthropic" | "google" | "zai" | "deepseek" | "gateway"
 
 export type ErrorCategory =
   | "authentication"
@@ -77,7 +77,7 @@ export type ProviderCatalogEntry = {
 }
 
 /** Versioned catalog: bump CATALOG_VERSION when models/pricing change. */
-export const PROVIDER_CATALOG_VERSION = 2
+export const PROVIDER_CATALOG_VERSION = 3
 
 export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
   {
@@ -194,6 +194,23 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
     pricing: {
       "glm-4-flash": { inputPer1M: null, outputPer1M: null, provenance: "Unknown — see Z.ai pricing page" },
       "glm-5.3-flash": { inputPer1M: null, outputPer1M: null, provenance: "Unknown — operator-requested ID, pricing unconfirmed" },
+    },
+  },
+  {
+    // The claim agent's first choice for replies and appeals (claim-agent/models.ts); its key is saved here.
+    id: "deepseek",
+    name: "DeepSeek",
+    baseUrl: "https://api.deepseek.com",
+    apiKeyEnv: "DEEPSEEK_API_KEY",
+    docUrl: "https://api-docs.deepseek.com/",
+    transport: "openai-compatible",
+    discovery: { kind: "models-endpoint", path: "/models" },
+    defaultModel: "deepseek-flash",
+    models: [
+      { id: "deepseek-flash", label: "DeepSeek Flash (claim agent default)", verified: false, strengths: ["claim-rejection", "response-drafting", "cost-aware"], supportsTools: true, supportsReasoning: false },
+    ],
+    pricing: {
+      "deepseek-flash": { inputPer1M: 0.15, outputPer1M: 0.6, provenance: "DeepSeek pricing page 2026-12-04, off-peak rate; peak hours bill double — estimate, provider bills" },
     },
   },
 ]

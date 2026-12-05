@@ -27,9 +27,11 @@ function openAiOk(text = "SYN-OK", usage: Record<string, unknown> = { prompt_tok
   return async () => jsonResponse(200, { choices: [{ message: { content: text } }], usage })
 }
 
-test("catalog is versioned, covers six providers, and marks operator-requested IDs unverified", () => {
-  assert.equal(PROVIDER_CATALOG_VERSION, 2)
-  assert.deepEqual(PROVIDER_CATALOG.map((e) => e.id).sort(), ["anthropic", "google", "kimi", "meta", "openai", "zai"])
+test("catalog is versioned, covers seven providers, and marks operator-requested IDs unverified", () => {
+  assert.equal(PROVIDER_CATALOG_VERSION, 3)
+  assert.deepEqual(PROVIDER_CATALOG.map((e) => e.id).sort(), ["anthropic", "deepseek", "google", "kimi", "meta", "openai", "zai"])
+  // DeepSeek holds the claim agent's key; its default is the agent's default model.
+  assert.equal(catalogEntry("deepseek")?.defaultModel, "deepseek-flash")
   for (const entry of PROVIDER_CATALOG) {
     assert.ok(entry.baseUrl.startsWith("https://"), entry.id)
     assert.ok(entry.models.length > 0, entry.id)

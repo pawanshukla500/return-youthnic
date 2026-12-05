@@ -80,8 +80,13 @@ export function extractFlipkartIncidentId(url: string, text: string, orderNumber
     known.add(digits)
   }
 
-  // Common Flipkart Incident patterns: IN1234567890, SPF-123456
-  const incidentMatch = text.match(/\b(IN\d{8,16}|SPF[-_]?\d{6,14})\b/i) || url.match(/\b(IN\d{8,16}|SPF[-_]?\d{6,14})\b/i)
+  // The SPF Claim ID (a 23-digit number, e.g. "Claim ID 20261203200447640461157") is what the SPF Claims page
+  // searches by, so the ticket follow-up can read it; it wins over the Incident ID in Flipkart's message.
+  const claimIdMatch = text.match(/claim\s*id\s*[:\-#]?\s*(\d{20,25})(?!\d)/i)
+  if (claimIdMatch && claimIdMatch[1] && !known.has(claimIdMatch[1])) return claimIdMatch[1]
+
+  // Incident IDs: "IN" + 19-20 digits on the live portal (IN26120320044849411718); older short forms still match.
+  const incidentMatch = text.match(/\b(IN\d{8,22}|SPF[-_]?\d{6,14})\b/i) || url.match(/\b(IN\d{8,22}|SPF[-_]?\d{6,14})\b/i)
   if (incidentMatch && incidentMatch[1]) {
     return incidentMatch[1].toUpperCase()
   }
@@ -161,7 +166,7 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       }
     }
 
-    const portalUrl = resolvePortalLoginUrl("Flipkart", this.job.portalUrl || "https://seller.flipkart.com/index.html#dashboard/returns-v2")
+    const portalUrl = resolvePortalLoginUrl("Flipkart", fixFlipkartPortalUrl(this.job.portalUrl || FLIPKART_RETURNS_URL))
     logger.info(`Starting Flipkart SPF automation for Job #${this.job.jobId} (Order: ${this.job.claim.orderNumber}, Action: ${action})...`)
 
     // Fill-only login through the shared flow: the saved ID and password are typed, a person clicks Log in, and the
@@ -381,10 +386,154 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     }
   }
 
-  async checkClaimStatus(_marketplaceClaimId: string): Promise<ClaimStatusCheckResult> {
-    return {
-      supported: false,
-      reason: `Automated ticket status check is not implemented for ${this.marketplaceName} yet (live verification pending).`,
+  /**
+   * Reads one SPF claim on the SPF Claims page. A search by claim ID puts it in exactly one status bucket (the
+   * bucket's own words are the status); an approved or not-approved claim's details panel adds the amount or
+   * Flipkart's reason.
+   */
+  async checkClaimStatus(marketplaceClaimId: string): Promise<ClaimStatusCheckResult> {
+    const claimId = (marketplaceClaimId || "").trim()
+    if (!claimId) return { supported: true, statusText: "", note: "Empty Flipkart claim reference; nothing to read." }
+    try {
+      // The Seller Hub is one page app: until the search for this claim has run, the cards show the previous claim's
+      // or the whole account's counts. A reading counts only with this claim on the page, or with every count at 0.
+      const searched = (t: string) => {
+        const search = readFlipkartSpfSearch(t)
+        return search.found === "none" || (search.found !== "unreadable" && t.includes(claimId))
+      }
+      let text = await this.openSpfPage(flipkartSpfClaimUrl(claimId), searched)
+      if (readFlipkartSpfSearch(text).found === "unreadable") {
+        const login = await completePortalLogin(this.browser, {
+          marketplace: "Flipkart",
+          portalUrl: resolvePortalLoginUrl("Flipkart", fixFlipkartPortalUrl(this.job.portalUrl || FLIPKART_RETURNS_URL)),
+          username: this.job.credentials?.username || "",
+          password: this.job.credentials?.password || "",
+          failFastOnManualPrompt: true,
+          waitMs: 8000,
+        })
+        if (!login.ok) {
+          return { supported: true, statusText: "", loginRequired: true, note: "Flipkart session expired; sign in again to check claim status." }
+        }
+        text = await this.openSpfPage(flipkartSpfClaimUrl(claimId), searched)
+        if (readFlipkartSpfSearch(text).found === "unreadable") {
+          return { supported: true, statusText: "", loginRequired: true, note: "Flipkart session expired; sign in again to check claim status." }
+        }
+      }
+      if (!searched(text)) {
+        return { supported: true, statusText: "", note: `The Flipkart SPF Claims page did not show claim ${claimId}; check it there.` }
+      }
+      const search = readFlipkartSpfSearch(text)
+      if (search.found === "unreadable") {
+        return { supported: true, statusText: "", note: "The Flipkart SPF Claims page did not load its status counts." }
+      }
+      if (search.found === "none") {
+        return { supported: true, statusText: "", note: `No SPF claim matches ${claimId} on this Flipkart account.` }
+      }
+      if (search.found === "many") {
+        return { supported: true, statusText: "", note: `${claimId} matches more than one SPF claim; check it on the SPF Claims page.` }
+      }
+      const shot = path.join(this.workDir, `spf-claim-${claimId.replace(/[^0-9a-z]+/gi, "")}.png`)
+      if (search.found === "auto_approved") {
+        await this.browser.captureScreenshot(shot)
+        return { supported: true, statusText: "Auto approved", screenshotPath: shot, note: `Claim ${claimId} is in Flipkart's auto-approved (FBF) list.` }
+      }
+      if (search.found !== "one") return { supported: true, statusText: "", note: `Claim ${claimId} could not be read on the SPF Claims page.` }
+      const bucket = search.bucket
+      let statusText = bucket.label
+      let note = `Claim ${claimId} read from the Flipkart SPF Claims page.`
+      if (bucket.status === "AUTO_CLOSE") {
+        // Flipkart closed it because nobody answered; the reason wording is what the server's rules read as final.
+        statusText = `${bucket.label} | Reason: closed without a seller response`
+      }
+      if (bucket.status === "APPROVED" || bucket.status === "REJECTED") {
+        const details = readFlipkartSpfDetails(
+          await this.openSpfPage(flipkartSpfClaimUrl(claimId, bucket.status, true), (t) => t.includes("Claim Details") && t.includes(claimId)),
+        )
+        if (bucket.status === "APPROVED") {
+          note = [details.approvedAmount && `Final Approved Amount: ${details.approvedAmount}`, details.approvalReason && `Approval Reason: ${details.approvalReason}`]
+            .filter(Boolean)
+            .join(" · ") || note
+        } else if (details.latestMessage) {
+          statusText = `${bucket.label} | Reason: ${details.latestMessage}`
+          note = `Rejected: ${details.latestMessage}`
+        }
+      }
+      await this.browser.captureScreenshot(shot)
+      return { supported: true, statusText, screenshotPath: shot, note }
+    } catch (err) {
+      return { supported: true, statusText: "", note: `Flipkart claim status check failed: ${err instanceof Error ? err.message : String(err)}` }
     }
   }
+
+  /** Opens a Seller Hub page and waits (up to about 15 s) until its text satisfies `ready`; returns the text. */
+  private async openSpfPage(url: string, ready: (text: string) => boolean): Promise<string> {
+    await this.browser.navigate(url)
+    let text = ""
+    for (let i = 0; i < 15; i++) {
+      await this.delay(1000)
+      text = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
+      if (ready(text)) break
+    }
+    return text
+  }
+}
+
+/** The live Seller Hub pages (seen 2026-12-05). "#dashboard/returns-v2", saved on older logins, is a 404. */
+export const FLIPKART_RETURNS_URL = "https://seller.flipkart.com/index.html#dashboard/returnsV2"
+export const FLIPKART_SPF_URL = "https://seller.flipkart.com/index.html#dashboard/payments/spf"
+
+export function fixFlipkartPortalUrl(url: string): string {
+  return url.replace("#dashboard/returns-v2", "#dashboard/returnsV2")
+}
+
+/** The SPF Claims status cards, in page order, with the page's own filter value for each. */
+export const FLIPKART_SPF_BUCKETS: ReadonlyArray<{ label: string; status: string }> = [
+  { label: "Awaiting your Response", status: "SELLER_PENDING" },
+  { label: "Processing", status: "PROCESSING" },
+  { label: "Approved", status: "APPROVED" },
+  { label: "Closed for No Response", status: "AUTO_CLOSE" },
+  { label: "Not Approved", status: "REJECTED" },
+]
+
+/** The SPF Claims page searched for one claim; `openDetails` also opens that claim's details panel. */
+export function flipkartSpfClaimUrl(claimId: string, status = "PROCESSING", openDetails = false): string {
+  const query = {
+    claim: { claim_id: openDetails ? claimId : "" },
+    filter: { search: claimId, searchOption: "", status },
+    pagination: { page_size: 10, starting_page: 1 },
+    createClaim: { type: "", value: "" },
+    searchClaim: { open: false, searchMode: false, searchText: "" },
+    claimsRefresh: false,
+  }
+  return `${FLIPKART_SPF_URL}?query=${encodeURIComponent(JSON.stringify(query))}`
+}
+
+export type FlipkartSpfSearch =
+  | { found: "unreadable" | "none" | "many" | "auto_approved" }
+  | { found: "one"; bucket: { label: string; status: string } }
+
+/** Reads the status cards ("1\nApproved") after a claim search; only a page showing all five counts is read. */
+export function readFlipkartSpfSearch(text: string): FlipkartSpfSearch {
+  const counts: Array<{ label: string; status: string; count: number }> = []
+  for (const bucket of FLIPKART_SPF_BUCKETS) {
+    const match = text.match(new RegExp(`(?:^|\\n)\\s*(\\d+)\\s*\\n\\s*${bucket.label}\\s*(?=\\n|$)`, "i"))
+    if (!match) return { found: "unreadable" }
+    counts.push({ ...bucket, count: Number(match[1]) })
+  }
+  const held = counts.filter((bucket) => bucket.count > 0)
+  if (held.length === 1 && held[0].count === 1) return { found: "one", bucket: { label: held[0].label, status: held[0].status } }
+  if (held.length > 0) return { found: "many" }
+  const autoApproved = Number(text.match(/Auto approved\s*\((\d+)\)/i)?.[1] || 0)
+  return autoApproved > 0 ? { found: "auto_approved" } : { found: "none" }
+}
+
+/** The claim details panel: final approved amount, approval reason, and Flipkart's latest message (its reason). */
+export function readFlipkartSpfDetails(text: string): { approvedAmount: string; approvalReason: string; latestMessage: string } {
+  const approvedAmount = (text.match(/Final Approved Amount:\s*(₹\s*[\d,]+(?:\.\d+)?)/i)?.[1] || "").replace(/\s+/g, "")
+  const approvalReason = (text.match(/Approval Reason:\s*\n?\s*([^\n]+)/i)?.[1] || "").trim()
+  const greeting = Math.max(text.lastIndexOf("Dear Seller"), text.lastIndexOf("Dear Sir/Ma'am"))
+  const latestMessage = greeting >= 0
+    ? text.slice(greeting).replace(/^Dear (?:Seller|Sir\/Ma'am),?/i, "").replace(/\s+/g, " ").trim().slice(0, 300)
+    : ""
+  return { approvedAmount, approvalReason, latestMessage }
 }

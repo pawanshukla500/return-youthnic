@@ -7,6 +7,7 @@ import { pipeline } from "node:stream/promises"
 import { loadAgentConfig, saveAgentConfig, type AgentConfig } from "./config.js"
 import { operatorAuthorization } from "./operator-session.js"
 import { logger } from "./logger.js"
+import type { DecisionPost, PendingBatch } from "./claim-agent/worker.js"
 
 export type JobPollResult = {
   hasJob: boolean
@@ -277,6 +278,42 @@ export class AgentBackendClient {
       logger.error("Failed to report follow-up result:", err)
       throw err
     }
+  }
+
+  /**
+   * Claim agent: ticket readings in this agent's scope that have no decision yet, with their memory and the
+   * server's budget and spend. Null when the server cannot be reached or does not have the route yet.
+   */
+  async claimAgentPending(limit: number): Promise<PendingBatch | null> {
+    if (!this.isRegistered && !(await this.register())) return null
+    try {
+      const url = `${this.config.backendUrl}/api/automation/claim-agent/pending?limit=${Math.max(1, Math.floor(limit))}`
+      const res = await this.fetchWithTimeout(url, {
+        headers: { "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey },
+      })
+      if (!res.ok) {
+        if (res.status === 401) this.isRegistered = false
+        logger.debug(`Claim agent: pending readings answered HTTP ${res.status}.`)
+        return null
+      }
+      const body = (await res.json().catch(() => null)) as PendingBatch | null
+      return body && Array.isArray(body.tickets) && body.budget && body.spent ? body : null
+    } catch (err) {
+      logger.debug("Claim agent: pending readings could not be read:", err)
+      return null
+    }
+  }
+
+  /** Claim agent: store one decision. True when stored; false when another writer already decided that reading. */
+  async claimAgentSubmit(post: DecisionPost): Promise<boolean> {
+    const res = await this.fetchWithTimeout(`${this.config.backendUrl}/api/automation/claim-agent/decisions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey },
+      body: JSON.stringify(post),
+    })
+    if (!res.ok) throw new Error(`Decision not stored (HTTP ${res.status}).`)
+    const body = (await res.json().catch(() => null)) as { saved?: unknown } | null
+    return body?.saved === true
   }
 
   /** Approved recovery procedures in this agent's scope, for the local memory cache sync. */
