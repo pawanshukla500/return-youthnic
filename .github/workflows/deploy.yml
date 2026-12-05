@@ -106,6 +106,13 @@ jobs:
           WHATSAPP_TAG_USER_LID: ${{ secrets.WHATSAPP_TAG_USER_LID || '' }}
           WHATSAPP_TAG_USER_NAME: ${{ secrets.WHATSAPP_TAG_USER_NAME || '' }}
           SENTRY_DSN: ${{ secrets.SENTRY_DSN || vars.SENTRY_DSN || 'https://6be0da3edbd48f45d0b35f15e290e6e5@o4512423893925888.ingest.de.sentry.io/4512423934558288' }}
+          # Central claim agent (Claim-Agent container). A blank key leaves the server's value in place.
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY || '' }}
+          ZAI_API_KEY: ${{ secrets.ZAI_API_KEY || '' }}
+          META_API_KEY: ${{ secrets.META_API_KEY || '' }}
+          AGENT_ALLOW_CONTRIBUTOR_MODELS: ${{ vars.AGENT_ALLOW_CONTRIBUTOR_MODELS || '' }}
+          AGENT_DAILY_BUDGET_USD: ${{ vars.AGENT_DAILY_BUDGET_USD || '' }}
+          AGENT_MONTHLY_BUDGET_USD: ${{ vars.AGENT_MONTHLY_BUDGET_USD || '' }}
           PORT: ${{ vars.PORT || '3001' }}
           NODE_ENV: 'production'
         run: |
@@ -143,6 +150,12 @@ jobs:
           WHATSAPP_TAG_USER_LID=${WHATSAPP_TAG_USER_LID}
           WHATSAPP_TAG_USER_NAME=${WHATSAPP_TAG_USER_NAME}
           SENTRY_DSN=${SENTRY_DSN}
+          DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}
+          ZAI_API_KEY=${ZAI_API_KEY}
+          META_API_KEY=${META_API_KEY}
+          AGENT_ALLOW_CONTRIBUTOR_MODELS=${AGENT_ALLOW_CONTRIBUTOR_MODELS}
+          AGENT_DAILY_BUDGET_USD=${AGENT_DAILY_BUDGET_USD}
+          AGENT_MONTHLY_BUDGET_USD=${AGENT_MONTHLY_BUDGET_USD}
           EOF
 
           mkdir -p /tmp/certs
