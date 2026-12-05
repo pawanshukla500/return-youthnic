@@ -14,6 +14,7 @@ import {
   readFlipkartSpfSearch,
 } from "./src/marketplaces/flipkart.js"
 import { MyntraAutomation, myntraSpfTicketUrl, readMyntraSpfTicketStatus } from "./src/marketplaces/myntra.js"
+import { resolvePortalLoginUrl } from "./src/portal-login.js"
 
 const CLAIM = "20990101000000000000001"
 
@@ -99,6 +100,9 @@ describe("Flipkart SPF page readers", () => {
 
   it("replaces the 404 returns address saved on older logins and builds the claim URL", () => {
     assert.equal(fixFlipkartPortalUrl("https://seller.flipkart.com/index.html#dashboard/returns-v2"), "https://seller.flipkart.com/index.html#dashboard/returnsV2")
+    // Test Login, filing and status checks all resolve the saved address here.
+    assert.equal(resolvePortalLoginUrl("Flipkart", "https://seller.flipkart.com/index.html#dashboard/returns-v2"), "https://seller.flipkart.com/index.html#dashboard/returnsV2")
+    assert.equal(resolvePortalLoginUrl("Flipkart", "https://seller.flipkart.com/index.html#dashboard/payments/spf"), "https://seller.flipkart.com/index.html#dashboard/payments/spf")
     const query = JSON.parse(decodeURIComponent(flipkartSpfClaimUrl(CLAIM, "APPROVED", true).split("query=")[1]))
     assert.equal(query.filter.search, CLAIM)
     assert.equal(query.filter.status, "APPROVED")
