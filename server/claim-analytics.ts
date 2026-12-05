@@ -143,7 +143,7 @@ function allClaimsCte(scope: AccountScope, params: unknown[]): string {
       UNION ALL
       SELECT er.marketplace_id,
              (rs.scanned_at AT TIME ZONE 'Asia/Kolkata')::date,
-             CASE ct.status WHEN 'Approved' THEN 'approved' WHEN 'Rejected' THEN 'rejected' ELSE 'submitted' END,
+             CASE ct.status WHEN 'Approved' THEN 'approved' WHEN 'Rejected' THEN 'rejected' WHEN 'Draft' THEN 'open' ELSE 'submitted' END,
              0, 0, 0
       FROM claim_tickets ct
       JOIN receipt_scans rs ON rs.id = ct.receipt_scan_id

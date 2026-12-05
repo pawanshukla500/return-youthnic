@@ -164,17 +164,36 @@ test("db: claims count in the month they were raised, by their queue outcome", {
   await claim("A3", "submitted", "2001-04-20T10:00:00+05:30", 25)
   await claim("A4", "ready_for_claim", "2001-04-30T23:30:00+05:30", 10) // still 30 April in India
   await claim("M1", "approved", "2001-03-15T10:00:00+05:30", 70)
+  // Register tickets from before the claims table count on their scan day: a draft was never filed.
+  const ticket = async (label: string, status: string, scannedAt: string) => {
+    const er = await pool.query(
+      `INSERT INTO expected_returns (tracking_id, marketplace_id, order_number, courier_id, return_type, matched_from)
+       VALUES ($1, $2, $3, $4, 'Customer Return', 'SYN') RETURNING id`,
+      [`SYN-${run}-${label}-AWB`, ajioId, `SYN-${run}-${label}-ORD`, Number(courier.rows[0].id)],
+    )
+    const scan = await pool.query(
+      `INSERT INTO receipt_scans (expected_return_id, scanned_by, scanned_time_label, outcome, issue_label, status, scanned_at)
+       VALUES ($1, $2, 'SYN', 'issue', 'SYN damaged', 'Raised', $3::timestamptz) RETURNING id`,
+      [Number(er.rows[0].id), actorId, scannedAt],
+    )
+    await pool.query(
+      `INSERT INTO claim_tickets (receipt_scan_id, ticket_code, status, created_by) VALUES ($1, $2, $3, $4)`,
+      [Number(scan.rows[0].id), `SYN-${run}-${label}-TKT`, status, actorId],
+    )
+  }
+  await ticket("T1", "Draft", "2001-04-15T10:00:00+05:30")
+  await ticket("T2", "Raised", "2001-04-16T10:00:00+05:30")
 
   const result = await loadClaimAnalytics(pool, scope, input, "2001-05-10")
   const diff = (key: "raised" | "approved" | "rejected" | "submitted" | "open" | "claimValue") => result.current[key] - before.current[key]
   assert.deepEqual(
     { raised: diff("raised"), approved: diff("approved"), rejected: diff("rejected"), submitted: diff("submitted"), open: diff("open"), value: diff("claimValue") },
-    { raised: 4, approved: 1, rejected: 1, submitted: 1, open: 1, value: 185 },
+    { raised: 6, approved: 1, rejected: 1, submitted: 2, open: 2, value: 185 },
   )
   assert.equal(result.previous.raised - before.previous.raised, 1, "March is the comparison period")
   const april = result.months.find((m) => m.month === "2001-04")
   const aprilBefore = before.months.find((m) => m.month === "2001-04")
-  assert.equal((april?.raised ?? 0) - (aprilBefore?.raised ?? 0), 4)
+  assert.equal((april?.raised ?? 0) - (aprilBefore?.raised ?? 0), 6)
   assert.equal(result.marketplaces.length, 1)
   assert.equal(result.marketplaces[0].name, "Ajio")
 })
