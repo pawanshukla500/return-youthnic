@@ -887,12 +887,28 @@ export type ClaimFollowUp = {
   lastStatusText: string
 }
 
+/** The central claim agent's latest decision for a ticket (server/claim-agent). Drafts are never sent by the agent. */
+export type ClaimAgentDecision = {
+  action: "wait" | "reply" | "appeal" | "operator" | "close"
+  decidedBy: string
+  rationale: string
+  draftText: string
+  missing: string[]
+  statusText: string
+  provider: string
+  model: string
+  costUsd: number
+  outcome: string
+  createdAt: string
+}
+
 export type ClaimDetail = ClaimRow & {
   media: ClaimMediaRow[]
   history: ClaimStatusHistoryRow[]
   evidenceComplete: boolean
   missingEvidence: string[]
   followUp?: ClaimFollowUp | null
+  agentDecision?: ClaimAgentDecision | null
 }
 
 export type ClaimScanSearchRow = {

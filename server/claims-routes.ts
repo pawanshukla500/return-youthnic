@@ -30,6 +30,8 @@ import { getPool } from "./db.js"
 import { publishChange } from "./live.js"
 import { writeZip } from "./zip-stream.js"
 import { actorOf, requireAdmin, requireSupervisorOrAdmin, scopeOf, sendError } from "./http.js"
+import { budgetFromEnv, configuredModels } from "./claim-agent/models.js"
+import { agentActivity, latestAgentDecision, spentUsd } from "./claim-agent/store.js"
 import {
   addClaimMedia,
   addTemplateField,
@@ -191,7 +193,25 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
       const id = positiveId(req.params.id)
       if (!id) return next()
       const claim = await getClaim(getPool(), scopeOf(req), id)
-      res.json({ claim: { ...claim, followUp: await getClaimFollowUp(getPool(), scopeOf(req), id) } })
+      const [followUp, agentDecision] = await Promise.all([
+        getClaimFollowUp(getPool(), scopeOf(req), id),
+        latestAgentDecision(getPool(), scopeOf(req), id),
+      ])
+      res.json({ claim: { ...claim, followUp, agentDecision } })
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  // Central claim agent overview (Admin): which models the server can call, spend against budget, recent decisions.
+  app.get("/api/admin/claim-agent", requireUser, requireAdmin, async (_req, res, next) => {
+    try {
+      const [spent, activity] = await Promise.all([spentUsd(getPool()), agentActivity(getPool())])
+      res.json({
+        models: configuredModels().map((m) => ({ provider: m.provider, model: m.model })),
+        budget: { ...budgetFromEnv(), spent },
+        ...activity,
+      })
     } catch (error) {
       sendError(res, error, next)
     }

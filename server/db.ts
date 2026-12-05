@@ -30,6 +30,7 @@ const SCHEMA_VERSION = 1
 //                            schema-claim-automation.sql so its Meesho fields reach every Meesho template on one apply
 //  schema-vms.sql           VMS catalogue sync run log (read-only source, local product_master target)
 //  schema-return-tracking.sql Return Tracking & marketplace SPF claim aging (referenced by scan saves)
+//  schema-claim-agent.sql   Central claim agent decisions and per-claim AI cost (after the follow-up and AI tables)
 export const SCHEMA_FILES = [
   "schema.sql",
   "schema-import.sql",
@@ -49,6 +50,7 @@ export const SCHEMA_FILES = [
   "schema-ai-tasks.sql",
   "schema-ai-center.sql",
   "schema-return-tracking.sql",
+  "schema-claim-agent.sql",
 ] as const
 
 // History tables whose rows must never be destroyed by any code path. Listed here so they cannot silently
@@ -76,6 +78,7 @@ const HISTORY_TABLES = [
   "claim_status_history",
   "claim_automation_jobs",
   "claim_automation_follow_ups",
+  "claim_agent_decisions",
 ] as const
 
 // Reads every schema file and refuses to apply them if any contain a destructive statement against a

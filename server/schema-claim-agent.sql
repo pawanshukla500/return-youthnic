@@ -1,0 +1,36 @@
+-- Central claim agent (orchestration only). The desktop still does every marketplace action; the agent reads
+-- the ticket readings the desktop reports and records its next-step decision and any draft reply or appeal.
+-- A person reviews every draft. Additive only: IF NOT EXISTS, no drops.
+
+CREATE TABLE IF NOT EXISTS claim_agent_decisions (
+  id serial PRIMARY KEY,
+  follow_up_id integer NOT NULL REFERENCES claim_automation_follow_ups(id) ON DELETE RESTRICT,
+  claim_id integer NOT NULL REFERENCES claims(id) ON DELETE RESTRICT,
+  check_count integer NOT NULL,
+  status_text text NOT NULL DEFAULT '',
+  normalized_status text NOT NULL DEFAULT '',
+  action text NOT NULL,
+  decided_by text NOT NULL DEFAULT 'rules',
+  draft_text text NOT NULL DEFAULT '',
+  rationale text NOT NULL DEFAULT '',
+  missing jsonb NOT NULL DEFAULT '[]',
+  similar_claim_ids integer[] NOT NULL DEFAULT '{}',
+  procedure_ids integer[] NOT NULL DEFAULT '{}',
+  provider text NOT NULL DEFAULT '',
+  model text NOT NULL DEFAULT '',
+  cost_usd numeric NOT NULL DEFAULT 0,
+  outcome text NOT NULL DEFAULT '',
+  outcome_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT claim_agent_decisions_action_check CHECK (action IN ('wait', 'reply', 'appeal', 'operator', 'close')),
+  CONSTRAINT claim_agent_decisions_decided_by_check CHECK (decided_by IN ('rules', 'model'))
+);
+
+-- One decision per ticket reading, so a restart or a second agent never decides the same reading twice.
+CREATE UNIQUE INDEX IF NOT EXISTS claim_agent_decisions_reading_uidx ON claim_agent_decisions (follow_up_id, check_count);
+CREATE INDEX IF NOT EXISTS claim_agent_decisions_claim_idx ON claim_agent_decisions (claim_id);
+CREATE INDEX IF NOT EXISTS claim_agent_decisions_created_idx ON claim_agent_decisions (created_at);
+
+-- Per-claim AI cost. 0 means the call was not for one claim (a connection test, a desktop call).
+ALTER TABLE ai_provider_usage ADD COLUMN IF NOT EXISTS claim_id integer NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS ai_provider_usage_claim_idx ON ai_provider_usage (claim_id) WHERE claim_id > 0;
