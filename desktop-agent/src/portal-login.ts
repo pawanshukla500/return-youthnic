@@ -53,7 +53,8 @@ export function resolvePortalLoginUrl(accountName: string, portalUrl: string): s
   if (accountName.toLowerCase().includes("meesho")) {
     if (!url || url.includes("/panel/v2/new/returns/claims")) return MEESHO_LOGIN_URL
   }
-  return url
+  // Older Flipkart logins saved "#dashboard/returns-v2", a 404 on the live Seller Hub; Test Login uses this too.
+  return url.replace("#dashboard/returns-v2", "#dashboard/returnsV2")
 }
 
 export function portalLoginSavePayload(row: PortalLoginRow, username?: string, password?: string): Record<string, unknown> {
