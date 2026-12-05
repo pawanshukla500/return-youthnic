@@ -76,6 +76,26 @@ test("portal ticket text maps to one normalized state", () => {
   }
 })
 
+test("the Flipkart and Myntra SPF status words read as the portal means them", () => {
+  const cases: Array<[string, string]> = [
+    // Flipkart SPF Claims status cards (desktop-agent/src/marketplaces/flipkart.ts)
+    ["Awaiting your Response", "under_review"],
+    ["Processing", "under_review"],
+    ["Approved", "approved"],
+    ["Auto approved", "approved"],
+    ["Closed for No Response", "rejected"],
+    ["Not Approved | Reason: We Regret To Inform You That Your Claim Has Not Been Approved.", "rejected"],
+    // Myntra SPF ticket statuses (desktop-agent/src/marketplaces/myntra.ts)
+    ["In Review", "under_review"],
+    ["Awaiting Seller Response", "under_review"],
+    ["Awaiting Agent Response", "under_review"],
+    ["Dispute Opened", "under_review"],
+    ["Rejected", "rejected"],
+    ["Paid", "paid"],
+  ]
+  for (const [text, expected] of cases) assert.equal(normalizeFollowUpStatus(text), expected, text)
+})
+
 test("a negative reading is never mistaken for approval", () => {
   assert.equal(normalizeFollowUpStatus("Not approved"), "rejected")
   assert.equal(normalizeFollowUpStatus("Closed without approval"), "rejected")
@@ -935,9 +955,11 @@ function statusOf(promise: Promise<unknown>): Promise<number> {
   )
 }
 
-test("a marketplace ticket number is 9 to 20 digits and nothing else", () => {
-  for (const ok of ["123456789", "12345678901234567890", " 2500000000001 "]) assert.equal(isTicketNumber(ok), true, ok)
-  for (const bad of ["", "12345678", "123456789012345678901", "SYN-123456789", "12345 6789", "1234567890a"]) {
+test("a marketplace ticket number is 6 to 25 digits and nothing else", () => {
+  for (const ok of ["10000001", "123456789", "12345678901234567890", " 2500000000001 ", "20990101000000000000001"]) {
+    assert.equal(isTicketNumber(ok), true, ok)
+  }
+  for (const bad of ["", "12345", "12345678901234567890123456", "SYN-123456789", "12345 6789", "1234567890a"]) {
     assert.equal(isTicketNumber(bad), false, bad)
   }
 })
@@ -954,8 +976,9 @@ test("a manual import's ticket number is found in its remarks or its description
   assert.equal("SYN-note marketplace claim id:2500000000123".match(remarks)?.[1], "2500000000123")
   assert.equal("SYN-Imported from manually filed claim ticket 2500000000456".match(description)?.[1], "2500000000456")
   // Too short, too long, or not digits: no ticket, so the claim is skipped rather than chased under a wrong number.
-  assert.equal("Marketplace Claim ID: 12345678".match(remarks), null)
-  assert.equal("Marketplace Claim ID: 123456789012345678901".match(remarks), null)
+  assert.equal("Marketplace Claim ID: 12345".match(remarks), null)
+  assert.equal("Marketplace Claim ID: 12345678901234567890123456".match(remarks), null)
+  assert.equal("SYN-note | Marketplace Claim ID: 10000001".match(remarks)?.[1], "10000001")
   assert.equal("Marketplace Claim ID: SYN-TICKET".match(remarks), null)
 })
 
@@ -1005,10 +1028,10 @@ test("start-up enrollment with nothing to enroll writes no audit row", async () 
   assert.equal(matching(queries, /INSERT INTO register_audit_log/).length, 0)
 })
 
-test("Track refuses a ticket number that is not 9 to 20 digits before touching the database", async () => {
+test("Track refuses a ticket number that is not 6 to 25 digits before touching the database", async () => {
   const db = fakeDb()
   assert.equal(await statusOf(trackClaimTicket(db.pool, syncActor, allAccounts, 4, "SYN-12345")), 400)
-  assert.equal(await statusOf(trackClaimTicket(db.pool, syncActor, allAccounts, 4, "12345678")), 400)
+  assert.equal(await statusOf(trackClaimTicket(db.pool, syncActor, allAccounts, 4, "12345")), 400)
   assert.equal(db.queries.length, 0)
 })
 

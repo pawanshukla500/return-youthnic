@@ -264,7 +264,7 @@ describe("scan bench", () => {
     scannerBurst("SYN-NEXT")
     await act(async () => {})
     assert.equal(posts("/api/scan/complete").length, 0, "a scan must not save the dialog")
-    assert.ok(screen.getByText(/1 buffered/))
+    await waitFor(() => assert.ok(screen.getByText(/1 buffered/)))
     // Confirm stays off until every item is checked.
     const confirm = screen.getByRole("button", { name: /Confirm & save/ }) as HTMLButtonElement
     assert.equal(confirm.disabled, true)
