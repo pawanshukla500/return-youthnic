@@ -148,6 +148,10 @@ test("Meesho login save enables full-auto; other panels keep approval", () => {
   const flipkart = portalLoginSavePayload(row("Flipkart"), "SYN-user", "SYN-pass")
   assert.equal(flipkart.requireApprovalBeforeSubmit, true)
   assert.equal(flipkart.automationMode, "assisted")
+  // An Admin who switched approval off for an account keeps that choice when the desktop saves the login.
+  const myntraAuto = portalLoginSavePayload({ ...row("Myntra EJ"), requireApprovalBeforeSubmit: false }, "SYN-user", "SYN-pass")
+  assert.equal(myntraAuto.requireApprovalBeforeSubmit, false)
+  assert.equal(myntraAuto.automationMode, "autonomous")
 })
 
 test("secretFromEnvironment respects alias fallback precedence for Meesho credentials", () => {
@@ -276,4 +280,95 @@ test("completePortalLogin fails fast on expired session when failFastOnManualPro
   } finally {
     Date.now = origNow
   }
+})
+
+// Fill-only login: the saved ID and password are typed, a person clicks Log in. An automated login click is what
+// supplier portals answer with captcha and bot checks.
+function loginStub(state: { loggedIn: () => boolean; passwordBox: () => boolean; userBox?: () => boolean }) {
+  const calls = { typed: [] as string[], clicks: 0, scripts: [] as string[], shown: 0 }
+  const browser: any = {
+    profileDirectory: "persist:supplier-syn",
+    async navigate() {},
+    async evaluate(script: string) {
+      calls.scripts.push(script)
+      if (script.includes("isPortalLoggedIn")) return state.loggedIn()
+      if (script.includes("#loginbutton")) return false
+      if (script.includes('input[type="password"], input[name="password"]')) return state.passwordBox()
+      if (script.includes("Boolean(document.querySelector(")) return state.userBox ? state.userBox() : true
+      return false
+    },
+    async humanType(selector: string) {
+      calls.typed.push(selector)
+      return true
+    },
+    async humanClick() {
+      calls.clicks += 1
+      return true
+    },
+    async detectCaptchaOrOtp() { return { challengeDetected: false } },
+    async showForManualStep() { calls.shown += 1 },
+    async delay() {},
+    async close() {},
+  }
+  return { browser, calls }
+}
+
+test("completePortalLogin fills the saved login during a claim, never clicks Log in, and pauses for the person", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fill-only-"))
+  const { browser, calls } = loginStub({ loggedIn: () => false, passwordBox: () => true })
+  const res = await completePortalLogin(browser, {
+    marketplace: "Myntra EJ",
+    portalUrl: "https://partners.myntrainfo.com/returns",
+    username: "SYN-user",
+    password: "SYN-pass",
+    failFastOnManualPrompt: true,
+    waitMs: 25000,
+    sessionDir: dir,
+  })
+  assert.equal(res.ok, false)
+  assert.equal(res.loginRequired, true)
+  assert.match(res.message, /Click Log in/)
+  assert.equal(calls.typed.length, 2, "ID then password")
+  assert.ok(calls.typed[1].includes('type="password"'))
+  assert.equal(calls.clicks, 0, "no click by the bot")
+  assert.equal(calls.scripts.some((s) => /\.click\(\)/.test(s)), false, "no script clicks a login button")
+  assert.equal(calls.shown, 1, "the browser is shown to the person")
+})
+
+test("completePortalLogin fills only the ID on the first page of a two-step login", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-two-step-"))
+  const { browser, calls } = loginStub({ loggedIn: () => false, passwordBox: () => false, userBox: () => true })
+  const res = await completePortalLogin(browser, {
+    marketplace: "Flipkart",
+    portalUrl: "https://seller.flipkart.com/index.html#dashboard/returns-v2",
+    username: "SYN-user",
+    password: "SYN-pass",
+    failFastOnManualPrompt: true,
+    waitMs: 25000,
+    sessionDir: dir,
+  })
+  assert.equal(res.loginRequired, true)
+  assert.match(res.message, /click Next, type the password/)
+  assert.equal(calls.typed.length, 1)
+  assert.equal(calls.typed[0].includes('type="password"'), false)
+  assert.equal(calls.clicks, 0)
+})
+
+test("Test Login waits for the person's click and saves the session once the panel opens", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-test-login-"))
+  let checks = 0
+  // Logged out until the person has clicked Log in (a few polls after the fields were filled).
+  const { browser, calls } = loginStub({ loggedIn: () => ++checks > 6, passwordBox: () => checks <= 6 })
+  const res = await completePortalLogin(browser, {
+    marketplace: "Myntra VB",
+    portalUrl: "https://partners.myntrainfo.com/returns",
+    username: "SYN-user",
+    password: "SYN-pass",
+    waitMs: 60000,
+    sessionDir: dir,
+  })
+  assert.equal(res.ok, true)
+  assert.equal(calls.typed.length, 2, "filled once, not again on later polls")
+  assert.equal(calls.clicks, 0)
+  assert.ok(readSessionSavedAt(dir), "the session marker is written for this account")
 })

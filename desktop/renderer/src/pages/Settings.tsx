@@ -337,7 +337,7 @@ export default function SettingsPage() {
       setTestBusy(true)
       setTestNotice({
         tone: 'info',
-        text: 'A supplier window opens inside this app; complete OTP or CAPTCHA there. This can take about a minute.',
+        text: 'A supplier window opens inside this app with the saved ID and password filled in. Click Log in there (and enter any code) within about 3 minutes.',
       })
       try {
         const result = await apiPost<PortalLoginTestResult>('/api/portal-logins/test', {

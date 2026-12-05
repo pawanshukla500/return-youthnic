@@ -820,6 +820,8 @@ export type ClaimMediaRow = {
   uploadedAt: string
   active: boolean
   retentionUntil: string
+  // Set when the file was deleted from storage because the claim was filed (Ajio: approved).
+  purgedAt: string | null
 }
 
 export type ClaimStatusHistoryRow = {
@@ -847,6 +849,7 @@ export type ClaimRow = {
   trackingId: string
   orderId: string
   mediaCount: number
+  purgedCount: number
   marketplaceIssueCode: string
   marketplaceIssueLabel: string
   subOrderId: string
@@ -938,7 +941,7 @@ export type ClaimListResult = {
   page: number
   pageSize: number
   // Per queue tab, under every filter except the tab and status.
-  tabCounts: Record<"all" | "open" | "needs_action" | "approved" | "rejected", number>
+  tabCounts: Record<"all" | "open" | "submitted" | "approved" | "rejected", number>
 }
 
 // ---- Desktop Claim Automation & Agent Sync ----
