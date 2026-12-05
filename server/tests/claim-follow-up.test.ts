@@ -997,6 +997,21 @@ function fakeEnrollPool(enrolled: number[]) {
   return { pool: { connect: async () => client } as unknown as pg.Pool, queries }
 }
 
+test("start-up re-arms open Flipkart and Myntra follow-ups stopped before their ticket readers existed", async () => {
+  const { pool, queries } = fakeEnrollPool([])
+  await enrollUntrackedClaims(pool)
+  const rearm = matching(queries, /UPDATE claim_automation_follow_ups f/)[0]
+  assert.ok(rearm, "the re-arm runs at start-up")
+  assert.match(rearm.sql, /f\.stop_reason = 'check_not_supported'/)
+  assert.match(rearm.sql, /f\.is_active = false/)
+  assert.match(rearm.sql, /LOWER\(m\.name\) LIKE ANY\(\$1::text\[\]\)/)
+  assert.match(rearm.sql, /c\.status = ANY\(\$2::text\[\]\)/)
+  assert.deepEqual(rearm.params, [["flipkart%", "myntra%"], [...TRACKABLE_CLAIM_STATUSES]])
+  // Nothing re-armed, nothing audited; the commit still runs after it.
+  assert.equal(matching(queries, /claim\.follow_up_rearm/).length, 0)
+  assert.equal(queries.at(-1)?.sql, "COMMIT")
+})
+
 test("start-up enrollment adds a due follow-up for open claims with a ticket and never re-arms an existing one", async () => {
   const { pool, queries } = fakeEnrollPool([41, 42])
   assert.equal(await enrollUntrackedClaims(pool), 2)

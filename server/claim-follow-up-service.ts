@@ -389,6 +389,9 @@ export async function createFollowUpForJob(
  * existing follow-up (a stopped one included) is never touched, so a ticket a person or the rules stopped stays
  * stopped. Runs at server start; returns how many claims it enrolled.
  */
+/** Marketplace name patterns (lower case, SQL LIKE) whose desktop ticket readers came after their first follow-ups. */
+export const FOLLOW_UP_READER_MARKETPLACES: readonly string[] = ["flipkart%", "myntra%"]
+
 export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
   const client = await db.connect()
   try {
@@ -429,6 +432,30 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
         `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
          VALUES (NULL, 'claim.follow_up_enroll', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
         [JSON.stringify({ count: claimIds.length, claimIds })],
+      )
+    }
+    // Flipkart and Myntra got ticket readers after their follow-ups were stopped as "not supported": re-arm the open
+    // ones. A desktop not yet updated stops them again with the same reason, and the next start re-arms them.
+    const rearmed = await client.query(
+      `UPDATE claim_automation_follow_ups f
+       SET is_active = true, stage = 'scheduled', stop_reason = '', error_streak = 0, last_error = '',
+           next_check_at = now(), updated_at = now()
+       FROM claims c
+       JOIN marketplaces m ON m.id = c.marketplace_id
+       WHERE f.claim_id = c.id
+         AND f.is_active = false
+         AND f.stop_reason = 'check_not_supported'
+         AND LOWER(m.name) LIKE ANY($1::text[])
+         AND c.status = ANY($2::text[])
+       RETURNING f.claim_id`,
+      [FOLLOW_UP_READER_MARKETPLACES, TRACKABLE_CLAIM_STATUSES],
+    )
+    const rearmedIds = rearmed.rows.map((row) => Number(row.claim_id))
+    if (rearmedIds.length > 0) {
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES (NULL, 'claim.follow_up_rearm', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
+        [JSON.stringify({ count: rearmedIds.length, claimIds: rearmedIds, reason: "ticket reader added" })],
       )
     }
     await client.query("COMMIT")
