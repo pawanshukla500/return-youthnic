@@ -218,7 +218,11 @@ comma separated, in the server's env file on the VPS; a deploy keeps keys it
 does not send). It is `meesho` until a marketplace's filing has been verified on its
 live portal, for example `meesho,flipkart,myntra vb,myntra ej`. Accounts other
 than Meesho still wait for approval before Submit unless the Admin turns
-approval off for that supplier login.
+approval off for that supplier login. Before adding a marketplace, mark every
+claim already filed by hand on it as submitted: claims still `ready_for_claim`
+or `reclaim` get desktop jobs. An escalated or filed claim never gets a new job
+from the backfill, a re-sent claim or a ticket read as escalated; a second
+ticket is filed only after someone reopens the claim as **Reclaim**.
 
 **Ticket status reading exists for Meesho.** `desktop-agent/src/marketplaces/meesho.ts` implements `checkClaimStatus()` by opening the ticket's own deep link (`…/support/ticket/{ticketId}`) and classifying the page deterministically across priority tiers (terminal verdicts before progress/action-required states before open state, preferring status chips inside each tier; bare `"Resolved"` is never auto-treated as approval without payout/approval wording), with the Support ticket-table DOM reader as the fallback. All other panels use the shared default that answers "not implemented", which stops the follow-up for that panel instead of guessing. Once the status page for another marketplace is described, that marketplace implements `checkClaimStatus()` and its tickets start being tracked automatically.
 

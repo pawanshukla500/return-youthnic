@@ -274,6 +274,22 @@ test("db: a job whose Submit was pressed is parked when its lease expires, never
   assert.equal(row.checkpoint, "submitting_clicked")
 })
 
+test("db: on an approved lease the Submit marker is stored and survives a later manual report", { skip: skip || false }, async () => {
+  const claimId = await makeClaim("APPRMARK")
+  const credId = await makeCredential("APPRMARK-APPR", true)
+  const jobId = await makeJob(claimId, credId, "queued")
+  await approveJobForSubmission(pool, supervisor, scope, jobId)
+  const leased = await pollNextAutomationJob(pool, agentUuid1, scope)
+  assert.ok(leased)
+  assert.equal(leased.stage, "submitting")
+  await updateJobProgress(pool, jobId, { stage: "submitting", checkpoint: "submitting_clicked", logMessage: "SYN-pressing" }, agent1)
+  assert.equal((await jobRow(jobId)).stage, "submitting", "a lease holder's report keeps the submitting stage")
+  await updateJobProgress(pool, jobId, { stage: "manual_intervention_required", checkpoint: "ticket_id_missing", logMessage: "SYN-no-ticket", manualActionReason: "SYN-no-ticket" }, agent1)
+  const row = await jobRow(jobId)
+  assert.equal(row.stage, "manual_intervention_required")
+  assert.equal(row.checkpoint, "submitting_clicked", "the marker outlives the later report, so an edit cannot re-queue it")
+})
+
 test("db: an auto-submit account completes from a live prepare lease", { skip: skip || false }, async () => {
   const claimId = await makeClaim("AUTO")
   const credId = await makeCredential("AUTO-ACCT", false)

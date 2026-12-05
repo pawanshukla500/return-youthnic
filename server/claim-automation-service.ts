@@ -505,7 +505,7 @@ export async function createOrQueueAutomationJob(
   options: { browserMode?: string; requeueReopened?: boolean } = {},
 ): Promise<number | null> {
   const marketplace = await db.query(
-    `SELECT m.name
+    `SELECT m.name, c.status
      FROM claims c
      JOIN marketplaces m ON m.id = c.marketplace_id
      WHERE c.id = $1`,
@@ -522,8 +522,12 @@ export async function createOrQueueAutomationJob(
   const existingStage = String(existing.rows[0]?.stage || "")
   // Submit may already have filed it: only an operator's Retry (after checking the portal) files it again.
   const submitMayHaveHappened = String(existing.rows[0]?.checkpoint || "") === SUBMIT_CLICKED_CHECKPOINT
+  // A filed claim gets a new ticket only when someone reopened it as Reclaim, never from a re-sent claim or a ticket
+  // that the follow-up reads as escalated.
+  const filedNotReopened = existingStage === "completed" && String(marketplace.rows[0]?.status || "") !== "reclaim"
   const shouldRequeue =
     !submitMayHaveHappened &&
+    !filedNotReopened &&
     (existingStage === "failed" || (Boolean(options.requeueReopened) && !ACTIVE_AUTOMATION_STAGES.has(existingStage)))
   if (existing.rows[0] && !shouldRequeue) {
     return Number(existing.rows[0].id)
@@ -728,7 +732,7 @@ export async function pollNextAutomationJob(
          FROM claims c
          JOIN marketplaces m ON m.id = c.marketplace_id
          WHERE LOWER(m.name) = ANY($1::text[])
-           AND c.status IN ('ready_for_claim', 'reclaim', 'escalated')
+           AND c.status IN ('ready_for_claim', 'reclaim')
            AND ${backfillScope}
            AND NOT EXISTS (
              SELECT 1 FROM claim_automation_jobs existing_j WHERE existing_j.claim_id = c.id
@@ -1084,9 +1088,11 @@ export async function updateJobProgress(
   if (!allowedStages.has(data.stage)) throw new ServiceError(400, "Choose a valid automation job stage.")
   // M9: the submitting state is entered only through the queue lease (an
   // approved job leased for submission). No worker may self-authorize by
-  // reporting its way into submitting.
-  if (data.stage === "submitting") {
-    throw new ServiceError(409, "The submitting state is granted only by the queue lease; report progress for the leased stage instead.")
+  // reporting its way into submitting; the lease holder of a job already in
+  // submitting may report progress there (checked below), so its Submit marker is stored.
+  const submittingRefused = "The submitting state is granted only by the queue lease; report progress for the leased stage instead."
+  if (data.stage === "submitting" && agentId == null) {
+    throw new ServiceError(409, submittingRefused)
   }
   const client = await db.connect()
   try {
@@ -1111,6 +1117,9 @@ export async function updateJobProgress(
     }
     if (String(currentJob.rows[0].stage) === "completed") {
       throw new ServiceError(409, "Completed automation jobs cannot be changed.")
+    }
+    if (data.stage === "submitting" && String(currentJob.rows[0].stage) !== "submitting") {
+      throw new ServiceError(409, submittingRefused)
     }
     const attempts = Number(currentJob.rows[0].attempts || 0)
     const maxAttempts = Number(currentJob.rows[0].max_attempts || 3)

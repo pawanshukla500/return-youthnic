@@ -340,6 +340,19 @@ test("job progress: a failure after Submit was pressed goes to a person, never b
   assert.equal(queries.find((q) => q.sql.includes("UPDATE claim_automation_jobs"))?.params[1], "queued")
 })
 
+test("job progress: the lease holder of a submitting job stores its Submit marker; nobody reports their way in", async () => {
+  const held = fakePool({ stage: "submitting", checkpoint: "approved" })
+  await updateJobProgress(held.pool, 7, { stage: "submitting", checkpoint: "submitting_clicked", logMessage: "SYN-pressing" }, 9)
+  const jobUpdate = held.queries.find((q) => q.sql.includes("UPDATE claim_automation_jobs"))
+  assert.ok(jobUpdate)
+  assert.equal(jobUpdate.params[1], "submitting", "the stage stays submitting")
+  assert.equal(jobUpdate.params[3], "submitting_clicked")
+
+  const early = fakePool({ stage: "filling_form" })
+  assert.equal(await serviceErrorCode(updateJobProgress(early.pool, 7, { stage: "submitting", logMessage: "SYN-sneak" }, 9)), 409)
+  assert.ok(!early.queries.some((q) => q.sql.includes("UPDATE claim_automation_jobs")), "a prepare lease cannot enter submitting")
+})
+
 test("automation marketplaces: Meesho by default, otherwise the configured list", () => {
   assert.deepEqual(automationMarketplaces({}), ["meesho"])
   assert.deepEqual(automationMarketplaces({ CLAIM_AUTOMATION_MARKETPLACES: " , " }), ["meesho"])
@@ -441,10 +454,11 @@ test("claim lookup: a restricted scope binds the account list after the search t
 test("createOrQueueAutomationJob: queues reclaimed completed claims once without overriding active stages", async () => {
   const queries: Array<{ sql: string; params: unknown[] }> = []
   let existingStage = "completed"
+  let claimStatus = "reclaim"
   const pool = {
     query: async (sql: string, params: unknown[] = []) => {
       queries.push({ sql, params })
-      if (sql.includes("SELECT m.name")) return { rows: [{ name: "Meesho" }] }
+      if (sql.includes("SELECT m.name")) return { rows: [{ name: "Meesho", status: claimStatus }] }
       if (sql.includes("FROM claim_automation_jobs WHERE claim_id")) return { rows: [{ id: 88, stage: existingStage }] }
       if (sql.includes("FROM claims c") && sql.includes("marketplace_credentials")) return { rows: [{ id: 1, automation_mode: "visible" }] }
       if (sql.includes("INSERT INTO claim_automation_jobs")) return { rows: [{ id: 99 }] }
@@ -461,6 +475,12 @@ test("createOrQueueAutomationJob: queues reclaimed completed claims once without
 
   existingStage = "queued"
   assert.equal(await createOrQueueAutomationJob(pool, 12, { requeueReopened: true }), 88)
+
+  // A filed claim re-sent from the phone, or read as escalated, keeps its one ticket.
+  existingStage = "completed"
+  for (claimStatus of ["submitted", "escalated", "under_review"]) {
+    assert.equal(await createOrQueueAutomationJob(pool, 12, { requeueReopened: true }), 88, claimStatus)
+  }
 })
 
 test("createOrQueueAutomationJob: a job whose Submit may have filed it is never queued again on its own", async () => {
@@ -515,7 +535,8 @@ test("pollNextAutomationJob: backfills missing queued jobs for scoped ready Mees
   assert.ok(backfill, "backfill insert must run inside pollNextAutomationJob")
   assert.match(backfill.sql, /NOT EXISTS/)
   assert.match(backfill.sql, /FOR UPDATE OF c SKIP LOCKED/)
-  assert.match(backfill.sql, /c\.status IN \('ready_for_claim', 'reclaim', 'escalated'\)/)
+  // An escalated claim has a ticket already (possibly filed by hand): the backfill never files it again.
+  assert.match(backfill.sql, /c\.status IN \('ready_for_claim', 'reclaim'\)/)
   assert.deepEqual(backfill.params, [automationMarketplaces(), [4]])
   const uncertain = queries.find((q) => q.sql.includes("WHERE (stage = 'submitting'"))
   assert.ok(uncertain, "expired submissions are parked")
