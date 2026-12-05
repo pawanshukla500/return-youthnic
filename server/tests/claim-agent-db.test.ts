@@ -7,10 +7,12 @@
 //    budget and today's spend; an agent whose scope lacks the account sees none of it.
 //  - A posted model reply stores the decision, the model and the cost; its usage row carries the claim id taken from
 //    the database (not the body) and the agent run is logged as a desktop run. A second post for the same reading is
-//    ignored, and the reading is no longer handed out.
+//    ignored, adds no usage row, and the reading is no longer handed out.
 //  - A later "approved" reading closes the ticket and stamps "approved" on the earlier reply draft.
-//  - A hand-off asking for a retry is handed out again once due, and the appeal then replaces it on the same row.
-//  - A post for a follow-up outside the agent's scope is refused (404); a reading that does not exist yet, 409.
+//  - A hand-off asking for a retry is handed out again once due, and the appeal then replaces it on the same row. The
+//    appeal is not stamped "rejected" by its own post or by a repeated one.
+//  - A post for a follow-up outside the agent's scope is refused (404); a reading that does not exist yet, 409; a
+//    reading a newer one replaced is ignored and stores nothing.
 //  - The console read is scoped: a user with no account sees no decision.
 // The decide step itself runs in the desktop engine and is tested in desktop-agent/claim-agent.test.ts.
 import { after, before, test } from "node:test"
@@ -143,8 +145,10 @@ test("a model reply is stored with its cost, usage carries the database claim id
   const runs = await pool.query(`SELECT stage, agent_function, approval FROM ai_agent_runs WHERE claim_id = $1`, [claimId])
   assert.deepEqual(runs.rows.map((r) => [r.stage, r.agent_function, r.approval]), [["desktop", "claim-agent:reply", "pending"]])
 
-  assert.equal((await storeDecision(pool, ALL, post(followUpId, 1, { action: "operator" }))).saved, false, "one decision per reading")
+  assert.equal((await storeDecision(pool, ALL, post(followUpId, 1, modelReply))).saved, false, "one decision per reading")
   assert.equal((await decisions(followUpId))[0].action, "reply")
+  const usageAfterRepeat = await pool.query(`SELECT count(*)::int AS n FROM ai_provider_usage WHERE claim_id = $1`, [claimId])
+  assert.equal(usageAfterRepeat.rows[0].n, 1, "a repeated post counts its model calls once")
   assert.equal(await undecided(followUpId), false)
 
   // The ticket later reads approved: the close is stored and the reply draft gets the outcome.
@@ -169,17 +173,21 @@ test("a hand-off asking for a retry is handed out again once due, then replaced 
   assert.equal(await undecided(followUpId), true)
   const appeal = { ...modelReply, action: "appeal", task: "rejection", normalizedStatus: "rejected", usage: [] }
   assert.equal((await storeDecision(pool, ALL, post(followUpId, 1, appeal))).saved, true)
+  assert.equal((await storeDecision(pool, ALL, post(followUpId, 1, appeal))).saved, false)
   const retried = await decisions(followUpId)
   assert.equal(retried.length, 1)
   assert.deepEqual([retried[0].action, retried[0].decided_by, retried[0].retry_at], ["appeal", "model", null])
+  assert.equal(retried[0].outcome, "", "the appeal answers the rejection; it is not stamped by it")
 })
 
 test("posts outside the agent's scope or for a reading that does not exist are refused", { skip: skip || false }, async () => {
   const { followUpId } = await ticket("REFUSE", [{ text: "Under review", normalized: "under_review" }])
   await assert.rejects(storeDecision(pool, { all: false, marketplaceIds: [] }, post(followUpId, 1)), (err: unknown) => err instanceof ServiceError && err.status === 404)
   await assert.rejects(storeDecision(pool, ALL, post(followUpId, 2)), (err: unknown) => err instanceof ServiceError && err.status === 409)
+  await addReading(followUpId, "Claim approved", "approved")
+  assert.equal((await storeDecision(pool, ALL, post(followUpId, 1))).saved, false, "a replaced reading is ignored")
   assert.equal((await decisions(followUpId)).length, 0)
-  await storeDecision(pool, ALL, post(followUpId, 1))
+  await storeDecision(pool, ALL, post(followUpId, 2, { action: "close", normalizedStatus: "approved" }))
 })
 
 test("console read is scoped to the user's accounts", { skip: skip || false }, async () => {

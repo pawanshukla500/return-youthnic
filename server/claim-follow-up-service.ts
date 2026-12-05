@@ -38,6 +38,8 @@ export const FOLLOW_UP_OUTCOMES: readonly FollowUpOutcome[] = [
 /**
  * Free text read from a supplier portal, mapped to one normalized ticket state. Ordered deliberately, and the
  * first match wins:
+ *  0. A negated rejection ("not rejected, pending approval", "has not been declined") is still open, so it is under
+ *     review. Looked for only before the desktop's " | Reason: " suffix, so a reason never turns a rejection open.
  *  1. An explicit rejection (rejected, declined, denied, closed without approval, not eligible), so a rejection
  *     reason such as "Rejected - product not yet received" stays a rejection. "Not eligible" never means waiting.
  *  2. Waiting wording ("Pending approval", "Awaiting approval", "Approval pending", "Not yet credited",
@@ -60,6 +62,7 @@ const negated = (words: string): RegExp =>
   new RegExp(`(?:\\bnot|\\bnever|\\bcannot|n['’]t)\\s+(?:\\w+\\s+){0,3}(?:${words})\\b`, "i")
 
 const STATUS_PATTERNS: ReadonlyArray<{ key: string; test: RegExp; beforeReasonOnly?: true }> = [
+  { key: "under_review", test: negated("reject\\w*|declin\\w*|denied"), beforeReasonOnly: true },
   { key: "rejected", test: /\breject|\bdeclin|\bdenied|\bclosed\s+without|\bclosed\s+for\s+no\s+response|\bnot\s+eligible/i },
   {
     key: "under_review",

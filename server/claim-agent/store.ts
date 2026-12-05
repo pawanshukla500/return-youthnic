@@ -177,9 +177,9 @@ type DecisionInsert = {
 
 /**
  * One decision per ticket reading. It replaces an earlier decision only when that one was waiting for a retry;
- * otherwise a second writer for the same reading is ignored. Returns false when ignored.
+ * otherwise a second writer for the same reading is ignored. Returns the row id, or 0 when ignored.
  */
-async function saveDecision(db: pg.Pool, d: DecisionInsert): Promise<boolean> {
+async function saveDecision(db: pg.Pool, d: DecisionInsert): Promise<number> {
   const res = await db.query(
     `INSERT INTO claim_agent_decisions (follow_up_id, claim_id, check_count, status_text, normalized_status, action,
        decided_by, draft_text, rationale, missing, similar_claim_ids, procedure_ids, provider, model, cost_usd, retry_at)
@@ -198,15 +198,18 @@ async function saveDecision(db: pg.Pool, d: DecisionInsert): Promise<boolean> {
       d.similarClaimIds, d.procedureIds, d.provider, d.model, d.costUsd, d.retryAt ?? null,
     ],
   )
-  return res.rows.length > 0
+  return Number(res.rows[0]?.id) || 0
 }
 
-/** A ticket reached a final state: stamp the outcome on the drafts written for it, for later case retrieval. */
-async function recordDraftOutcome(db: pg.Pool, followUpId: number, outcome: string): Promise<void> {
+/**
+ * A ticket reached a final state: stamp the outcome on the drafts written earlier for it, for later case retrieval.
+ * The decision just saved for this reading is left out: an appeal drafted for a rejection is not itself rejected.
+ */
+async function recordDraftOutcome(db: pg.Pool, followUpId: number, outcome: string, savedId: number): Promise<void> {
   await db.query(
     `UPDATE claim_agent_decisions SET outcome = $2, outcome_at = now()
-     WHERE follow_up_id = $1 AND outcome = '' AND action IN ('reply', 'appeal')`,
-    [followUpId, outcome],
+     WHERE follow_up_id = $1 AND id <> $3 AND outcome = '' AND action IN ('reply', 'appeal')`,
+    [followUpId, outcome, savedId],
   )
 }
 
@@ -241,9 +244,13 @@ const intList = (value: unknown) => (Array.isArray(value) ? value.map(posInt).fi
 
 /**
  * Store one decision the desktop posted, inside the agent's scope. The follow-up must belong to a claim the agent may
- * see, and the reading must exist; the claim id always comes from the database, never from the body. In order:
- * the model calls go to ai_provider_usage with that claim id; a final reading stamps its outcome on earlier drafts;
- * the decision is saved (one per reading; a due retry is replaced); a model decision is logged in ai_agent_runs.
+ * see, and the reading must exist; the claim id always comes from the database, never from the body. A decision for
+ * a reading that a newer one has replaced is ignored, so it never shows as the latest suggestion. The decision is
+ * saved first (one per reading; a due retry is replaced). Only when it was saved do the rest follow: a final reading
+ * stamps its outcome on earlier drafts, the model calls go to ai_provider_usage with that claim id, and a model
+ * decision is logged in ai_agent_runs. So a repeated post adds nothing twice.
+ * shortcut: a second desktop that decides the same reading at the same time has its model calls left out of spend;
+ * one engine decides per site today. Lease readings in pendingBatch if several engines ever decide at once.
  */
 export async function storeDecision(db: pg.Pool, scope: AccountScope, body: Record<string, unknown>): Promise<{ saved: boolean; marketplaceId: number }> {
   const followUpId = posInt(body.followUpId)
@@ -269,8 +276,26 @@ export async function storeDecision(db: pg.Pool, scope: AccountScope, body: Reco
   const row = found.rows[0]
   if (!row) throw new ServiceError(404, "Follow-up not found.")
   if (checkCount > Number(row.check_count)) throw new ServiceError(409, "That ticket reading does not exist yet.")
+  const marketplaceId = Number(row.marketplace_id)
+  if (checkCount < Number(row.check_count)) return { saved: false, marketplaceId }
   const claimId = Number(row.claim_id)
 
+  const normalizedStatus = text(body.normalizedStatus, 40)
+  const missing = Array.isArray(body.missing) ? body.missing.map((m) => text(m, 200)).filter(Boolean).slice(0, 10) : []
+  const similarClaimIds = intList(body.similarClaimIds)
+  const procedureIds = intList(body.procedureIds)
+  const draftText = action === "reply" || action === "appeal" ? text(body.draftText, 2000) : ""
+  const provider = decidedBy === "model" ? text(body.provider, 40) : ""
+  const model = decidedBy === "model" ? text(body.model, 120) : ""
+  const savedId = await saveDecision(db, {
+    followUpId, claimId, checkCount, statusText: text(body.statusText, 1000), normalizedStatus, action, decidedBy,
+    draftText, rationale: text(body.rationale, 500), missing, similarClaimIds, procedureIds, provider, model,
+    costUsd: decidedBy === "model" ? num(body.costUsd) : 0,
+    retryAt: body.retry === true ? new Date(Date.now() + RETRY_AFTER_MS) : undefined,
+  })
+  if (!savedId) return { saved: false, marketplaceId }
+
+  if (FINAL_STATUSES.has(normalizedStatus)) await recordDraftOutcome(db, followUpId, normalizedStatus, savedId)
   const usage = Array.isArray(body.usage) ? body.usage.slice(0, 5) : []
   for (const raw of usage) {
     const u = (raw ?? {}) as Record<string, unknown>
@@ -282,30 +307,14 @@ export async function storeDecision(db: pg.Pool, scope: AccountScope, body: Reco
       pricingProvenance: text(u.pricingProvenance, 300), claimId,
     })
   }
-
-  const normalizedStatus = text(body.normalizedStatus, 40)
-  if (FINAL_STATUSES.has(normalizedStatus)) await recordDraftOutcome(db, followUpId, normalizedStatus)
-
-  const missing = Array.isArray(body.missing) ? body.missing.map((m) => text(m, 200)).filter(Boolean).slice(0, 10) : []
-  const similarClaimIds = intList(body.similarClaimIds)
-  const procedureIds = intList(body.procedureIds)
-  const draftText = action === "reply" || action === "appeal" ? text(body.draftText, 2000) : ""
-  const provider = decidedBy === "model" ? text(body.provider, 40) : ""
-  const model = decidedBy === "model" ? text(body.model, 120) : ""
-  const saved = await saveDecision(db, {
-    followUpId, claimId, checkCount, statusText: text(body.statusText, 1000), normalizedStatus, action, decidedBy,
-    draftText, rationale: text(body.rationale, 500), missing, similarClaimIds, procedureIds, provider, model,
-    costUsd: decidedBy === "model" ? num(body.costUsd) : 0,
-    retryAt: body.retry === true ? new Date(Date.now() + RETRY_AFTER_MS) : undefined,
-  })
-  if (saved && decidedBy === "model") {
+  if (decidedBy === "model") {
     await recordAgentRun(db, {
       claimId, marketplace: String(row.marketplace), agentFunction: `claim-agent:${task || "classify"}`, provider, model,
       stage: "desktop", memoryHit: similarClaimIds.length + procedureIds.length > 0, result: action, errorCategory: "",
       fallback: body.fallback === true, approval: draftText ? "pending" : "none-required",
     })
   }
-  return { saved, marketplaceId: Number(row.marketplace_id) }
+  return { saved: true, marketplaceId }
 }
 
 export type AgentDecisionView = {

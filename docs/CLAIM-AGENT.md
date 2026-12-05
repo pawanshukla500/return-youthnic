@@ -30,11 +30,12 @@ agent) and limited to the accounts of the user who registered that agent:
   ticket wording first) and up to 4 settled claims on the same marketplace (same issue first, then PostgreSQL
   full-text ranking) with the last draft written for each. New readings come before retries, oldest first; at most 20.
 - `POST /api/automation/claim-agent/decisions` stores one decision. The follow-up must be in the agent's scope (404
-  otherwise) and the reading must exist (409 otherwise); the claim id is always read from the database. In order: each
-  model call becomes an `ai_provider_usage` row; a final reading (approved, paid, reconciled, rejected) stamps its
-  outcome on the drafts written earlier for that ticket; the decision is saved, one per reading (a second post is
-  ignored and answers `saved: false`, a due retry is replaced); a model decision is logged in `ai_agent_runs` with
-  stage `desktop`. Answers `{ ok: true, saved }`.
+  otherwise) and the reading must exist (409 otherwise); the claim id is always read from the database. A decision
+  for a reading that a newer reading has replaced is ignored. The decision is saved first, one per reading (a second
+  post is ignored, a due retry is replaced). Only when it was saved: a final reading (approved, paid, reconciled,
+  rejected) stamps its outcome on the drafts written earlier for that ticket, each model call becomes an
+  `ai_provider_usage` row, and a model decision is logged in `ai_agent_runs` with stage `desktop`. So a repeated post
+  never counts its model calls twice. Answers `{ ok: true, saved }`; `saved: false` means nothing was stored.
 
 The server code is `server/claim-agent/store.ts` (the routes are in `server/claim-automation-routes.ts`).
 
