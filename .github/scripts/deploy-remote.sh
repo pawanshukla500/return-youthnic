@@ -51,7 +51,14 @@ if [ -f "${APP_ROOT}/uploaded-agent.env" ]; then
   merge_env "${APP_ROOT}/uploaded-agent.env" agent.env
   rm -f "${APP_ROOT}/uploaded-agent.env"
 fi
-chmod 600 agent.env
+# An older deploy wrote these keys to the shared .env. Drop each one from .env once agent.env holds a value for it,
+# so Return-App stops receiving it and Claim-Agent keeps it.
+for key in DEEPSEEK_API_KEY ZAI_API_KEY META_API_KEY; do
+  if grep -q "^${key}=." agent.env && grep -q "^${key}=" .env; then
+    grep -v "^${key}=" .env > .env.strip && mv .env.strip .env
+  fi
+done
+chmod 600 .env agent.env
 
 ln -sf docker-compose.production.yml docker-compose.yml
 
