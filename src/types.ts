@@ -951,6 +951,28 @@ export type MeeshoClaimDraft = {
   issueOptions: MeeshoClaimIssueOption[]
 }
 
+/** GET /api/claims/analytics (server/claim-analytics.ts). Counts by the IST date a claim was raised; outcomes as of now. */
+export type ClaimMetrics = {
+  raised: number
+  open: number
+  submitted: number
+  approved: number
+  rejected: number
+  approvalRate: number | null
+  claimValue: number
+  approvedValue: number
+  recoveredValue: number
+}
+
+export type ClaimAnalytics = {
+  range: { from: string; to: string; previousFrom: string; previousTo: string }
+  marketplaceId: number | null
+  current: ClaimMetrics
+  previous: ClaimMetrics
+  months: (ClaimMetrics & { month: string })[]
+  marketplaces: (ClaimMetrics & { marketplaceId: number; name: string; previousRaised: number })[]
+}
+
 export type ClaimListResult = {
   rows: ClaimRow[]
   total: number
