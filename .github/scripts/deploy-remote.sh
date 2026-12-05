@@ -79,6 +79,19 @@ if [ "$healthy" -ne 1 ]; then
   exit 1
 fi
 
+# The claim agent starts after Return-App is healthy and reports healthy once its first cycle finishes.
+# Its state is reported, not fatal: the web app is already live and the agent restarts on its own.
+agent_health="missing"
+for i in {1..40}; do
+  agent_health="$(docker inspect --format '{{.State.Health.Status}}' Claim-Agent 2>/dev/null || echo missing)"
+  [ "$agent_health" = "healthy" ] && break
+  sleep 3
+done
+echo ">>> Claim-Agent health: $agent_health"
+if [ "$agent_health" != "healthy" ]; then
+  docker logs Claim-Agent --tail=50 || true
+fi
+
 echo ">>> [7/7] Verifying Traefik reverse proxy routing..."
 for domain in "return.youthnic.shop" "return.srv1845788.hstgr.cloud"; do
   echo "Testing routing for https://$domain/api/health..."

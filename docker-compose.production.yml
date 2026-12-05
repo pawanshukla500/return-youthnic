@@ -93,6 +93,50 @@ services:
         reservations:
           memory: 128M
 
+  # Central claim agent: decides the next step for each ticket the desktop reads and drafts replies and appeals.
+  # Same image as the web app, its own process and limits. No published port, no Traefik route: it only talks
+  # to PostgreSQL and, outbound over HTTPS, to the low-cost model APIs whose keys are in .env.
+  claim-agent:
+    container_name: Claim-Agent
+    image: return-app:latest
+    pull_policy: never
+    command: ["node", "server/agent-dist.js"]
+    restart: unless-stopped
+    depends_on:
+      return-app:
+        condition: service_healthy
+    env_file:
+      - ./.env
+    environment:
+      NODE_ENV: production
+      TZ: Asia/Kolkata
+      NODE_OPTIONS: "--max-old-space-size=128"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      - "srv1845788.hstgr.cloud:host-gateway"
+    labels:
+      - "traefik.enable=false"
+    volumes:
+      - ./certs:/app/certs:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3010/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 192M
+        reservations:
+          memory: 64M
+
 networks:
   shared_infra:
     external: true

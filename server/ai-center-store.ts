@@ -25,6 +25,8 @@ export type UsageInsert = {
   latencyMs: number
   estimatedUsd: number | null
   pricingProvenance: string
+  /** The claim the call was for; 0 or absent when it was not for one claim. */
+  claimId?: number
 }
 
 export type AgentRunInsert = {
@@ -42,12 +44,12 @@ export type AgentRunInsert = {
 }
 
 const USAGE_COLUMNS = `provider, model, task, ok, error_category, input_tokens, output_tokens,
-  cached_tokens, reasoning_tokens, latency_ms, estimated_usd, pricing_provenance`
+  cached_tokens, reasoning_tokens, latency_ms, estimated_usd, pricing_provenance, claim_id`
 
 export async function recordProviderUsage(db: pg.Pool, row: UsageInsert): Promise<void> {
   await db.query(
     `INSERT INTO ai_provider_usage (${USAGE_COLUMNS}) VALUES
-     ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+     ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
     [
       row.provider.slice(0, 40),
       row.model.slice(0, 120),
@@ -61,6 +63,7 @@ export async function recordProviderUsage(db: pg.Pool, row: UsageInsert): Promis
       Math.max(0, Math.floor(row.latencyMs) || 0),
       row.estimatedUsd,
       row.pricingProvenance.slice(0, 300),
+      Math.max(0, Math.floor(row.claimId ?? 0) || 0),
     ],
   )
 }
