@@ -1,6 +1,8 @@
 // HTTP routes for the claims foundation.
 //
 //  GET    /api/claims/queue              the claims queue (scoped, with filters)
+//  GET    /api/claims/analytics          overview: a period against the previous one, monthly trend, by marketplace
+//  GET    /api/claims/analytics/export   the same overview as an Excel summary (three sheets)
 //  GET    /api/claims/:id                one claim with media, status history and its ticket follow-up
 //  POST   /api/claims                    create a claim (duplicate prevention, immutable scan linkage)
 //  PATCH  /api/claims/:id/status         update claim status (audited)
@@ -56,6 +58,7 @@ import { ServiceError } from "./register-service.js"
 import { getMeeshoClaimDraft } from "./meesho-claims.js"
 import { createOrQueueAutomationJob, resolveManualClaim } from "./claim-automation-service.js"
 import { getClaimFollowUp, teachClaimStatus, trackClaimTicket } from "./claim-follow-up-service.js"
+import { analyticsSheets, loadClaimAnalytics } from "./claim-analytics.js"
 
 function text(value: unknown): string {
   return typeof value === "string" ? value : ""
@@ -85,6 +88,15 @@ function claimFilters(q: Record<string, unknown>) {
     search: text(q.search).slice(0, 80),
     dateFrom: text(q.dateFrom),
     dateTo: text(q.dateTo),
+  }
+}
+
+function analyticsInput(q: Record<string, unknown>) {
+  return {
+    from: text(q.from) || undefined,
+    to: text(q.to) || undefined,
+    marketplaceId: positiveId(q.marketplaceId),
+    months: Number(q.months) === 12 ? 12 : 6,
   }
 }
 
@@ -149,6 +161,33 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
       res.setHeader("Content-Type", "text/csv; charset=utf-8")
       res.setHeader("Content-Disposition", 'attachment; filename="claim-reconciliation.csv"')
       res.send(`\uFEFF${csv}`)
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.get("/api/claims/analytics", requireUser, async (req, res, next) => {
+    try {
+      res.json(await loadClaimAnalytics(getPool(), scopeOf(req), analyticsInput(req.query as Record<string, unknown>)))
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.get("/api/claims/analytics/export", requireUser, async (req, res, next) => {
+    try {
+      const data = await loadClaimAnalytics(getPool(), scopeOf(req), analyticsInput(req.query as Record<string, unknown>))
+      const marketplace = data.marketplaceId
+        ? data.marketplaces.find((m) => m.marketplaceId === data.marketplaceId)?.name || "Not in your accounts"
+        : "All marketplaces"
+      const workbook = XLSX.utils.book_new()
+      for (const [sheet, rows] of Object.entries(analyticsSheets(data, marketplace))) {
+        XLSX.utils.book_append_sheet(workbook, XLSX.utils.aoa_to_sheet(rows.map((row) => row.map(safeSheetValue))), sheet)
+      }
+      const output = XLSX.write(workbook, { type: "buffer", bookType: "xlsx" })
+      res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+      res.setHeader("Content-Disposition", `attachment; filename="claims-summary-${data.range.from}-to-${data.range.to}.xlsx"`)
+      res.send(output)
     } catch (error) {
       sendError(res, error, next)
     }
