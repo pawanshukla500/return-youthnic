@@ -200,7 +200,7 @@ while a check is open: both use the same supplier browser profile.
 | Meesho | Fully automatic | Filed only on a **new 9–15 digit Meesho ticket** absent before Submit |
 | Myntra VB / Myntra EJ / Ajio | Assisted | Prepares form + evidence, waits for operator; never auto-completes |
 | Amazon | Assisted | SAFE-T categorized filing (Contents 2 + Package/Label 2 + Serial 1, JPEG/PNG, mobile-stored description); unknown inputs pause for manual review |
-| Flipkart | Assisted | Fast-capture queue (1 Shipping Label + min 4 Evidence, mobile-stored description); never auto-completes |
+| Flipkart | Files on the live SPF form (1.3.44); queued only once `flipkart` is in `CLAIM_AUTOMATION_MARKETPLACES` | SPF Claims → Raise New Claim → "Issue(s) with a received return packet": finds the return by tracking ID, Issue Area "Main Product" + the exact Issue Type, the mobile description (cut to 1000), 1 Shipping Label + 3–5 photos (each checked to land once). Filed only on a **new 23-digit Claim ID** read back from the SPF list by tracking ID; a tracking ID that already has an SPF claim, an ineligible product or an issue type the form lacks stops for a person |
 
 A job is never marked submitted from a screenshot alone. Duplicate filing is
 prevented by server-side leases + bounded attempts; an uncertain submission
@@ -453,8 +453,10 @@ Full server setup, health checks, systemd and Docker are in
 
 ## 11. Honestly not yet done
 
-- Full auto-filing for Flipkart/Amazon/Myntra/Ajio (assisted today; writing
-  untested portal scripts would be mock automation). This also means only
+- Full auto-filing for Amazon/Myntra/Ajio (assisted today; writing
+  untested portal scripts would be mock automation). Flipkart's filer (1.3.44) was
+  walked step by step on the live form up to Submit; it stays off the server queue until
+  one real claim per account has been filed and its Claim ID checked. Until then only
   Meesho is useful in headless remote mode.
 - **Only Meesho implements `checkClaimStatus()` so far** (`meesho.ts:1040`,
   per-ticket deep-link reader, fixture-tested, live verification pending). The

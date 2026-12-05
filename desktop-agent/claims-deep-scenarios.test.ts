@@ -513,41 +513,23 @@ test("Scenario 6: Meesho Duplicate Claim - Support ticket pre-check detects exis
   fs.rmSync(workDir, { recursive: true, force: true })
 })
 
-test("Scenario 7: Flipkart SPF Claim - Wrong Return (Returns-v2 search, eligibility, multi-file upload, Incident ID extraction)", async () => {
+test("Scenario 7: Flipkart SPF Claim - one evidence photo is held for a person before the portal opens (the live form needs a label and 3+ photos)", async () => {
+  // The full live-form flow (find return, issue type, uploads, Claim ID read-back) is in flipkart-claim-flow.test.ts.
   const workDir = createTempDir("SYN-flipkart-s7-")
-  const imgBox = createDummyEvidenceFile(workDir, "outer_box.jpg")
-  const imgLabel = createDummyEvidenceFile(workDir, "shipping_label.jpg")
-  const imgDamage = createDummyEvidenceFile(workDir, "damaged_prod.jpg")
-
   const evidenceMap = new Map<string, string[]>([
-    ["product_images", [imgDamage]],
-    ["reverse_waybill", [imgLabel]],
-    ["attachments", [imgBox]],
+    ["product_images", [createDummyEvidenceFile(workDir, "damaged_prod.jpg")]],
+    ["reverse_waybill", [createDummyEvidenceFile(workDir, "shipping_label.jpg")]],
   ])
-
   const state: BrowserFormState = {
     authenticated: true,
-    route: "https://seller.flipkart.com/index.html#dashboard/returns-v2",
+    route: "https://seller.flipkart.com/index.html#dashboard/returnsV2",
     uploadedFiles: {},
     ticketsBefore: [],
     formSubmitted: false,
   }
-
   const browser = createSimulatedSupplierBrowser(state, workDir)
-  const originalEvaluate = browser.evaluate.bind(browser)
-  browser.evaluate = async function<T>(script: string): Promise<T> {
-    if (script.includes("isPortalLoggedIn")) return true as unknown as T
-    if (script.includes("detectFlipkartEarlyBlocker") || script.includes("document.body.innerText")) {
-      return (state.formSubmitted
-        ? "SPF Claim Applied Successfully. Incident ID: IN8877665544. We will review your claim."
-        : "Order 404-998877-1122 Delivered Return. Eligible for SPF claim.") as unknown as T
-    }
-    if (script.includes("isSubmitText") || script.includes("submit claim") || script.includes("confirm")) {
-      state.formSubmitted = true
-      return true as unknown as T
-    }
-    return originalEvaluate(script)
-  }
+  let navigated = false
+  browser.navigate = async () => { navigated = true }
 
   const job = buildTestJob({
     jobId: 107,
@@ -560,17 +542,16 @@ test("Scenario 7: Flipkart SPF Claim - Wrong Return (Returns-v2 search, eligibil
       trackingId: "FMPC99887766",
       marketplaceIssueCode: "wrong_return",
       packetState: "Intact",
-      claimDescription: "Received fake duplicate product in return. Requesting full SPF settlement.",
+      claimDescription: "SYN received a wrong product in return.",
     },
     requireApprovalBeforeSubmit: false,
   })
 
-  const automation = new FlipkartAutomation(browser, job, evidenceMap, workDir)
-  const result = await automation.execute("submit")
-
-  assert.equal(result.success, true, `Flipkart claim should succeed, got: ${result.manualActionReason}`)
-  assert.equal(result.stage, "completed")
-  assert.equal(result.marketplaceClaimId, "IN8877665544", "Must extract Flipkart IN-prefixed Incident ID")
+  const result = await new FlipkartAutomation(browser, job, evidenceMap, workDir).execute("submit")
+  assert.equal(result.stage, "manual_intervention_required")
+  assert.equal(result.checkpoint, "evidence_missing")
+  assert.equal(navigated, false, "the portal is not opened for a claim Flipkart would refuse")
+  assert.equal(state.formSubmitted, false)
   fs.rmSync(workDir, { recursive: true, force: true })
 })
 
