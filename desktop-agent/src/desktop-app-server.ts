@@ -6,7 +6,7 @@ import child_process from "node:child_process"
 import { loadAgentConfig, publicEngineConfig, saveAgentConfig, type AgentConfig } from "./config.js"
 import { bearerTokenFromHeader, engineTokenMatches, localEngineUrl, resolveEngineBind, type EngineBind } from "./engine-config.js"
 import { installCrashGuards } from "./crash-guard.js"
-import { engineBusy as engineBusyWith, shouldRunPollCycle, supplierProfileInUse as supplierProfileInUseWith } from "./poll-guard.js"
+import { engineBusy as engineBusyWith, shouldRunDecideCycle, shouldRunPollCycle, supplierProfileInUse as supplierProfileInUseWith } from "./poll-guard.js"
 import { CYCLE_TIMEOUT, FOLLOW_UP_CYCLE_TIMEOUT_MS, POLL_CYCLE_TIMEOUT_MS, withCycleTimeout } from "./cycle-watchdog.js"
 import { agentDataDir } from "./paths.js"
 import { logger } from "./logger.js"
@@ -62,6 +62,9 @@ import { nightlyFollowUpOnly, nightlyWindowStatus, shouldSkipFollowUpCycle } fro
 import { needsTicketStatusAi, proposeTicketStatus, runRoutedAssist } from "./ai-center-assist.js"
 import { classifyMeeshoTicketPageText, TICKET_PAGE_TEXT_MAX_CHARS } from "./marketplaces/meesho.js"
 import { handleAiCenterRoute } from "./ai-center-routes.js"
+import { revealProviderKey } from "./ai-provider-store.js"
+import { runAgentCycle } from "./claim-agent/worker.js"
+import { configuredModels, ProviderHealth } from "./claim-agent/models.js"
 import { corsAllowedOrigin, corsHeadersFor } from "./cors.js"
 import { evidenceStreamHeaders, isValidEvidenceClaimId, listEvidenceFiles, resolveEvidenceFile } from "./evidence-files.js"
 
@@ -106,6 +109,11 @@ let portalTestInFlight = false
  * browser test this through poll-guard.ts.
  */
 let followUpInFlight = false
+/**
+ * A claim agent decide pass is open. It opens no browser, so it is not part of
+ * engineBusy(); a filing cycle and a ticket check still wait for it.
+ */
+let agentDecideInFlight = false
 let activeJobInfo: any = null
 let lastHeartbeatTime: string = ""
 let lastPollTime: string = ""
@@ -351,7 +359,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
   // paused, so the running-state check is skipped for it. The other two guards
   // still apply: a manual cycle must not overlap one already in flight, and it
   // must not run while a supplier login browser holds the profile.
-  if (!shouldRunPollCycle({ workerRunning: isWorkerRunning, pollInFlight, portalBrowserHeld: holdPortalBrowser(), portalTestInFlight, followUpInFlight, manual })) return false
+  if (!shouldRunPollCycle({ workerRunning: isWorkerRunning, pollInFlight, portalBrowserHeld: holdPortalBrowser(), portalTestInFlight, followUpInFlight, agentDecideInFlight, manual })) return false
   pollInFlight = true
   lastPollTime = new Date().toLocaleTimeString("en-IN")
   const generation = ++cycleGeneration
@@ -853,7 +861,7 @@ type LeasedFollowUp = { followUpId: number; claimId: number; marketplace: string
  */
 async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
   if (!manual && !isWorkerRunning) return false
-  if (engineBusy() || holdPortalBrowser()) return false
+  if (engineBusy() || holdPortalBrowser() || agentDecideInFlight) return false
   if (!manual && shouldSkipFollowUpCycle(new Date(), nightlyFollowUpOnly())) {
     lastFollowUpResult = "Next nightly tracking window 01:00-02:00 IST"
     return false
@@ -1071,6 +1079,65 @@ function scheduleNextFollowUp(delayMs: number): void {
   }, delayMs)
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Claim agent decide loop
+//
+// The Return App server only stores and serves claim data. Every few minutes this loop asks it for ticket readings
+// that have no decision yet, decides each one on this PC (rules first; a low-cost model for replies and appeals,
+// with the keys saved in AI Center > Providers) and posts the decision back. It opens no browser and never runs
+// alongside a filing cycle or a ticket check (poll-guard.ts). Like the other chains it stops when the worker pauses.
+// ---------------------------------------------------------------------------------------------------------------
+
+const AGENT_PASS_INTERVAL_MS = Math.max(30, Number(process.env.AGENT_POLL_SECONDS) || 300) * 1000
+const AGENT_START_DELAY_MS = 60_000
+/** Readings per pass, and how long a pass may start new readings, so filing never waits long behind it. */
+const AGENT_BATCH_SIZE = 5
+const AGENT_MAX_PASS_MS = 2 * 60_000
+/** Backstop only: every await in a pass already has its own timeout (server 20s, model 45s). */
+const AGENT_PASS_TIMEOUT_MS = 6 * 60_000
+
+let agentTimer: NodeJS.Timeout | null = null
+const agentHealth = new ProviderHealth()
+
+async function runClaimAgentPass(): Promise<void> {
+  if (!shouldRunDecideCycle({ workerRunning: isWorkerRunning, pollInFlight, portalTestInFlight, followUpInFlight, agentDecideInFlight })) return
+  agentDecideInFlight = true
+  try {
+    const result = await withCycleTimeout(
+      runAgentCycle({
+        bridge: { pending: (limit) => client.claimAgentPending(limit), submit: (post) => client.claimAgentSubmit(post) },
+        config: {
+          models: configuredModels((provider) => revealProviderKey(agentDataDir(), provider)),
+          batchSize: AGENT_BATCH_SIZE,
+          maxCycleMs: AGENT_MAX_PASS_MS,
+        },
+        health: agentHealth,
+        log: (message) => logger.info(`[claim-agent] ${message}`),
+      }),
+      AGENT_PASS_TIMEOUT_MS,
+      () => {
+        logger.error("[claim-agent] A decide pass hung and was reset. Undecided readings are picked up on the next pass.")
+        agentDecideInFlight = false
+      },
+    )
+    if (result !== CYCLE_TIMEOUT && result.failed > 0) logger.warn(`[claim-agent] ${result.failed} reading(s) failed in this pass.`)
+  } catch (err) {
+    logger.error("[claim-agent] Decide pass failed:", err)
+  } finally {
+    agentDecideInFlight = false
+  }
+}
+
+function scheduleNextAgentPass(delayMs: number): void {
+  if (agentTimer) clearTimeout(agentTimer)
+  agentTimer = setTimeout(() => {
+    void runClaimAgentPass().finally(() => {
+      if (isWorkerRunning) scheduleNextAgentPass(AGENT_PASS_INTERVAL_MS)
+      else agentTimer = null
+    })
+  }, delayMs)
+}
+
 /**
  * Poll cadence. Claims are picked up quickly while work is flowing and the
  * interval backs off while the queue is empty, so an idle warehouse PC or
@@ -1215,6 +1282,7 @@ function startScheduler(): void {
   // app was closed are caught right after start/sign-in; every later tick
   // stays at the configured interval via scheduleNextFollowUp's reschedule.
   if (!followUpTimer) scheduleNextFollowUp(FOLLOW_UP_START_DELAY_MS)
+  if (!agentTimer) scheduleNextAgentPass(AGENT_START_DELAY_MS)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -4717,6 +4785,10 @@ export async function stopDesktopAppServer(): Promise<void> {
   if (followUpTimer) {
     clearTimeout(followUpTimer)
     followUpTimer = null
+  }
+  if (agentTimer) {
+    clearTimeout(agentTimer)
+    agentTimer = null
   }
   if (countdownTimer) {
     clearInterval(countdownTimer)
