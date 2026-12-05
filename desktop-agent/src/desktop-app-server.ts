@@ -895,6 +895,16 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
       return true
     }
 
+    // A held panel shows a prepared claim waiting for approval, or a sign-in the operator is answering; a ticket
+    // check would navigate it away. login_required keeps the follow-up active without spending a check.
+    if (isPanelHeld(panelKey)) {
+      const note = `The ${followUp.marketplace} panel is waiting on the operator; the ticket check runs later.`
+      logger.info(`Follow-up #${followUp.followUpId}: ${note}`)
+      await client.reportFollowUp(followUp.followUpId, { outcome: "login_required", note })
+      lastFollowUpResult = `${followUp.marketplace}: panel held, check postponed`
+      return true
+    }
+
     // A marketplace with no automation entry is not a failed check: it has no
     // reader either, so it is reported as unsupported and stopped, exactly like a
     // marketplace whose checkClaimStatus() default says "not implemented". No browser

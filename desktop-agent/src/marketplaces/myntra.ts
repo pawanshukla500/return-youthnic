@@ -426,6 +426,9 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
           return { supported: true, statusText: "", loginRequired: true, note: `${this.marketplaceName} session expired; sign in again to check ticket status.` }
         }
         text = await this.openTicketPage(ticket)
+        if (!text.includes("Ticket Number") && !/No orders found/i.test(text)) {
+          return { supported: true, statusText: "", loginRequired: true, note: `${this.marketplaceName} session expired; sign in again to check ticket status.` }
+        }
       }
       const read = readMyntraSpfTicketStatus(text, ticket)
       if (!read.status) {
@@ -452,7 +455,7 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     for (let i = 0; i < 15; i++) {
       await this.delay(1000)
       text = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-      if (text.includes("Ticket Number") || /No orders found/i.test(text)) break
+      if (readMyntraSpfTicketStatus(text, ticket).shown || /No orders found/i.test(text)) break
     }
     return text
   }
