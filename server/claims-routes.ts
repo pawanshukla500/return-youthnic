@@ -32,7 +32,7 @@ import { getPool } from "./db.js"
 import { publishChange } from "./live.js"
 import { writeZip } from "./zip-stream.js"
 import { actorOf, requireAdmin, requireSupervisorOrAdmin, scopeOf, sendError } from "./http.js"
-import { budgetFromEnv, configuredModels } from "./claim-agent/models.js"
+import { budgetFromEnv } from "./claim-agent/models.js"
 import { agentActivity, latestAgentDecision, spentUsd } from "./claim-agent/store.js"
 import {
   addClaimMedia,
@@ -242,12 +242,12 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
     }
   })
 
-  // Central claim agent overview (Admin): which models the server can call, spend against budget, recent decisions.
+  // Central claim agent overview (Admin): spend against budget and recent decisions. The model keys live only in the
+  // Claim-Agent container, so which models it calls is in its log and its health endpoint, not here.
   app.get("/api/admin/claim-agent", requireUser, requireAdmin, async (_req, res, next) => {
     try {
       const [spent, activity] = await Promise.all([spentUsd(getPool()), agentActivity(getPool())])
       res.json({
-        models: configuredModels().map((m) => ({ provider: m.provider, model: m.model })),
         budget: { ...budgetFromEnv(), spent },
         ...activity,
       })

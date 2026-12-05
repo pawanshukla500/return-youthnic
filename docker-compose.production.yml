@@ -105,8 +105,10 @@ services:
     depends_on:
       return-app:
         condition: service_healthy
+    # agent.env holds the model API keys; only this container loads it (written by deploy-remote.sh).
     env_file:
       - ./.env
+      - ./agent.env
     environment:
       NODE_ENV: production
       TZ: Asia/Kolkata

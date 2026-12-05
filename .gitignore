@@ -9,6 +9,7 @@ desktop/dist
 desktop-agent/dist
 server/dist.js
 server/agent-dist.js
+agent.env
 .env
 .env.*
 !.env.example
