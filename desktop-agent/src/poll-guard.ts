@@ -36,6 +36,14 @@ export type PollCycleState = {
    * and a check waits for the engine to be idle.
    */
   followUpInFlight?: boolean
+  /**
+   * A claim agent decide pass is running (claim-agent/worker.ts).
+   *
+   * It opens no browser, so it does not make the engine busy for the supplier
+   * profile routes, but a filing cycle never starts alongside it: the PC runs
+   * one claim workload at a time (AGENTS.md rule 13).
+   */
+  agentDecideInFlight?: boolean
   /** A one-shot "Poll Now" rather than the scheduled chain. */
   manual?: boolean
 }
@@ -56,7 +64,18 @@ export function shouldRunPollCycle(state: PollCycleState): boolean {
   // A follow-up ticket check owns the supplier profile while it runs. A manual
   // one-shot must wait for it too: both drive the same profile and debug port.
   if (state.followUpInFlight) return false
+  if (state.agentDecideInFlight) return false
   return true
+}
+
+/**
+ * True when a claim agent decide pass may start: the worker is on, and no
+ * filing cycle, ticket check, login test or other decide pass is in flight.
+ * A held login browser does not block it, because the pass opens no browser.
+ */
+export function shouldRunDecideCycle(state: Omit<PollCycleState, "portalBrowserHeld" | "manual">): boolean {
+  if (!state.workerRunning) return false
+  return !(state.pollInFlight || state.portalTestInFlight || state.followUpInFlight || state.agentDecideInFlight)
 }
 
 /**
