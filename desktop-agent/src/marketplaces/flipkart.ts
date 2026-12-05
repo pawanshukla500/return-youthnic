@@ -12,7 +12,8 @@ import { logger } from "../logger.js"
  * Flipkart SPF (Seller Protection Fund) issue reason mapping: the exact "Issue Type" wording of the live
  * "Raise New SPF Claim" form under Issue Area "Main Product" (read 2026-12-05).
  * Never invent an issue label: unmapped codes pause for manual review. `wrong_barcode_rto` has no type on the
- * received-packet form, so those claims go to a person.
+ * received-packet form, so those claims go to a person. `missing_items` here is the whole product missing; a set
+ * missing some parts files as FLIPKART_COMPONENT_MISSING_LABEL (see resolveFlipkartIssueLabel).
  */
 export const FLIPKART_SPF_ISSUE_LABELS: Record<string, string> = {
   wrong_return: "I received a wrong product",
@@ -21,8 +22,32 @@ export const FLIPKART_SPF_ISSUE_LABELS: Record<string, string> = {
   used_product: "I received a used product",
 }
 
-export function resolveFlipkartIssueLabel(issueCode: string): string | null {
-  return FLIPKART_SPF_ISSUE_LABELS[(issueCode || "").trim()] ?? null
+/** The live Main Product type for a set that came back without some of its parts (Top, Bottom, Dupatta...), read 2026-12-05. */
+export const FLIPKART_COMPONENT_MISSING_LABEL = "One of the components was missing from product"
+
+/**
+ * The missing parts of a missing-items claim: the bench scan's list when the server sends it, else the
+ * "The following components are missing: Top, Dupatta." line of the app's Flipkart template.
+ */
+export function flipkartMissingComponents(claim: { missingComponents?: string[]; claimDescription?: string; claimContent?: string }): string[] {
+  const listed = (claim.missingComponents || []).map((name) => String(name || "").trim()).filter(Boolean)
+  if (listed.length) return [...new Set(listed)]
+  const line = `${claim.claimDescription || ""}\n${claim.claimContent || ""}`.match(/components are missing:\s*([^\n.]+)/i)?.[1] || ""
+  // "components" is the template's placeholder when nobody picked a part.
+  return [...new Set(line.split(/\s*(?:,|\+|&|\band\b)\s*/i).map((name) => name.trim()).filter((name) => name && !/^components?$/i.test(name)))]
+}
+
+/**
+ * The form's Issue Type for a claim. A missing-items claim needs its parts: "Complete Product" alone is a whole
+ * missing product, any other parts are a missing component, and no parts (or a mix with "Complete Product") is
+ * left to a person.
+ */
+export function resolveFlipkartIssueLabel(issueCode: string, missingComponents: string[] = []): string | null {
+  const code = (issueCode || "").trim()
+  if (code !== "missing_items") return FLIPKART_SPF_ISSUE_LABELS[code] ?? null
+  const whole = missingComponents.filter((name) => /^complete(\s+product)?$/i.test(name.trim())).length
+  if (!missingComponents.length || (whole && whole !== missingComponents.length)) return null
+  return whole ? FLIPKART_SPF_ISSUE_LABELS.missing_items : FLIPKART_COMPONENT_MISSING_LABEL
 }
 
 const FLIPKART_EARLY_BLOCKERS = [
@@ -133,8 +158,11 @@ export function flipkartSubmitClickScript(): string {
 
 /** Live "Raise New SPF Claim" form (Seller Hub, read 2026-12-05): every mapped issue type sits under this area. */
 export const FLIPKART_SPF_ISSUE_AREA = "Main Product"
-/** The form wants at least 3 evidence photos, keeps at most 5 (a 6th is dropped), and takes 1000 description characters. */
-export const FLIPKART_MIN_PHOTOS = 3
+/**
+ * The form wants at least 3 evidence photos, keeps at most 5 (a 6th is dropped), and takes 1000 description characters.
+ * Our own rule (and the app's capture floor) is 4 photos, so a claim is never filed on the portal's bare minimum.
+ */
+export const FLIPKART_MIN_PHOTOS = 4
 export const FLIPKART_MAX_PHOTOS = 5
 export const FLIPKART_DESCRIPTION_MAX = 1000
 
@@ -173,25 +201,29 @@ export function readFlipkartReturnSearch(text: string): number | null {
   return /no return packets?\s+found/i.test(text) ? 0 : null
 }
 
-/** The claim's product among the found return's cards (by Order Item ID, else the only card) and whether it is eligible. */
+/**
+ * The claim's product among the found return's cards (by Order Item ID, else the only card), whether it is eligible,
+ * and how many units Flipkart lets a claim cover ("1/1 Eligible"; null when the card shows no count).
+ */
 export function pickFlipkartReturnItem(
   cards: Array<{ text: string; disabled: boolean }>,
   itemId: string,
-): { index: number; eligible: boolean } | null {
+): { index: number; eligible: boolean; eligibleQty: number | null } | null {
   const want = (itemId || "").replace(/\D/g, "")
   let index = want.length >= 9 ? cards.findIndex((card) => card.text.match(/\d+/g)?.includes(want)) : -1
   if (index < 0 && cards.length === 1) index = 0
   if (index < 0) return null
   const card = cards[index]
   const count = card.text.match(/(\d+)\s*\/\s*\d+\s+Eligible/i)
-  return { index, eligible: !card.disabled && (!count || Number(count[1]) > 0) }
+  const eligibleQty = count ? Number(count[1]) : null
+  return { index, eligible: !card.disabled && eligibleQty !== 0, eligibleQty }
 }
 
 /**
  * The Claim ID (20-25 digits; Return IDs are 26, order and item IDs 18) on an SPF Claims list searched by tracking ID:
- * the one whose card or row names `itemId`, else the only one listed.
+ * the one whose card or row names `itemId`, else (unless `strict`) the only one listed.
  */
-export function findFlipkartClaimIdInList(text: string, itemId = ""): string | null {
+export function findFlipkartClaimIdInList(text: string, itemId = "", strict = false): string | null {
   const hits = Array.from(text.matchAll(/(?<![\dA-Za-z])(\d{20,25})(?!\d)/g))
   const want = (itemId || "").replace(/\D/g, "")
   if (want.length >= 9) {
@@ -199,7 +231,27 @@ export function findFlipkartClaimIdInList(text: string, itemId = ""): string | n
       if (text.slice(hits[i].index, hits[i + 1]?.index ?? text.length).includes(want)) return hits[i][1]
     }
   }
-  return hits.length === 1 ? hits[0][1] : null
+  return !strict && hits.length === 1 ? hits[0][1] : null
+}
+
+/** The units to claim: the bench scan's affected quantity (1 when not recorded); null when Flipkart allows fewer. */
+export function flipkartClaimQuantity(affected: number | undefined, eligibleQty: number | null): number | null {
+  const want = Number.isInteger(affected) && (affected as number) > 0 ? (affected as number) : 1
+  return eligibleQty !== null && want > eligibleQty ? null : want
+}
+
+/**
+ * Whether the claim must wait for a person because Flipkart's OBD Remarks for this return are blank. A blank remark
+ * counts as "no issue recorded at OBD" (the scan's existing NoIssues rule), so the claim is reviewed before filing.
+ * Servers before 1.3.47 send no OBD fields, and a scan the OBD rule does not cover says "not_applicable".
+ */
+export function flipkartObdNeedsReview(claim: { obdRemarks?: string; obdCheck?: string }): boolean {
+  return claim.obdCheck !== undefined && claim.obdCheck !== "not_applicable" && !String(claim.obdRemarks || "").trim()
+}
+
+/** One line for the "3 Safety Verifications" Flipkart shows on the form (Open Box Delivery, Flyer ID, One Time Code). */
+export function describeFlipkartSafetyChecks(checks: Array<{ name: string; status: string; reason: string }>): string {
+  return checks.map((check) => `${check.name}: ${check.status || "not shown"}${check.reason ? ` (${check.reason})` : ""}`).join("; ")
 }
 
 /** The find and search boxes search on Enter (they have no button the page reacts to from a script). */
@@ -254,17 +306,74 @@ function uploadSectionScript(title: string, key: string, keep = -1): string {
   })()`
 }
 
+/**
+ * Reads the form's "3 Safety Verifications" (read-only: Flipkart's own Open Box Delivery, Flyer ID and One Time Code
+ * results). Each pill opens a box with "Verification Successful/Failed" and, on a failure, the reason; the box is
+ * closed again. Seen live 2026-12-05.
+ */
+export const SAFETY_CHECKS_SCRIPT = `/*fk:safety*/(async () => {
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const box = document.querySelector('#safety-verifications');
+    if (!box) return [];
+    const header = box.querySelector('[data-testid="accordion-header"]');
+    if (header && header.getAttribute('aria-expanded') !== 'true') { header.click(); await wait(400); }
+    const heads = () => Array.from(document.querySelectorAll('*')).filter((e) => e.childElementCount === 0 && /^Verification /.test((e.textContent || '').trim()) && e.offsetParent !== null);
+    const out = [];
+    for (const pill of Array.from(box.querySelectorAll('[class*="SmallPillContainer"]'))) {
+      const text = (pill.textContent || '').trim();
+      const name = ['Open Box Delivery', 'Flyer ID', 'One Time Code'].find((n) => text.includes(n)) || text;
+      pill.click();
+      let head = [];
+      for (let i = 0; i < 10 && !head.length; i++) { await wait(200); head = heads(); }
+      if (!head.length) { out.push({ name, status: '', reason: '' }); continue; }
+      let root = head[0];
+      for (let i = 0; i < 12 && root.parentElement && !/Reason|Expected|Detected|Image/i.test(root.innerText || ''); i++) root = root.parentElement;
+      const reason = ((root.innerText || '').match(/Reason for Failure:\\s*([^\\n]+)/i) || [])[1] || '';
+      out.push({ name, status: (head[0].textContent || '').trim(), reason: reason.trim().slice(0, 160) });
+      let close = head[0];
+      for (let i = 0; i < 8 && close && !close.querySelector('button'); i++) close = close.parentElement;
+      if (close) close.querySelector('button').click();
+      for (let i = 0; i < 10 && heads().length; i++) await wait(200);
+    }
+    return out;
+  })()`
+
+/** The "Quantity Affected" stepper: `step` 0 reads the number, +1/-1 presses + or - first (no-op when disabled). */
+export function quantityScript(step: 0 | 1 | -1): string {
+  return `/*fk:quantity*/(() => {
+    const inc = document.querySelector('[data-testid="received-return-qty-increment"]');
+    const dec = document.querySelector('[data-testid="received-return-qty-decrement"]');
+    const button = ${step} > 0 ? inc : ${step} < 0 ? dec : null;
+    if (button && !button.disabled) button.click();
+    const box = inc && inc.previousElementSibling;
+    const value = box ? Number((box.textContent || '').trim()) : NaN;
+    return Number.isFinite(value) ? value : -1;
+  })()`
+}
+
 export class FlipkartAutomation extends BaseMarketplaceAutomation {
   readonly marketplaceName = "Flipkart"
 
   async execute(action: "prepare" | "submit"): Promise<MarketplaceAutomationResult> {
     const claim = this.job.claim
-    const issueLabel = resolveFlipkartIssueLabel(claim.marketplaceIssueCode)
+    const components = claim.marketplaceIssueCode === "missing_items" ? flipkartMissingComponents(claim) : []
+    const issueLabel = resolveFlipkartIssueLabel(claim.marketplaceIssueCode, components)
     if (!issueLabel) {
       return {
         success: false,
         stage: "manual_intervention_required",
-        manualActionReason: `Claim issue "${claim.marketplaceIssueCode || "missing"}" has no verified Flipkart SPF category. An operator must review this claim manually.`,
+        checkpoint: "issue_type_unmapped",
+        manualActionReason: claim.marketplaceIssueCode === "missing_items"
+          ? `This missing-items claim ${components.length ? `lists "${components.join(", ")}", which mixes a whole product with parts` : "does not say which parts are missing (Top, Bottom, Dupatta or Complete Product)"}. Choose Flipkart's issue type by hand.`
+          : `Claim issue "${claim.marketplaceIssueCode || "missing"}" has no verified Flipkart SPF category. An operator must review this claim manually.`,
+      }
+    }
+    if (flipkartObdNeedsReview(claim)) {
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        checkpoint: "obd_remarks_missing",
+        manualActionReason: "Flipkart's OBD Remarks are blank for this return, so it counts as \"No Issues\" at Open Box Delivery. Review the claim before filing it; Flipkart may reject an issue OBD did not record.",
       }
     }
     const trackingId = (claim.trackingId || "").trim()
@@ -322,10 +431,29 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       return stop("spf_page_unreadable", "The Flipkart SPF Claims page did not load its status counts. Retry this claim.")
     }
     if (existing.found !== "none") {
-      const known = findFlipkartClaimIdInList(existingText, claim.subOrderId)
+      // A claim for this very item (an earlier run that filed it but could not report back, or one raised by hand) is
+      // recorded here instead of being raised again. Its row sits in its own status list, so that list is read.
+      let listText = existingText
+      if (existing.found === "one" && existing.bucket.status !== "PROCESSING") {
+        listText = await this.openSpfPage(flipkartSpfClaimUrl(trackingId, existing.bucket.status), (t) => /\d{20,25}/.test(t))
+      }
+      const recovered = existing.found === "one" ? findFlipkartClaimIdInList(listText, claim.subOrderId, true) : null
+      // An account that needs approval records a ticket only from an approved (submitting) run, so a prepare run
+      // hands the found Claim ID to a person instead.
+      if (recovered && action === "prepare" && this.job.requireApprovalBeforeSubmit) {
+        return stop("spf_claim_exists", `Flipkart already holds SPF claim ${recovered} for item ${claim.subOrderId} (tracking ID ${trackingId}). Approve this job to record it, or record the Claim ID by hand; it will not be raised again.`)
+      }
+      if (recovered) {
+        const shot = path.join(this.workDir, `recovered-flipkart-${this.job.jobId}.png`)
+        await this.browser.captureScreenshot(shot)
+        logger.info(`Flipkart Job #${this.job.jobId}: tracking ID ${trackingId} already has SPF claim ${recovered} for item ${claim.subOrderId}; recorded, not raised again.`)
+        await this.reportCheckpoint("ticket_extracted", `Claim ID ${recovered} was already on Flipkart's SPF list (${existing.found === "one" ? existing.bucket.label : ""}); recorded without raising a second claim.`)
+        return { success: true, stage: "completed", marketplaceClaimId: recovered, screenshotPath: shot, checkpoint: "ticket_recovered" }
+      }
+      const known = findFlipkartClaimIdInList(listText, claim.subOrderId)
       return stop(
         "spf_claim_exists",
-        `Flipkart already holds an SPF claim for tracking ID ${trackingId}${known ? ` (Claim ID ${known})` : ""}. Check it on the SPF Claims page and record its Claim ID here; it was not raised again.`,
+        `Flipkart already holds an SPF claim for tracking ID ${trackingId}${known ? ` (Claim ID ${known})` : ""} that could not be matched to item ${claim.subOrderId || "(none)"}. Check it on the SPF Claims page and record its Claim ID here; it was not raised again.`,
       )
     }
 
@@ -355,12 +483,19 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     const item = pickFlipkartReturnItem(cards, claim.subOrderId)
     if (!item) return stop("return_item_unclear", `The return for ${trackingId} lists ${cards.length} products and none matches item ${claim.subOrderId || "(none)"}. Pick the product by hand.`)
     if (!item.eligible) return stop("not_eligible", `Not eligible on Flipkart SPF: the product in return ${trackingId} is not eligible for a claim.`, "not_eligible")
+    const quantity = flipkartClaimQuantity(claim.affectedQuantity, item.eligibleQty)
+    if (quantity === null) {
+      return stop("quantity_not_eligible", `The scan records ${claim.affectedQuantity} affected units of item ${claim.subOrderId}, but Flipkart allows a claim for ${item.eligibleQty}. Check the quantity by hand.`)
+    }
     await this.browser.evaluate(`/*fk:pick-return*/(() => { const r = document.querySelectorAll(${JSON.stringify(RETURN_RADIO)})[${item.index}]; if (r) r.click(); return Boolean(r && r.checked) })()`).catch(() => false)
     await this.delay(400)
     if (!(await this.browser.clickByExactText("Proceed to Raise Claim")) || !(await this.waitForSelector(DESCRIPTION_INPUT, 10000))) {
       return stop("claim_form_missing", "Flipkart's claim form did not open after Proceed to Raise Claim.")
     }
-    await this.reportCheckpoint("category_opened", `Opened the Flipkart SPF claim form for ${trackingId}. Issue: ${issueLabel}`)
+    // Flipkart's own checks (OBD, flyer, OTC) are read-only on the form; they are recorded with the claim's progress.
+    const safety = await this.browser.evaluate<Array<{ name: string; status: string; reason: string }>>(SAFETY_CHECKS_SCRIPT).catch(() => [])
+    const safetyNote = Array.isArray(safety) && safety.length ? ` Safety verifications: ${describeFlipkartSafetyChecks(safety)}.` : ""
+    await this.reportCheckpoint("category_opened", `Opened the Flipkart SPF claim form for ${trackingId}. Issue: ${issueLabel}.${safetyNote}`)
 
     // Step 3: issue area and type in the portal's exact wording; a type the form does not list goes to a person.
     for (const [field, option] of [["Issue Area of Affected Item", FLIPKART_SPF_ISSUE_AREA], ["Issue Type", issueLabel]]) {
@@ -372,6 +507,15 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       if (chosen !== option) return stop("issue_type_missing", `Flipkart's "${field}" list did not take "${option}". Choose it by hand.`)
     }
 
+    // Quantity Affected starts at 1 and is capped by the eligible count; step it to the scan's quantity and read it back.
+    let shownQty = await this.browser.evaluate<number>(quantityScript(0)).catch(() => -1)
+    for (let i = 0; i < 20 && shownQty > 0 && shownQty !== quantity; i++) {
+      await this.browser.evaluate(quantityScript(shownQty < quantity ? 1 : -1)).catch(() => -1)
+      await this.delay(250)
+      shownQty = await this.browser.evaluate<number>(quantityScript(0)).catch(() => -1)
+    }
+    if (shownQty !== quantity) return stop("quantity_not_taken", `Flipkart's Quantity Affected shows ${shownQty < 0 ? "nothing" : shownQty}, not ${quantity}. Set it by hand.`)
+
     // Step 4: description (verbatim from the app, cut to 1000), the label, then the evidence photos one at a time.
     const description = buildFlipkartDescription(claim, issueLabel)
     await this.humanType(DESCRIPTION_INPUT, description)
@@ -382,7 +526,7 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     }
     const ready = await this.browser.evaluate<boolean>(`/*fk:submit-ready*/(() => { const b = Array.from(document.querySelectorAll('button')).find((x) => (x.innerText || '').trim() === 'Submit Claim'); return Boolean(b && !b.disabled) })()`).catch(() => false)
     if (!ready) return stop("submit_disabled", "Flipkart's Submit Claim button stayed disabled after the form was filled. Check the form in the open browser.")
-    await this.reportCheckpoint("details_filled", `Filled the Flipkart SPF claim: ${issueLabel}, 1 label and ${evidence.photos.length} evidence photos.`)
+    await this.reportCheckpoint("details_filled", `Filled the Flipkart SPF claim: ${issueLabel}, quantity ${quantity}, 1 label and ${evidence.photos.length} evidence photos.`)
 
     // Step 5: Capture Prepared Screenshot
     const prepScreenshot = path.join(this.workDir, `prepared-flipkart-${this.job.jobId}.png`)
