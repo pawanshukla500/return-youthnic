@@ -1016,21 +1016,18 @@ export async function getJobExecutionBundle(
     [row.claim_id],
   )
 
-  // The bench scan's issues behind this claim: the missing parts, and the affected units (largest quantity per scanned
-  // line, summed over lines) of the scan categories that mean the claim's issue (wrong product = any different product).
+  // The bench scan's issues behind this claim: the missing parts, and the units the claim's issue affects. Each issue
+  // row covers its own units (a unit missing Top and Dupatta is one "Duppta+Top" row), so the quantities add up. A
+  // wrong return counts every different-product category (wrong product, SKU change, size change).
   const category = mapToReceiptIssueCategory(String(row.marketplace_issue_code || row.claim_reason || "")).code
   const family = OBD_ISSUE_FAMILIES[category]
   const categories = family ? Object.keys(OBD_ISSUE_FAMILIES).filter((code) => OBD_ISSUE_FAMILIES[code] === family) : [category]
   const issueRes = await db.query<{ missing_components: string[]; affected_quantity: string }>(
     `SELECT COALESCE(array_agg(DISTINCT btrim(i.sub_issue_label)) FILTER (
               WHERE i.category_code = 'missing_component' AND btrim(i.sub_issue_label) <> ''), '{}') AS missing_components,
-            COALESCE((SELECT SUM(per_line.qty) FROM (
-              SELECT MAX(li.qty) AS qty
-              FROM receipt_scan_items ls JOIN receipt_scan_issues li ON li.receipt_scan_item_id = ls.id
-              WHERE ls.receipt_scan_id = $1 AND li.category_code = ANY($2::text[])
-              GROUP BY ls.id) per_line), 0) AS affected_quantity
+            COALESCE(SUM(i.qty) FILTER (WHERE i.category_code = ANY($2::text[])), 0) AS affected_quantity
      FROM receipt_scan_items si
-     LEFT JOIN receipt_scan_issues i ON i.receipt_scan_item_id = si.id
+     JOIN receipt_scan_issues i ON i.receipt_scan_item_id = si.id
      WHERE si.receipt_scan_id = $1`,
     [row.receipt_scan_id, categories],
   )

@@ -247,10 +247,11 @@ test("db: the desktop's job bundle carries the bench scan's missing parts, affec
         scannedTracking: ret.tracking,
         items: [{
           itemId: ret.itemId,
-          receivedQty: 2,
+          // At the bench a unit with a missing part is a missing unit: 2 expected, 0 whole, one missing Top, one Dupatta.
+          receivedQty: 0,
           verified: true,
           issues: [
-            { categoryCode: "missing_component", subIssueId: parts[0], qty: 2, ticketCode: `SYN-${run}-TKT-B1`, notes: "" },
+            { categoryCode: "missing_component", subIssueId: parts[0], qty: 1, ticketCode: `SYN-${run}-TKT-B1`, notes: "" },
             { categoryCode: "missing_component", subIssueId: parts[1], qty: 1, ticketCode: `SYN-${run}-TKT-B2`, notes: "" },
           ],
         }],
@@ -272,7 +273,7 @@ test("db: the desktop's job bundle carries the bench scan's missing parts, affec
 
   const bundle = await getJobExecutionBundle(pool, Number(job.rows[0].id))
   assert.deepEqual([...bundle.claim.missingComponents].sort(), [`SYN-${run}-Dupatta`, `SYN-${run}-Top`])
-  assert.equal(bundle.claim.affectedQuantity, 2, "the line's largest affected quantity, not the parts added up")
+  assert.equal(bundle.claim.affectedQuantity, 2, "one unit per missing-part row")
   // A Flipkart return with no uploaded OBD Remarks: blank remarks, which the scan's rule reads as not recorded.
   assert.equal(bundle.claim.obdRemarks, "")
   assert.equal(bundle.claim.obdCheck, "not_recorded")
