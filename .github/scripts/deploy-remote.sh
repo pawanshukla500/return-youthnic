@@ -7,10 +7,19 @@ HPANEL_LINK="/docker/return-app"
 
 echo ">>> [1/7] Extracting source code into $APP_DIR..."
 # tar only adds and overwrites, so a file deleted in git would stay here and still be compiled by the image build.
-# Remove the source folders the Dockerfile copies first; .env, agent.env, certs/ and data/ (both mounted) stay.
-for dir in public src server desktop desktop-agent; do rm -rf "${APP_DIR:?}/$dir"; done
-tar -xzf "${APP_ROOT}/return-app-source.tar.gz" -C "$APP_DIR"
-rm -f "${APP_ROOT}/return-app-source.tar.gz"
+# So the source folders the Dockerfile copies are removed first; .env, agent.env, certs/ and data/ (mounted) stay.
+# The workflow retries this script without uploading again, and the archive is gone after the first extraction:
+# then the source already in place is current, and nothing is removed. A damaged archive fails the listing below
+# before anything is removed.
+ARCHIVE="${APP_ROOT}/return-app-source.tar.gz"
+if [ -f "$ARCHIVE" ]; then
+  tar -tzf "$ARCHIVE" > /dev/null
+  for dir in public src server desktop desktop-agent; do rm -rf "${APP_DIR:?}/$dir"; done
+  tar -xzf "$ARCHIVE" -C "$APP_DIR"
+  rm -f "$ARCHIVE"
+else
+  echo ">>> No new source archive (a retry after a completed extraction): building the source already in place."
+fi
 
 # Merges KEY=value lines from an uploaded file into an env file on the server. A blank uploaded value never
 # overwrites what the server already has. Values are copied verbatim: split on the first "=" only (a trailing "="
