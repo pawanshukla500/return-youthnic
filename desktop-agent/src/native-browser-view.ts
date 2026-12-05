@@ -1758,6 +1758,12 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
     // The attach fires the input's own change event; announcing it again attached every file twice or more.
     const events = await this.evaluate<string>(announceFilesIfSilentScript(selector)).catch(() => "unknown")
     if (events === "dispatched") logger.info(`Native adapter: ${selector} fired no change event after the attach; announced the files once.`)
+    if (events !== "native" && events !== "dispatched") {
+      // No change event and nothing announced (or the check itself failed): the page may never have seen the files.
+      logger.warn(`Native adapter: could not confirm ${selector} received the files (${events}); showing the panel for a manual pick.`)
+      await this.showForManualStep()
+      return false
+    }
 
     await this.delay(500)
     return true

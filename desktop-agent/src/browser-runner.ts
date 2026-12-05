@@ -708,7 +708,8 @@ export class BrowserRunner {
 
   async setFileInputFiles(selector: string, filePaths: string[]): Promise<boolean> {
     try {
-      await this.evaluate(watchNativeFileChangeScript(selector))
+      // An input that shows up after this check would have no watch, so its own change event would be sent again.
+      if (!(await this.evaluate<boolean>(watchNativeFileChangeScript(selector)))) return false
       const doc = await this.send("DOM.getDocument", { depth: -1 })
       const query = await this.send("DOM.querySelector", {
         nodeId: doc.root.nodeId,
@@ -721,9 +722,11 @@ export class BrowserRunner {
         })
         await this.delay(500)
         // The attach fires the input's own change event; announcing it again attached every file twice or more.
-        await this.evaluate(announceFilesIfSilentScript(selector)).catch(() => undefined)
+        const events = await this.evaluate<string>(announceFilesIfSilentScript(selector))
         await this.delay(500)
-        return true
+        if (events === "native" || events === "dispatched") return true
+        logger.warn(`setFileInputFiles: ${selector} holds no files after the attach and fired no change event.`)
+        return false
       }
     } catch (err) {
       logger.warn(`setFileInputFiles failed for selector: ${selector}`, err)

@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import { test } from "node:test"
 import { type HTMLInputElement, Window } from "happy-dom"
+import { BrowserRunner } from "./src/browser-runner.ts"
 import { announceFilesIfSilentScript, watchNativeFileChangeScript } from "./src/file-input-events.ts"
 
 const SELECTOR = "#SYN-upload"
@@ -68,6 +69,38 @@ test("a watch the adapter never announces (no node, a CDP error) removes itself"
   assert.equal(box.run("typeof window.__returnAppFileWatch"), "object")
   await box.window.happyDOM.waitUntilComplete()
   assert.equal(box.run("'__returnAppFileWatch' in window"), false)
+})
+
+// The CDP adapter with its browser calls stubbed: `watch` and `announce` are what the two page scripts return.
+function stubbedRunner(watch: unknown, announce: unknown) {
+  const runner = new BrowserRunner()
+  const sent: string[] = []
+  Object.assign(runner, {
+    delay: async () => undefined,
+    send: async (method: string) => {
+      sent.push(method)
+      return method === "DOM.getDocument" ? { root: { nodeId: 1 } } : { nodeId: 7 }
+    },
+    evaluate: async (script: string) => {
+      const result = script.includes("__returnAppFileWatch = watch") ? watch : announce
+      if (result instanceof Error) throw result
+      return result
+    },
+  })
+  return { runner, sent }
+}
+
+test("the CDP adapter attaches nothing to an input its watch did not find", async () => {
+  const { runner, sent } = stubbedRunner(false, "native")
+  assert.equal(await runner.setFileInputFiles(SELECTOR, ["SYN-photo-1.jpg"]), false)
+  assert.ok(!sent.includes("DOM.setFileInputFiles"))
+})
+
+test("the CDP adapter reports an upload only when the page heard about the files", async () => {
+  for (const [announce, expected] of [["native", true], ["dispatched", true], ["empty", false], [new Error("SYN-context-gone"), false]] as const) {
+    const { runner } = stubbedRunner(true, announce)
+    assert.equal(await runner.setFileInputFiles(SELECTOR, ["SYN-photo-1.jpg"]), expected, `announce=${String(announce)}`)
+  }
 })
 
 test("neither browser adapter re-fires upload events or calls the page's React onChange itself", () => {
