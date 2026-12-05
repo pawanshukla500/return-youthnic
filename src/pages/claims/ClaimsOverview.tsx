@@ -1,6 +1,6 @@
 // Claims > Overview & Analytics: one period against the period before it, a monthly trend, the outcome split and the
 // marketplace split, with an Excel summary. Data: GET /api/claims/analytics (server/claim-analytics.ts).
-import { useEffect, useState } from "react"
+import { useEffect, useState, type CSSProperties } from "react"
 import { api, downloadFile } from "../../api"
 import { DateField } from "../../date-field"
 import { useLiveChanges } from "../../live"
@@ -315,7 +315,7 @@ function TrendPanel({ data, months, onMonths }: { data: ClaimAnalytics; months: 
       </div>
       <div className="ov-chart-wrap">
         <Legend />
-        <div className="ov-chart" role="img" aria-label={`Claims raised per month: ${data.months.map((m) => `${monthLabel(m.month)} ${m.raised}`).join(", ")}`}>
+        <div className="ov-chart" role="group" aria-label="Claims raised per month" style={{ "--cols": data.months.length } as CSSProperties}>
           <div className="ov-yaxis" aria-hidden="true">
             {ticks.map((t) => (
               <span key={t} style={{ bottom: `${(t / max) * 100}%` }}>{formatCount(t)}</span>
@@ -332,6 +332,7 @@ function TrendPanel({ data, months, onMonths }: { data: ClaimAnalytics; months: 
                 key={m.month}
                 className={`ov-col${hover === i ? " hover" : ""}`}
                 tabIndex={0}
+                role="img"
                 aria-label={`${monthLabel(m.month)}: ${m.raised} raised, ${m.approved} approved, ${m.submitted} submitted, ${m.open} open, ${m.rejected} rejected`}
                 onMouseEnter={() => setHover(i)}
                 onFocus={() => setHover(i)}
@@ -347,7 +348,7 @@ function TrendPanel({ data, months, onMonths }: { data: ClaimAnalytics; months: 
               </div>
             ))}
             {active && hover !== null && (
-              <div className="ov-tooltip" style={{ left: `${((hover + 0.5) / data.months.length) * 100}%` }} role="status">
+              <div className="ov-tooltip" style={tooltipPosition(hover, data.months.length)} role="status">
                 <strong>{monthLabel(active.month)}</strong>
                 <span className="ov-tooltip-row"><span>Raised</span><b>{formatCount(active.raised)}</b></span>
                 {[...OUTCOMES].reverse().map((o) => (
@@ -365,6 +366,13 @@ function TrendPanel({ data, months, onMonths }: { data: ClaimAnalytics; months: 
       </div>
     </article>
   )
+}
+
+// Months in the first third open the tooltip to the right, the last third to the left, so it never leaves the panel.
+function tooltipPosition(index: number, count: number): CSSProperties {
+  if (index < count / 3) return { left: `${(index / count) * 100}%`, transform: "none" }
+  if (index >= (2 * count) / 3) return { left: `${((index + 1) / count) * 100}%`, transform: "translateX(-100%)" }
+  return { left: `${((index + 0.5) / count) * 100}%` }
 }
 
 function OutcomePanel({ metrics }: { metrics: ClaimMetrics }) {
