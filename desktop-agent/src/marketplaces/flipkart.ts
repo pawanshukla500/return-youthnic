@@ -233,8 +233,8 @@ function selectScript(field: string, step: "open" | "pick" | "value", option = "
 
 /**
  * Tags the file box of the form section headed `title` as `key` and returns its picture count. With `keep`, it also
- * removes every picture after the first `keep`: the desktop browser's upload fires the box's change more than once,
- * and this form adds one copy of the file per change (seen live 2026-12-05: one file became three pictures).
+ * removes every picture after the first `keep`: this form adds one copy of the file per change event, and before 1.3.46
+ * the desktop browser's upload fired three (seen live 2026-12-05). Uploads fire one now; the trim stays as a safety net.
  */
 function uploadSectionScript(title: string, key: string, keep = -1): string {
   return `/*fk:upload-section*/(() => {

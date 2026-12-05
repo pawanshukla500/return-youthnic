@@ -1,4 +1,5 @@
 import type { SupplierBrowserApi, SupplierBrowserHandle, SupplierBrowserOptions } from "./browser-adapter.js"
+import { announceFilesIfSilentScript, watchNativeFileChangeScript } from "./file-input-events.js"
 import { logger } from "./logger.js"
 
 /**
@@ -1716,9 +1717,7 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
         return false
       }
     }
-    const found = await this.evaluate<boolean>(
-      `Boolean(document.querySelector(${JSON.stringify(selector)}))`,
-    ).catch(() => false)
+    const found = await this.evaluate<boolean>(watchNativeFileChangeScript(selector)).catch(() => false)
     if (!found) {
       logger.warn(`Native adapter: no file input matches ${selector}.`)
       return false
@@ -1756,19 +1755,15 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
 
     await this.delay(500)
 
-    // Trigger change/input events and React onChange handler on the input
-    await this.evaluate(`
-      (() => {
-        const el = document.querySelector(${JSON.stringify(selector)});
-        if (!el) return;
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-        const key = Object.keys(el).find((k) => k.startsWith("__reactProps") || k.startsWith("__reactEventHandlers"));
-        if (key && el[key] && typeof el[key].onChange === "function") {
-          try { el[key].onChange({ target: el, currentTarget: el }); } catch {}
-        }
-      })()
-    `).catch(() => undefined)
+    // The attach fires the input's own change event; announcing it again attached every file twice or more.
+    const events = await this.evaluate<string>(announceFilesIfSilentScript(selector)).catch(() => "unknown")
+    if (events === "dispatched") logger.info(`Native adapter: ${selector} fired no change event after the attach; announced the files once.`)
+    if (events !== "native" && events !== "dispatched") {
+      // No change event and nothing announced (or the check itself failed): the page may never have seen the files.
+      logger.warn(`Native adapter: could not confirm ${selector} received the files (${events}); showing the panel for a manual pick.`)
+      await this.showForManualStep()
+      return false
+    }
 
     await this.delay(500)
     return true
