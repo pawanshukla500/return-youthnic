@@ -246,6 +246,8 @@ describe("claims overview", () => {
     fireEvent.click(screen.getByRole("button", { name: "12 months" }))
     await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/claims/analytics" && c.search.includes("months=12"))))
     await waitFor(() => assert.ok(screen.getByText("Total, 12 months")))
+    // Each month is reachable on its own; the chart is a labelled group, not one image that hides them.
+    assert.equal(screen.getByRole("group", { name: "Claims raised per month" }).querySelectorAll("[role=img][tabindex='0']").length, 12)
   })
 
   it("asks for both custom dates before it loads anything", async () => {

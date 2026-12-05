@@ -34,6 +34,7 @@ import {
   recordFollowUpResult,
   type FollowUpOutcome,
 } from "./claim-follow-up-service.js"
+import { pendingBatch, storeDecision } from "./claim-agent/store.js"
 
 function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : ""
@@ -395,6 +396,36 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
       await purgeFiledClaimEvidenceFor(getPool(), "claim_automation_follow_ups", id)
       if (result.marketplaceId !== null) publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId })
       res.json({ ok: true, ...result })
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  // -------------------------------------------------------------------------------------------------------------
+  // Claim agent bridge. The desktop engine decides; the server only hands out undecided ticket readings in the
+  // agent's scope and stores what comes back (server/claim-agent/store.ts, docs/CLAIM-AGENT.md).
+  // -------------------------------------------------------------------------------------------------------------
+
+  app.get("/api/automation/claim-agent/pending", async (req, res, next) => {
+    try {
+      const credentials = agentCredentials(req)
+      const db = getPool()
+      await authenticateAutomationAgent(db, credentials.uuid, credentials.apiKey)
+      res.json(await pendingBatch(db, await scopeForAutomationAgent(db, credentials.uuid), Number(req.query.limit) || 5))
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.post("/api/automation/claim-agent/decisions", async (req, res, next) => {
+    try {
+      const credentials = agentCredentials(req)
+      const db = getPool()
+      await authenticateAutomationAgent(db, credentials.uuid, credentials.apiKey)
+      const scope = await scopeForAutomationAgent(db, credentials.uuid)
+      const result = await storeDecision(db, scope, (req.body ?? {}) as Record<string, unknown>)
+      if (result.saved) publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId })
+      res.json({ ok: true, saved: result.saved })
     } catch (error) {
       sendError(res, error, next)
     }

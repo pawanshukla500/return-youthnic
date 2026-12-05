@@ -17,10 +17,10 @@ through the supplier browser window built into the app — no Edge, Chrome, or
 Chromium install needed. Meesho files fully automatically, the other panels
 assisted (prepare + evidence, operator confirms submit). Filing a claim also
 creates a ticket follow-up: the engine re-opens that panel every 2 days to
-read the ticket status until the ticket is finished. Only Meesho implements
-`checkClaimStatus()`, so other panels' tickets currently stop with "not
-supported" rather than guessing a status; implementing the reader in a
-marketplace class turns tracking on for it. Closing the window keeps the app
+read the ticket status until the ticket is finished. Meesho, Flipkart and
+Myntra VB/EJ implement `checkClaimStatus()`; Amazon and Ajio tickets still stop
+with "not supported" rather than guessing a status, and implementing the reader
+in a marketplace class turns tracking on for it. Closing the window keeps the app
 running in the tray.
 
 ## 1. Install
@@ -193,6 +193,14 @@ The check stops by itself when there is nothing left to chase:
 Follow-up checks never run while a claim is being filed, and filing never runs
 while a check is open: both use the same supplier browser profile.
 
+After a ticket is read, the app's claim agent decides the next step on this PC
+(wait, close, draft a reply or an appeal, or hand it to a person) and stores
+it on the server, where **Claims → View details → Ticket tracking** shows it.
+It never sends a draft. To let it draft with AI, save a DeepSeek key (and
+optionally Z.ai or Meta) in **AI Center → Providers**; without a key it decides
+by rules alone. It never runs alongside filing or a ticket check. Details:
+[CLAIM-AGENT.md](CLAIM-AGENT.md).
+
 ## 4. What each panel does today
 
 | Panel | Mode | Confirmation rule |
@@ -224,7 +232,7 @@ or `reclaim` get desktop jobs. An escalated or filed claim never gets a new job
 from the backfill, a re-sent claim or a ticket read as escalated; a second
 ticket is filed only after someone reopens the claim as **Reclaim**.
 
-**Ticket status reading exists for Meesho.** `desktop-agent/src/marketplaces/meesho.ts` implements `checkClaimStatus()` by opening the ticket's own deep link (`…/support/ticket/{ticketId}`) and classifying the page deterministically across priority tiers (terminal verdicts before progress/action-required states before open state, preferring status chips inside each tier; bare `"Resolved"` is never auto-treated as approval without payout/approval wording), with the Support ticket-table DOM reader as the fallback. All other panels use the shared default that answers "not implemented", which stops the follow-up for that panel instead of guessing. Once the status page for another marketplace is described, that marketplace implements `checkClaimStatus()` and its tickets start being tracked automatically.
+**Ticket status reading exists for Meesho.** `desktop-agent/src/marketplaces/meesho.ts` implements `checkClaimStatus()` by opening the ticket's own deep link (`…/support/ticket/{ticketId}`) and classifying the page deterministically across priority tiers (terminal verdicts before progress/action-required states before open state, preferring status chips inside each tier; bare `"Resolved"` is never auto-treated as approval without payout/approval wording), with the Support ticket-table DOM reader as the fallback. **Flipkart and Myntra VB/EJ readers** were built from the live portal pages (read-only, 2026-12-05). Flipkart searches the SPF Claims page (`#dashboard/payments/spf`, query in the URL) by the 23-digit claim ID and reads the one status card the claim lands in (Awaiting your Response, Processing, Approved, Closed for No Response, Not Approved); an approved claim adds the final approved amount and an unapproved one Flipkart's latest message as the reason, both from the claim's details panel. Myntra opens `/SPF?ticketId=<ticket>` on the Partner Portal and reads the status line under "Ticket Number" (In Review, Rejected, Approved, Paid, Awaiting Seller Response, Awaiting Agent Response, Dispute Opened); "No orders found" means no such ticket on that account. Amazon and Ajio use the shared default that answers "not implemented", which stops the follow-up for that panel instead of guessing.
 
 ## 5. Recovery
 
@@ -456,12 +464,11 @@ Full server setup, health checks, systemd and Docker are in
 - Full auto-filing for Flipkart/Amazon/Myntra/Ajio (assisted today; writing
   untested portal scripts would be mock automation). This also means only
   Meesho is useful in headless remote mode.
-- **Only Meesho implements `checkClaimStatus()` so far** (`meesho.ts:1040`,
-  per-ticket deep-link reader, fixture-tested, live verification pending). The
-  follow-up framework is complete end to end (schema, service, routes, worker,
-  dashboard). Each
-  remaining marketplace's status page needs its own reader before its tickets
-  are tracked; no ticket state is ever guessed.
+- **Amazon and Ajio have no `checkClaimStatus()` yet**; Meesho, Flipkart and
+  Myntra VB/EJ do. Each remaining marketplace's status page needs its own reader
+  before its tickets are tracked; no ticket state is ever guessed. Flipkart
+  filing still uses generic steps: real claims start from **Raise New Claim** on
+  the SPF Claims page, whose form waits for a trial claim.
 - Esc is not forwarded from a focused supplier WebContentsView; exit the
   expanded browser with the Exit Fullscreen button.
 - Silent auto-update (needs code signing + notarization first).

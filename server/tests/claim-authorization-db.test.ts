@@ -456,6 +456,36 @@ test("db: start-up enrollment tracks open claims filed outside the filing path, 
   assert.equal((await followUpOf(fromRemarks))?.marketplace_claim_id, `${ticketBase}2`, "a second run changes nothing")
 })
 
+test("db: start-up re-arms an open Flipkart follow-up stopped as not supported, and nothing else", { skip: skip || false }, async () => {
+  const flipkartId = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = 'Flipkart'`)).rows[0]?.id || 0)
+  assert.ok(flipkartId, "reference data has Flipkart")
+  const openFlipkart = await openClaim("REARM-FK", "submitted")
+  const finalFlipkart = await openClaim("REARM-FIN", "rejected")
+  const openMeesho = await openClaim("REARM-ME", "submitted")
+  await pool.query(`UPDATE claims SET marketplace_id = $2 WHERE id = ANY($1::int[])`, [[openFlipkart, finalFlipkart], flipkartId])
+  const rows: Array<[number, number, string]> = [
+    [openFlipkart, flipkartId, `${ticketBase}8`],
+    [finalFlipkart, flipkartId, `${ticketBase}9`],
+    [openMeesho, meeshoId, `${ticketBase}10`],
+  ]
+  for (const [claimId, marketplaceId, ticket] of rows) {
+    await pool.query(
+      `INSERT INTO claim_automation_follow_ups (claim_id, marketplace_id, marketplace_claim_id, stage, is_active, stop_reason)
+       VALUES ($1, $2, $3, 'stopped', false, 'check_not_supported')`,
+      [claimId, marketplaceId, ticket],
+    )
+  }
+  await enrollUntrackedClaims(pool)
+  const rearmed = await followUpOf(openFlipkart)
+  assert.equal(rearmed?.is_active, true, "an open Flipkart claim is tracked again")
+  assert.equal(rearmed?.stop_reason, "")
+  assert.equal(rearmed?.due, true)
+  assert.equal((await followUpOf(finalFlipkart))?.is_active, false, "a final claim is never re-armed")
+  assert.equal((await followUpOf(openMeesho))?.is_active, false, "Meesho always had a reader, so its stop stands")
+  const audit = await pool.query(`SELECT details FROM register_audit_log WHERE action = 'claim.follow_up_rearm' ORDER BY id DESC LIMIT 1`)
+  assert.ok((audit.rows[0]?.details.claimIds as number[]).includes(openFlipkart), "the re-arm is audited")
+})
+
 test("db: Track starts or re-arms one open claim's ticket inside scope and refuses final or hidden claims", { skip: skip || false }, async () => {
   const claimId = await openClaim("TRACK", "submitted")
   const first = await trackClaimTicket(pool, supervisor, scope, claimId, `${ticketBase}6`)
