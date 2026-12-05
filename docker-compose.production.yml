@@ -114,6 +114,10 @@ services:
     extra_hosts:
       - "host.docker.internal:host-gateway"
       - "srv1845788.hstgr.cloud:host-gateway"
+    # Same network as Return-App, so the database is reached exactly as the web app reaches it. Nothing listens
+    # outside the container (the health endpoint is on 127.0.0.1) and Traefik does not route to it.
+    networks:
+      - shared_infra
     labels:
       - "traefik.enable=false"
     volumes:

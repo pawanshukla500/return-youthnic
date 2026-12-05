@@ -21,7 +21,10 @@ function evidenceText(summary: unknown): string {
     .slice(0, 500)
 }
 
-/** Tickets whose latest successful reading has no decision yet, oldest reading first. System-wide: no user scope. */
+/**
+ * Ticket readings to decide: the latest successful reading has no decision, or its decision is waiting for a retry
+ * that is due. New readings come before retries, oldest first. System-wide: no user scope.
+ */
 export async function listUndecidedTickets(db: pg.Pool, limit: number): Promise<ClaimContext[]> {
   const res = await db.query(
     `SELECT f.id AS follow_up_id, f.claim_id, f.check_count, f.marketplace_claim_id, f.history,
@@ -32,10 +35,11 @@ export async function listUndecidedTickets(db: pg.Pool, limit: number): Promise<
      FROM claim_automation_follow_ups f
      JOIN claims c ON c.id = f.claim_id
      LEFT JOIN marketplaces m ON m.id = c.marketplace_id
+     LEFT JOIN claim_agent_decisions dec ON dec.follow_up_id = f.id AND dec.check_count = f.check_count
      WHERE f.check_count > 0
        AND f.history->-1->>'outcome' = 'status_read'
-       AND NOT EXISTS (SELECT 1 FROM claim_agent_decisions d WHERE d.follow_up_id = f.id AND d.check_count = f.check_count)
-     ORDER BY f.last_checked_at ASC NULLS LAST
+       AND (dec.id IS NULL OR dec.retry_at <= now())
+     ORDER BY dec.id IS NOT NULL, f.last_checked_at ASC NULLS LAST
      LIMIT $1`,
     [limit],
   )
@@ -122,20 +126,31 @@ export type DecisionInsert = {
   provider: string
   model: string
   costUsd: number
+  /** Decide this reading again after this time (no model could be asked). Absent: final. */
+  retryAt?: Date
 }
 
-/** One decision per ticket reading; a second writer for the same reading is ignored. Returns false when ignored. */
+/**
+ * One decision per ticket reading. It replaces an earlier decision only when that one was waiting for a retry;
+ * otherwise a second writer for the same reading is ignored. Returns false when ignored.
+ */
 export async function saveDecision(db: pg.Pool, d: DecisionInsert): Promise<boolean> {
   const res = await db.query(
     `INSERT INTO claim_agent_decisions (follow_up_id, claim_id, check_count, status_text, normalized_status, action,
-       decided_by, draft_text, rationale, missing, similar_claim_ids, procedure_ids, provider, model, cost_usd)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::integer[],$12::integer[],$13,$14,$15)
-     ON CONFLICT (follow_up_id, check_count) DO NOTHING
+       decided_by, draft_text, rationale, missing, similar_claim_ids, procedure_ids, provider, model, cost_usd, retry_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb,$11::integer[],$12::integer[],$13,$14,$15,$16)
+     ON CONFLICT (follow_up_id, check_count) DO UPDATE SET
+       status_text = EXCLUDED.status_text, normalized_status = EXCLUDED.normalized_status, action = EXCLUDED.action,
+       decided_by = EXCLUDED.decided_by, draft_text = EXCLUDED.draft_text, rationale = EXCLUDED.rationale,
+       missing = EXCLUDED.missing, similar_claim_ids = EXCLUDED.similar_claim_ids, procedure_ids = EXCLUDED.procedure_ids,
+       provider = EXCLUDED.provider, model = EXCLUDED.model, cost_usd = EXCLUDED.cost_usd, retry_at = EXCLUDED.retry_at,
+       created_at = now()
+     WHERE claim_agent_decisions.retry_at IS NOT NULL
      RETURNING id`,
     [
       d.followUpId, d.claimId, d.checkCount, d.statusText.slice(0, 1000), d.normalizedStatus.slice(0, 40), d.action,
       d.decidedBy, d.draftText.slice(0, 2000), d.rationale.slice(0, 500), JSON.stringify(d.missing),
-      d.similarClaimIds, d.procedureIds, d.provider, d.model, d.costUsd,
+      d.similarClaimIds, d.procedureIds, d.provider, d.model, d.costUsd, d.retryAt ?? null,
     ],
   )
   return res.rows.length > 0

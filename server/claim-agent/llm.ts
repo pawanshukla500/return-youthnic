@@ -12,9 +12,6 @@ export class LlmError extends Error {
   constructor(readonly category: "rate_limited" | "unavailable" | "auth" | "bad_request" | "network", message: string) {
     super(message)
   }
-  get retryable(): boolean {
-    return this.category === "rate_limited" || this.category === "unavailable" || this.category === "network"
-  }
 }
 
 export async function chatJson(

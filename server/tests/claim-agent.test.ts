@@ -153,5 +153,5 @@ test("HTTP client: JSON mode, usage with DeepSeek cache hits, errors by category
     })
   }
   const down = (async () => { throw new Error("SYN-KEY offline") }) as unknown as typeof fetch
-  await assert.rejects(chatJson(option("zai", "glm-5.3-flash"), "s", "u", { fetchFn: down }), (err: unknown) => err instanceof LlmError && err.category === "network" && err.retryable)
+  await assert.rejects(chatJson(option("zai", "glm-5.3-flash"), "s", "u", { fetchFn: down }), (err: unknown) => err instanceof LlmError && err.category === "network")
 })

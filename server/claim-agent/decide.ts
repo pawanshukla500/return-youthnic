@@ -135,7 +135,7 @@ export function buildPrompt(ctx: ClaimContext, task: AgentTask, procedures: Proc
     "",
     "Similar past cases (drafts were reviewed by a person; whether each was sent is not recorded):",
     ...(cases.length
-      ? cases.map((c) => `- Claim ${c.claimId}, outcome ${c.outcome}, issue ${c.issue || c.reason}. Last ticket text: ${c.lastTicketText.slice(0, 200)}${c.draft ? `. Draft used: ${c.draft.slice(0, 300)}` : ""}`)
+      ? cases.map((c) => `- Claim ${c.claimId}, outcome ${c.outcome}, issue ${c.issue || c.reason}. Last ticket text: ${c.lastTicketText.slice(0, 200)}${c.draft ? `. Draft written: ${c.draft.slice(0, 300)}` : ""}`)
       : ["- none"]),
   ].join("\n")
   return { system: SYSTEM_PROMPT, user }

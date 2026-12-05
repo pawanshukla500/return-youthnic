@@ -21,6 +21,9 @@ CREATE TABLE IF NOT EXISTS claim_agent_decisions (
   cost_usd numeric NOT NULL DEFAULT 0,
   outcome text NOT NULL DEFAULT '',
   outcome_at timestamptz,
+  -- Set when no model could be asked (no key, budget reached, providers down): the reading is decided again
+  -- after this time, and the new decision replaces this one. NULL means final.
+  retry_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT claim_agent_decisions_action_check CHECK (action IN ('wait', 'reply', 'appeal', 'operator', 'close')),
   CONSTRAINT claim_agent_decisions_decided_by_check CHECK (decided_by IN ('rules', 'model'))

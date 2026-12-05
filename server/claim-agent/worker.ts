@@ -22,6 +22,9 @@ export type AgentDeps = {
   log?: (message: string) => void
 }
 
+/** How long a reading that could not get a model waits before it is decided again. */
+export const RETRY_AFTER_MS = 60 * 60_000
+
 type ModelOutcome =
   | { ok: true; answer: ModelAnswer; option: ModelOption; cost: number; fallback: boolean }
   | { ok: false; reason: string }
@@ -58,7 +61,7 @@ async function askModels(deps: AgentDeps, ctx: ClaimContext, task: AgentTask, sy
       reasons.push(`${option.provider}: ${checked.reason}`)
     } catch (error) {
       const category = error instanceof LlmError ? error.category : "network"
-      if (!(error instanceof LlmError) || error.retryable) deps.health.recordFailure(option.provider, category, now())
+      deps.health.recordFailure(option.provider, category, now())
       await recordProviderUsage(deps.db, {
         provider: option.provider, model: option.model, task: `claim-agent:${task}`, ok: false, errorCategory: category,
         inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0, latencyMs: 0, estimatedUsd: 0,
@@ -99,9 +102,12 @@ export async function decideTicket(deps: AgentDeps, ctx: ClaimContext): Promise<
   const memory = { similarClaimIds: cases.map((c) => c.claimId), procedureIds: procedures.map((p) => p.id) }
 
   if (!outcome.ok) {
+    // A key may be added, the budget resets and providers recover, so this reading is decided again later.
+    const now = deps.now ?? (() => new Date())
     const saved = await saveDecision(deps.db, {
       ...base, ...memory, action: "operator", decidedBy: "rules", draftText: "",
       rationale: `${rule.rationale} No draft: ${outcome.reason}.`.slice(0, 500), missing: [], provider: "", model: "", costUsd: 0,
+      retryAt: new Date(now().getTime() + RETRY_AFTER_MS),
     })
     return saved ? "operator" : ""
   }

@@ -6,7 +6,8 @@
 //    model call is written to ai_provider_usage with the claim id.
 //  - A second cycle decides nothing new for the same reading (one decision per reading).
 //  - An "under review" reading waits without calling a model.
-//  - A rejection with no provider key, or with the budget at 0, goes to a person with the reason; nothing is drafted.
+//  - A rejection with no provider key, or with the budget at 0, goes to a person with the reason; nothing is drafted,
+//    and once the retry time passes and a key is set, the appeal replaces that hand-off.
 //  - When the ticket later reads approved, the agent closes it and stamps "approved" on the earlier reply draft.
 //  - The console read is scoped: a user with no account sees no decision.
 import { after, before, test } from "node:test"
@@ -162,6 +163,18 @@ test("rejection with no provider key, or a zero budget, goes to a person with th
   assert.equal(a.action, "operator")
   assert.match(a.rationale, /no AI provider key/)
   assert.equal(a.draft_text, "")
+  assert.ok(a.retry_at, "a reading that could not get a model is decided again later")
+
+  // Not due yet: nothing changes. Once due and a key is set, the appeal replaces the hand-off on the same row.
+  await runAgentCycle(deps())
+  assert.equal((await decisions(noKey.followUpId))[0].action, "operator")
+  await pool.query(`UPDATE claim_agent_decisions SET retry_at = now() - interval '1 second' WHERE id = $1`, [a.id])
+  await runAgentCycle(deps())
+  const retried = await decisions(noKey.followUpId)
+  assert.equal(retried.length, 1)
+  assert.equal(retried[0].action, "appeal")
+  assert.equal(retried[0].decided_by, "model")
+  assert.equal(retried[0].retry_at, null)
 
   const broke = await ticket("BUDGET", [{ text: "Rejected | Reason: SYN product not received", normalized: "rejected" }])
   chatCalls = 0
