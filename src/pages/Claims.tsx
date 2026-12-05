@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react"
 import { ApiError, api, downloadFile } from "../api"
 import { Loading, PageError } from "../shell"
-import { saveCsv, toCsv } from "../csv"
 import { DateField } from "../date-field"
 import {
   CLAIM_STATUS_LABELS,
@@ -18,9 +17,8 @@ import {
   type ClaimTemplate,
   type MarketplaceCredential,
   type MeeshoClaimDraft,
-  type Stat,
 } from "../types"
-import { DataTable, Icon, MarketplaceBadge, Modal, StatCard, Badge } from "../ui"
+import { DataTable, Icon, MarketplaceBadge, Modal, Badge } from "../ui"
 import { isSupervisorOrAdminUser } from "../access"
 import {
   CLAIM_QUEUE_TABS,
@@ -36,45 +34,7 @@ import {
 } from "../claim-tracking"
 import { useWorkspace } from "../workspace"
 import { useLiveChanges } from "../live"
-
-type ClaimsData = {
-  stats: Stat[]
-  total: string
-  // share (0-100) draws the donut; tone is the slice's outcome (review, action, approved, rejected).
-  slices: { name: string; count: string; pct: string; share: number; tone: string }[]
-  // rate is approved / (approved + rejected); null while the marketplace has decided nothing.
-  rows: {
-    market: string
-    raised: string
-    approved: string
-    review: string
-    rejected: string
-    needsAction: string
-    value: string
-    rate: number | null
-  }[]
-}
-
-// The same colours as the legend dots (.claim-legend i.<tone> in index.css).
-const TONE_COLORS: Record<string, string> = {
-  review: "#e39a67",
-  action: "#815ea8",
-  approved: "#136c57",
-  rejected: "#ce6262",
-  draft: "#9ba8a4",
-}
-
-// The status donut from the real counts (the slices arrive grouped by outcome, so each colour is one segment).
-function claimDonutBackground(slices: ClaimsData["slices"]): string {
-  if (!slices.length) return "#e7eeeb"
-  let cursor = 0
-  const stops = slices.map((slice) => {
-    const start = cursor
-    cursor += slice.share
-    return `${TONE_COLORS[slice.tone] || TONE_COLORS.draft} ${start}% ${cursor}%`
-  })
-  return `conic-gradient(${stops.join(", ")})`
-}
+import { ClaimsOverview } from "./claims/ClaimsOverview"
 
 const NEXT_STATUSES: Record<ClaimStatus, ClaimStatus[]> = {
   pending_evidence: [],
@@ -97,40 +57,18 @@ export function Claims() {
   const [tab, setTab] = useState<"overview" | "queue" | "manual" | "automation">("queue")
   const [manualCount, setManualCount] = useState<number>(0)
 
-  // Overview data
-  const [data, setData] = useState<ClaimsData | null>(null)
-  const [loadingOverview, setLoadingOverview] = useState(false)
-  const [error, setError] = useState("")
-
   const loadManualCount = () => {
     api<ClaimListResult>("/api/claims/queue?status=manual_list&pageSize=1")
       .then((d) => setManualCount(Number(d.total || 0)))
       .catch(() => {})
   }
 
-  const loadOverview = () => {
-    setLoadingOverview(true)
-    api<ClaimsData>("/api/claims")
-      .then((d) => {
-        setData(d)
-        setError("")
-      })
-      .catch((err: Error) => setError(err.message))
-      .finally(() => setLoadingOverview(false))
-  }
-
   useEffect(() => {
-    loadOverview()
     loadManualCount()
   }, [tab])
   useLiveChanges((change) => {
-    if (change.kind === "claim.updated") {
-      loadManualCount()
-      if (tab === "overview") loadOverview()
-    }
+    if (change.kind === "claim.updated") loadManualCount()
   }, 800)
-
-  if (error && tab === "overview" && !data) return <PageError message={error} />
 
   return (
     <div className="page-content">
@@ -165,149 +103,8 @@ export function Claims() {
       {tab === "queue" && <ClaimQueue />}
       {tab === "manual" && <ManualRequiredTab onResolved={loadManualCount} />}
       {tab === "automation" && <DesktopAutomationTab />}
-      {tab === "overview" && <Overview data={data} loading={loadingOverview} onRefresh={loadOverview} />}
+      {tab === "overview" && <ClaimsOverview />}
     </div>
-  )
-}
-
-function Overview({
-  data,
-  loading,
-  onRefresh,
-}: {
-  data: ClaimsData | null
-  loading: boolean
-  onRefresh: () => void
-}) {
-  if (!data) return <Loading label="Loading claims overview & analytics…" />
-
-  const exportClaims = () => {
-    saveCsv(
-      "claims-by-marketplace.csv",
-      toCsv(
-        ["marketplace", "claims_raised", "approved", "under_review", "rejected", "needs_action", "claim_value", "approval_rate_pct"],
-        data.rows.map((row) => [
-          row.market,
-          row.raised,
-          row.approved,
-          row.review,
-          row.rejected,
-          row.needsAction,
-          row.value,
-          row.rate ?? "",
-        ]),
-      ),
-    )
-  }
-
-  return (
-    <>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 16 }}>
-        <div>
-          <h2 style={{ margin: 0 }}>Claim Overview & Metrics</h2>
-          <p style={{ margin: "4px 0 0", color: "var(--muted)", fontSize: 13 }}>
-            Real-time aggregate claim values and settlement metrics across all marketplaces
-          </p>
-        </div>
-        <div style={{ display: "flex", gap: 10 }}>
-          <button className="btn secondary" onClick={onRefresh} disabled={loading}>
-            {loading ? "Refreshing…" : "↻ Refresh"}
-          </button>
-          <button className="btn secondary" onClick={exportClaims} disabled={!data.rows.length}>
-            <Icon name="upload" /> Export CSV
-          </button>
-        </div>
-      </div>
-
-      <section className="stats-grid claims-stats">
-        {data.stats.map((stat) => (
-          <StatCard key={stat.label} {...stat} />
-        ))}
-      </section>
-      <section className="dashboard-grid claims-grid">
-        <article className="panel">
-          <div className="panel-head">
-            <div>
-              <h2>Claim status</h2>
-              <p>All active & completed claims</p>
-            </div>
-            <span className="filter-button" title="Every claim and register ticket, whatever its date">All time</span>
-          </div>
-          <div className="claim-chart">
-            <div className="claim-donut" style={{ background: claimDonutBackground(data.slices) }}>
-              <div>
-                <strong>{data.total}</strong>
-                <span>Total claims</span>
-              </div>
-            </div>
-            <div className="claim-legend" aria-label="Claims by status">
-              {data.slices.map((slice) => (
-                <div key={slice.name}>
-                  <i className={slice.tone} />
-                  <span>{slice.name}</span>
-                  <strong>{slice.count}</strong>
-                  <small>{slice.pct}</small>
-                </div>
-              ))}
-            </div>
-          </div>
-          <p className="claim-legend-key">
-            <span><i className="review" /> Open</span>
-            <span><i className="action" /> Needs action</span>
-            <span><i className="approved" /> Approved</span>
-            <span><i className="rejected" /> Rejected</span>
-          </p>
-        </article>
-      </section>
-      <section className="panel claim-table">
-        <div className="panel-head">
-          <div>
-            <h2>Marketplace performance</h2>
-            <p>Claim outcomes & financial recovery by channel</p>
-          </div>
-        </div>
-        <DataTable
-          columns={[
-            {
-              key: "market",
-              header: "Marketplace",
-              render: (row) => <MarketplaceBadge name={row.market} />,
-            },
-            { key: "raised", header: "Claims raised", render: (row) => <strong>{row.raised}</strong> },
-            { key: "approved", header: "Approved", render: (row) => row.approved, cellClassName: "green-text" },
-            { key: "review", header: "Under review", render: (row) => row.review },
-            { key: "rejected", header: "Rejected", render: (row) => row.rejected, cellClassName: "red-text" },
-            {
-              key: "needsAction",
-              header: "Needs action",
-              render: (row) => (
-                <span title="Automation failed or needs a person before the claim reaches the marketplace">
-                  {row.needsAction}
-                </span>
-              ),
-            },
-            { key: "value", header: "Claim value", render: (row) => <strong>{row.value}</strong> },
-            {
-              key: "rate",
-              header: "Approval rate",
-              render: (row) =>
-                row.rate === null ? (
-                  <span title="No claim has been approved or rejected by the marketplace yet">—</span>
-                ) : (
-                  <div className="rate-cell">
-                    <i>
-                      <b style={{ width: `${row.rate}%` }} />
-                    </i>
-                    <span>{row.rate}%</span>
-                  </div>
-                ),
-            },
-          ]}
-          rows={data.rows}
-          rowKey={(row) => row.market}
-        />
-      </section>
-    </>
   )
 }
 
