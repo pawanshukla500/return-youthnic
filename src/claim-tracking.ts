@@ -5,13 +5,13 @@
 export const TRACKABLE_CLAIM_STATUSES: readonly string[] = ["submitted", "under_review", "escalated", "reclaim"]
 
 export function isTicketNumber(value: string): boolean {
-  return /^[0-9]{9,20}$/.test(String(value || "").trim())
+  return /^[0-9]{6,25}$/.test(String(value || "").trim())
 }
 
 /** Why the Track button is disabled, or "" when it can be used. */
 export function trackDisabledReason(canTrack: boolean, ticket: string): string {
   if (!canTrack) return "Only a supervisor or administrator can start ticket tracking."
-  if (!isTicketNumber(ticket)) return "Enter the marketplace ticket number: 9 to 20 digits."
+  if (!isTicketNumber(ticket)) return "Enter the marketplace ticket number: 6 to 25 digits."
   return ""
 }
 

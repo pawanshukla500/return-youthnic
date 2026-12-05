@@ -60,10 +60,10 @@ const negated = (words: string): RegExp =>
   new RegExp(`(?:\\bnot|\\bnever|\\bcannot|n['’]t)\\s+(?:\\w+\\s+){0,3}(?:${words})\\b`, "i")
 
 const STATUS_PATTERNS: ReadonlyArray<{ key: string; test: RegExp; beforeReasonOnly?: true }> = [
-  { key: "rejected", test: /\breject|\bdeclin|\bdenied|\bclosed\s+without|\bnot\s+eligible/i },
+  { key: "rejected", test: /\breject|\bdeclin|\bdenied|\bclosed\s+without|\bclosed\s+for\s+no\s+response|\bnot\s+eligible/i },
   {
     key: "under_review",
-    test: /\bpending\b|\bawait|\byet\b|\b(?:under|in|for)\s*review|in\s*progress|on\s*hold|verification|action\s+required|please\s+provide|waiting\s+for\s+(?:you|your)|share\s+proof|reply\s+required/i,
+    test: /\bpending\b|\bawait|\byet\b|\b(?:under|in|for)\s*review|in\s*progress|on\s*hold|verification|action\s+required|please\s+provide|waiting\s+for\s+(?:you|your)|share\s+proof|reply\s+required|dispute\s+opened/i,
     beforeReasonOnly: true,
   },
   { key: "rejected", test: negated("approved|accepted|eligible") },
@@ -288,9 +288,12 @@ const LAST_STATUS_TEXT_SQL = `COALESCE((SELECT h.entry ->> 'statusText'
 /** Claim states whose marketplace ticket is still open. Approved, rejected, paid and reconciled are final. */
 export const TRACKABLE_CLAIM_STATUSES: readonly string[] = ["submitted", "under_review", "escalated", "reclaim"]
 
-/** A marketplace ticket number as the console accepts it: 9 to 20 digits. */
+/**
+ * A marketplace ticket number as the console accepts it: 6 to 25 digits (Myntra SPF tickets have 7-8, Meesho tickets
+ * 9-15, Flipkart SPF claim IDs 23).
+ */
 export function isTicketNumber(value: string): boolean {
-  return /^[0-9]{9,20}$/.test(String(value || "").trim())
+  return /^[0-9]{6,25}$/.test(String(value || "").trim())
 }
 
 /**
@@ -299,8 +302,8 @@ export function isTicketNumber(value: string): boolean {
  * ("... manually filed claim ticket <digits>").
  */
 export const CLAIM_TICKET_PATTERNS = {
-  remarks: "Marketplace Claim ID:\\s*([0-9]{9,20})(?![0-9])",
-  description: "manually filed claim ticket\\s*([0-9]{9,20})(?![0-9])",
+  remarks: "Marketplace Claim ID:\\s*([0-9]{6,25})(?![0-9])",
+  description: "manually filed claim ticket\\s*([0-9]{6,25})(?![0-9])",
 } as const
 
 /** What a supervisor can teach a piece of ticket text to mean. */
@@ -450,7 +453,7 @@ export async function trackClaimTicket(
   ticketId: string,
 ): Promise<{ claimId: number; followUpId: number; marketplaceId: number; marketplaceClaimId: string }> {
   const ticket = String(ticketId || "").trim()
-  if (!isTicketNumber(ticket)) throw new ServiceError(400, "The marketplace ticket number must be 9 to 20 digits.")
+  if (!isTicketNumber(ticket)) throw new ServiceError(400, "The marketplace ticket number must be 6 to 25 digits.")
   const client = await db.connect()
   try {
     await client.query("BEGIN")
