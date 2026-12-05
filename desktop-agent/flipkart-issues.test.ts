@@ -15,6 +15,8 @@ import {
   flipkartMissingComponents,
   flipkartClaimQuantity,
   flipkartObdNeedsReview,
+  SAFETY_CHECKS_SCRIPT,
+  quantityScript,
 } from "./src/marketplaces/flipkart.js"
 
 describe("Flipkart issue reason mapping", () => {
@@ -236,5 +238,15 @@ describe("Flipkart Submit click script", () => {
     const cancelBtn = new MockElement("button", "Cancel")
 
     assert.equal(run([disabledSubmit, cancelBtn, enabledSubmit]), enabledSubmit)
+  })
+})
+
+describe("Flipkart in-page scripts (run inside the Seller Hub page)", () => {
+  it("parse as JavaScript and keep their regexes intact after the template-literal escaping", () => {
+    for (const script of [SAFETY_CHECKS_SCRIPT, quantityScript(0), quantityScript(1), quantityScript(-1)]) {
+      assert.doesNotThrow(() => new Function(`return ${script}`))
+    }
+    assert.ok(SAFETY_CHECKS_SCRIPT.includes("/Reason for Failure:\\s*([^\\n]+)/i"))
+    assert.ok(quantityScript(-1).includes("const button = -1 > 0 ? inc : -1 < 0 ? dec : null;"))
   })
 })

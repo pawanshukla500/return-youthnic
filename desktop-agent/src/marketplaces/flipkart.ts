@@ -311,7 +311,7 @@ function uploadSectionScript(title: string, key: string, keep = -1): string {
  * results). Each pill opens a box with "Verification Successful/Failed" and, on a failure, the reason; the box is
  * closed again. Seen live 2026-12-05.
  */
-const SAFETY_CHECKS_SCRIPT = `/*fk:safety*/(async () => {
+export const SAFETY_CHECKS_SCRIPT = `/*fk:safety*/(async () => {
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     const box = document.querySelector('#safety-verifications');
     if (!box) return [];
@@ -339,7 +339,7 @@ const SAFETY_CHECKS_SCRIPT = `/*fk:safety*/(async () => {
   })()`
 
 /** The "Quantity Affected" stepper: `step` 0 reads the number, +1/-1 presses + or - first (no-op when disabled). */
-function quantityScript(step: 0 | 1 | -1): string {
+export function quantityScript(step: 0 | 1 | -1): string {
   return `/*fk:quantity*/(() => {
     const inc = document.querySelector('[data-testid="received-return-qty-increment"]');
     const dec = document.querySelector('[data-testid="received-return-qty-decrement"]');
