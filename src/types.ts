@@ -887,7 +887,7 @@ export type ClaimFollowUp = {
   lastStatusText: string
 }
 
-/** The central claim agent's latest decision for a ticket (server/claim-agent). Drafts are never sent by the agent. */
+/** The claim agent's latest decision for a ticket (decided by the desktop engine, stored by server/claim-agent). Drafts are never sent by the agent. */
 export type ClaimAgentDecision = {
   action: "wait" | "reply" | "appeal" | "operator" | "close"
   decidedBy: string

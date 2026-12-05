@@ -30,7 +30,7 @@ const SCHEMA_VERSION = 1
 //                            schema-claim-automation.sql so its Meesho fields reach every Meesho template on one apply
 //  schema-vms.sql           VMS catalogue sync run log (read-only source, local product_master target)
 //  schema-return-tracking.sql Return Tracking & marketplace SPF claim aging (referenced by scan saves)
-//  schema-claim-agent.sql   Central claim agent decisions and per-claim AI cost (after the follow-up and AI tables)
+//  schema-claim-agent.sql   Claim agent decisions (made by the desktop) and per-claim AI cost (after the follow-up and AI tables)
 export const SCHEMA_FILES = [
   "schema.sql",
   "schema-import.sql",

@@ -38,6 +38,8 @@ export const FOLLOW_UP_OUTCOMES: readonly FollowUpOutcome[] = [
 /**
  * Free text read from a supplier portal, mapped to one normalized ticket state. Ordered deliberately, and the
  * first match wins:
+ *  0. A negated rejection ("not rejected, pending approval", "has not been declined") is still open, so it is under
+ *     review. Looked for only before the desktop's " | Reason: " suffix, so a reason never turns a rejection open.
  *  1. An explicit rejection (rejected, declined, denied, closed without approval, not eligible), so a rejection
  *     reason such as "Rejected - product not yet received" stays a rejection. "Not eligible" never means waiting.
  *  2. Waiting wording ("Pending approval", "Awaiting approval", "Approval pending", "Not yet credited",
@@ -60,10 +62,11 @@ const negated = (words: string): RegExp =>
   new RegExp(`(?:\\bnot|\\bnever|\\bcannot|n['’]t)\\s+(?:\\w+\\s+){0,3}(?:${words})\\b`, "i")
 
 const STATUS_PATTERNS: ReadonlyArray<{ key: string; test: RegExp; beforeReasonOnly?: true }> = [
-  { key: "rejected", test: /\breject|\bdeclin|\bdenied|\bclosed\s+without|\bnot\s+eligible/i },
+  { key: "under_review", test: negated("reject\\w*|declin\\w*|denied"), beforeReasonOnly: true },
+  { key: "rejected", test: /\breject|\bdeclin|\bdenied|\bclosed\s+without|\bclosed\s+for\s+no\s+response|\bnot\s+eligible/i },
   {
     key: "under_review",
-    test: /\bpending\b|\bawait|\byet\b|\b(?:under|in|for)\s*review|in\s*progress|on\s*hold|verification|action\s+required|please\s+provide|waiting\s+for\s+(?:you|your)|share\s+proof|reply\s+required/i,
+    test: /\bpending\b|\bawait|\byet\b|\b(?:under|in|for)\s*review|in\s*progress|on\s*hold|verification|action\s+required|please\s+provide|waiting\s+for\s+(?:you|your)|share\s+proof|reply\s+required|dispute\s+opened/i,
     beforeReasonOnly: true,
   },
   { key: "rejected", test: negated("approved|accepted|eligible") },
@@ -288,9 +291,12 @@ const LAST_STATUS_TEXT_SQL = `COALESCE((SELECT h.entry ->> 'statusText'
 /** Claim states whose marketplace ticket is still open. Approved, rejected, paid and reconciled are final. */
 export const TRACKABLE_CLAIM_STATUSES: readonly string[] = ["submitted", "under_review", "escalated", "reclaim"]
 
-/** A marketplace ticket number as the console accepts it: 9 to 20 digits. */
+/**
+ * A marketplace ticket number as the console accepts it: 6 to 25 digits (Myntra SPF tickets have 7-8, Meesho tickets
+ * 9-15, Flipkart SPF claim IDs 23).
+ */
 export function isTicketNumber(value: string): boolean {
-  return /^[0-9]{9,20}$/.test(String(value || "").trim())
+  return /^[0-9]{6,25}$/.test(String(value || "").trim())
 }
 
 /**
@@ -299,8 +305,8 @@ export function isTicketNumber(value: string): boolean {
  * ("... manually filed claim ticket <digits>").
  */
 export const CLAIM_TICKET_PATTERNS = {
-  remarks: "Marketplace Claim ID:\\s*([0-9]{9,20})(?![0-9])",
-  description: "manually filed claim ticket\\s*([0-9]{9,20})(?![0-9])",
+  remarks: "Marketplace Claim ID:\\s*([0-9]{6,25})(?![0-9])",
+  description: "manually filed claim ticket\\s*([0-9]{6,25})(?![0-9])",
 } as const
 
 /** What a supervisor can teach a piece of ticket text to mean. */
@@ -386,6 +392,9 @@ export async function createFollowUpForJob(
  * existing follow-up (a stopped one included) is never touched, so a ticket a person or the rules stopped stays
  * stopped. Runs at server start; returns how many claims it enrolled.
  */
+/** Marketplace name patterns (lower case, SQL LIKE) whose desktop ticket readers came after their first follow-ups. */
+export const FOLLOW_UP_READER_MARKETPLACES: readonly string[] = ["flipkart%", "myntra%"]
+
 export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
   const client = await db.connect()
   try {
@@ -428,6 +437,30 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
         [JSON.stringify({ count: claimIds.length, claimIds })],
       )
     }
+    // Flipkart and Myntra got ticket readers after their follow-ups were stopped as "not supported": re-arm the open
+    // ones. A desktop not yet updated stops them again with the same reason, and the next start re-arms them.
+    const rearmed = await client.query(
+      `UPDATE claim_automation_follow_ups f
+       SET is_active = true, stage = 'scheduled', stop_reason = '', error_streak = 0, last_error = '',
+           next_check_at = now(), updated_at = now()
+       FROM claims c
+       JOIN marketplaces m ON m.id = c.marketplace_id
+       WHERE f.claim_id = c.id
+         AND f.is_active = false
+         AND f.stop_reason = 'check_not_supported'
+         AND LOWER(m.name) LIKE ANY($1::text[])
+         AND c.status = ANY($2::text[])
+       RETURNING f.claim_id`,
+      [FOLLOW_UP_READER_MARKETPLACES, TRACKABLE_CLAIM_STATUSES],
+    )
+    const rearmedIds = rearmed.rows.map((row) => Number(row.claim_id))
+    if (rearmedIds.length > 0) {
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES (NULL, 'claim.follow_up_rearm', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
+        [JSON.stringify({ count: rearmedIds.length, claimIds: rearmedIds, reason: "ticket reader added" })],
+      )
+    }
     await client.query("COMMIT")
     return claimIds.length
   } catch (error) {
@@ -450,7 +483,7 @@ export async function trackClaimTicket(
   ticketId: string,
 ): Promise<{ claimId: number; followUpId: number; marketplaceId: number; marketplaceClaimId: string }> {
   const ticket = String(ticketId || "").trim()
-  if (!isTicketNumber(ticket)) throw new ServiceError(400, "The marketplace ticket number must be 9 to 20 digits.")
+  if (!isTicketNumber(ticket)) throw new ServiceError(400, "The marketplace ticket number must be 6 to 25 digits.")
   const client = await db.connect()
   try {
     await client.query("BEGIN")
