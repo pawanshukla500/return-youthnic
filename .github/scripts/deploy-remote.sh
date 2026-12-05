@@ -45,22 +45,18 @@ if [ -f "${APP_ROOT}/uploaded.env" ]; then
 fi
 chmod 600 .env
 
-# Model API keys for the Claim-Agent container only (docker-compose.production.yml), never for Return-App.
-touch agent.env
-if [ -f "${APP_ROOT}/uploaded-agent.env" ]; then
-  merge_env "${APP_ROOT}/uploaded-agent.env" agent.env
-  rm -f "${APP_ROOT}/uploaded-agent.env"
-fi
-# An older deploy wrote these keys to the shared .env. Drop each one from .env once agent.env holds a value for it,
-# so Return-App stops receiving it and Claim-Agent keeps it.
-for key in DEEPSEEK_API_KEY ZAI_API_KEY META_API_KEY; do
-  if grep -q "^${key}=." agent.env && grep -q "^${key}=" .env; then
+# The claim agent runs in the desktop engine, and its model keys live only on that PC (AI Center > Providers). Remove
+# what earlier deploys left on this server: the Claim-Agent key file and any model key line in the shared .env.
+# The Claim-Agent container itself is removed by --remove-orphans below, now that the compose file has no such service.
+rm -f agent.env "${APP_ROOT}/uploaded-agent.env"
+for key in DEEPSEEK_API_KEY ZAI_API_KEY META_API_KEY AGENT_ALLOW_CONTRIBUTOR_MODELS; do
+  if grep -q "^${key}=" .env; then
     grep -v "^${key}=" .env > .env.strip && mv .env.strip .env
   fi
 done
-chmod 600 .env agent.env
-# Counts of model key names only, never values: the shared .env should report 0.
-echo ">>> Model API key names: .env $(grep -cE '^(DEEPSEEK|ZAI|META)_API_KEY=' .env || true), agent.env $(grep -cE '^(DEEPSEEK|ZAI|META)_API_KEY=.' agent.env || true)"
+chmod 600 .env
+# Counts of model key names only, never values: this should report 0.
+echo ">>> Model API key names left on the server: $(grep -cE '^(DEEPSEEK|ZAI|META)_API_KEY=' .env || true)"
 
 ln -sf docker-compose.production.yml docker-compose.yml
 
@@ -102,18 +98,9 @@ if [ "$healthy" -ne 1 ]; then
   exit 1
 fi
 
-# The claim agent starts after Return-App is healthy and reports healthy once its first cycle finishes.
-# Its state is reported, not fatal: the web app is already live and the agent restarts on its own.
-agent_health="missing"
-for i in {1..40}; do
-  agent_health="$(docker inspect --format '{{.State.Health.Status}}' Claim-Agent 2>/dev/null || echo missing)"
-  [ "$agent_health" = "healthy" ] && break
-  sleep 3
-done
-echo ">>> Claim-Agent health: $agent_health"
-if [ "$agent_health" != "healthy" ]; then
-  docker logs Claim-Agent --tail=50 || true
-fi
+# The compose file no longer has a claim agent service; --remove-orphans took the old container down. Say so.
+agent_left="$(docker ps -a --filter 'name=^Claim-Agent$' --format '{{.Status}}' || true)"
+echo ">>> Claim-Agent container: ${agent_left:-removed}"
 
 echo ">>> [7/7] Verifying Traefik reverse proxy routing..."
 for domain in "return.youthnic.shop" "return.srv1845788.hstgr.cloud"; do

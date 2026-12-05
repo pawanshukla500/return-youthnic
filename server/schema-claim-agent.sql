@@ -1,6 +1,6 @@
--- Central claim agent (orchestration only). The desktop still does every marketplace action; the agent reads
--- the ticket readings the desktop reports and records its next-step decision and any draft reply or appeal.
--- A person reviews every draft. Additive only: IF NOT EXISTS, no drops.
+-- Claim agent decisions. The agent runs in the desktop engine: it reads the ticket readings the desktop reported,
+-- decides the next step and drafts any reply or appeal on the warehouse PC, and posts the result here through
+-- /api/automation/claim-agent/decisions. A person reviews every draft. Additive only: IF NOT EXISTS, no drops.
 
 CREATE TABLE IF NOT EXISTS claim_agent_decisions (
   id serial PRIMARY KEY,

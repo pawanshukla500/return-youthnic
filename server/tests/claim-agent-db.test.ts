@@ -1,24 +1,25 @@
-// Database checks for the central claim agent (server/claim-agent). They run only when TEST_DATABASE_URL points to a
+// Database checks for the server side of the claim agent (server/claim-agent/store.ts): the bridge the desktop engine
+// reads undecided ticket readings from and posts decisions to. They run only when TEST_DATABASE_URL points to a
 // dedicated database whose name contains "test"; otherwise every check is skipped. All values start with SYN.
 //
 // What these checks cover, against a real PostgreSQL:
-//  - A ticket asking for proof gets a model-drafted reply; the decision, the model and the cost are stored, and the
-//    model call is written to ai_provider_usage with the claim id.
-//  - A second cycle decides nothing new for the same reading (one decision per reading).
-//  - An "under review" reading waits without calling a model.
-//  - A rejection with no provider key, or with the budget at 0, goes to a person with the reason; nothing is drafted,
-//    and once the retry time passes and a key is set, the appeal replaces that hand-off.
-//  - When the ticket later reads approved, the agent closes it and stamps "approved" on the earlier reply draft.
+//  - An undecided reading is handed out with its claim record, approved procedures, similar settled cases, the
+//    budget and today's spend; an agent whose scope lacks the account sees none of it.
+//  - A posted model reply stores the decision, the model and the cost; its usage row carries the claim id taken from
+//    the database (not the body) and the agent run is logged as a desktop run. A second post for the same reading is
+//    ignored, and the reading is no longer handed out.
+//  - A later "approved" reading closes the ticket and stamps "approved" on the earlier reply draft.
+//  - A hand-off asking for a retry is handed out again once due, and the appeal then replaces it on the same row.
+//  - A post for a follow-up outside the agent's scope is refused (404); a reading that does not exist yet, 409.
 //  - The console read is scoped: a user with no account sees no decision.
+// The decide step itself runs in the desktop engine and is tested in desktop-agent/claim-agent.test.ts.
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
 import pg from "pg"
 import { applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
-import { ProviderHealth, type ModelOption } from "../claim-agent/models.js"
-import { latestAgentDecision } from "../claim-agent/store.js"
-import { runAgentCycle, type AgentDeps } from "../claim-agent/worker.js"
-import type { chatJson } from "../claim-agent/llm.js"
+import { latestAgentDecision, listUndecidedTickets, pendingBatch, storeDecision } from "../claim-agent/store.js"
+import { ServiceError } from "../register-service.js"
 
 const rawUrl = process.env.TEST_DATABASE_URL?.trim() || ""
 function skipReason(): string {
@@ -36,27 +37,23 @@ const run = Date.now().toString(36).toUpperCase()
 let pool: pg.Pool
 let meeshoId = 0
 let userId = 0
-let chatCalls = 0
+const ALL = { all: true } as const
 
-const fakeModel: ModelOption = { provider: "deepseek", model: "deepseek-flash", baseUrl: "https://syn.example.test", apiKey: "SYN-KEY" }
-
-// Answers with the first allowed action and a draft that carries no number, so it always validates.
-const fakeChat: typeof chatJson = async (_option, _system, user) => {
-  chatCalls += 1
-  const action = /Allowed actions: (\w+)/.exec(user)?.[1] ?? "operator"
-  return {
-    text: JSON.stringify({ action, draft: "SYN draft: the unboxing video and photos are attached for your review.", rationale: "SYN rationale", missing: [] }),
-    usage: { inputTokens: 1200, cachedTokens: 0, outputTokens: 80 },
-    latencyMs: 5,
-  }
+// What the desktop posts for a reading; the usage row is one model call.
+const post = (followUpId: number, checkCount: number, over: Record<string, unknown> = {}) => ({
+  followUpId, checkCount, statusText: "SYN text", normalizedStatus: "under_review", action: "wait", decidedBy: "rules",
+  draftText: "", rationale: "SYN rationale", missing: [], similarClaimIds: [], procedureIds: [], provider: "", model: "",
+  costUsd: 0, retry: false, task: "", fallback: false, usage: [], ...over,
+})
+const modelReply = {
+  action: "reply", decidedBy: "model", task: "reply", draftText: "SYN draft: the unboxing video and photos are attached for your review.",
+  provider: "deepseek", model: "deepseek-flash", costUsd: 0.000228, procedureIds: [], similarClaimIds: [],
+  usage: [{ provider: "deepseek", model: "deepseek-flash", task: "reply", ok: true, errorCategory: "", inputTokens: 1200, outputTokens: 80, cachedTokens: 0, latencyMs: 5, estimatedUsd: 0.000228, pricingProvenance: "SYN" }],
 }
 
-const deps = (over: Partial<AgentDeps["config"]> = {}): AgentDeps => ({
-  db: pool,
-  config: { models: [fakeModel], dailyBudgetUsd: 100, monthlyBudgetUsd: 100, batchSize: 500, ...over },
-  health: new ProviderHealth(),
-  chat: fakeChat,
-})
+const undecided = async (followUpId: number) => (await listUndecidedTickets(pool, ALL, 1000)).some((t) => t.followUpId === followUpId)
+
+let ticketSeq = 0
 
 async function ticket(label: string, readings: Array<{ text: string; normalized: string }>): Promise<{ claimId: number; followUpId: number }> {
   const courier = await pool.query(`INSERT INTO couriers (name) VALUES ($1) RETURNING id`, [`SYN-${run}-${label}-C`])
@@ -78,8 +75,8 @@ async function ticket(label: string, readings: Array<{ text: string; normalized:
   const history = readings.map((r, i) => ({ at: new Date(Date.now() - (readings.length - i) * 1000).toISOString(), outcome: "status_read", statusText: r.text, normalizedStatus: r.normalized }))
   const followUp = await pool.query(
     `INSERT INTO claim_automation_follow_ups (claim_id, marketplace_id, marketplace_claim_id, check_count, last_checked_at, history)
-     VALUES ($1, $2, $3, $4, now(), $5::jsonb) RETURNING id`,
-    [Number(claim.rows[0].id), meeshoId, `SYN-${run}-T-${label}`, readings.length, JSON.stringify(history)],
+     VALUES ($1, $2, $3, $4, '2000-01-01T00:00:00Z'::timestamptz + make_interval(secs => $6), $5::jsonb) RETURNING id`,
+    [Number(claim.rows[0].id), meeshoId, `SYN-${run}-T-${label}`, readings.length, JSON.stringify(history), ++ticketSeq],
   )
   return { claimId: Number(claim.rows[0].id), followUpId: Number(followUp.rows[0].id) }
 }
@@ -115,79 +112,79 @@ after(async () => {
   if (pool) await pool.end()
 })
 
-test("proof request: model drafts a reply, cost and usage are stored, a second cycle adds nothing", { skip: skip || false }, async () => {
+test("an undecided reading is handed out with its memory, budget and spend, inside the agent's scope only", { skip: skip || false }, async () => {
+  const { claimId, followUpId } = await ticket("PEND", [{ text: "Action Required: please share the unboxing video", normalized: "under_review" }])
+  const batch = await pendingBatch(pool, ALL, 20)
+  const mine = batch.tickets.find((t) => t.followUpId === followUpId)
+  assert.ok(mine, "the reading is handed out")
+  assert.equal(mine.claimId, claimId)
+  assert.equal(mine.marketplace, "Meesho")
+  assert.equal(mine.statusText, "Action Required: please share the unboxing video")
+  assert.ok(Array.isArray(mine.procedures) && Array.isArray(mine.cases))
+  assert.equal(typeof batch.budget.dailyUsd, "number")
+  assert.equal(typeof batch.spent.day, "number")
+  assert.equal((await pendingBatch(pool, { all: false, marketplaceIds: [] }, 20)).tickets.length, 0)
+  await storeDecision(pool, ALL, post(followUpId, 1))
+})
+
+test("a model reply is stored with its cost, usage carries the database claim id, a second post is ignored", { skip: skip || false }, async () => {
   const { claimId, followUpId } = await ticket("REPLY", [{ text: "Action Required: please share the unboxing video", normalized: "under_review" }])
-  chatCalls = 0
-  await runAgentCycle(deps())
+  const first = await storeDecision(pool, ALL, post(followUpId, 1, { ...modelReply, claimId: 999999 }))
+  assert.equal(first.saved, true)
+  assert.equal(first.marketplaceId, meeshoId)
   const rows = await decisions(followUpId)
   assert.equal(rows.length, 1)
-  assert.equal(rows[0].action, "reply")
-  assert.equal(rows[0].decided_by, "model")
-  assert.equal(rows[0].model, "deepseek-flash")
+  assert.deepEqual([rows[0].action, rows[0].decided_by, rows[0].model, rows[0].claim_id], ["reply", "model", "deepseek-flash", claimId])
   assert.match(rows[0].draft_text, /^SYN draft/)
   assert.ok(Number(rows[0].cost_usd) > 0)
   const usage = await pool.query(`SELECT ok, task, estimated_usd FROM ai_provider_usage WHERE claim_id = $1`, [claimId])
   assert.equal(usage.rows.length, 1)
-  assert.equal(usage.rows[0].task, "claim-agent:reply")
-  assert.equal(usage.rows[0].ok, true)
+  assert.deepEqual([usage.rows[0].task, usage.rows[0].ok], ["claim-agent:reply", true])
+  const runs = await pool.query(`SELECT stage, agent_function, approval FROM ai_agent_runs WHERE claim_id = $1`, [claimId])
+  assert.deepEqual(runs.rows.map((r) => [r.stage, r.agent_function, r.approval]), [["desktop", "claim-agent:reply", "pending"]])
 
-  const before = chatCalls
-  await runAgentCycle(deps())
-  assert.equal((await decisions(followUpId)).length, 1)
-  assert.equal(chatCalls, before, "no model call for a reading already decided")
+  assert.equal((await storeDecision(pool, ALL, post(followUpId, 1, { action: "operator" }))).saved, false, "one decision per reading")
+  assert.equal((await decisions(followUpId))[0].action, "reply")
+  assert.equal(await undecided(followUpId), false)
 
-  // The ticket later reads approved: closed by rules, and the reply draft gets the outcome.
+  // The ticket later reads approved: the close is stored and the reply draft gets the outcome.
   await addReading(followUpId, "Claim approved", "approved")
-  await runAgentCycle(deps())
+  assert.equal(await undecided(followUpId), true)
+  await storeDecision(pool, ALL, post(followUpId, 2, { action: "close", normalizedStatus: "approved", statusText: "Claim approved" }))
   const after = await decisions(followUpId)
-  assert.equal(after.length, 2)
-  assert.equal(after[1].action, "close")
-  assert.equal(after[1].decided_by, "rules")
+  assert.deepEqual(after.map((r) => r.action), ["reply", "close"])
   assert.equal(after[0].outcome, "approved")
+  assert.equal(after[1].outcome, "", "the close itself carries no draft outcome")
 })
 
-test("under review waits without a model call", { skip: skip || false }, async () => {
-  const { followUpId } = await ticket("WAIT", [{ text: "Under review", normalized: "under_review" }])
-  chatCalls = 0
-  await runAgentCycle(deps())
-  const rows = await decisions(followUpId)
-  assert.equal(rows.length, 1)
-  assert.equal(rows[0].action, "wait")
-  assert.equal(rows[0].cost_usd, "0")
-})
-
-test("rejection with no provider key, or a zero budget, goes to a person with the reason", { skip: skip || false }, async () => {
-  const noKey = await ticket("NOKEY", [{ text: "Rejected | Reason: SYN product not received", normalized: "rejected" }])
-  await runAgentCycle(deps({ models: [] }))
-  const [a] = await decisions(noKey.followUpId)
+test("a hand-off asking for a retry is handed out again once due, then replaced by the appeal", { skip: skip || false }, async () => {
+  const { followUpId } = await ticket("RETRY", [{ text: "Rejected | Reason: SYN product not received", normalized: "rejected" }])
+  await storeDecision(pool, ALL, post(followUpId, 1, { action: "operator", normalizedStatus: "rejected", task: "rejection", retry: true, rationale: "SYN no key" }))
+  const [a] = await decisions(followUpId)
   assert.equal(a.action, "operator")
-  assert.match(a.rationale, /no AI provider key/)
-  assert.equal(a.draft_text, "")
-  assert.ok(a.retry_at, "a reading that could not get a model is decided again later")
+  assert.ok(a.retry_at, "decided again later")
+  assert.equal(await undecided(followUpId), false, "not due yet")
 
-  // Not due yet: nothing changes. Once due and a key is set, the appeal replaces the hand-off on the same row.
-  await runAgentCycle(deps())
-  assert.equal((await decisions(noKey.followUpId))[0].action, "operator")
   await pool.query(`UPDATE claim_agent_decisions SET retry_at = now() - interval '1 second' WHERE id = $1`, [a.id])
-  await runAgentCycle(deps())
-  const retried = await decisions(noKey.followUpId)
+  assert.equal(await undecided(followUpId), true)
+  const appeal = { ...modelReply, action: "appeal", task: "rejection", normalizedStatus: "rejected", usage: [] }
+  assert.equal((await storeDecision(pool, ALL, post(followUpId, 1, appeal))).saved, true)
+  const retried = await decisions(followUpId)
   assert.equal(retried.length, 1)
-  assert.equal(retried[0].action, "appeal")
-  assert.equal(retried[0].decided_by, "model")
-  assert.equal(retried[0].retry_at, null)
+  assert.deepEqual([retried[0].action, retried[0].decided_by, retried[0].retry_at], ["appeal", "model", null])
+})
 
-  const broke = await ticket("BUDGET", [{ text: "Rejected | Reason: SYN product not received", normalized: "rejected" }])
-  chatCalls = 0
-  await runAgentCycle(deps({ dailyBudgetUsd: 0 }))
-  const [b] = await decisions(broke.followUpId)
-  assert.equal(b.action, "operator")
-  assert.match(b.rationale, /AI budget reached/)
-  assert.equal(chatCalls, 0)
+test("posts outside the agent's scope or for a reading that does not exist are refused", { skip: skip || false }, async () => {
+  const { followUpId } = await ticket("REFUSE", [{ text: "Under review", normalized: "under_review" }])
+  await assert.rejects(storeDecision(pool, { all: false, marketplaceIds: [] }, post(followUpId, 1)), (err: unknown) => err instanceof ServiceError && err.status === 404)
+  await assert.rejects(storeDecision(pool, ALL, post(followUpId, 2)), (err: unknown) => err instanceof ServiceError && err.status === 409)
+  assert.equal((await decisions(followUpId)).length, 0)
+  await storeDecision(pool, ALL, post(followUpId, 1))
 })
 
 test("console read is scoped to the user's accounts", { skip: skip || false }, async () => {
-  const { claimId } = await ticket("SCOPE", [{ text: "Under review", normalized: "under_review" }])
-  await runAgentCycle(deps())
+  const { claimId, followUpId } = await ticket("SCOPE", [{ text: "Under review", normalized: "under_review" }])
+  await storeDecision(pool, ALL, post(followUpId, 1))
   assert.equal((await latestAgentDecision(pool, { all: true }, claimId))?.action, "wait")
   assert.equal(await latestAgentDecision(pool, { all: false, marketplaceIds: [] }, claimId), null)
   assert.equal((await latestAgentDecision(pool, { all: false, marketplaceIds: [meeshoId] }, claimId))?.action, "wait")

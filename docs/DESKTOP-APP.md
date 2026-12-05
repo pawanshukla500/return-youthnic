@@ -193,6 +193,14 @@ The check stops by itself when there is nothing left to chase:
 Follow-up checks never run while a claim is being filed, and filing never runs
 while a check is open: both use the same supplier browser profile.
 
+After a ticket is read, the app's claim agent decides the next step on this PC
+(wait, close, draft a reply or an appeal, or hand it to a person) and stores
+it on the server, where **Claims → View details → Ticket tracking** shows it.
+It never sends a draft. To let it draft with AI, save a DeepSeek key (and
+optionally Z.ai or Meta) in **AI Center → Providers**; without a key it decides
+by rules alone. It never runs alongside filing or a ticket check. Details:
+[CLAIM-AGENT.md](CLAIM-AGENT.md).
+
 ## 4. What each panel does today
 
 | Panel | Mode | Confirmation rule |

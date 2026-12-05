@@ -51,7 +51,6 @@ RUN npm ci --omit=dev && npm cache clean --force
 # Copy compiled frontend and server bundle from builder stage
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server/dist.js ./server/dist.js
-COPY --from=builder /app/server/agent-dist.js ./server/agent-dist.js
 
 # Copy database schema definitions for runtime integrity check
 COPY server/*.sql ./server/
