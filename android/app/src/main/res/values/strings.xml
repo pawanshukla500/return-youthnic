@@ -124,13 +124,13 @@
     <string name="update_notification_title">Return Scanner Update Available</string>
     <string name="update_notification_text">Version %1$s is available for installation</string>
     <string name="update_dialog_title">Update Available</string>
-    <string name="update_dialog_message">A new version of Return Scanner (%1$s) is available.</string>
+    <string name="update_dialog_message">A new version of Return Scanner (%1$s) is available. Current version: %2$s.</string>
     <string name="update_required_title">Update Required</string>
     <string name="update_required_message">This version is no longer supported. Please update to %1$s to continue.</string>
     <string name="update_whats_new">What\'s new:</string>
-    <string name="update_download_title">Download Update</string>
+    <string name="update_download_title">Download Update %1$s</string>
     <string name="update_install">Install Now</string>
-    <string name="update_downloading_title">Downloading Update</string>
+    <string name="update_downloading_title">Downloading Update %1$s</string>
     <string name="update_progress_format">%1$d%% · %2$s of %3$s</string>
     <string name="update_waiting">Waiting to start…</string>
     <string name="update_hide">Hide</string>

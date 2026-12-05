@@ -223,8 +223,8 @@ class ChannelActivity : AppCompatActivity() {
                 sm.lastAccountId = account.id.toString()
                 sm.lastAccountName = account.name
                 sm.lastMarketplace = account.marketplace
-                sm.lastColor = account.color ?: ""
-                openScanner(account.id.toString(), account.name, account.marketplace, account.color ?: "")
+                sm.lastColor = account.color
+                openScanner(account.id.toString(), account.name, account.marketplace, account.color)
             }
 
             binding.layoutChannelsList.addView(item.root)

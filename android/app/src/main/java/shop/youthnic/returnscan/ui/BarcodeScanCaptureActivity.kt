@@ -15,7 +15,6 @@ import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.camera2.interop.Camera2Interop
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.barcode.BarcodeScanner
@@ -88,7 +87,7 @@ class BarcodeScanCaptureActivity : AppCompatActivity() {
         }, ContextCompat.getMainExecutor(this))
     }
 
-    @OptIn(ExperimentalCamera2Interop::class)
+    @SuppressLint("UnsafeOptInUsageError")
     private fun bindCamera() {
         val provider = cameraProvider ?: return
         provider.unbindAll()

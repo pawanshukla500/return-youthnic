@@ -1,5 +1,6 @@
 package shop.youthnic.returnscan.ui
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
@@ -46,7 +47,7 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
             val label = if (useHd) "video (HD preferred)" else "480p SD MP4"
             val limitMb = maxBytes / (1024 * 1024)
             binding.tvVideoStatus.text = "Recording $label · ${TimeUnit.MILLISECONDS.toSeconds(elapsed)}s"
-            binding.tvVideoSize.text = String.format("%.1f / %d MB", sizeMb, limitMb)
+            binding.tvVideoSize.text = String.format(java.util.Locale.US, "%.1f / %d MB", sizeMb, limitMb)
             if (file.length() >= stopAtBytes || elapsed >= MAX_DURATION_MS) {
                 recording?.stop()
             } else {
@@ -92,6 +93,7 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
                 )
                 .build()
             // Myntra HD enforces 4:3 (960x720 / 720x960); Meesho SD keeps the camera default aspect.
+            @SuppressLint("RestrictedApi") // VideoCapture.Builder aspect setter is RestrictedApi in CameraX 1.3.4
             val capture = if (useHd) VideoCapture.Builder(recorder).setTargetAspectRatio(AspectRatio.RATIO_4_3).build()
             else VideoCapture.withOutput(recorder)
             provider.unbindAll()

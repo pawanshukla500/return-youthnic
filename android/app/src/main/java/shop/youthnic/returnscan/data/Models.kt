@@ -13,7 +13,7 @@ internal fun JSONObject.countOf(vararg keys: String): Int {
         if (!has(key) || isNull(key)) continue
         val value = opt(key)
         if (value is Number) return value.toInt()
-        val digits = value.toString().filter { it.isDigit() }
+        val digits = value?.toString().orEmpty().filter { it.isDigit() }
         if (digits.isNotEmpty()) return digits.toIntOrNull() ?: 0
     }
     return 0

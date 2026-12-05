@@ -3,7 +3,7 @@ package shop.youthnic.returnscan.util
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
-import android.media.ExifInterface
+import androidx.exifinterface.media.ExifInterface
 import shop.youthnic.returnscan.data.ImageCache
 import java.io.File
 import java.io.OutputStream
