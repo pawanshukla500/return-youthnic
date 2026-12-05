@@ -9,6 +9,7 @@ import {
   type AccountOption,
   type AutomationAgent,
   type AutomationJob,
+  type ClaimAgentDecision,
   type ClaimDetail,
   type ClaimListResult,
   type ClaimReturnLookup,
@@ -584,6 +585,14 @@ function ClaimQueue() {
   )
 }
 
+const AGENT_ACTION_LABELS: Record<ClaimAgentDecision["action"], string> = {
+  wait: "waiting for the marketplace",
+  reply: "reply drafted",
+  appeal: "appeal drafted",
+  operator: "needs a person",
+  close: "nothing left to do",
+}
+
 function ClaimDetailModal({
   claimId,
   templates,
@@ -798,6 +807,7 @@ function ClaimDetailModal({
   if (!claim) return <Modal onClose={onClose}><Loading label="Loading claim…" /></Modal>
 
   const followUp = claim.followUp || null
+  const agentDecision = claim.agentDecision || null
   const trackDisabled = trackDisabledReason(canApprove, ticketInput)
   const whenText = (value: string | null) =>
     value ? new Date(value).toLocaleString("en-IN", { day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" }) : "—"
@@ -1104,6 +1114,36 @@ function ClaimDetailModal({
                           )
                         })}
                       </div>
+                    </div>
+                  )}
+                  {agentDecision && (
+                    <div style={{ marginTop: 12 }}>
+                      <span className="label" style={{ display: "block", marginBottom: 4 }}>
+                        Agent suggestion: {AGENT_ACTION_LABELS[agentDecision.action]} ({whenText(agentDecision.createdAt)})
+                      </span>
+                      <div style={{ fontSize: 13, marginBottom: 6 }}>{agentDecision.rationale}</div>
+                      {agentDecision.missing.length > 0 && (
+                        <div style={{ fontSize: 13, marginBottom: 6 }}>Add before replying: {agentDecision.missing.join("; ")}</div>
+                      )}
+                      {agentDecision.draftText && (
+                        <>
+                          <div className="claim-desc-block">{agentDecision.draftText}</div>
+                          <button
+                            type="button"
+                            className="btn secondary small"
+                            style={{ marginTop: 6 }}
+                            title="Copy the draft to paste into the marketplace ticket. The agent never sends it."
+                            onClick={() => copyText(agentDecision.draftText, "agent")}
+                          >
+                            {copiedKey === "agent" ? "✓ Copied" : "Copy draft"}
+                          </button>
+                        </>
+                      )}
+                      {agentDecision.model && (
+                        <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 4 }}>
+                          {agentDecision.model}, ${agentDecision.costUsd.toFixed(4)}
+                        </div>
+                      )}
                     </div>
                   )}
                 </>

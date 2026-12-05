@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import {
   authenticateAutomationAgent,
+  automationMarketplaces,
   createOrQueueAutomationJob,
   decryptSecret,
   encryptSecret,
@@ -15,6 +16,8 @@ import {
   isMeeshoAccountName,
   resolveClaimScanId,
   updateJobProgress,
+  retryAutomationJob,
+  approveJobForSubmission,
 } from "../claim-automation-service.js"
 import { ServiceError } from "../register-service.js"
 import type pg from "pg"
@@ -31,7 +34,7 @@ function serviceErrorCode(promise: Promise<unknown>): Promise<number> {
   )
 }
 
-function fakePool() {
+function fakePool(job: Record<string, unknown> = {}) {
   const queries: Array<{ sql: string; params: unknown[] }> = []
   const client = {
     query: async (sql: string, params: unknown[] = []) => {
@@ -45,6 +48,7 @@ function fakePool() {
               marketplace_id: 3,
               agent_id: 9,
               lease_expires_at: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
+              ...job,
             },
           ],
           rowCount: 1,
@@ -309,6 +313,52 @@ test("job progress: a worker without the lease cannot report progress", async ()
   assert.ok(!queries.some((q) => q.sql.includes("UPDATE claim_automation_jobs")), "rejected progress must not rewrite the job")
 })
 
+test("job progress: a failure after Submit was pressed goes to a person, never back to the queue", async () => {
+  const cases: Array<[Record<string, unknown>, string | undefined]> = [
+    [{ checkpoint: "submitting_clicked" }, undefined],
+    // The desktop's crash handler reports its own checkpoint; the stored marker still counts.
+    [{ checkpoint: "submitting_clicked" }, "error_retry_scheduled"],
+    [{ checkpoint: "filling_form" }, "submitting_clicked"],
+    // An approved submission lease: the server refuses checkpoints there, so the stage itself says Submit may have run.
+    [{ stage: "submitting", checkpoint: "approved" }, "error_retry_scheduled"],
+  ]
+  for (const [job, reported] of cases) {
+    const { pool, queries } = fakePool(job)
+    await updateJobProgress(pool, 7, { stage: "failed", checkpoint: reported, logMessage: "SYN-crash" }, 9)
+    const jobUpdate = queries.find((q) => q.sql.includes("UPDATE claim_automation_jobs"))
+    assert.ok(jobUpdate)
+    assert.equal(jobUpdate.params[1], "manual_intervention_required", `${JSON.stringify(job)}, reported ${reported}`)
+    assert.equal(jobUpdate.params[3], "submitting_clicked", "the marker is stored so a claim edit cannot re-queue it")
+    assert.doesNotMatch(jobUpdate.sql, /next_retry_at = now\(\)/)
+    assert.ok(jobUpdate.params.some((p) => String(p).includes("Verify whether the marketplace created a ticket")))
+    const claimUpdate = queries.find((q) => q.sql.includes("UPDATE claims"))
+    assert.match(String(claimUpdate?.sql), /manual_action_required/)
+  }
+  // Control: a failure before Submit still retries.
+  const { pool, queries } = fakePool({ checkpoint: "form_filled" })
+  await updateJobProgress(pool, 7, { stage: "failed", checkpoint: "error_retry_scheduled", logMessage: "SYN-early" }, 9)
+  assert.equal(queries.find((q) => q.sql.includes("UPDATE claim_automation_jobs"))?.params[1], "queued")
+})
+
+test("job progress: the lease holder of a submitting job stores its Submit marker; nobody reports their way in", async () => {
+  const held = fakePool({ stage: "submitting", checkpoint: "approved" })
+  await updateJobProgress(held.pool, 7, { stage: "submitting", checkpoint: "submitting_clicked", logMessage: "SYN-pressing" }, 9)
+  const jobUpdate = held.queries.find((q) => q.sql.includes("UPDATE claim_automation_jobs"))
+  assert.ok(jobUpdate)
+  assert.equal(jobUpdate.params[1], "submitting", "the stage stays submitting")
+  assert.equal(jobUpdate.params[3], "submitting_clicked")
+
+  const early = fakePool({ stage: "filling_form" })
+  assert.equal(await serviceErrorCode(updateJobProgress(early.pool, 7, { stage: "submitting", logMessage: "SYN-sneak" }, 9)), 409)
+  assert.ok(!early.queries.some((q) => q.sql.includes("UPDATE claim_automation_jobs")), "a prepare lease cannot enter submitting")
+})
+
+test("automation marketplaces: Meesho by default, otherwise the configured list", () => {
+  assert.deepEqual(automationMarketplaces({}), ["meesho"])
+  assert.deepEqual(automationMarketplaces({ CLAIM_AUTOMATION_MARKETPLACES: " , " }), ["meesho"])
+  assert.deepEqual(automationMarketplaces({ CLAIM_AUTOMATION_MARKETPLACES: "Meesho, Flipkart ,Myntra VB,," }), ["meesho", "flipkart", "myntra vb"])
+})
+
 test("job progress: the lease holder reports progress while the lease is live", async () => {
   const { pool, queries } = fakePool()
   await updateJobProgress(pool, 7, { stage: "filling_form", logMessage: "SYN-holder" }, 9)
@@ -404,11 +454,12 @@ test("claim lookup: a restricted scope binds the account list after the search t
 test("createOrQueueAutomationJob: queues reclaimed completed claims once without overriding active stages", async () => {
   const queries: Array<{ sql: string; params: unknown[] }> = []
   let existingStage = "completed"
+  let claimStatus = "reclaim"
   const pool = {
     query: async (sql: string, params: unknown[] = []) => {
       queries.push({ sql, params })
-      if (sql.includes("SELECT m.name")) return { rows: [{ name: "Meesho" }] }
-      if (sql.includes("SELECT id, stage FROM claim_automation_jobs")) return { rows: [{ id: 88, stage: existingStage }] }
+      if (sql.includes("SELECT m.name")) return { rows: [{ name: "Meesho", status: claimStatus }] }
+      if (sql.includes("FROM claim_automation_jobs WHERE claim_id")) return { rows: [{ id: 88, stage: existingStage }] }
       if (sql.includes("FROM claims c") && sql.includes("marketplace_credentials")) return { rows: [{ id: 1, automation_mode: "visible" }] }
       if (sql.includes("INSERT INTO claim_automation_jobs")) return { rows: [{ id: 99 }] }
       return { rows: [] }
@@ -424,6 +475,48 @@ test("createOrQueueAutomationJob: queues reclaimed completed claims once without
 
   existingStage = "queued"
   assert.equal(await createOrQueueAutomationJob(pool, 12, { requeueReopened: true }), 88)
+
+  // A filed claim re-sent from the phone, or read as escalated, keeps its one ticket.
+  existingStage = "completed"
+  for (claimStatus of ["submitted", "escalated", "under_review"]) {
+    assert.equal(await createOrQueueAutomationJob(pool, 12, { requeueReopened: true }), 88, claimStatus)
+  }
+})
+
+test("createOrQueueAutomationJob: a job whose Submit may have filed it is never queued again on its own", async () => {
+  let inserts = 0
+  const pool = {
+    query: async (sql: string) => {
+      if (sql.includes("SELECT m.name")) return { rows: [{ name: "Meesho" }] }
+      if (sql.includes("FROM claim_automation_jobs WHERE claim_id")) {
+        return { rows: [{ id: 88, stage: "manual_intervention_required", checkpoint: "submitting_clicked" }] }
+      }
+      if (sql.includes("INSERT INTO claim_automation_jobs")) inserts++
+      return { rows: [{ id: 99 }] }
+    },
+  } as unknown as pg.Pool
+  assert.equal(await createOrQueueAutomationJob(pool, 12, { requeueReopened: true }), 88)
+  assert.equal(inserts, 0)
+})
+
+test("createOrQueueAutomationJob: only the configured marketplaces get desktop jobs", async () => {
+  const pool = {
+    query: async (sql: string) => {
+      if (sql.includes("SELECT m.name")) return { rows: [{ name: "Flipkart" }] }
+      if (sql.includes("INSERT INTO claim_automation_jobs")) return { rows: [{ id: 99 }] }
+      return { rows: [] }
+    },
+  } as unknown as pg.Pool
+  const before = process.env.CLAIM_AUTOMATION_MARKETPLACES
+  try {
+    delete process.env.CLAIM_AUTOMATION_MARKETPLACES
+    assert.equal(await createOrQueueAutomationJob(pool, 12), null)
+    process.env.CLAIM_AUTOMATION_MARKETPLACES = "meesho,flipkart"
+    assert.equal(await createOrQueueAutomationJob(pool, 12), 99)
+  } finally {
+    if (before === undefined) delete process.env.CLAIM_AUTOMATION_MARKETPLACES
+    else process.env.CLAIM_AUTOMATION_MARKETPLACES = before
+  }
 })
 
 test("pollNextAutomationJob: backfills missing queued jobs for scoped ready Meesho claims before leasing", async () => {
@@ -442,8 +535,44 @@ test("pollNextAutomationJob: backfills missing queued jobs for scoped ready Mees
   assert.ok(backfill, "backfill insert must run inside pollNextAutomationJob")
   assert.match(backfill.sql, /NOT EXISTS/)
   assert.match(backfill.sql, /FOR UPDATE OF c SKIP LOCKED/)
-  assert.match(backfill.sql, /c\.status IN \('ready_for_claim', 'reclaim', 'escalated'\)/)
-  assert.deepEqual(backfill.params, [[4]])
+  // An escalated claim has a ticket already (possibly filed by hand): the backfill never files it again.
+  assert.match(backfill.sql, /c\.status IN \('ready_for_claim', 'reclaim'\)/)
+  assert.deepEqual(backfill.params, [automationMarketplaces(), [4]])
+  const uncertain = queries.find((q) => q.sql.includes("WHERE (stage = 'submitting'"))
+  assert.ok(uncertain, "expired submissions are parked")
+  assert.match(uncertain.sql, /checkpoint = \$1\)\)/)
+  assert.deepEqual(uncertain.params, ["submitting_clicked"])
+  const lease = queries.find((q) => q.sql.includes("WHERE j.stage IN ('queued', 'approved')"))
+  assert.ok(lease)
+  assert.deepEqual(lease.params.slice(-1), [automationMarketplaces()])
+})
+
+test("retry and approve refuse a job on a marketplace the desktop no longer files", async () => {
+  // A prepared job waiting for approval: both actions accept it, so only the marketplace check can refuse it.
+  let marketplace = "SYN-Switched-Off"
+  const writes: string[] = []
+  const client = {
+    query: async (sql: string) => {
+      if (sql.includes("FROM claim_automation_jobs j")) {
+        return { rows: [{ id: 7, claim_id: 12, stage: "prepared", claim_status: "waiting_for_approval", marketplace_id: 3, marketplace }] }
+      }
+      if (/^\s*(UPDATE|INSERT)/.test(sql)) writes.push(sql)
+      return { rows: [{ id: 7, marketplace_id: 3 }] }
+    },
+    release: () => undefined,
+  }
+  const pool = { connect: async () => client } as unknown as pg.Pool
+  const actor = { id: 1, name: "SYN Operator", email: "syn@example.test", role: "Admin" }
+  assert.equal(await serviceErrorCode(retryAutomationJob(pool, actor, { all: true }, 7)), 409)
+  assert.equal(await serviceErrorCode(approveJobForSubmission(pool, actor, { all: true }, 7)), 409)
+  assert.equal(writes.length, 0, "nothing is re-armed")
+  // Control: the same job on a marketplace the desktop files is accepted by both.
+  marketplace = "Meesho"
+  assert.equal(await serviceErrorCode(approveJobForSubmission(pool, actor, { all: true }, 7)), -1)
+  assert.ok(writes.some((sql) => sql.includes("SET stage = 'approved'")))
+  writes.length = 0
+  assert.equal(await serviceErrorCode(retryAutomationJob(pool, actor, { all: true }, 7)), -1)
+  assert.ok(writes.some((sql) => sql.includes("SET stage = 'queued'")))
 })
 
 test("getJobExecutionBundle: resolves returnType from receipt_scan_items/expected_returns when snapshot is empty", async () => {
