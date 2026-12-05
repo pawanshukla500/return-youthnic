@@ -548,14 +548,16 @@ test("pollNextAutomationJob: backfills missing queued jobs for scoped ready Mees
 })
 
 test("retry and approve refuse a job on a marketplace the desktop no longer files", async () => {
+  // A prepared job waiting for approval: both actions accept it, so only the marketplace check can refuse it.
+  let marketplace = "SYN-Switched-Off"
   const writes: string[] = []
   const client = {
     query: async (sql: string) => {
       if (sql.includes("FROM claim_automation_jobs j")) {
-        return { rows: [{ id: 7, claim_id: 12, stage: "failed", claim_status: "failed", marketplace_id: 3, marketplace: "SYN-Switched-Off" }] }
+        return { rows: [{ id: 7, claim_id: 12, stage: "prepared", claim_status: "waiting_for_approval", marketplace_id: 3, marketplace }] }
       }
       if (/^\s*(UPDATE|INSERT)/.test(sql)) writes.push(sql)
-      return { rows: [] }
+      return { rows: [{ id: 7, marketplace_id: 3 }] }
     },
     release: () => undefined,
   }
@@ -563,7 +565,14 @@ test("retry and approve refuse a job on a marketplace the desktop no longer file
   const actor = { id: 1, name: "SYN Operator", email: "syn@example.test", role: "Admin" }
   assert.equal(await serviceErrorCode(retryAutomationJob(pool, actor, { all: true }, 7)), 409)
   assert.equal(await serviceErrorCode(approveJobForSubmission(pool, actor, { all: true }, 7)), 409)
-  assert.deepEqual(writes, [], "nothing is re-armed")
+  assert.equal(writes.length, 0, "nothing is re-armed")
+  // Control: the same job on a marketplace the desktop files is accepted by both.
+  marketplace = "Meesho"
+  assert.equal(await serviceErrorCode(approveJobForSubmission(pool, actor, { all: true }, 7)), -1)
+  assert.ok(writes.some((sql) => sql.includes("SET stage = 'approved'")))
+  writes.length = 0
+  assert.equal(await serviceErrorCode(retryAutomationJob(pool, actor, { all: true }, 7)), -1)
+  assert.ok(writes.some((sql) => sql.includes("SET stage = 'queued'")))
 })
 
 test("getJobExecutionBundle: resolves returnType from receipt_scan_items/expected_returns when snapshot is empty", async () => {
