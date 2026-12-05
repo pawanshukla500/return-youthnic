@@ -60,8 +60,9 @@ With no key set the agent still runs: rules decide, and tickets that need a draf
 
 Add the keys as repository secrets (**Settings → Secrets and variables → Actions**): `DEEPSEEK_API_KEY`, and
 optionally `ZAI_API_KEY` and `META_API_KEY`. Optional repository variables: `AGENT_DAILY_BUDGET_USD`,
-`AGENT_MONTHLY_BUDGET_USD`, `AGENT_ALLOW_CONTRIBUTOR_MODELS`. The next deploy writes them to the server's `.env`
-(a blank secret never overwrites a value already on the server). Other settings are in `.env.example`.
+`AGENT_MONTHLY_BUDGET_USD`, `AGENT_ALLOW_CONTRIBUTOR_MODELS`. The next deploy writes the keys to `agent.env`, which
+only the Claim-Agent container loads (the public Return-App process never holds them), and the variables to `.env`.
+A blank secret never overwrites a value already on the server. Other settings are in `.env.example`.
 
 ## Container and health
 
@@ -73,8 +74,8 @@ once a cycle finished within three poll intervals. It reports models by name, pr
 All state is in PostgreSQL, so restarts, deploys and desktop updates lose nothing, and every unresolved ticket stays
 in `claim_automation_follow_ups` until it is resolved.
 
-Admins can read `GET /api/admin/claim-agent`: configured models, budget and spend, decisions in the last 7 days by
-action, and the time of the last decision.
+Admins can read `GET /api/admin/claim-agent`: budget and spend, decisions in the last 7 days by action, and the time
+of the last decision. Which models the agent calls is in its start-up log line and its health endpoint.
 
 ## What was left out, and why
 
