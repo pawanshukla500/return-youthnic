@@ -98,7 +98,8 @@ class ApiClient(private val sessionManager: SessionManager) {
         }
     }
 
-    suspend fun getSessionData(accountId: Any? = null): Result<ScanSessionData> = withContext(Dispatchers.IO) {
+    // Server scopes by the session token; no account parameter is sent.
+    suspend fun getSessionData(): Result<ScanSessionData> = withContext(Dispatchers.IO) {
         try {
             val req = authorizedRequestBuilder("/api/scan/session").get().build()
             execute(req) { json ->

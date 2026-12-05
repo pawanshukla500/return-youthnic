@@ -1213,7 +1213,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 removeEvidence(field.fieldKey)
             }
 
-        evidenceCardBindings[field.fieldKey] = card
+            evidenceCardBindings[field.fieldKey] = card
             binding.layoutDynamicEvidenceCards.addView(card.root)
             renderEvidenceCard(field.fieldKey)
         }
