@@ -242,6 +242,12 @@ function atScannerSpeed(run: () => void) {
 
 const posts = (path: string) => calls.filter((call) => call.method === "POST" && call.path === path)
 
+// A dialog takes focus in an effect just after it appears. A burst fired before that would land in the scan box,
+// where a simulated keydown neither types nor submits, so wait until the dialog holds focus.
+async function untilDialogHasFocus() {
+  await waitFor(() => assert.ok(screen.getByRole("dialog").contains(document.activeElement), "the dialog has focus"))
+}
+
 describe("scan bench", () => {
   it("auto-saves a single SKU with quantity 1 as a normal return, with no dialog", async () => {
     await mountBench()
@@ -261,6 +267,7 @@ describe("scan bench", () => {
     await mountBench()
     await scanInBox("SYN-MULTI")
     await waitFor(() => assert.ok(screen.getByRole("dialog")))
+    await untilDialogHasFocus()
     scannerBurst("SYN-NEXT")
     await act(async () => {})
     assert.equal(posts("/api/scan/complete").length, 0, "a scan must not save the dialog")
@@ -385,6 +392,7 @@ describe("scan bench", () => {
     await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
     fireEvent.click(screen.getByRole("button", { name: "Missing Item" }))
     await waitFor(() => assert.ok(screen.getByRole("dialog")))
+    await untilDialogHasFocus()
     scannerBurst("SYN-NEXT")
     await act(async () => {})
     assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), ["SYN-ONE"], "the open dialog keeps the next scan waiting")
