@@ -102,6 +102,7 @@ export async function decideTicket(deps: AgentDeps, ctx: ClaimContext): Promise<
   const memory = { similarClaimIds: cases.map((c) => c.claimId), procedureIds: procedures.map((p) => p.id) }
 
   if (!outcome.ok) {
+    deps.log?.(`claim ${ctx.claimId}: no draft, ${outcome.reason}`)
     // A key may be added, the budget resets and providers recover, so this reading is decided again later.
     const now = deps.now ?? (() => new Date())
     const saved = await saveDecision(deps.db, {
@@ -113,6 +114,7 @@ export async function decideTicket(deps: AgentDeps, ctx: ClaimContext): Promise<
   }
 
   const { answer, option, cost, fallback } = outcome
+  deps.log?.(`claim ${ctx.claimId}: ${answer.action} by ${option.model}, $${cost.toFixed(5)}${answer.action === "operator" ? `, ${answer.rationale.slice(0, 160)}` : ""}`)
   const saved = await saveDecision(deps.db, {
     ...base, ...memory, action: answer.action, decidedBy: "model", draftText: answer.draft,
     rationale: answer.rationale || rule.rationale, missing: answer.missing,
