@@ -17,9 +17,14 @@ export function watchNativeFileChangeScript(selector: string): string {
       if (!el) return false;
       const watch = { seen: false };
       const onChange = (event) => { if (event.target === el) watch.seen = true; };
-      watch.off = () => window.removeEventListener("change", onChange, true);
+      watch.off = () => {
+        window.removeEventListener("change", onChange, true);
+        if (window.__returnAppFileWatch === watch) delete window.__returnAppFileWatch;
+      };
       window.addEventListener("change", onChange, true);
       window.__returnAppFileWatch = watch;
+      // An adapter that gives up before announcing (no node, a CDP error) never calls off().
+      setTimeout(watch.off, 30000);
       return true;
     })()
   `
@@ -34,7 +39,6 @@ export function announceFilesIfSilentScript(selector: string): string {
   return `
     (() => {
       const watch = window.__returnAppFileWatch;
-      delete window.__returnAppFileWatch;
       if (watch) watch.off();
       if (watch && watch.seen) return "native";
       const el = document.querySelector(${JSON.stringify(selector)});

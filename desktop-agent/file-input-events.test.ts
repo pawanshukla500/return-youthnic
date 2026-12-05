@@ -8,8 +8,8 @@ const SELECTOR = "#SYN-upload"
 
 // An upload box that appends the files of every change event, as Flipkart's SPF form does.
 // The listener sits on the document, the way React delegates change events.
-function appendingUploadBox() {
-  const window = new Window()
+function appendingUploadBox(maxTimeout = -1) {
+  const window = new Window({ settings: { timer: { maxTimeout } } })
   const document = window.document
   document.body.innerHTML = '<input type="file" id="SYN-upload" multiple>'
   const input = document.querySelector(SELECTOR) as HTMLInputElement
@@ -60,6 +60,14 @@ test("an input holding no files gets no events, and a missing input is reported"
   assert.equal(box.run(announceFilesIfSilentScript(SELECTOR)), "empty")
   assert.deepEqual(box.attached, [])
   assert.equal(box.run(watchNativeFileChangeScript("#SYN-missing")), false)
+})
+
+test("a watch the adapter never announces (no node, a CDP error) removes itself", async () => {
+  const box = appendingUploadBox(10) // happy-dom cuts the 30 s expiry to 10 ms
+  box.run(watchNativeFileChangeScript(SELECTOR))
+  assert.equal(box.run("typeof window.__returnAppFileWatch"), "object")
+  await box.window.happyDOM.waitUntilComplete()
+  assert.equal(box.run("'__returnAppFileWatch' in window"), false)
 })
 
 test("neither browser adapter re-fires upload events or calls the page's React onChange itself", () => {
