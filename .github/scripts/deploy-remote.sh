@@ -59,6 +59,8 @@ for key in DEEPSEEK_API_KEY ZAI_API_KEY META_API_KEY; do
   fi
 done
 chmod 600 .env agent.env
+# Counts of model key names only, never values: the shared .env should report 0.
+echo ">>> Model API key names: .env $(grep -cE '^(DEEPSEEK|ZAI|META)_API_KEY=' .env || true), agent.env $(grep -cE '^(DEEPSEEK|ZAI|META)_API_KEY=.' agent.env || true)"
 
 ln -sf docker-compose.production.yml docker-compose.yml
 
