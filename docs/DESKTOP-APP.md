@@ -208,7 +208,7 @@ by rules alone. It never runs alongside filing or a ticket check. Details:
 | Meesho | Fully automatic | Filed only on a **new 9–15 digit Meesho ticket** absent before Submit |
 | Myntra VB / Myntra EJ / Ajio | Assisted | Prepares form + evidence, waits for operator; never auto-completes |
 | Amazon | Assisted | SAFE-T categorized filing (Contents 2 + Package/Label 2 + Serial 1, JPEG/PNG, mobile-stored description); unknown inputs pause for manual review |
-| Flipkart | Files on the live SPF form (1.3.45); queued only once `flipkart` is in `CLAIM_AUTOMATION_MARKETPLACES` | SPF Claims → Raise New Claim → "Issue(s) with a received return packet": finds the return by tracking ID, Issue Area "Main Product" + the exact Issue Type, the mobile description (cut to 1000), 1 Shipping Label + 3–5 photos (each checked to land once). Filed only on a **new 23-digit Claim ID** read back from the SPF list by tracking ID; a tracking ID that already has an SPF claim, an ineligible product or an issue type the form lacks stops for a person |
+| Flipkart | Files on the live SPF form (1.3.45; parts, quantity, OBD and recovery 1.3.47); queued only once `flipkart` is in `CLAIM_AUTOMATION_MARKETPLACES` | SPF Claims → Raise New Claim → "Issue(s) with a received return packet": finds the return by tracking ID, Issue Area "Main Product" + the exact Issue Type (wrong → "I received a wrong product", damaged → "I received a damaged product", used → "I received a used product", a set missing Top/Bottom/Dupatta → "One of the components was missing from product", Complete Product missing → "Product was missing from the received return"), Quantity Affected = the scan's affected units (never above Flipkart's eligible count), the mobile description (cut to 1000), 1 Shipping Label + 4–5 photos (each checked to land once). The form's 3 Safety Verifications (OBD, Flyer ID, OTC) are read-only and written to the job log. Filed only on a **new 23-digit Claim ID** read back from the SPF list by tracking ID. A claim Flipkart already holds for this tracking ID **and item** is recorded with its Claim ID instead of raised again (a run that filed but lost contact, or a hand-raised claim). Blank OBD Remarks, a missing-items claim with no parts named, an ineligible product, another item's existing claim, or an issue type the form lacks stops for a person |
 
 A job is never marked submitted from a screenshot alone. Duplicate filing is
 prevented by server-side leases + bounded attempts; an uncertain submission
@@ -223,7 +223,9 @@ ticket"; the claim is not marked ready either), and only an operator's **Retry**
 **Which marketplaces the server queues for the desktop** is the
 `CLAIM_AUTOMATION_MARKETPLACES` server setting (lower-case marketplace names,
 comma separated, in the server's env file on the VPS; a deploy keeps keys it
-does not send). It is `meesho` until a marketplace's filing has been verified on its
+does not send). Set it from GitHub with the repository variable of the same
+name (`gh variable set CLAIM_AUTOMATION_MARKETPLACES --body "meesho,flipkart"`)
+and run a deploy; a blank or unset variable leaves the server's value alone. It is `meesho` until a marketplace's filing has been verified on its
 live portal, for example `meesho,flipkart,myntra vb,myntra ej`. Accounts other
 than Meesho still wait for approval before Submit unless the Admin turns
 approval off for that supplier login. Before adding a marketplace, mark every

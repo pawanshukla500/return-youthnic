@@ -25,6 +25,7 @@ import {
   normalizeMeeshoPacketState,
   prepareMeeshoClaim,
 } from "./meesho-claims.js"
+import { OBD_ISSUE_FAMILIES } from "./register-rules.js"
 
 // AES-256-GCM encryption for marketplace portal credentials. Production must provide a unique key; there is no
 // source-code fallback because that would make every installation's encrypted supplier password recoverable.
@@ -955,6 +956,13 @@ export async function getJobExecutionBundle(
     claimContent: string
     remarks: string
     returnType: string
+    /** The missing parts recorded at the bench scan (missing_component issues), e.g. ["Top", "Dupatta"]. */
+    missingComponents: string[]
+    /** Units of the item the claim's issue affects, from the bench scan's issues; 0 when none were recorded. */
+    affectedQuantity: number
+    /** Flipkart: the "OBD Remarks" saved with the scan and the server's OBD check (advisory; the desktop decides). */
+    obdRemarks: string
+    obdCheck: string
   }
   evidenceFiles: Array<{
     id: number
@@ -981,7 +989,7 @@ export async function getJobExecutionBundle(
               er.return_type,
               ''
             ) AS return_type_snapshot,
-            er.order_number, er.tracking_id
+            er.order_number, er.tracking_id, c.receipt_scan_id, rs.obd_remarks_snapshot, rs.obd_check
      FROM claim_automation_jobs j
      JOIN claims c ON c.id = j.claim_id
      JOIN marketplaces m ON m.id = c.marketplace_id
@@ -1006,6 +1014,25 @@ export async function getJobExecutionBundle(
      WHERE claim_id = $1 AND is_active = true
      ORDER BY id ASC`,
     [row.claim_id],
+  )
+
+  // The bench scan's issues behind this claim: the missing parts, and the affected units (largest quantity per scanned
+  // line, summed over lines) of the scan categories that mean the claim's issue (wrong product = any different product).
+  const category = mapToReceiptIssueCategory(String(row.marketplace_issue_code || row.claim_reason || "")).code
+  const family = OBD_ISSUE_FAMILIES[category]
+  const categories = family ? Object.keys(OBD_ISSUE_FAMILIES).filter((code) => OBD_ISSUE_FAMILIES[code] === family) : [category]
+  const issueRes = await db.query<{ missing_components: string[]; affected_quantity: string }>(
+    `SELECT COALESCE(array_agg(DISTINCT btrim(i.sub_issue_label)) FILTER (
+              WHERE i.category_code = 'missing_component' AND btrim(i.sub_issue_label) <> ''), '{}') AS missing_components,
+            COALESCE((SELECT SUM(per_line.qty) FROM (
+              SELECT MAX(li.qty) AS qty
+              FROM receipt_scan_items ls JOIN receipt_scan_issues li ON li.receipt_scan_item_id = ls.id
+              WHERE ls.receipt_scan_id = $1 AND li.category_code = ANY($2::text[])
+              GROUP BY ls.id) per_line), 0) AS affected_quantity
+     FROM receipt_scan_items si
+     LEFT JOIN receipt_scan_issues i ON i.receipt_scan_item_id = si.id
+     WHERE si.receipt_scan_id = $1`,
+    [row.receipt_scan_id, categories],
   )
 
   const rawUser = decryptSecret(String(row.username_encrypted || ""))
@@ -1043,6 +1070,10 @@ export async function getJobExecutionBundle(
       claimContent: String(row.claim_content || ""),
       remarks: String(row.remarks || ""),
       returnType: String(row.return_type_snapshot || ""),
+      missingComponents: issueRes.rows[0]?.missing_components ?? [],
+      affectedQuantity: Number(issueRes.rows[0]?.affected_quantity || 0),
+      obdRemarks: String(row.obd_remarks_snapshot || ""),
+      obdCheck: String(row.obd_check || "not_applicable"),
     },
     evidenceFiles: mediaRes.rows.map((m) => ({
       id: Number(m.id),
