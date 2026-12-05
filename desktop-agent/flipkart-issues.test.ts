@@ -12,14 +12,37 @@ import {
   pickFlipkartEvidence,
   pickFlipkartReturnItem,
   readFlipkartReturnSearch,
+  flipkartMissingComponents,
+  flipkartClaimQuantity,
+  flipkartObdNeedsReview,
 } from "./src/marketplaces/flipkart.js"
 
 describe("Flipkart issue reason mapping", () => {
   it("maps known claim issue codes to Flipkart SPF categories", () => {
     assert.equal(resolveFlipkartIssueLabel("wrong_return"), "I received a wrong product")
-    assert.equal(resolveFlipkartIssueLabel("missing_items"), "Product was missing from the received return")
     assert.equal(resolveFlipkartIssueLabel("damaged_return"), "I received a damaged product")
     assert.equal(resolveFlipkartIssueLabel("used_product"), "I received a used product")
+  })
+
+  it("maps a missing-items claim by its parts: some parts are a missing component, Complete Product alone a missing product", () => {
+    const component = "One of the components was missing from product"
+    assert.equal(resolveFlipkartIssueLabel("missing_items", ["Top"]), component)
+    assert.equal(resolveFlipkartIssueLabel("missing_items", ["Bottom"]), component)
+    assert.equal(resolveFlipkartIssueLabel("missing_items", ["Dupatta"]), component)
+    assert.equal(resolveFlipkartIssueLabel("missing_items", ["Top", "Dupatta"]), component)
+    assert.equal(resolveFlipkartIssueLabel("missing_items", ["Complete Product"]), "Product was missing from the received return")
+    assert.equal(resolveFlipkartIssueLabel("missing_items", []), null, "no parts named: a person chooses")
+    assert.equal(resolveFlipkartIssueLabel("missing_items", ["Top", "Complete Product"]), null, "a whole product and parts at once: a person chooses")
+    assert.equal(resolveFlipkartIssueLabel("missing_items"), null)
+  })
+
+  it("reads the missing parts from the scan's list, else from the app's Flipkart template line", () => {
+    assert.deepEqual(flipkartMissingComponents({ missingComponents: [" Top ", "Dupatta", "Top"] }), ["Top", "Dupatta"])
+    const template = "Team,\n\nWe have received an incomplete product in the return shipment. The following components are missing: Top, Dupatta.\n\nKindly review"
+    assert.deepEqual(flipkartMissingComponents({ missingComponents: [], claimDescription: template }), ["Top", "Dupatta"])
+    assert.deepEqual(flipkartMissingComponents({ claimDescription: "SYN ... The following components are missing: Bottom.\n" }), ["Bottom"])
+    assert.deepEqual(flipkartMissingComponents({ claimDescription: "SYN ... The following components are missing: components.\n" }), [], "the template's placeholder is no part")
+    assert.deepEqual(flipkartMissingComponents({ claimDescription: "SYN damaged item" }), [])
   })
 
   it("sends wrong_barcode_rto to a person: the received-packet form has no such type", () => {
@@ -131,14 +154,38 @@ describe("Flipkart Raise New SPF Claim form helpers (live form, 2026-12-05)", ()
 
   it("picks the claim's product by Order Item ID, or the only card, and reads eligibility", () => {
     const one = [{ text: "SYN Kurta Set\nItem ID: 338582940046707100\n1/1 Eligible", disabled: false }]
-    assert.deepEqual(pickFlipkartReturnItem(one, ""), { index: 0, eligible: true })
+    assert.deepEqual(pickFlipkartReturnItem(one, ""), { index: 0, eligible: true, eligibleQty: 1 })
     const two = [
       { text: "SYN A\nItem ID: 111111111111111111\n1/1 Eligible", disabled: false },
       { text: "SYN B\nItem ID: 222222222222222222\n0/1 Eligible", disabled: false },
     ]
-    assert.deepEqual(pickFlipkartReturnItem(two, "222222222222222222"), { index: 1, eligible: false })
+    assert.deepEqual(pickFlipkartReturnItem(two, "222222222222222222"), { index: 1, eligible: false, eligibleQty: 0 })
     assert.equal(pickFlipkartReturnItem(two, "999999999"), null, "several products and no match: a person picks")
-    assert.deepEqual(pickFlipkartReturnItem([{ ...one[0], disabled: true }], ""), { index: 0, eligible: false })
+    assert.deepEqual(pickFlipkartReturnItem([{ ...one[0], disabled: true }], ""), { index: 0, eligible: false, eligibleQty: 1 })
+  })
+
+  it("claims the scan's quantity (1 when not recorded) and never more than Flipkart's eligible count", () => {
+    assert.equal(flipkartClaimQuantity(undefined, 1), 1)
+    assert.equal(flipkartClaimQuantity(0, 1), 1)
+    assert.equal(flipkartClaimQuantity(2, 3), 2)
+    assert.equal(flipkartClaimQuantity(2, 1), null)
+    assert.equal(flipkartClaimQuantity(3, null), 3, "a card without a count does not cap it; the form's stepper does")
+  })
+
+  it("routes blank OBD Remarks to review; NoIssues, older servers and uncovered issues pass", () => {
+    assert.equal(flipkartObdNeedsReview({ obdCheck: "not_recorded", obdRemarks: "" }), true)
+    assert.equal(flipkartObdNeedsReview({ obdCheck: "not_recorded", obdRemarks: "  " }), true)
+    assert.equal(flipkartObdNeedsReview({ obdCheck: "not_recorded", obdRemarks: "NoIssues" }), false)
+    assert.equal(flipkartObdNeedsReview({ obdCheck: "verified", obdRemarks: "Wrong product" }), false)
+    assert.equal(flipkartObdNeedsReview({ obdCheck: "not_applicable", obdRemarks: "" }), false)
+    assert.equal(flipkartObdNeedsReview({}), false)
+  })
+
+  it("matches an existing claim to the item strictly when recovering it", () => {
+    const row = "Claim ID:\n20261204185041460161119\nStatus:\nIn Processing\nItem ID:\n439185906283824101"
+    assert.equal(findFlipkartClaimIdInList(row, "439185906283824101", true), "20261204185041460161119")
+    assert.equal(findFlipkartClaimIdInList(row, "339999999999999999", true), null)
+    assert.equal(findFlipkartClaimIdInList(row, "339999999999999999"), "20261204185041460161119", "non-strict keeps the only-one fallback")
   })
 
   it("finds the new Claim ID on the SPF list in card and table layouts, never a Return or Incident ID", () => {

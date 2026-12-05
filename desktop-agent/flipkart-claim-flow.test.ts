@@ -65,7 +65,13 @@ function makeBundle(overrides?: Partial<JobExecutionBundle["claim"]>, requireApp
 }
 
 /** A fake Seller Hub that answers the bot's scripts the way the live SPF Claims page and claim panel did on 2026-12-05. */
-function fakeSellerHub(tmpDir: string, opts: { existingClaim?: boolean; eligible?: boolean; types?: string[]; slowCounts?: number } = {}) {
+type ExistingClaim = { status?: string; itemId?: string }
+const BUCKET_INDEX: Record<string, number> = { SELLER_PENDING: 0, PROCESSING: 1, APPROVED: 2, AUTO_CLOSE: 3, REJECTED: 4 }
+
+function fakeSellerHub(
+  tmpDir: string,
+  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean } = {},
+) {
   const page = {
     searched: "",
     drawer: false,
@@ -78,27 +84,42 @@ function fakeSellerHub(tmpDir: string, opts: { existingClaim?: boolean; eligible
     submitted: false,
     raiseClicks: 0,
     readsSinceSearch: 0,
+    listStatus: "PROCESSING",
+    quantity: 1,
+    safetyRead: false,
   }
-  const hasClaim = () => opts.existingClaim || page.submitted
-  const counts = (processing: number) =>
-    `0\nAwaiting your Response\n${processing}\nProcessing\n0\nApproved\n0\nClosed for No Response\n0\nNot Approved\n`
+  const eligibleQty = opts.eligible === false ? 0 : opts.eligibleQty ?? 1
+  const existing: ExistingClaim | null = opts.existingClaim ? { status: "PROCESSING", itemId: ITEM_ID, ...(opts.existingClaim === true ? {} : opts.existingClaim) } : null
+  const claimOnFlipkart = (): ExistingClaim | null => existing || (page.submitted ? { status: "PROCESSING", itemId: ITEM_ID } : null)
+  const counts = (held: ExistingClaim | null) =>
+    ["Awaiting your Response", "Processing", "Approved", "Closed for No Response", "Not Approved"]
+      .map((label, index) => `${held && BUCKET_INDEX[held.status || "PROCESSING"] === index ? 1 : 0}\n${label}\n`)
+      .join("")
   // Menus and Setu AI suggestions come first on the live page, the claim panel last.
   const chrome = "Orders\nPayments\nSetu AI\nWhich orders are in transit?\n"
   const text = (): string => {
     if (page.drawer && page.packetFound && !page.form) {
-      return `${chrome}Raise New SPF Claim\n1 Return Packet Found\nTracking ID:\nSYN-FMPR0965034498\nSelect an affected product\nSYN Kurta Set\nItem ID: ${ITEM_ID}\n${opts.eligible === false ? "0/1" : "1/1"} Eligible\nProceed to Raise Claim`
+      return `${chrome}Raise New SPF Claim\n1 Return Packet Found\nTracking ID:\nSYN-FMPR0965034498\nSelect an affected product\nSYN Kurta Set\nItem ID: ${ITEM_ID}\n${eligibleQty}/${Math.max(eligibleQty, 1)} Eligible\nProceed to Raise Claim`
     }
     if (page.drawer) return `${chrome}Raise New SPF Claim\nFind Return with Tracking ID / Order ID / Item ID`
-    const unsearched = `SPF Claims\n${counts(20).replace("0\nAwaiting", "3\nAwaiting")}`
+    const unsearched = "SPF Claims\n3\nAwaiting your Response\n20\nProcessing\n0\nApproved\n0\nClosed for No Response\n0\nNot Approved\n"
     if (!page.searched || page.readsSinceSearch++ < (opts.slowCounts || 0)) return unsearched
-    return `SPF Claims\n${counts(hasClaim() ? 1 : 0)}${hasClaim() ? `Product Details:\nSYN Set\nClaim ID:\n${NEW_CLAIM_ID}\nStatus:\nIn Processing\nItem ID:\n${ITEM_ID}` : "No requests available"}`
+    const held = claimOnFlipkart()
+    // The list under the cards shows only the selected status bucket's rows.
+    const row = held && held.status === page.listStatus
+      ? `Product Details:\nSYN Set\nClaim ID:\n${NEW_CLAIM_ID}\nStatus:\nIn Processing\nItem ID:\n${held.itemId}`
+      : "No requests available"
+    return `SPF Claims\n${counts(held)}${row}`
   }
   const browser = {
     profileDirectory: tmpDir,
     async connectToPage() {},
     async send() { return {} },
-    async navigate() {
-      page.searched = ""
+    async navigate(url: string) {
+      // The SPF page carries its search and status filter in the URL query.
+      const query = JSON.parse(decodeURIComponent(String(url).split("?query=")[1] || "%7B%7D"))
+      page.searched = query.filter?.search || ""
+      page.listStatus = query.filter?.status || "PROCESSING"
       page.readsSinceSearch = 0
       page.drawer = page.packetFound = page.picked = page.form = false
     },
@@ -111,7 +132,7 @@ function fakeSellerHub(tmpDir: string, opts: { existingClaim?: boolean; eligible
         return true
       }
       if (script.includes("fk:return-cards")) {
-        return [{ text: `SYN Kurta Set\nItem ID: ${ITEM_ID}\n${opts.eligible === false ? "0/1" : "1/1"} Eligible`, disabled: false }]
+        return [{ text: `SYN Kurta Set\nItem ID: ${ITEM_ID}\n${eligibleQty}/${Math.max(eligibleQty, 1)} Eligible`, disabled: false }]
       }
       if (script.includes("fk:pick-return")) return (page.picked = true)
       if (script.includes("fk:select-open")) return page.form
@@ -124,6 +145,19 @@ function fakeSellerHub(tmpDir: string, opts: { existingClaim?: boolean; eligible
       }
       if (script.includes("fk:select-value")) return page.values[script.includes("Issue Area of Affected Item") ? "area" : "type"] || ""
       if (script.includes("fk:description")) return page.description
+      if (script.includes("fk:safety")) {
+        page.safetyRead = true
+        return opts.safety === false ? [] : [
+          { name: "Open Box Delivery", status: "Verification Failed", reason: "Item is different from what is shown in product images." },
+          { name: "Flyer ID", status: "Verification Successful", reason: "" },
+        ]
+      }
+      if (script.includes("fk:quantity")) {
+        // The live stepper: + and - are disabled at the eligible count and at 1.
+        if (/const button = 1 > 0/.test(script) && page.quantity < eligibleQty) page.quantity++
+        if (/const button = -1 > 0/.test(script) && page.quantity > 1) page.quantity--
+        return page.form ? page.quantity : -1
+      }
       if (script.includes("fk:upload-section")) {
         const list = page.uploads[script.includes("Upload Shipping Label") ? "label" : "evidence"]
         const shown = list.length
@@ -243,15 +277,48 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
   })
 
-  it("never raises a second claim when Flipkart already holds one for the tracking ID", async () => {
+  it("records the Claim ID Flipkart already holds for this item instead of raising a second claim", async () => {
+    // An earlier run filed it and lost contact before reporting, or a person raised it by hand.
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-dup-"))
     const { browser, page } = fakeSellerHub(tmpDir, { existingClaim: true })
+    const checkpoints: string[] = []
+    const fk = new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir)
+    fk.setProgressReporter(async (chk) => { checkpoints.push(chk) })
+    const result = await fk.execute("submit")
+    assert.equal(result.stage, "completed")
+    assert.equal(result.checkpoint, "ticket_recovered")
+    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(page.raiseClicks, 0, "the claim panel is never opened")
+    assert.equal(page.submitted, false)
+    assert.ok(!checkpoints.includes("submitting_clicked"))
+  })
+
+  it("reads an existing claim's ID from its own status list (an approved claim is not on Processing)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-dup-appr-"))
+    const { browser, page } = fakeSellerHub(tmpDir, { existingClaim: { status: "APPROVED" } })
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(page.listStatus, "APPROVED")
+    assert.equal(page.submitted, false)
+  })
+
+  it("stops for a person when the tracking ID's existing claim is for another item", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-dup-other-"))
+    const { browser, page } = fakeSellerHub(tmpDir, { existingClaim: { itemId: "SYN-439999999999999999" } })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.stage, "manual_intervention_required")
     assert.equal(result.checkpoint, "spf_claim_exists")
-    assert.ok(result.manualActionReason?.includes(NEW_CLAIM_ID))
-    assert.equal(page.raiseClicks, 0, "the claim panel is never opened")
+    assert.equal(page.raiseClicks, 0)
     assert.equal(page.submitted, false)
+  })
+
+  it("an approval account's prepare run hands an existing Claim ID to a person (the server records tickets only from approved runs)", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-dup-prep-"))
+    const { browser } = fakeSellerHub(tmpDir, { existingClaim: true })
+    const result = await new FlipkartAutomation(browser, makeBundle({}, true), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
+    assert.equal(result.stage, "manual_intervention_required")
+    assert.equal(result.checkpoint, "spf_claim_exists")
+    assert.ok(result.manualActionReason?.includes(NEW_CLAIM_ID))
   })
 
   it("marks a product Flipkart shows as not eligible (0/1) not_eligible and moves on", async () => {
@@ -277,14 +344,80 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     assert.equal(result.stage, "prepared", "the whole account's counts are never read as an existing claim")
   })
 
-  it("stops before opening the portal when the claim has fewer than 3 evidence photos", async () => {
+  it("stops before opening the portal when the claim has fewer than 4 evidence photos", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-few-"))
     const { browser } = fakeSellerHub(tmpDir)
     let navigated = false
     browser.navigate = async () => { navigated = true }
-    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir, 2), tmpDir).execute("submit")
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir, 3), tmpDir).execute("submit")
     assert.equal(result.checkpoint, "evidence_missing")
     assert.equal(navigated, false)
+  })
+
+  it("files a set missing some parts as a missing component, and a whole missing product as missing", async () => {
+    for (const [components, expected] of [
+      [["Bottom"], "One of the components was missing from product"],
+      [["Top", "Dupatta"], "One of the components was missing from product"],
+      [["Complete Product"], "Product was missing from the received return"],
+    ] as const) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-missing-"))
+      const { browser, page } = fakeSellerHub(tmpDir)
+      const bundle = makeBundle({ marketplaceIssueCode: "missing_items", missingComponents: [...components] }, true)
+      const result = await new FlipkartAutomation(browser, bundle, makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
+      assert.equal(result.stage, "prepared", components.join("+"))
+      assert.equal(page.values.type, expected, components.join("+"))
+    }
+  })
+
+  it("sends a missing-items claim that names no parts to a person before opening the portal", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-missing-none-"))
+    const { browser } = fakeSellerHub(tmpDir)
+    let navigated = false
+    browser.navigate = async () => { navigated = true }
+    const bundle = makeBundle({ marketplaceIssueCode: "missing_items", missingComponents: [], claimDescription: "SYN missing claim with no parts listed" }, false)
+    const result = await new FlipkartAutomation(browser, bundle, makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.checkpoint, "issue_type_unmapped")
+    assert.equal(navigated, false)
+  })
+
+  it("routes a claim with blank OBD Remarks to review before opening the portal", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-obd-"))
+    const { browser } = fakeSellerHub(tmpDir)
+    let navigated = false
+    browser.navigate = async () => { navigated = true }
+    const result = await new FlipkartAutomation(browser, makeBundle({ obdCheck: "not_recorded", obdRemarks: "" }, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.stage, "manual_intervention_required")
+    assert.equal(result.checkpoint, "obd_remarks_missing")
+    assert.equal(navigated, false)
+  })
+
+  it("files a claim whose OBD Remarks say NoIssues (the existing rule) and records Flipkart's safety checks", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-obd-ok-"))
+    const { browser, page } = fakeSellerHub(tmpDir)
+    const messages: string[] = []
+    const fk = new FlipkartAutomation(browser, makeBundle({ obdCheck: "not_recorded", obdRemarks: "NoIssues" }, true), makeEvidenceSet(tmpDir), tmpDir)
+    fk.setProgressReporter(async (chk, message) => { messages.push(`${chk}: ${message}`) })
+    const result = await fk.execute("prepare")
+    assert.equal(result.stage, "prepared")
+    assert.equal(page.safetyRead, true)
+    assert.ok(messages.some((m) => m.startsWith("category_opened") && m.includes("Open Box Delivery: Verification Failed (Item is different")))
+  })
+
+  it("sets Quantity Affected to the scan's quantity when Flipkart allows it", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-qty-"))
+    const { browser, page } = fakeSellerHub(tmpDir, { eligibleQty: 2 })
+    const result = await new FlipkartAutomation(browser, makeBundle({ affectedQuantity: 2 }, true), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
+    assert.equal(result.stage, "prepared")
+    assert.equal(page.quantity, 2)
+  })
+
+  it("never claims more units than Flipkart lists as eligible", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-qty-over-"))
+    const { browser, page } = fakeSellerHub(tmpDir)
+    const result = await new FlipkartAutomation(browser, makeBundle({ affectedQuantity: 2 }, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.checkpoint, "quantity_not_eligible")
+    assert.equal(page.form, false, "the form is never opened")
+    assert.equal(page.submitted, false)
   })
 
   it("fills the saved login and leaves the Log in click to a person", async () => {

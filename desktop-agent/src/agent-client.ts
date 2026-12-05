@@ -9,6 +9,9 @@ import { operatorAuthorization } from "./operator-session.js"
 import { logger } from "./logger.js"
 import type { DecisionPost, PendingBatch } from "./claim-agent/worker.js"
 
+
+const appVersion = (): string => process.env.RETURN_APP_VERSION || process.env.npm_package_version || "1.1.0"
+
 export type JobPollResult = {
   hasJob: boolean
   job?: {
@@ -97,6 +100,13 @@ export type JobExecutionBundle = {
     claimContent: string
     remarks: string
     returnType?: string
+    /** Missing component names recorded at the bench (e.g. ["Top", "Dupatta"]); servers before 1.3.47 send none. */
+    missingComponents?: string[]
+    /** Units of the item the issue affects, from the bench scan's issues; 0 or missing means "not recorded". */
+    affectedQuantity?: number
+    /** Flipkart: the uploaded "OBD Remarks" saved with the scan and the server's OBD check of the issues against them. */
+    obdRemarks?: string
+    obdCheck?: string
   }
   evidenceFiles: Array<{
     id: number
@@ -141,7 +151,7 @@ export class AgentBackendClient {
           agentName: this.config.agentName,
           hostname: os.hostname(),
           platform: process.platform,
-          version: process.env.RETURN_APP_VERSION || process.env.npm_package_version || "1.1.0",
+          version: appVersion(),
           apiKey: this.apiKey,
         }),
       })
@@ -184,7 +194,8 @@ export class AgentBackendClient {
         body: JSON.stringify({
           agentUuid: this.config.agentUuid,
           status,
-          currentTaskInfo: taskInfo,
+          // The agent row keeps the version it registered with; this shows which build is running now.
+          currentTaskInfo: { ...taskInfo, version: appVersion() },
         }),
       }, 10_000)
       if (res.status === 401 || res.status === 404) {
