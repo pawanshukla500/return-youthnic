@@ -21,15 +21,15 @@ export type MobileReleaseInfo = {
 // Must stay identical to data/return-scan-release.json (a test checks it). Update both
 // when a newer Android release is published so the offline fallback never goes stale.
 export const DEFAULT_RELEASE: MobileReleaseInfo = {
-  versionCode: 10161,
-  versionName: "1.0.161",
+  versionCode: 10165,
+  versionName: "1.0.165",
   minRequiredVersionCode: 10001,
-  sha256: "1a046eba36f8b7577dd3714c24bd7fb510a3929924516687431dbf47da1a6cb8",
-  sizeBytes: 3939368,
-  notes: "Official Android Release APK for Return Scanning App (v1.0.161). Amazon HQ + Myntra VB/EJ 10-category SPF mapping, editable claim, 3-slot evidence + HD video. Built from commit 49228afe133b3d783e2412200e81d995a610be2b.",
-  publishedAt: "2026-12-04T14:55:20Z",
-  downloadUrl: "https://github.com/pawanshukla500/return-youthnic/releases/download/v1.0.161/ReturnScan-v1.0.161.apk",
-  pageUrl: "https://github.com/pawanshukla500/return-youthnic/releases",
+  sha256: "c1b7347a4e1b742dfc9b06c6409e649ae205b5e44e6757dbef6cb52e32535044",
+  sizeBytes: 3923012,
+  notes: "Official Android Release APK for Return Scanning App (v1.0.165). Built from commit 967a48ec73aa6762156816ab0d9c6a9e46be78bf.",
+  publishedAt: "2026-12-05T06:33:25Z",
+  downloadUrl: "https://github.com/pawanshukla500/return-youthnic/releases/download/v1.0.165/ReturnScan-v1.0.165.apk",
+  pageUrl: "https://github.com/pawanshukla500/return-youthnic/releases/tag/v1.0.165",
 }
 
 let cachedRelease: MobileReleaseInfo | null = null

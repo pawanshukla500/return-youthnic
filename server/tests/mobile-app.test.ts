@@ -243,11 +243,11 @@ test(".gitignore exempts no keystore", () => {
 // borrows another release's hash. These tests share the resolver's module cache and run in
 // order: the cache starts empty, and the first test uses past timestamps so the route test
 // after it still finds the cache due for a refresh.
-test("fallback manifest file and DEFAULT_RELEASE are identical and name v1.0.161", () => {
+test("fallback manifest file and DEFAULT_RELEASE are identical and name v1.0.165", () => {
   assert.deepEqual(JSON.parse(readRepoFile("data/return-scan-release.json")), DEFAULT_RELEASE)
-  assert.equal(DEFAULT_RELEASE.versionCode, 10161)
-  assert.equal(DEFAULT_RELEASE.versionName, "1.0.161")
-  assert.ok(DEFAULT_RELEASE.downloadUrl?.endsWith("/v1.0.161/ReturnScan-v1.0.161.apk"))
+  assert.equal(DEFAULT_RELEASE.versionCode, 10165)
+  assert.equal(DEFAULT_RELEASE.versionName, "1.0.165")
+  assert.ok(DEFAULT_RELEASE.downloadUrl?.endsWith("/v1.0.165/ReturnScan-v1.0.165.apk"))
   assert.match(DEFAULT_RELEASE.sha256, /^[a-f0-9]{64}$/)
 })
 
