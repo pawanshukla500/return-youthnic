@@ -6,6 +6,9 @@ APP_DIR="/opt/return-app/Return-App"
 HPANEL_LINK="/docker/return-app"
 
 echo ">>> [1/7] Extracting source code into $APP_DIR..."
+# tar only adds and overwrites, so a file deleted in git would stay here and still be compiled by the image build.
+# Remove the source folders the Dockerfile copies first; .env, agent.env, certs/ and data/ (both mounted) stay.
+for dir in public src server desktop desktop-agent; do rm -rf "${APP_DIR:?}/$dir"; done
 tar -xzf "${APP_ROOT}/return-app-source.tar.gz" -C "$APP_DIR"
 rm -f "${APP_ROOT}/return-app-source.tar.gz"
 

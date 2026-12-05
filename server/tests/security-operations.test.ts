@@ -156,3 +156,20 @@ test("[Security/AppSec] The production server applies the security headers befor
     if (first >= 0) assert.ok(call < first, `applySecurityHeaders(app) comes before the first ${marker}`)
   }
 })
+
+test("[Operations] the VPS deploy replaces the source folders, so a file deleted in git never reaches the image build", () => {
+  const script = fs.readFileSync(path.join(root, ".github/scripts/deploy-remote.sh"), "utf8")
+  const clean = script.indexOf('rm -rf "${APP_DIR:?}/$dir"')
+  const extract = script.indexOf('tar -xzf "${APP_ROOT}/return-app-source.tar.gz"')
+  assert.ok(clean > 0 && clean < extract, "the source folders are removed before the new source is extracted")
+  const dirs = script.match(/for dir in ([^;]+); do rm -rf/)?.[1].trim().split(/\s+/) ?? []
+  assert.deepEqual(dirs, ["public", "src", "server", "desktop", "desktop-agent"])
+  const dockerfile = fs.readFileSync(path.join(root, "Dockerfile"), "utf8")
+  for (const dir of dirs) assert.match(dockerfile, new RegExp(`COPY ${dir}/ `), `the Dockerfile copies ${dir}/`)
+  const compose = fs.readFileSync(path.join(root, "docker-compose.production.yml"), "utf8")
+  for (const mounted of ["data", "certs"]) {
+    assert.match(compose, new RegExp(`\\./${mounted}:/app/${mounted}`))
+    assert.ok(!dirs.includes(mounted), `${mounted}/ is mounted into the container and is never removed`)
+  }
+})
+
