@@ -7,7 +7,11 @@ import {
   flipkartSubmitClickScript,
   parseFlipkartTicketRow,
   resolveFlipkartIssueLabel,
-  resolveFlipkartUploadField,
+  buildFlipkartDescription,
+  findFlipkartClaimIdInList,
+  pickFlipkartEvidence,
+  pickFlipkartReturnItem,
+  readFlipkartReturnSearch,
 } from "./src/marketplaces/flipkart.js"
 
 describe("Flipkart issue reason mapping", () => {
@@ -15,8 +19,11 @@ describe("Flipkart issue reason mapping", () => {
     assert.equal(resolveFlipkartIssueLabel("wrong_return"), "I received a wrong product")
     assert.equal(resolveFlipkartIssueLabel("missing_items"), "Product was missing from the received return")
     assert.equal(resolveFlipkartIssueLabel("damaged_return"), "I received a damaged product")
-    assert.equal(resolveFlipkartIssueLabel("used_product"), "Used / Old Product Received")
-    assert.equal(resolveFlipkartIssueLabel("wrong_barcode_rto"), "Wrong Item in RTO / Courier Label Tampered")
+    assert.equal(resolveFlipkartIssueLabel("used_product"), "I received a used product")
+  })
+
+  it("sends wrong_barcode_rto to a person: the received-packet form has no such type", () => {
+    assert.equal(resolveFlipkartIssueLabel("wrong_barcode_rto"), null)
   })
 
   it("returns null for unknown or empty issue codes to pause for manual review", () => {
@@ -93,18 +100,55 @@ describe("Flipkart ticket row parsing", () => {
   })
 })
 
-describe("Flipkart upload field mapping", () => {
-  it("maps input labels to correct evidence fields", () => {
-    assert.equal(resolveFlipkartUploadField("shipping_label_file"), "label_image")
-    assert.equal(resolveFlipkartUploadField("outer_box_photo"), "outer_box")
-    assert.equal(resolveFlipkartUploadField("product_item_image"), "product_image")
-    assert.equal(resolveFlipkartUploadField("unboxing_video_file"), "unboxing_video")
-    assert.equal(resolveFlipkartUploadField("supporting_documents"), "attachment")
+describe("Flipkart Raise New SPF Claim form helpers (live form, 2026-12-05)", () => {
+  it("takes the label from its own slot and up to 5 evidence photos from the other image slots", () => {
+    const files = new Map([
+      ["product_images", ["SYN-1.jpg", "SYN-2.jpg", "SYN-3.jpg", "SYN-4.jpg", "SYN-5.jpg", "SYN-6.jpg"]],
+      ["reverse_waybill", ["SYN-label.jpg"]],
+      ["unboxing_video", ["SYN-video.mp4"]],
+    ])
+    const picked = pickFlipkartEvidence(files)
+    assert.equal(picked.label, "SYN-label.jpg")
+    assert.deepEqual(picked.photos, ["SYN-1.jpg", "SYN-2.jpg", "SYN-3.jpg", "SYN-4.jpg", "SYN-5.jpg"])
+    assert.deepEqual(pickFlipkartEvidence(new Map([["product_images", ["SYN-1.jpg"]]])), { label: null, photos: ["SYN-1.jpg"] })
   })
 
-  it("returns null for unmapped inputs", () => {
-    assert.equal(resolveFlipkartUploadField("unknown_random_id"), null)
-    assert.equal(resolveFlipkartUploadField(""), null)
+  it("keeps the app's description verbatim and cuts it to the 1000-character limit", () => {
+    const claim = { claimDescription: "SYN text", claimContent: "", orderNumber: "SYN-OD1", trackingId: "SYN-FMPR1" }
+    assert.equal(buildFlipkartDescription(claim, "I received a wrong product"), "SYN text")
+    assert.equal(buildFlipkartDescription({ ...claim, claimDescription: "x".repeat(1500) }, "I received a wrong product").length, 1000)
+    assert.equal(buildFlipkartDescription({ ...claim, claimDescription: "SYN line 1\r\nSYN line 2\r\n" }, "I received a wrong product"), "SYN line 1\nSYN line 2")
+    const fallback = buildFlipkartDescription({ ...claim, claimDescription: "" }, "I received a wrong product")
+    assert.ok(fallback.includes("SYN-FMPR1") && fallback.includes("I received a wrong product"))
+  })
+
+  it("reads the find-return answer of the claim panel", () => {
+    assert.equal(readFlipkartReturnSearch("Find Return\n1 Return Packet Found\nTracking ID:\nSYN"), 1)
+    assert.equal(readFlipkartReturnSearch("2 Return Packets Found"), 2)
+    assert.equal(readFlipkartReturnSearch("No Return Packet Found"), 0)
+    assert.equal(readFlipkartReturnSearch("Find Return with Tracking ID / Order ID / Item ID"), null)
+  })
+
+  it("picks the claim's product by Order Item ID, or the only card, and reads eligibility", () => {
+    const one = [{ text: "SYN Kurta Set\nItem ID: 338582940046707100\n1/1 Eligible", disabled: false }]
+    assert.deepEqual(pickFlipkartReturnItem(one, ""), { index: 0, eligible: true })
+    const two = [
+      { text: "SYN A\nItem ID: 111111111111111111\n1/1 Eligible", disabled: false },
+      { text: "SYN B\nItem ID: 222222222222222222\n0/1 Eligible", disabled: false },
+    ]
+    assert.deepEqual(pickFlipkartReturnItem(two, "222222222222222222"), { index: 1, eligible: false })
+    assert.equal(pickFlipkartReturnItem(two, "999999999"), null, "several products and no match: a person picks")
+    assert.deepEqual(pickFlipkartReturnItem([{ ...one[0], disabled: true }], ""), { index: 0, eligible: false })
+  })
+
+  it("finds the new Claim ID on the SPF list in card and table layouts, never a Return or Incident ID", () => {
+    const card = "Product Details:\nSYN Set\nClaim ID:\n20261204185041460161119\nStatus:\nIn Processing\nOrder ID:\nOD439185906283824100\nItem ID:\n439185906283824101"
+    assert.equal(findFlipkartClaimIdInList(card, "439185906283824101"), "20261204185041460161119")
+    assert.equal(findFlipkartClaimIdInList(card), "20261204185041460161119")
+    const table = "Claim ID\tTracking ID\n20261204185041460161119\tSYN-FMPR1\tOD1 111111111111111111\n20261204185013969756029\tSYN-FMPR1\tOD2 222222222222222222"
+    assert.equal(findFlipkartClaimIdInList(table, "222222222222222222"), "20261204185013969756029")
+    assert.equal(findFlipkartClaimIdInList(table), null, "two claims and no item to match: unknown")
+    assert.equal(findFlipkartClaimIdInList("Return ID\n12163033950191260616921088\nIncident ID: IN26120418504201677928"), null)
   })
 })
 
