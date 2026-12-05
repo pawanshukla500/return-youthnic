@@ -347,7 +347,7 @@ export type LogStreamEvent = {
 /* AI Center (/api/v1/ai-center/*)                                      */
 /* ------------------------------------------------------------------ */
 
-export type ProviderId = 'meta' | 'openai' | 'kimi' | 'anthropic' | 'google' | 'zai' | 'gateway'
+export type ProviderId = 'meta' | 'openai' | 'kimi' | 'anthropic' | 'google' | 'zai' | 'deepseek' | 'gateway'
 
 export type AiCatalogModel = {
   id: string

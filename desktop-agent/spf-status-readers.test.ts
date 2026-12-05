@@ -3,6 +3,9 @@
 // breaks, order); every value is synthetic.
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import type { JobExecutionBundle } from "./src/agent-client.js"
 import type { SupplierBrowserApi } from "./src/browser-adapter.js"
 import {
@@ -14,7 +17,10 @@ import {
   readFlipkartSpfSearch,
 } from "./src/marketplaces/flipkart.js"
 import { MyntraAutomation, myntraSpfTicketUrl, readMyntraSpfTicketStatus } from "./src/marketplaces/myntra.js"
-import { resolvePortalLoginUrl } from "./src/portal-login.js"
+import { isPortalLoggedIn, resolvePortalLoginUrl } from "./src/portal-login.js"
+
+// The signed-out checks clear and write session markers: keep them out of this PC's real supplier profiles.
+process.env.AGENT_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-spf-readers-"))
 
 const CLAIM = "20990101000000000000001"
 
@@ -122,18 +128,25 @@ describe("Myntra SPF ticket reader", () => {
   })
 })
 
-/** A supplier browser whose page text depends on the last URL it was sent to. */
-function fakeBrowser(pageFor: (url: string) => string, signedIn = true) {
+/**
+ * A supplier browser whose page text depends on the last URL it was sent to. `landedAt` is where a signed-out visit
+ * really ends up; the sign-in check is the real isPortalLoggedIn run on that page.
+ */
+function fakeBrowser(pageFor: (url: string) => string, landedAt?: string) {
   const visited: string[] = []
+  const location = () => landedAt || visited.at(-1) || ""
   const browser = {
     visited,
     async navigate(url: string) { visited.push(url) },
     async evaluate(script: string) {
-      const url = visited.at(-1) || ""
-      if (script.includes("document.body.innerText") && !script.includes("password")) return pageFor(url)
-      if (script.trim() === "window.location.href") return url
-      if (script.includes("isPortalLoggedIn")) return signedIn
-      if (script.includes("hasPassword")) return { text: "", hasPassword: !signedIn }
+      const text = pageFor(visited.at(-1) || "")
+      if (script.includes("document.body.innerText") && !script.includes("password")) return text
+      if (script.trim() === "window.location.href") return location()
+      if (script.includes("isPortalLoggedIn")) {
+        const marketplace = JSON.parse(script.match(/fn\(("[^"]*")/)?.[1] || '""')
+        return isPortalLoggedIn(marketplace, location(), text, false)
+      }
+      if (script.includes("hasPassword")) return { text, hasPassword: false }
       return false
     },
     async captureScreenshot(p: string) { return p },
@@ -172,7 +185,7 @@ async function withFastClock<T>(work: () => Promise<T>): Promise<T> {
 
 describe("Flipkart checkClaimStatus", () => {
   it("reports an approved claim with its final approved amount", async () => {
-    const browser = fakeBrowser((url) => (url.includes("claim_id%22%3A%22" + CLAIM) ? APPROVED_DETAILS : spfSearchPage([0, 0, 1, 0, 0])))
+    const browser = fakeBrowser((url) => (url.includes("claim_id%22%3A%22" + CLAIM) ? APPROVED_DETAILS : `${spfSearchPage([0, 0, 1, 0, 0])}\n${CLAIM}`))
     const res = await new FlipkartAutomation(browser, job("Flipkart")).checkClaimStatus(CLAIM)
     assert.equal(res.supported, true)
     if (!res.supported) return
@@ -182,7 +195,7 @@ describe("Flipkart checkClaimStatus", () => {
   })
 
   it("reports a not-approved claim with Flipkart's reason", async () => {
-    const browser = fakeBrowser((url) => (url.includes("claim_id%22%3A%22" + CLAIM) ? REJECTED_DETAILS : spfSearchPage([0, 0, 0, 0, 1])))
+    const browser = fakeBrowser((url) => (url.includes("claim_id%22%3A%22" + CLAIM) ? REJECTED_DETAILS : `${spfSearchPage([0, 0, 0, 0, 1])}\n${CLAIM}`))
     const res = await new FlipkartAutomation(browser, job("Flipkart")).checkClaimStatus(CLAIM)
     assert.ok(res.supported)
     if (!res.supported) return
@@ -190,8 +203,27 @@ describe("Flipkart checkClaimStatus", () => {
     assert.match(String(res.note), /^Rejected: /)
   })
 
+  it("reports a claim Flipkart closed for no response with a reason the server reads as final", async () => {
+    const browser = fakeBrowser(() => `${spfSearchPage([0, 0, 0, 1, 0])}\n${CLAIM}`)
+    const res = await new FlipkartAutomation(browser, job("Flipkart")).checkClaimStatus(CLAIM)
+    assert.ok(res.supported)
+    if (!res.supported) return
+    assert.equal(res.statusText, "Closed for No Response | Reason: closed without a seller response")
+    assert.match(res.statusText, /\bclosed\s+without/i, "server/claim-follow-up-service.ts reads this wording as rejected")
+  })
+
+  it("never reads another claim's counts left on the page", async () => {
+    // The previous claim's search is still showing: one approved claim, but not this one.
+    const browser = fakeBrowser(() => `${spfSearchPage([0, 0, 1, 0, 0])}\n20990101000000000000099`)
+    const res = await new FlipkartAutomation(browser, job("Flipkart")).checkClaimStatus(CLAIM)
+    assert.ok(res.supported)
+    if (!res.supported) return
+    assert.equal(res.statusText, "")
+    assert.match(String(res.note), /did not show claim/)
+  })
+
   it("reports a processing claim from the search alone", async () => {
-    const browser = fakeBrowser(() => spfSearchPage([0, 1, 0, 0, 0]))
+    const browser = fakeBrowser(() => `${spfSearchPage([0, 1, 0, 0, 0])}\n${CLAIM}`)
     const res = await new FlipkartAutomation(browser, job("Flipkart")).checkClaimStatus(CLAIM)
     assert.ok(res.supported && res.statusText === "Processing")
     assert.equal(browser.visited.length, 1)
@@ -208,7 +240,7 @@ describe("Flipkart checkClaimStatus", () => {
   })
 
   it("asks for a sign-in when the session is gone", async () => {
-    const browser = fakeBrowser(() => "Become an Online Seller in India\nLogin", false)
+    const browser = fakeBrowser(() => "Become an Online Seller in India\nLogin", "https://seller.flipkart.com/?referral_url=%2Findex.html")
     const res = await withFastClock(() => new FlipkartAutomation(browser, job("Flipkart")).checkClaimStatus(CLAIM))
     assert.ok(res.supported)
     if (!res.supported) return
@@ -239,11 +271,22 @@ describe("Myntra checkClaimStatus", () => {
   })
 
   it("asks for a sign-in when the session is gone", async () => {
-    const browser = fakeBrowser(() => "Sell On Myntra\nLOGIN\nREGISTER", false)
+    // The public landing page sits on the portal's own host, so only its LOGIN / REGISTER buttons give it away.
+    const browser = fakeBrowser(() => "Sell On Myntra\nSuccess Stories\nServices\nFAQs\nLOGIN\nREGISTER", "https://partners.myntrainfo.com/")
     const res = await withFastClock(() => new MyntraAutomation(browser, job("Myntra VB")).checkClaimStatus("10000001"))
     assert.ok(res.supported)
     if (!res.supported) return
     assert.equal(res.loginRequired, true)
+    assert.equal(res.statusText, "")
+  })
+
+  it("asks for a sign-in, never 'no such ticket', when the page stays empty after signing in", async () => {
+    const browser = fakeBrowser(() => "FBM/PPMP/MDirect\nPartner Portal\nHome")
+    const res = await withFastClock(() => new MyntraAutomation(browser, job("Myntra EJ")).checkClaimStatus("10000001"))
+    assert.ok(res.supported)
+    if (!res.supported) return
+    assert.equal(res.loginRequired, true)
+    assert.match(String(res.note), /session expired/)
   })
 
   it("never reports a word it does not know as the status", async () => {

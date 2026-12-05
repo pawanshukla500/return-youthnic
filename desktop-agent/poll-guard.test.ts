@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { engineBusy, shouldRunPollCycle, supplierProfileInUse } from "./src/poll-guard.js"
+import { engineBusy, shouldRunDecideCycle, shouldRunPollCycle, supplierProfileInUse } from "./src/poll-guard.js"
 
 /**
  * These two rules were CodeAnt findings on PR #35. Both are easy to undo by
@@ -137,5 +137,23 @@ describe("supplier profile guard", () => {
     assert.equal(supplierProfileInUse({ ...idle, pollInFlight: true }), true)
     assert.equal(supplierProfileInUse({ ...idle, portalTestInFlight: true }), true)
     assert.equal(supplierProfileInUse({ ...idle, followUpInFlight: true }), true)
+  })
+})
+
+describe("claim agent decide pass guard", () => {
+  const idle = { workerRunning: true, pollInFlight: false }
+
+  it("a filing cycle never starts while a decide pass runs, manual or not", () => {
+    assert.equal(shouldRunPollCycle({ ...idle, portalBrowserHeld: false, agentDecideInFlight: true }), false)
+    assert.equal(shouldRunPollCycle({ ...idle, portalBrowserHeld: false, agentDecideInFlight: true, manual: true }), false)
+  })
+
+  it("a decide pass waits for filing, ticket checks, login tests and itself, and stops when paused", () => {
+    assert.equal(shouldRunDecideCycle(idle), true)
+    assert.equal(shouldRunDecideCycle({ ...idle, workerRunning: false }), false)
+    assert.equal(shouldRunDecideCycle({ ...idle, pollInFlight: true }), false)
+    assert.equal(shouldRunDecideCycle({ ...idle, followUpInFlight: true }), false)
+    assert.equal(shouldRunDecideCycle({ ...idle, portalTestInFlight: true }), false)
+    assert.equal(shouldRunDecideCycle({ ...idle, agentDecideInFlight: true }), false)
   })
 })

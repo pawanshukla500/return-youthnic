@@ -439,7 +439,9 @@ export function isPortalLoggedIn(marketplace: string, url: string, text: string 
       !lowerUrl.includes("accounts.myntra.com")
     const hasPartnerContext =
       text.includes("Partner Portal") || text.includes("Returns") || text.includes("Services") || text.includes("Dashboard")
-    return inPanel || hasPartnerContext
+    // A signed-out visit lands on the public landing page on the same host: LOGIN and REGISTER buttons, no portal header.
+    const publicLanding = /\bLOGIN\b/.test(text) && /\bREGISTER\b/.test(text) && !text.includes("Partner Portal")
+    return (inPanel || hasPartnerContext) && !publicLanding
   }
   return text.length > 80
 }

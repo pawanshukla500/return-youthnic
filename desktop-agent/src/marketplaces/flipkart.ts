@@ -528,7 +528,13 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     const claimId = (marketplaceClaimId || "").trim()
     if (!claimId) return { supported: true, statusText: "", note: "Empty Flipkart claim reference; nothing to read." }
     try {
-      let text = await this.openSpfPage(flipkartSpfClaimUrl(claimId), (t) => readFlipkartSpfSearch(t).found !== "unreadable")
+      // The Seller Hub is one page app: until the search for this claim has run, the cards show the previous claim's
+      // or the whole account's counts. A reading counts only with this claim on the page, or with every count at 0.
+      const searched = (t: string) => {
+        const search = readFlipkartSpfSearch(t)
+        return search.found === "none" || (search.found !== "unreadable" && t.includes(claimId))
+      }
+      let text = await this.openSpfPage(flipkartSpfClaimUrl(claimId), searched)
       if (readFlipkartSpfSearch(text).found === "unreadable") {
         const login = await completePortalLogin(this.browser, {
           marketplace: "Flipkart",
@@ -541,7 +547,13 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
         if (!login.ok) {
           return { supported: true, statusText: "", loginRequired: true, note: "Flipkart session expired; sign in again to check claim status." }
         }
-        text = await this.openSpfPage(flipkartSpfClaimUrl(claimId), (t) => readFlipkartSpfSearch(t).found !== "unreadable")
+        text = await this.openSpfPage(flipkartSpfClaimUrl(claimId), searched)
+        if (readFlipkartSpfSearch(text).found === "unreadable") {
+          return { supported: true, statusText: "", loginRequired: true, note: "Flipkart session expired; sign in again to check claim status." }
+        }
+      }
+      if (!searched(text)) {
+        return { supported: true, statusText: "", note: `The Flipkart SPF Claims page did not show claim ${claimId}; check it there.` }
       }
       const search = readFlipkartSpfSearch(text)
       if (search.found === "unreadable") {
@@ -562,8 +574,14 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       const bucket = search.bucket
       let statusText = bucket.label
       let note = `Claim ${claimId} read from the Flipkart SPF Claims page.`
+      if (bucket.status === "AUTO_CLOSE") {
+        // Flipkart closed it because nobody answered; the reason wording is what the server's rules read as final.
+        statusText = `${bucket.label} | Reason: closed without a seller response`
+      }
       if (bucket.status === "APPROVED" || bucket.status === "REJECTED") {
-        const details = readFlipkartSpfDetails(await this.openSpfPage(flipkartSpfClaimUrl(claimId, bucket.status, true), (t) => t.includes("Claim Details")))
+        const details = readFlipkartSpfDetails(
+          await this.openSpfPage(flipkartSpfClaimUrl(claimId, bucket.status, true), (t) => t.includes("Claim Details") && t.includes(claimId)),
+        )
         if (bucket.status === "APPROVED") {
           note = [details.approvedAmount && `Final Approved Amount: ${details.approvedAmount}`, details.approvalReason && `Approval Reason: ${details.approvalReason}`]
             .filter(Boolean)
