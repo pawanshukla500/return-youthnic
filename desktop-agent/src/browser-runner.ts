@@ -3,6 +3,7 @@ import fs from "node:fs"
 import path from "node:path"
 import WebSocket from "ws"
 import { browserSandboxArgs, currentBrowserSandboxState } from "./browser-flags.js"
+import { announceFilesIfSilentScript, watchNativeFileChangeScript } from "./file-input-events.js"
 import { logger } from "./logger.js"
 
 function whichBinaries(names: string[]): string | null {
@@ -707,25 +708,7 @@ export class BrowserRunner {
 
   async setFileInputFiles(selector: string, filePaths: string[]): Promise<boolean> {
     try {
-      await this.evaluate(`
-        (() => {
-          if (window.__returnFileBridge) return;
-          window.__returnFileBridge = true;
-          const original = HTMLInputElement.prototype.dispatchEvent;
-          HTMLInputElement.prototype.dispatchEvent = function(event) {
-            try {
-              if (event && event.type === 'change' && this.type === 'file' && this.files && this.files.length) {
-                const key = Object.keys(this).find((name) => name.startsWith('__reactProps'));
-                const onChange = key && this[key] && this[key].onChange;
-                if (typeof onChange === 'function') onChange(event);
-              }
-            } catch (error) {
-              // The page handler owns its own errors.
-            }
-            return original.call(this, event);
-          };
-        })()
-      `)
+      await this.evaluate(watchNativeFileChangeScript(selector))
       const doc = await this.send("DOM.getDocument", { depth: -1 })
       const query = await this.send("DOM.querySelector", {
         nodeId: doc.root.nodeId,
@@ -737,18 +720,8 @@ export class BrowserRunner {
           files: filePaths,
         })
         await this.delay(500)
-        await this.evaluate(`
-          (() => {
-            const el = document.querySelector(${JSON.stringify(selector)});
-            if (!el) return;
-            el.dispatchEvent(new Event("change", { bubbles: true }));
-            el.dispatchEvent(new Event("input", { bubbles: true }));
-            const key = Object.keys(el).find((k) => k.startsWith("__reactProps") || k.startsWith("__reactEventHandlers"));
-            if (key && el[key] && typeof el[key].onChange === "function") {
-              try { el[key].onChange({ target: el, currentTarget: el }); } catch {}
-            }
-          })()
-        `).catch(() => undefined)
+        // The attach fires the input's own change event; announcing it again attached every file twice or more.
+        await this.evaluate(announceFilesIfSilentScript(selector)).catch(() => undefined)
         await this.delay(500)
         return true
       }
