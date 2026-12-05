@@ -35,7 +35,9 @@
 .ov-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .ov-legend i, .ov-tooltip i, .ov-outcome-list i { width: 10px; height: 10px; border-radius: 3px; display: inline-block; flex: none; }
 .ov-chart { display: grid; grid-template-columns: 40px minmax(0, 1fr); gap: 8px; }
-.ov-yaxis { height: 220px; display: flex; flex-direction: column; justify-content: space-between; align-items: flex-end; color: var(--muted); font-size: 11px; transform: translateY(-6px); }
+.ov-yaxis { position: relative; height: 220px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.ov-yaxis span { position: absolute; right: 0; transform: translateY(50%); line-height: 1; }
+.ov-grid-layer { position: absolute; left: 0; right: 0; top: 0; height: 220px; pointer-events: none; }
 .ov-plot { position: relative; display: flex; align-items: stretch; gap: 4px; }
 .ov-grid-line { position: absolute; left: 0; right: 0; height: 1px; background: #edf0ef; pointer-events: none; }
 .ov-col { flex: 1 1 0; min-width: 0; display: grid; grid-template-rows: 220px auto; justify-items: center; border-radius: 8px; cursor: default; }

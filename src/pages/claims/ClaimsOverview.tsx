@@ -317,14 +317,16 @@ function TrendPanel({ data, months, onMonths }: { data: ClaimAnalytics; months: 
         <Legend />
         <div className="ov-chart" role="img" aria-label={`Claims raised per month: ${data.months.map((m) => `${monthLabel(m.month)} ${m.raised}`).join(", ")}`}>
           <div className="ov-yaxis" aria-hidden="true">
-            {[...ticks].reverse().map((t) => (
-              <span key={t}>{formatCount(t)}</span>
+            {ticks.map((t) => (
+              <span key={t} style={{ bottom: `${(t / max) * 100}%` }}>{formatCount(t)}</span>
             ))}
           </div>
           <div className="ov-plot" onMouseLeave={() => setHover(null)}>
-            {ticks.map((t) => (
-              <i key={t} className="ov-grid-line" style={{ bottom: `${(t / max) * 100}%` }} aria-hidden="true" />
-            ))}
+            <div className="ov-grid-layer" aria-hidden="true">
+              {ticks.map((t) => (
+                <i key={t} className="ov-grid-line" style={{ bottom: `${(t / max) * 100}%` }} />
+              ))}
+            </div>
             {data.months.map((m, i) => (
               <div
                 key={m.month}
