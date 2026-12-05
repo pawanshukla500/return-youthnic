@@ -1,11 +1,13 @@
 package shop.youthnic.returnscan.ui
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -90,10 +92,10 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
                     }
                 )
                 .build()
-            // HD is preferred for Myntra (720p-class) with SD fallback (QualitySelector above).
-            // VideoCapture.Builder aspect/resolution setters are restricted API in CameraX 1.3.4, so no
-            // aspect ratio is forced here; the HUD labels intent, not a verified resolution.
-            val capture = VideoCapture.withOutput(recorder)
+            // Myntra HD enforces 4:3 (960x720 / 720x960); Meesho SD keeps the camera default aspect.
+            @SuppressLint("RestrictedApi") // VideoCapture.Builder aspect setter is RestrictedApi in CameraX 1.3.4
+            val capture = if (useHd) VideoCapture.Builder(recorder).setTargetAspectRatio(AspectRatio.RATIO_4_3).build()
+            else VideoCapture.withOutput(recorder)
             provider.unbindAll()
             provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture)
             startRecording(capture)
