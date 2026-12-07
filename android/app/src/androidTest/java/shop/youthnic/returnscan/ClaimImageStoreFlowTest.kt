@@ -300,6 +300,10 @@ class ClaimImageStoreFlowTest {
     @Test
     fun everyMarketplaceCapturesItsPhotoAndVideoMarketplacesRecordTheirVideo() {
         val videoMarketplaces = setOf("SYN-Meesho", "SYN-Myntra VB", "SYN-Myntra EJ", "SYN-Ajio")
+        // A reused device may hold an operator's unsent evidence: set it aside for the test and give it back after.
+        val evidence = listOf(EvidenceUploads.DIR, EvidenceUploads.DRAFT_FILE).map { File(app.filesDir, it) }
+        val kept = evidence.map { File(it.path + ".syn-kept") }
+        evidence.zip(kept).forEach { (live, aside) -> if (live.exists()) live.renameTo(aside) }
         try {
             sixMarketplaces.forEachIndexed { index, account ->
                 val scenario = ActivityScenario.launch<ClaimCaptureActivity>(
@@ -356,6 +360,7 @@ class ClaimImageStoreFlowTest {
             }
         } finally {
             clearSavedEvidence()
+            kept.zip(evidence).forEach { (aside, live) -> if (aside.exists()) aside.renameTo(live) }
         }
     }
 
