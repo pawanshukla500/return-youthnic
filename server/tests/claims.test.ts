@@ -32,6 +32,7 @@ import {
   templateNameError,
   countClaimTabs,
   evidencePurgeDue,
+  EVIDENCE_PURGE_FILED_FROM,
   listClaims,
 } from "../claims-service.js"
 import { meeshoClaimDescription, meeshoClaimDueDate, normalizeMeeshoPacketState } from "../meesho-claims.js"
@@ -390,16 +391,36 @@ test("claim queue tabs: every status counts in exactly one tab", () => {
 })
 
 test("evidence is deleted once a claim is filed; Ajio keeps it until approved", () => {
+  const filed = new Date("2026-12-06T10:00:00Z")
   for (const status of ["pending_evidence", "ready_for_claim", "waiting_for_approval", "processing", "failed", "manual_action_required"]) {
-    assert.equal(evidencePurgeDue("Meesho", status), false, `unfiled ${status} keeps its evidence`)
+    assert.equal(evidencePurgeDue("Meesho", status, filed), false, `unfiled ${status} keeps its evidence`)
   }
-  for (const status of ["submitted", "under_review", "escalated", "reclaim", "approved", "rejected", "reconciled", "paid"]) {
-    assert.equal(evidencePurgeDue("Amazon", status), true, `filed ${status} deletes the evidence`)
+  for (const status of ["submitted", "under_review", "escalated", "approved", "rejected", "reconciled", "paid"]) {
+    assert.equal(evidencePurgeDue("Amazon", status, filed), true, `filed ${status} deletes the evidence`)
   }
   for (const status of ["submitted", "under_review", "rejected", "escalated", "reclaim"]) {
-    assert.equal(evidencePurgeDue("Ajio", status), false, `Ajio ${status} keeps the evidence`)
+    assert.equal(evidencePurgeDue("Ajio", status, filed), false, `Ajio ${status} keeps the evidence`)
   }
-  for (const status of ["approved", "reconciled", "paid"]) assert.equal(evidencePurgeDue(" AJIO ", status), true, `Ajio ${status}`)
+  for (const status of ["approved", "reconciled", "paid"]) assert.equal(evidencePurgeDue(" AJIO ", status, filed), true, `Ajio ${status}`)
+})
+
+test("a claim in Reclaim keeps its evidence: it is being filed again", () => {
+  const filed = new Date("2026-12-06T10:00:00Z")
+  for (const marketplace of ["Meesho", "Flipkart", "Myntra VB", "Myntra EJ", "Amazon", "Ajio"]) {
+    assert.equal(evidencePurgeDue(marketplace, "reclaim", filed), false, `${marketplace} reclaim`)
+  }
+})
+
+test("a claim first filed before the purge shipped (1.3.38), or with no filing on record, keeps its evidence", () => {
+  assert.equal(EVIDENCE_PURGE_FILED_FROM.toISOString(), "2026-12-04T15:20:50.000Z")
+  const before = new Date("2026-12-04T15:20:49Z")
+  for (const status of ["submitted", "under_review", "approved", "rejected", "paid"]) {
+    assert.equal(evidencePurgeDue("Meesho", status, before), false, `filed before 1.3.38, now ${status}`)
+    assert.equal(evidencePurgeDue("Meesho", status, null), false, `no filing on record, now ${status}`)
+  }
+  assert.equal(evidencePurgeDue("Ajio", "approved", before), false)
+  assert.equal(evidencePurgeDue("Meesho", "submitted", EVIDENCE_PURGE_FILED_FROM), true, "filed at the cutoff")
+  assert.equal(evidencePurgeDue("Meesho", "submitted", new Date(Number.NaN)), false, "an unreadable date keeps the files")
 })
 
 test("claim queue tabs: the tab narrows the list, and the tab counts ignore the tab and status", async () => {
