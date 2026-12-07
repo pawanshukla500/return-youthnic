@@ -248,11 +248,12 @@ test("db: the desktop's job bundle carries the bench scan's missing parts, affec
         items: [{
           itemId: ret.itemId,
           // At the bench a unit with a missing part is a missing unit: 2 expected, 0 whole, one missing Top, one Dupatta.
+          // The bench types no ticket ID (schema-import.sql switches requires_ticket off), so none is sent.
           receivedQty: 0,
           verified: true,
           issues: [
-            { categoryCode: "missing_component", subIssueId: parts[0], qty: 1, ticketCode: `SYN-${run}-TKT-B1`, notes: "" },
-            { categoryCode: "missing_component", subIssueId: parts[1], qty: 1, ticketCode: `SYN-${run}-TKT-B2`, notes: "" },
+            { categoryCode: "missing_component", subIssueId: parts[0], qty: 1, ticketCode: "", notes: "" },
+            { categoryCode: "missing_component", subIssueId: parts[1], qty: 1, ticketCode: "", notes: "" },
           ],
         }],
       },
