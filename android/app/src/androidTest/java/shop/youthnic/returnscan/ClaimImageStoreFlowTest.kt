@@ -7,6 +7,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Rect
+import android.media.MediaMetadataRetriever
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.view.View
@@ -37,10 +38,13 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import shop.youthnic.returnscan.claim.ClaimMarketplaceConfig
+import shop.youthnic.returnscan.claim.EvidenceUploads
 import shop.youthnic.returnscan.ui.ChannelActivity
 import shop.youthnic.returnscan.ui.ClaimCaptureActivity
 import shop.youthnic.returnscan.ui.ClaimPhotoCaptureActivity
 import shop.youthnic.returnscan.ui.ClaimStoreActivity
+import shop.youthnic.returnscan.ui.ClaimVideoCaptureActivity
+import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -287,6 +291,127 @@ class ClaimImageStoreFlowTest {
         scenario.close()
     }
 
+    /**
+     * Each marketplace's evidence the way an operator captures it: one photo through the guided camera, and a recorded
+     * video where the marketplace asks for one (Meesho, Myntra VB/EJ, Ajio; Amazon and Flipkart are photos only). The
+     * video must land in its slot with the claim screen still open: Myntra's 4:3 setting once crashed the app here and
+     * sent the operator back to the start page. Myntra's video must come out HD.
+     */
+    @Test
+    fun everyMarketplaceCapturesItsPhotoAndVideoMarketplacesRecordTheirVideo() {
+        val videoMarketplaces = setOf("SYN-Meesho", "SYN-Myntra VB", "SYN-Myntra EJ", "SYN-Ajio")
+        // A reused device may hold an operator's unsent evidence: set it aside for the test and give it back after.
+        val evidence = listOf(EvidenceUploads.DIR, EvidenceUploads.DRAFT_FILE).map { File(app.filesDir, it) }
+        val kept = evidence.map { File(it.path + ".syn-kept") }
+        evidence.zip(kept).forEach { (live, aside) -> if (live.exists()) live.renameTo(aside) }
+        try {
+            sixMarketplaces.forEachIndexed { index, account ->
+                val scenario = ActivityScenario.launch<ClaimCaptureActivity>(
+                    Intent(app, ClaimCaptureActivity::class.java)
+                        .putExtra(ClaimCaptureActivity.EXTRA_MARKETPLACE, account.name)
+                        .putExtra(ClaimCaptureActivity.EXTRA_MARKETPLACE_ID, account.id)
+                )
+                lateinit var capture: ClaimCaptureActivity
+                scenario.onActivity { capture = it }
+                val searchedFor = if (account.name == "SYN-Amazon") "SYN-ORD-${account.id}" else account.subOrder
+                onMain {
+                    capture.findViewById<EditText>(R.id.etClaimSearch).setText(searchedFor)
+                    capture.findViewById<View>(R.id.btnClaimSearch).performClick()
+                }
+                val subOrderField = onMain { capture.findViewById<EditText>(R.id.etSubOrderNumber) }
+                waitUntil("${account.name} return lookup") { subOrderField.text.toString() == searchedFor }
+                val guided = onMain { capture.findViewById<View>(R.id.btnStartGuidedCapture) }
+                if (account.name != "SYN-Flipkart") onMain { capture.findViewById<View>(R.id.btnProceedToUpload).performClick() }
+                waitUntil("${account.name} Click Images step") { guided.isShown }
+
+                val camera = startAndWait<ClaimPhotoCaptureActivity> { onMain { guided.performClick() } }
+                takeOnePhoto(camera, account.name)
+                waitUntil("${account.name} photo in its slot") { evidenceCards(capture).any { capturedCount(it) >= 1 } }
+
+                val videoField = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(account.spec).firstOrNull { it.fieldType == "video" }
+                assertEquals("${account.name} asks for a video", account.name in videoMarketplaces, videoField != null)
+                if (videoField != null) {
+                    val card = onMain { evidenceCards(capture).first { it.cardLabel().startsWith(videoField.fieldLabel) } }
+                    val recorder = startAndWait<ClaimVideoCaptureActivity> {
+                        onMain { card.findViewById<View>(R.id.btnCapturePrimary).performClick() }
+                    }
+                    val stop = onMain { recorder.findViewById<View>(R.id.btnStopVideo) }
+                    waitUntil("${account.name} recording to start") { stop.isEnabled }
+                    screenshot("%02d-recording-%s".format(30 + index * 2, account.slug))
+                    SystemClock.sleep(RECORD_MS)
+                    onMain { stop.performClick() }
+                    waitUntil("${account.name} recorder to close") { recorder.isDestroyed }
+                    waitUntil("${account.name} video in its slot") { capturedCount(card) == 1 }
+                    assertFalse("${account.name} claim screen must stay open after the video", onMain { capture.isDestroyed })
+                    val name = onMain { card.findViewById<TextView>(R.id.tvEvidenceFileName).text.toString() }
+                    val video = File(File(app.filesDir, EvidenceUploads.DIR), name)
+                    assertTrue("${account.name} video $name must be a saved MP4", video.isFile && video.length() > 0)
+                    assertTrue("${account.name} video $name must be named for its slot", name.startsWith("claim-${videoField.fieldKey}-"))
+                    if (ClaimMarketplaceConfig.isMyntraSection(account.spec)) {
+                        // 4:3 where the camera has a 4:3 HD size; the emulator has only 1280x720, so HD is what is checked.
+                        val (width, height) = videoSize(video)
+                        assertTrue("${account.name} video must be HD (720p), was ${width}x$height", minOf(width, height) >= 720)
+                    }
+                }
+                screenshot("%02d-evidence-%s".format(31 + index * 2, account.slug))
+                scenario.close()
+                // Each marketplace starts with no saved evidence, so no check can pass on the previous one's files.
+                clearSavedEvidence()
+            }
+        } finally {
+            clearSavedEvidence()
+            kept.zip(evidence).forEach { (aside, live) -> if (aside.exists()) aside.renameTo(live) }
+        }
+    }
+
+    private fun clearSavedEvidence() {
+        File(app.filesDir, EvidenceUploads.DIR).deleteRecursively()
+        File(app.filesDir, EvidenceUploads.DRAFT_FILE).delete()
+    }
+
+    /** Presses the shutter until the camera takes a photo, keeps it, and closes the guided camera. */
+    private fun takeOnePhoto(camera: ClaimPhotoCaptureActivity, what: String) {
+        val shutter = onMain { camera.findViewById<View>(R.id.btnCapturePhoto) }
+        val done = onMain { camera.findViewById<TextView>(R.id.btnFinishCapture) }
+        val review = onMain { camera.findViewById<View>(R.id.cardReviewOverlay) }
+        // The shutter does nothing until the camera is bound, so keep pressing until a photo is under review or kept.
+        waitUntil("$what photo") {
+            val kept = Regex("""\((\d+)\)""").find(done.text)?.groupValues?.get(1)?.toInt() ?: 0
+            (review.isShown || kept > 0).also { taken -> if (!taken && shutter.isEnabled) shutter.performClick() }
+        }
+        onMain {
+            if (review.isShown) {
+                listOf(R.id.btnReviewAcceptNext, R.id.btnReviewUseAnyway)
+                    .map { camera.findViewById<View>(it) }.first { it.isShown }.performClick()
+            }
+            if (!camera.isFinishing) camera.findViewById<View>(R.id.btnPhotoClose).performClick()
+        }
+        waitUntil("$what camera to close") { camera.isDestroyed }
+    }
+
+    private fun evidenceCards(capture: ClaimCaptureActivity): List<View> {
+        val cards = capture.findViewById<ViewGroup>(R.id.layoutDynamicEvidenceCards)
+        return (0 until cards.childCount).map { cards.getChildAt(it) }
+    }
+
+    private fun View.cardLabel(): String = findViewById<TextView>(R.id.tvEvidenceLabel).text.toString()
+
+    /** The N of an evidence card's "N / max" count. */
+    private fun capturedCount(card: View): Int =
+        card.findViewById<TextView>(R.id.tvEvidenceCount).text.toString().substringBefore('/').trim().toIntOrNull() ?: 0
+
+    private fun videoSize(file: File): Pair<Int, Int> {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(file.absolutePath)
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            return Pair(width, height)
+        } finally {
+            retriever.release()
+        }
+    }
+
     private fun accountsJson(accounts: List<SynAccount>): String =
         JSONObject().put("accounts", JSONArray(accounts.map { JSONObject().put("id", it.id).put("name", it.name) })).toString()
 
@@ -384,5 +509,6 @@ class ClaimImageStoreFlowTest {
         const val SHOT_DIR = "/data/local/tmp/claim-image-store"
         const val TIMEOUT_MS = 20_000L
         const val SETTLE_MS = 500L
+        const val RECORD_MS = 2_000L
     }
 }
