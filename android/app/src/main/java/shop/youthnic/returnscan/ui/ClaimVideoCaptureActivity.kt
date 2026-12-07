@@ -1,11 +1,11 @@
 package shop.youthnic.returnscan.ui
 
-import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.CameraSelector
@@ -35,6 +35,8 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var startedAt = 0L
     private var useHd: Boolean = false
+    /** Myntra asks for 4:3; dropped for the rest of this screen when the camera has no 4:3 HD size. */
+    private var fourByThree: Boolean = false
     private var maxBytes: Long = MAX_BYTES
     private var stopAtBytes: Long = STOP_AT_BYTES
 
@@ -61,6 +63,7 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
         binding = ActivityClaimVideoBinding.inflate(layoutInflater)
         setContentView(binding.root)
         useHd = intent.getBooleanExtra(EXTRA_HD, false)
+        fourByThree = useHd
         val maxMb = intent.getIntExtra(EXTRA_MAX_MB, 25).coerceIn(1, 200)
         maxBytes = maxMb.toLong() * 1024L * 1024L
         stopAtBytes = (maxBytes * 95 / 100).coerceAtLeast(1024L)
@@ -73,7 +76,6 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
         future.addListener({
             // The screen may have closed while the camera started; a recording begun now would never be finished.
             if (isFinishing || isDestroyed) return@addListener
-            val provider = future.get()
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(binding.previewVideo.surfaceProvider)
             }
@@ -91,20 +93,35 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
                         )
                     }
                 )
+                // Myntra HD prefers 4:3 (960x720 / 720x960); Meesho SD keeps the camera default aspect. Never use
+                // VideoCapture.Builder.setTargetAspectRatio: in CameraX 1.3.4 it always throws, which crashed the app.
+                .apply { if (fourByThree) setAspectRatio(AspectRatio.RATIO_4_3) }
                 .build()
-            // Myntra HD enforces 4:3 (960x720 / 720x960); Meesho SD keeps the camera default aspect.
-            @SuppressLint("RestrictedApi") // VideoCapture.Builder aspect setter is RestrictedApi in CameraX 1.3.4
-            val capture = if (useHd) VideoCapture.Builder(recorder).setTargetAspectRatio(AspectRatio.RATIO_4_3).build()
-            else VideoCapture.withOutput(recorder)
-            provider.unbindAll()
-            provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture)
+            val capture = VideoCapture.withOutput(recorder)
+            try {
+                val provider = future.get()
+                provider.unbindAll()
+                provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, preview, capture)
+            } catch (e: Exception) {
+                if (fourByThree) {
+                    // This camera has no 4:3 HD size (the emulator has only 1280x720): record HD at its own aspect.
+                    fourByThree = false
+                    startCamera()
+                    return@addListener
+                }
+                // A camera that cannot record sends the operator back to the claim screen; it must never crash the app.
+                Toast.makeText(this, "Camera could not start video: ${e.message ?: "unknown error"}", Toast.LENGTH_LONG).show()
+                finish()
+                return@addListener
+            }
             startRecording(capture)
         }, ContextCompat.getMainExecutor(this))
     }
 
     private fun startRecording(capture: VideoCapture<Recorder>) {
         val dir = File(filesDir, EvidenceUploads.DIR).apply { mkdirs() }
-        val file = File(dir, "meesho-unpacking-${UUID.randomUUID()}.mp4")
+        val fieldKey = intent.getStringExtra(EXTRA_FIELD_KEY).orEmpty().ifBlank { "video" }
+        val file = File(dir, "claim-$fieldKey-${UUID.randomUUID()}.mp4")
         outputFile = file
         recording = capture.output
             .prepareRecording(this, FileOutputOptions.Builder(file).build())
