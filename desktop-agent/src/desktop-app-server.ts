@@ -950,6 +950,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
           marketplace: followUp.marketplace,
           accountName: followUp.accountName,
           portalUrl: followUp.portalUrl,
+          trackingId: followUp.trackingId,
         }),
         new Map(),
         path.join(config.workDir, `follow-up-${followUp.followUpId}`),

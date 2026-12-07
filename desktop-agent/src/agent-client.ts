@@ -36,6 +36,8 @@ export type FollowUpPollResult = {
     accountName: string
     marketplaceClaimId: string
     portalUrl: string
+    /** Sent by servers from 1.3.50; Flipkart reads an Incident ID ticket by it. */
+    trackingId?: string
   }
 }
 

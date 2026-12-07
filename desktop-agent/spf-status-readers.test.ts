@@ -239,6 +239,48 @@ describe("Flipkart checkClaimStatus", () => {
     assert.match(String(res.note), /No SPF claim matches/)
   })
 
+  it("reads a ticket recorded as an Incident ID by its claim's tracking ID", async () => {
+    // Live 2026-12-07: searching an "IN…" Incident ID finds nothing; the claim's tracking ID finds it (approved).
+    const TRACKING = "SYN-FMPR1009439164"
+    const INCIDENT = "IN26990101000000000003"
+    let searched = ""
+    let url = ""
+    const typed: string[] = []
+    const page = () => {
+      if (url.includes("claim_id%22%3A%22" + CLAIM)) return APPROVED_DETAILS
+      if (searched === TRACKING) return `${spfSearchPage([0, 0, 1, 0, 0])}\nClaim ID:\n${CLAIM}\nTracking ID:\n${TRACKING}`
+      return searched ? spfSearchPage([0, 0, 0, 0, 0], 0) : spfSearchPage([3, 20, 1860, 61, 791], 2729)
+    }
+    const browser = {
+      async navigate(next: string) {
+        url = next
+        searched = JSON.parse(decodeURIComponent(next.split("?query=")[1] || "%7B%7D")).filter?.search || ""
+      },
+      async evaluate(script: string) {
+        if (script.includes("fk:close-panel")) return true
+        if (script.includes("fk:search-applied")) return Boolean(searched)
+        if (script.includes("Boolean(document.querySelector")) return true
+        if (script.includes("document.body")) return page()
+        return true
+      },
+      async humanType(_selector: string, value: string) { typed.push(value); searched = value; return true },
+      async captureScreenshot(p: string) { return p },
+      async delay() {},
+    } as unknown as SupplierBrowserApi
+    const withTracking = { ...job("Flipkart"), claim: { trackingId: TRACKING } } as unknown as JobExecutionBundle
+    const res = await new FlipkartAutomation(browser, withTracking).checkClaimStatus(INCIDENT)
+    assert.ok(res.supported)
+    if (!res.supported) return
+    assert.equal(res.statusText, "Approved")
+    assert.match(String(res.note), /Final Approved Amount: ₹1,256\.42/)
+    assert.deepEqual(typed, [TRACKING], "searched by the tracking ID, never the Incident ID")
+
+    // A 23-digit Claim ID is still searched by itself, even when a tracking ID is known.
+    const byId = fakeBrowser(() => `${spfSearchPage([0, 1, 0, 0, 0])}\n${CLAIM}`)
+    const processing = await new FlipkartAutomation(byId, withTracking).checkClaimStatus(CLAIM)
+    assert.ok(processing.supported && processing.statusText === "Processing")
+  })
+
   it("asks for a sign-in when the session is gone", async () => {
     const browser = fakeBrowser(() => "Become an Online Seller in India\nLogin", "https://seller.flipkart.com/?referral_url=%2Findex.html")
     const res = await withFastClock(() => new FlipkartAutomation(browser, job("Flipkart")).checkClaimStatus(CLAIM))
