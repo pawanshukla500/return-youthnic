@@ -18,7 +18,7 @@ import assert from "node:assert/strict"
 import pg from "pg"
 import { applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
-import { lookupReturnForClaim, resolveClaimScanId, syncClaimTicketToRegister } from "../claim-automation-service.js"
+import { getJobExecutionBundle, lookupReturnForClaim, resolveClaimScanId, syncClaimTicketToRegister } from "../claim-automation-service.js"
 import { createClaim } from "../claims-service.js"
 import { ServiceError, recordScan, type Actor } from "../register-service.js"
 import type { AccountScope } from "../access.js"
@@ -223,6 +223,61 @@ test("db: a claim needs the saved bench scan; the bench scan is not blocked and 
   const lines = await pool.query("SELECT received_qty FROM receipt_scan_items WHERE receipt_scan_id = $1", [scanId])
   assert.equal(lines.rows.length, 1, "only the operator's line")
   assert.equal(Number(lines.rows[0].received_qty), 2, "the operator's count is kept")
+})
+
+test("db: the desktop's job bundle carries the bench scan's missing parts, affected units and OBD check", { skip: skip || false }, async () => {
+  const ret = await makeReturn("BUNDLE", { qty: 2 })
+  const parts: number[] = []
+  for (const label of ["Top", "Dupatta"]) {
+    const option = await pool.query(
+      `INSERT INTO missing_component_options (label, active, sort_order, category_code)
+       VALUES ($1, true, 901, 'missing_component') RETURNING id`,
+      [`SYN-${run}-${label}`],
+    )
+    parts.push(Number(option.rows[0].id))
+  }
+  const receipt = await recordScan(
+    pool,
+    actor,
+    {
+      submission: {
+        shipmentId: ret.id,
+        clientScanKey: `SYN-${run}-BUNDLE`,
+        notes: "",
+        scannedTracking: ret.tracking,
+        items: [{
+          itemId: ret.itemId,
+          // At the bench a unit with a missing part is a missing unit: 2 expected, 0 whole, one missing Top, one Dupatta.
+          // The bench types no ticket ID (schema-import.sql switches requires_ticket off), so none is sent.
+          receivedQty: 0,
+          verified: true,
+          issues: [
+            { categoryCode: "missing_component", subIssueId: parts[0], qty: 1, ticketCode: "", notes: "" },
+            { categoryCode: "missing_component", subIssueId: parts[1], qty: 1, ticketCode: "", notes: "" },
+          ],
+        }],
+      },
+      photoCount: 0,
+      hasVideo: false,
+    },
+    scope,
+  )
+  const claim = await createClaim(pool, actor, scope, {
+    receiptScanId: receipt.scan.id,
+    claimReason: "SYN missing items",
+    claimTitle: `SYN bundle claim ${run}`,
+    claimDescription: "SYN description",
+    remarks: "",
+  })
+  await pool.query(`UPDATE claims SET marketplace_issue_code = 'missing_items' WHERE id = $1`, [claim.id])
+  const job = await pool.query(`INSERT INTO claim_automation_jobs (claim_id, stage) VALUES ($1, 'queued') RETURNING id`, [claim.id])
+
+  const bundle = await getJobExecutionBundle(pool, Number(job.rows[0].id))
+  assert.deepEqual([...bundle.claim.missingComponents].sort(), [`SYN-${run}-Dupatta`, `SYN-${run}-Top`])
+  assert.equal(bundle.claim.affectedQuantity, 2, "one unit per missing-part row")
+  // A Flipkart return with no uploaded OBD Remarks: blank remarks, which the scan's rule reads as not recorded.
+  assert.equal(bundle.claim.obdRemarks, "")
+  assert.equal(bundle.claim.obdCheck, "not_recorded")
 })
 
 test("db: a scan with no lines gets its ticket and no invented line", { skip: skip || false }, async () => {

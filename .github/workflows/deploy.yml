@@ -110,6 +110,8 @@ jobs:
           # server only serves these caps and today's spend to it (docs/CLAIM-AGENT.md).
           AGENT_DAILY_BUDGET_USD: ${{ vars.AGENT_DAILY_BUDGET_USD || '' }}
           AGENT_MONTHLY_BUDGET_USD: ${{ vars.AGENT_MONTHLY_BUDGET_USD || '' }}
+          # Marketplaces whose ready claims the desktop files (e.g. "meesho,flipkart"). Blank keeps the server's value.
+          CLAIM_AUTOMATION_MARKETPLACES: ${{ vars.CLAIM_AUTOMATION_MARKETPLACES || '' }}
           PORT: ${{ vars.PORT || '3001' }}
           NODE_ENV: 'production'
         run: |
@@ -149,6 +151,7 @@ jobs:
           SENTRY_DSN=${SENTRY_DSN}
           AGENT_DAILY_BUDGET_USD=${AGENT_DAILY_BUDGET_USD}
           AGENT_MONTHLY_BUDGET_USD=${AGENT_MONTHLY_BUDGET_USD}
+          CLAIM_AUTOMATION_MARKETPLACES=${CLAIM_AUTOMATION_MARKETPLACES}
           EOF
 
           mkdir -p /tmp/certs
