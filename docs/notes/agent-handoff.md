@@ -4427,3 +4427,22 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Fail-closed (CodeAnt on #153):** both adapters now return `false` when they cannot confirm the page heard about the files (the input holds none and fired no change event, or the check itself failed); the native adapter also shows the panel for a manual pick. The CDP adapter returns `false` before attaching when its watch found no input, so an input that appears late is never announced twice. Tested on the CDP adapter with stubbed browser calls; the native adapter needs Electron and has no behavioural test.
 - **Not confirmed:** whether Meesho's and Myntra's boxes append (so 3 visible copies) or replace (so 1 visible copy, maybe uploaded 3 times). That needs a live form, and no portal was opened. Meesho's acknowledgement check looks for a name, thumbnail or chip near the input and never counted copies.
 - **The next agent must not:** dispatch `change`/`input` after `DOM.setFileInputFiles` without checking the native event first; call a page's React handler directly; make Flipkart's in-flow de-duplication expect copies (after this fix there are none to remove).
+
+### 2026-12-05, Claude Code (Opus 5.5), VPS deploy clears stale source folders (`web-app`, PR #154)
+
+- **Why:** the deploy of #151 failed. `deploy-remote.sh` extracted the source archive over the old tree, and tar only adds and overwrites, so the deleted `server/claim-agent/index.ts` and `worker.ts` stayed on the server. The image build compiled them and failed with TS2305/TS2459. Production kept running the container from before #151 (health 200) until this fix deployed.
+- **Changed:** step [1/7] in `.github/scripts/deploy-remote.sh`. When the archive is present, the script lists it first (`tar -tzf`, so a damaged archive fails before anything is removed). Then it removes `public src server desktop desktop-agent` from the app folder, extracts, and deletes the archive. The workflow retries the script without uploading again, and a retry with no archive builds the source already in place and removes nothing (CodeAnt finding on #154). `.env`, `agent.env`, `certs/` and `data/` are never touched.
+- **Test:** `server/tests/security-operations.test.ts` checks four things:
+  - the steps run in this order: archive check, listing, removal, extraction;
+  - the removed folders are exactly the ones the `Dockerfile` copies;
+  - `data` and `certs` are mounted in `docker-compose.production.yml`;
+  - neither is ever removed.
+- **Ran:**
+  - The test file passes 8/8, re-run on 2026-12-07 at `origin/web-app`.
+  - I simulated three runs in a scratch folder: a first run, a retry with no archive, and a damaged archive.
+  - CI was green on head `86b2d33`, and the PR merged as `5aab231`.
+  - After the merge, main CI 47509543697 and Deploy 47509543649 passed. The deploy log shows the `Claim-Agent` container stopped and removed, `Return-App` recreated, "Health check PASSED" and "Claim-Agent container: removed".
+  - Live `/api/health` returns 200 with the database connected.
+  - `GET /api/automation/claim-agent/pending`, `POST /api/automation/claim-agent/decisions` and `GET /api/admin/claim-agent` each return 401 without credentials, so the routes exist (they were not on the server before).
+- **Not run:** a desktop on 1.3.44 or later calling the pending and decisions routes with a real agent key. No decision row written by the desktop was seen.
+- **The next agent must not:** add a source folder to the `Dockerfile` without adding it to the folder list (the test fails until both match); remove `data/` or `certs/` in the deploy; drop the archive check (without it a retry deletes the source and builds nothing).
