@@ -81,7 +81,11 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
             }
             val recorder = Recorder.Builder()
                 .setQualitySelector(
-                    if (useHd) {
+                    if (fourByThree) {
+                        // 4:3 at HD only: an SD fallback would bind and record Myntra's video below HD. When 4:3 HD is
+                        // missing the bind fails and the retry below drops 4:3 instead.
+                        QualitySelector.from(Quality.HD)
+                    } else if (useHd) {
                         QualitySelector.fromOrderedList(
                             listOf(Quality.HD, Quality.SD, Quality.LOWEST),
                             FallbackStrategy.lowerQualityOrHigherThan(Quality.HD)
