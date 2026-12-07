@@ -275,6 +275,23 @@ describe("Flipkart checkClaimStatus", () => {
     assert.match(String(res.note), /Final Approved Amount: ₹1,256\.42/)
     assert.deepEqual(typed, [TRACKING], "searched by the tracking ID, never the Incident ID")
 
+    // A search that never reaches the URL leaves the previous claim's counts on the page: they are not this ticket's.
+    let applied = true
+    const stale = {
+      ...browser,
+      async evaluate(script: string) {
+        if (script.includes("fk:search-applied")) return applied
+        return (browser as unknown as { evaluate: (s: string) => Promise<unknown> }).evaluate(script)
+      },
+    } as unknown as SupplierBrowserApi
+    applied = false
+    const unsettled = await new FlipkartAutomation(stale, withTracking).checkClaimStatus(INCIDENT)
+    assert.ok(unsettled.supported)
+    if (!unsettled.supported) return
+    assert.equal(unsettled.statusText, "")
+    assert.equal(unsettled.loginRequired, undefined)
+    assert.match(String(unsettled.note), /did not settle/)
+
     // A 23-digit Claim ID is still searched by itself, even when a tracking ID is known.
     const byId = fakeBrowser(() => `${spfSearchPage([0, 1, 0, 0, 0])}\n${CLAIM}`)
     const processing = await new FlipkartAutomation(byId, withTracking).checkClaimStatus(CLAIM)

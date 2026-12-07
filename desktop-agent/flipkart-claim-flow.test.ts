@@ -70,7 +70,7 @@ const BUCKET_INDEX: Record<string, number> = { SELLER_PENDING: 0, PROCESSING: 1,
 
 function fakeSellerHub(
   tmpDir: string,
-  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean } = {},
+  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean } = {},
 ) {
   const page = {
     searched: "",
@@ -129,7 +129,7 @@ function fakeSellerHub(
     async evaluate(script: string) {
       if (script.includes("isPortalLoggedIn")) return true
       if (script.includes('input[type="password"]')) return false
-      if (script.includes("fk:search-applied")) return Boolean(page.searched)
+      if (script.includes("fk:search-applied")) return Boolean(page.searched) && !opts.searchNeverApplies
       if (script.includes("fk:close-panel")) {
         if (!page.drawer) return true
         // The panel's Close button throws its form away.
@@ -289,6 +289,15 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
       assert.equal(result.checkpoint, "ticket_id_missing")
       assert.match(String(result.manualActionReason), confirmed ? /Claim Submitted Successfully/ : /no confirmation/)
     }
+  })
+
+  it("never decides 'no claim yet' from an SPF search that did not settle on the tracking ID", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-unsettled-"))
+    const { browser, page } = fakeSellerHub(tmpDir, { searchNeverApplies: true })
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.checkpoint, "spf_search_unsettled")
+    assert.equal(page.raiseClicks, 0, "no claim is started")
+    assert.equal(page.submitted, false)
   })
 
   it("stops for a person when an earlier claim panel will not close, and types nothing", async () => {

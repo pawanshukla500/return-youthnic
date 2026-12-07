@@ -442,6 +442,9 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
 
     // Step 1: one SPF claim per return. A claim Flipkart already holds for this tracking ID is never raised again.
     const existingText = await this.searchSpfClaims(trackingId)
+    if (existingText === null) {
+      return stop("spf_search_unsettled", `Flipkart's SPF Claims search for tracking ID ${trackingId} did not settle, so it is not known whether a claim exists. Retry this claim.`)
+    }
     const existing = readFlipkartSpfSearch(existingText)
     if (existing.found === "unreadable") {
       return stop("spf_page_unreadable", "The Flipkart SPF Claims page did not load its status counts. Retry this claim.")
@@ -603,7 +606,7 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     for (let attempt = 0; attempt < 3 && !fromList; attempt++) {
       if (attempt) await this.delay(10000)
       const listText = await this.searchSpfClaims(trackingId)
-      fromList = readFlipkartSpfSearch(listText).found === "one" ? findFlipkartClaimIdInList(listText, claim.subOrderId) : null
+      fromList = listText && readFlipkartSpfSearch(listText).found === "one" ? findFlipkartClaimIdInList(listText, claim.subOrderId) : null
     }
     const incidentId = fromList || fromPage
 
@@ -635,8 +638,12 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     return this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
   }
 
-  /** The SPF Claims page (Processing list) searched by tracking ID; returns its text once the search has settled. */
-  private async searchSpfClaims(trackingId: string): Promise<string> {
+  /**
+   * The SPF Claims page (Processing list) searched by tracking ID: its text once the search has settled on it, "" when
+   * the page or its search box is not there, and null when the search never settled, so no caller reads another
+   * search's counts as this tracking ID's.
+   */
+  private async searchSpfClaims(trackingId: string): Promise<string | null> {
     await this.browser.navigate(flipkartSpfClaimUrl(""))
     if (!(await this.waitForSelector(SPF_SEARCH_INPUT, 15000))) return ""
     // Never type the search while a claim panel holds the focus: it would land in that claim's description.
@@ -655,12 +662,13 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       await this.delay(1000)
       const text = await this.pageText()
       const applied = await this.browser.evaluate<boolean>(`/*fk:search-applied*/decodeURIComponent(location.hash).includes(${JSON.stringify(trackingId)})`).catch(() => false)
-      // Two equal reads after the search reached the URL and the counts changed: they are this tracking ID's counts.
-      if (applied && text === last && text !== unsearched && readFlipkartSpfSearch(text).found !== "unreadable") return text
+      // Two equal reads after the search reached the URL: they are this tracking ID's counts once they differ from the
+      // whole account's, or when both say "no claims" (an account with none at all).
+      const search = readFlipkartSpfSearch(text)
+      if (applied && text === last && search.found !== "unreadable" && (text !== unsearched || search.found === "none")) return text
       last = text
     }
-    // Same counts as the whole account (an account with no claims at all), or the page never settled.
-    return last
+    return null
   }
 
   /** Closes a leftover claim panel, waiting up to about 5 s; false when it stays open. */
@@ -718,8 +726,10 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
         const search = readFlipkartSpfSearch(t)
         return search.found === "none" || (search.found !== "unreadable" && t.includes(claimId))
       }
-      const read = () => byTracking ? this.searchSpfClaims(trackingId) : this.openSpfPage(flipkartSpfClaimUrl(claimId), searched)
+      const read = (): Promise<string | null> => byTracking ? this.searchSpfClaims(trackingId) : this.openSpfPage(flipkartSpfClaimUrl(claimId), searched)
+      const unsettled: ClaimStatusCheckResult = { supported: true, statusText: "", note: `Flipkart's SPF Claims search for tracking ID ${trackingId} (ticket ${claimId}) did not settle; the next check tries again.` }
       let text = await read()
+      if (text === null) return unsettled
       if (readFlipkartSpfSearch(text).found === "unreadable") {
         const login = await completePortalLogin(this.browser, {
           marketplace: "Flipkart",
@@ -733,6 +743,7 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
           return { supported: true, statusText: "", loginRequired: true, note: "Flipkart session expired; sign in again to check claim status." }
         }
         text = await read()
+        if (text === null) return unsettled
         if (readFlipkartSpfSearch(text).found === "unreadable") {
           return { supported: true, statusText: "", loginRequired: true, note: "Flipkart session expired; sign in again to check claim status." }
         }
