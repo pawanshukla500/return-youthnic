@@ -127,6 +127,16 @@ export function linePlan(
   return { problems, missing }
 }
 
+// Everything that stops a multi-item return from saving: each item's problems, then repeated ticket IDs.
+export function verificationProblems(shipment: LookupShipment, ready: Record<number, LineForm>, categories: IssueCategory[]): string[] {
+  return [
+    ...shipment.items.flatMap(
+      (item, position) => linePlan(item, ready[item.itemId] ?? { verified: false, received: "", issues: [] }, categories, `Item ${position + 1}`).problems,
+    ),
+    ...duplicateTickets(ready),
+  ]
+}
+
 // Ticket IDs used more than once anywhere in the save; the server refuses them (validateScanSubmission).
 export function duplicateTickets(ready: Record<number, LineForm>): string[] {
   const seen = new Set<string>()

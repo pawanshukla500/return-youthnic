@@ -1482,11 +1482,17 @@ export async function deactivateClaimMedia(
 }
 
 // Evidence is only needed to file a claim, so once it is filed the files are deleted from storage. Ajio can ask for
-// the evidence again until it approves, so an Ajio claim keeps it until approved. Pure, so the rule is tested alone.
-const FILED_CLAIM_STATUSES: readonly string[] = ["submitted", "under_review", "escalated", "reclaim", "approved", "rejected", "reconciled", "paid"]
+// the evidence again until it approves, so an Ajio claim keeps it until approved. A claim in Reclaim is being filed
+// again and needs its files, so it keeps them until it is filed again. Pure, so the rule is tested alone.
+const FILED_CLAIM_STATUSES: readonly string[] = ["submitted", "under_review", "escalated", "approved", "rejected", "reconciled", "paid"]
 const APPROVED_CLAIM_STATUSES: readonly string[] = ["approved", "reconciled", "paid"]
+// The purge shipped in 1.3.38 (PR #142, merged 2026-12-04 15:20 UTC). The user chose to keep the files of claims filed
+// before it, and later status changes and ticket readings also call the purge, so the rule checks when the claim was
+// first filed. A claim with no filing in its status history is treated as old and keeps its files.
+export const EVIDENCE_PURGE_FILED_FROM = new Date("2026-12-04T15:20:50Z")
 
-export function evidencePurgeDue(marketplace: string, status: string): boolean {
+export function evidencePurgeDue(marketplace: string, status: string, firstFiledAt: Date | null): boolean {
+  if (!firstFiledAt || !(firstFiledAt >= EVIDENCE_PURGE_FILED_FROM)) return false
   if (marketplace.trim().toLowerCase() === "ajio") return APPROVED_CLAIM_STATUSES.includes(status)
   return FILED_CLAIM_STATUSES.includes(status)
 }
@@ -1503,14 +1509,17 @@ export async function purgeFiledClaimEvidence(
 ): Promise<number> {
   try {
     const { rows } = await db.query(
-      `SELECT cm.id, cm.storage_object_path, c.status, m.name AS marketplace
+      `SELECT cm.id, cm.storage_object_path, c.status, m.name AS marketplace,
+              (SELECT min(h.changed_at) FROM claim_status_history h
+               WHERE h.claim_id = c.id AND h.to_status = ANY($2::text[])) AS first_filed_at
        FROM claim_media cm
        JOIN claims c ON c.id = cm.claim_id
        JOIN marketplaces m ON m.id = c.marketplace_id
        WHERE cm.claim_id = $1 AND cm.purged_at IS NULL`,
-      [claimId],
+      [claimId, FILED_CLAIM_STATUSES],
     )
-    if (!rows[0] || !evidencePurgeDue(String(rows[0].marketplace), String(rows[0].status))) return 0
+    const firstFiledAt = rows[0]?.first_filed_at ? new Date(rows[0].first_filed_at) : null
+    if (!rows[0] || !evidencePurgeDue(String(rows[0].marketplace), String(rows[0].status), firstFiledAt)) return 0
     // A user-removed file and its re-upload can share one object path, so each path is deleted once.
     const paths = [...new Set(rows.map((row) => String(row.storage_object_path)))]
     const deletedPaths = new Set<string>()

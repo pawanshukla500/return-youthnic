@@ -5,14 +5,13 @@ import { chipLabel, orderedCategories, recordIssueUsage, themeStyle } from "./is
 import {
   type LineForm,
   categoryQty,
-  duplicateTickets,
   healthyQty,
-  linePlan,
   normalLine,
   patchIssue,
   setCategoryQty,
   shipmentTotals,
   sizeFromSku,
+  verificationProblems,
 } from "./scan-logic"
 import { ScanDialog } from "./ScanDialog"
 import { FlyerStep, OBD_TITLE, ObdStep, SaveFailure } from "./steps"
@@ -20,12 +19,11 @@ import { ZoomImage, catalogImageSrc } from "./ZoomImage"
 
 export type VerifyStep = "verify" | "obd" | "flyer"
 
-// Multi-SKU and multi-quantity verification. One product at a time with an item rail, quantity buckets per issue
+// Update issues on a saved multi-SKU or multi-quantity return (it saved on its scan). One product at a time with an item rail, quantity buckets per issue
 // (so one SKU can be part healthy, part damaged, part missing), and totals plus the save buttons always in the footer.
 export function VerifyDialog({
   shipment,
   scannedAwb,
-  mode,
   step,
   lines,
   categories,
@@ -43,7 +41,6 @@ export function VerifyDialog({
 }: {
   shipment: LookupShipment
   scannedAwb: string
-  mode: "new" | "correct"
   step: VerifyStep
   lines: Record<number, LineForm>
   categories: IssueCategory[]
@@ -74,12 +71,7 @@ export function VerifyDialog({
   const line = lines[item.itemId] ?? { verified: false, received: String(item.expectedQty), issues: [] }
   const issueCategories = useMemo(() => orderedCategories(categories).filter((category) => !category.isClear), [categories])
   const totals = shipmentTotals(shipment, lines, categories)
-  const problems = [
-    ...items.flatMap((entry, position) =>
-      linePlan(entry, lines[entry.itemId] ?? { verified: false, received: "", issues: [] }, categories, `Item ${position + 1}`).problems,
-    ),
-    ...duplicateTickets(lines),
-  ]
+  const problems = verificationProblems(shipment, lines, categories)
   const canSave = problems.length === 0 && !saving && categories.length > 0
   const selectedLabels = [
     ...new Set(
@@ -146,7 +138,7 @@ export function VerifyDialog({
 
   const units = items.reduce((sum, entry) => sum + entry.expectedQty, 0)
   const title =
-    step === "obd" ? OBD_TITLE : step === "flyer" ? "Scan the Meesho flyer" : mode === "correct" ? "Update the saved return" : "Verify this return"
+    step === "obd" ? OBD_TITLE : step === "flyer" ? "Scan the Meesho flyer" : "Update the saved return"
 
   const totalsBar = (
     <div className="bench-totals" aria-label="Quantity totals">
@@ -179,7 +171,7 @@ export function VerifyDialog({
     footer = (
       <>
         <span className="bench-foot-msg warn">
-          {mode === "correct" ? "Discard these changes? The saved return stays as it was." : "Discard this verification? Nothing is saved."}
+          Discard these changes? The saved return stays as it was.
         </span>
         <div className="bench-foot-actions">
           <button type="button" className="bench-btn" onClick={() => setConfirmDiscard(false)}>
@@ -248,7 +240,7 @@ export function VerifyDialog({
             disabled={!canSave}
             title={canSave ? "Save this return (Enter)" : saving ? "Saving this return…" : problems[0] || "Check every item first"}
           >
-            <Icon name="check" size={15} /> {saving ? "Saving…" : mode === "correct" ? "Save changes" : "Confirm & save"}
+            <Icon name="check" size={15} /> {saving ? "Saving…" : "Save changes"}
           </button>
         </div>
       </>

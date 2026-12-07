@@ -1,4 +1,4 @@
-import { type RefObject, useState } from "react"
+import { type MutableRefObject, type RefObject, useEffect, useState } from "react"
 import { Icon } from "../../ui"
 import type { IssueCategory, LookupCandidate, LookupItem, ObdCheck, ObdInfo, SubIssue } from "../../types"
 import { chipLabel, themeStyle } from "./issue-themes"
@@ -73,6 +73,7 @@ export function IssueDetailDialog({
   subIssues,
   notes,
   saving,
+  saveRef,
   onSave,
   onCancel,
 }: {
@@ -82,6 +83,8 @@ export function IssueDetailDialog({
   subIssues: SubIssue[]
   notes: string
   saving: boolean
+  // Holds this dialog's save while every required field is filled, so the next parcel's scan can save it.
+  saveRef: MutableRefObject<(() => void) | null>
   onSave: (next: LineForm, notes: string) => void
   onCancel: () => void
 }) {
@@ -101,6 +104,12 @@ export function IssueDetailDialog({
       claimNotes,
     )
   }
+  useEffect(() => {
+    saveRef.current = ready ? save : null
+    return () => {
+      saveRef.current = null
+    }
+  })
   return (
     <ScanDialog
       tone="warning"

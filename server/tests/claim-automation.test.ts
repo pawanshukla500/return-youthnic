@@ -631,3 +631,36 @@ test("getJobExecutionBundle: resolves returnType from receipt_scan_items/expecte
   const bundle = await getJobExecutionBundle(pool, 1)
   assert.equal(bundle.claim.returnType, "Customer Return")
 })
+
+test("getJobExecutionBundle: sends the scan's missing parts, affected units and OBD check; a wrong return counts every different-product category", async () => {
+  const issueParams: unknown[][] = []
+  const pool = {
+    query: async (sql: string, params: unknown[] = []) => {
+      if (sql.includes("FROM claim_automation_jobs j")) {
+        return {
+          rows: [{
+            job_id: 3, claim_id: 4, stage: "queued", claim_status: "ready_for_claim", marketplace: "Flipkart",
+            account_name: "Flipkart", portal_url: "", username_encrypted: "", password_encrypted: "", auth_state: {},
+            browser_mode: "visible", automation_mode: "autonomous", require_approval_before_submit: false,
+            claim_reason: "SYN wrong", claim_title: "", claim_description: "", claim_content: "", remarks: "",
+            sub_order_id_snapshot: "SYN-SUB-3", awb_snapshot: "SYN-AWB-3", packet_id_snapshot: "", customer_name_snapshot: "",
+            total_price_snapshot: 0, sku_snapshot: "", packet_state_snapshot: "", marketplace_issue_code: "wrong_return",
+            return_type_snapshot: "", order_number: "SYN-ORD-3", tracking_id: "SYN-AWB-3", receipt_scan_id: 77,
+            obd_remarks_snapshot: "NoIssues", obd_check: "not_recorded",
+          }],
+        }
+      }
+      if (sql.includes("FROM receipt_scan_items si")) {
+        issueParams.push(params)
+        return { rows: [{ missing_components: ["SYN-Top"], affected_quantity: "2" }] }
+      }
+      return { rows: [] }
+    },
+  } as unknown as pg.Pool
+  const bundle = await getJobExecutionBundle(pool, 3)
+  assert.deepEqual(issueParams[0], [77, ["wrong_product", "sku_change", "size_change"]])
+  assert.deepEqual(bundle.claim.missingComponents, ["SYN-Top"])
+  assert.equal(bundle.claim.affectedQuantity, 2)
+  assert.equal(bundle.claim.obdRemarks, "NoIssues")
+  assert.equal(bundle.claim.obdCheck, "not_recorded")
+})

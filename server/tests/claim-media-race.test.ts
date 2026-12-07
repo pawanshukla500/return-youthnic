@@ -86,12 +86,13 @@ test("deactivateClaimMedia on a claim outside the scope is 404 and writes nothin
 })
 
 // A pool whose claim has two active files and one the user removed earlier that shares a path with one of them.
-function purgePool(marketplace: string, status: string): { pool: pg.Pool; queries: Captured[] } {
+// first_filed_at is when the claim first reached a filed status (from claim_status_history).
+function purgePool(marketplace: string, status: string, firstFiledAt: Date | null = new Date("2026-12-06T10:00:00Z")): { pool: pg.Pool; queries: Captured[] } {
   const queries: Captured[] = []
   const rows = [
-    { id: 21, storage_object_path: "SYN/claims/5/a.jpg", status, marketplace },
-    { id: 22, storage_object_path: "SYN/claims/5/b.jpg", status, marketplace },
-    { id: 23, storage_object_path: "SYN/claims/5/a.jpg", status, marketplace },
+    { id: 21, storage_object_path: "SYN/claims/5/a.jpg", status, marketplace, first_filed_at: firstFiledAt },
+    { id: 22, storage_object_path: "SYN/claims/5/b.jpg", status, marketplace, first_filed_at: firstFiledAt },
+    { id: 23, storage_object_path: "SYN/claims/5/a.jpg", status, marketplace, first_filed_at: firstFiledAt },
   ]
   const client = {
     query: async (sql: string, params: unknown[] = []) => {
@@ -138,6 +139,23 @@ test("an unfiled claim, and a filed Ajio claim before approval, keep their files
   }
   const { pool } = purgePool("Ajio", "approved")
   assert.equal(await purgeFiledClaimEvidence(pool, 5, 1, async () => true), 3)
+})
+
+test("a claim filed before 1.3.38 keeps its files when a later status change or ticket reading runs the purge", async () => {
+  for (const firstFiledAt of [new Date("2026-11-20T08:00:00Z"), null]) {
+    const { pool, queries } = purgePool("Meesho", "under_review", firstFiledAt)
+    let calls = 0
+    assert.equal(await purgeFiledClaimEvidence(pool, 5, null, async () => { calls += 1; return true }), 0)
+    assert.equal(calls, 0, "nothing is deleted from storage")
+    assert.ok(!queries.some((q) => q.sql.includes("UPDATE claim_media")))
+  }
+  // The filing time comes from the claim's own status history, bound as parameters.
+  const { pool, queries } = purgePool("Meesho", "submitted")
+  await purgeFiledClaimEvidence(pool, 5, 1, async () => true)
+  const select = queries.find((q) => q.sql.includes("FROM claim_media cm"))
+  assert.match(select?.sql || "", /FROM claim_status_history h\s+WHERE h\.claim_id = c\.id AND h\.to_status = ANY\(\$2::text\[\]\)/)
+  assert.equal(select?.params[0], 5)
+  assert.ok(!(select?.params[1] as string[]).includes("reclaim"), "a Reclaim is not a filing")
 })
 
 test("a storage failure never throws: the filing it follows has already committed", async () => {
@@ -248,6 +266,11 @@ test("db: filing a claim deletes its evidence files and keeps the rows as the re
   assert.equal(deleted.length, 0)
 
   await pool.query(`UPDATE claims SET status = 'submitted' WHERE id = $1`, [claimId])
+  // Every real filing path writes this history row in the same transaction; the purge reads the filing time from it.
+  await pool.query(
+    `INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by) VALUES ($1, 'ready_for_claim', 'submitted', 'SYN-filed', $2)`,
+    [claimId, actor.id],
+  )
   assert.equal(await purgeFiledClaimEvidence(pool, claimId, actor.id, fakeDelete), 2)
   assert.equal(deleted.length, 2)
   const rows = await pool.query(`SELECT is_active, purged_at FROM claim_media WHERE claim_id = $1`, [claimId])

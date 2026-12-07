@@ -92,6 +92,16 @@ const SHIPMENTS: Record<string, LookupShipment> = {
   "SYN-MEE": shipment(16, "SYN-MEE", "Meesho", [item(601, 1)]),
 }
 
+// SYN-RUN-<n> codes are returns made on demand for the long back-to-back scanner run; every fourth is multi-item.
+function runShipment(tracking: string): LookupShipment | undefined {
+  const n = Number(/^SYN-RUN-(\d+)$/.exec(tracking)?.[1])
+  if (!n) return undefined
+  const items = n % 4 === 1 ? [item(100000 + n, 1), item(200000 + n, 2)] : [item(100000 + n, 1)]
+  return (SHIPMENTS[tracking] = shipment(1000 + n, tracking, "Myntra VB", items))
+}
+// Parcels in the long run. SCAN_RUN_PARCELS=2000 repeats a full warehouse day locally (a few minutes).
+const RUN_PARCELS = Number(process.env.SCAN_RUN_PARCELS) || 40
+
 type Call = { method: string; path: string; body: Record<string, unknown> }
 let calls: Call[] = []
 let failNext: Record<string, number> = {}
@@ -166,7 +176,7 @@ before(() => {
     if (url.pathname === "/api/sync/state") return json(200, { cursor: 1 })
     if (url.pathname === "/api/scan/lookup") {
       const tracking = String(body.tracking).toUpperCase()
-      const found = SHIPMENTS[tracking]
+      const found = SHIPMENTS[tracking] ?? runShipment(tracking)
       return json(200, found ? { status: "found", trackingId: tracking, shipment: found } : { status: "not_found", trackingId: tracking })
     }
     if (url.pathname === "/api/scan/complete" || url.pathname === "/api/scan/correct") return json(200, receipt(body))
@@ -242,6 +252,18 @@ function atScannerSpeed(run: () => void) {
 
 const posts = (path: string) => calls.filter((call) => call.method === "POST" && call.path === path)
 
+// A scan the way the bench gets it: typed into the scan box when it has focus, otherwise a burst on the focused element.
+async function scan(code: string) {
+  if (document.activeElement === screen.getByLabelText("Tracking ID, AWB or Order ID")) await scanInBox(code)
+  else scannerBurst(code)
+}
+
+// A person's click: the button takes focus first, as in a browser, so the next scanner burst lands on it.
+function press(button: HTMLElement) {
+  button.focus()
+  fireEvent.click(button)
+}
+
 // A dialog takes focus in an effect just after it appears. A burst fired before that would land in the scan box,
 // where a simulated keydown neither types nor submits, so wait until the dialog holds focus.
 async function untilDialogHasFocus() {
@@ -263,37 +285,21 @@ describe("scan bench", () => {
     assert.equal(screen.getByTestId("master-sku").textContent, "SYN-MASTER-101-XL")
   })
 
-  it("never saves the verification dialog from a scanner's Enter; the barcode waits in the buffer", async () => {
+  it("saves a multi-item parcel on its scan as a normal return, and the next scan goes straight on", async () => {
     await mountBench()
     await scanInBox("SYN-MULTI")
-    await waitFor(() => assert.ok(screen.getByRole("dialog")))
-    await untilDialogHasFocus()
-    scannerBurst("SYN-NEXT")
-    await act(async () => {})
-    assert.equal(posts("/api/scan/complete").length, 0, "a scan must not save the dialog")
-    await waitFor(() => assert.ok(screen.getByText(/1 buffered/)))
-    // Confirm stays off until every item is checked.
-    const confirm = screen.getByRole("button", { name: /Confirm & save/ }) as HTMLButtonElement
-    assert.equal(confirm.disabled, true)
-    fireEvent.click(screen.getByRole("button", { name: /Mark all healthy/ }))
-    await waitFor(() => assert.equal((screen.getByRole("button", { name: /Confirm & save/ }) as HTMLButtonElement).disabled, false))
-    // Two quick clicks on the same button are one save.
-    const ready = screen.getByRole("button", { name: /Confirm & save/ })
-    fireEvent.click(ready)
-    fireEvent.click(ready)
-    await waitFor(() => assert.equal(posts("/api/scan/complete").length, 2))
-    const [multi, next] = posts("/api/scan/complete")
+    await waitFor(() => assert.equal(posts("/api/scan/complete").length, 1))
+    const [multi] = posts("/api/scan/complete")
     assert.equal(multi.body.shipmentId, 12)
-    assert.deepEqual(
-      (multi.body.items as { itemId: number; receivedQty: number; verified: boolean }[]).map((entry) => [entry.itemId, entry.receivedQty, entry.verified]),
-      [
-        [201, 1, true],
-        [202, 2, true],
-      ],
-    )
-    // The buffered barcode ran after the save, as its own return.
-    assert.equal(next.body.shipmentId, 15)
-    assert.equal(posts("/api/scan/lookup").map((call) => call.body.tracking).join(","), "SYN-MULTI,SYN-NEXT")
+    assert.deepEqual(multi.body.items, [
+      { itemId: 201, receivedQty: 1, verified: true, issues: [] },
+      { itemId: 202, receivedQty: 2, verified: true, issues: [] },
+    ])
+    assert.equal(document.querySelector("[data-scan-dialog]"), null, "no Confirm & save step")
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+    await scan("SYN-NEXT")
+    await waitFor(() => assert.deepEqual(posts("/api/scan/complete").map((call) => call.body.shipmentId), [12, 15]))
+    assert.equal(posts("/api/scan/correct").length, 0)
   })
 
   it("resends the same scan key once after a server error, so a lost answer never makes two scans", async () => {
@@ -324,6 +330,20 @@ describe("scan bench", () => {
     assert.deepEqual((correction.body.items as { issues: { categoryCode: string; qty: number }[] }[])[0].issues.map((issue) => [issue.categoryCode, issue.qty]), [
       ["damaged_product", 1],
     ])
+  })
+
+  it("a scan while the OBD warning is open records the issue for review and runs the next parcel", async () => {
+    await mountBench()
+    await scanInBox("SYN-FK")
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+    press(screen.getByRole("button", { name: "Damaged" }))
+    await waitFor(() => assert.ok(screen.getByText(OBD_TITLE)))
+    await untilDialogHasFocus()
+    await scan("SYN-NEXT")
+    await waitFor(() => assert.deepEqual(posts("/api/scan/complete").map((call) => call.body.shipmentId), [13, 15]))
+    const [correction] = posts("/api/scan/correct")
+    assert.equal(correction.body.clientScanKey, posts("/api/scan/complete")[0].body.clientScanKey)
+    assert.deepEqual((correction.body.items as { issues: { categoryCode: string }[] }[])[0].issues.map((issue) => issue.categoryCode), ["damaged_product"])
   })
 
   it("keeps a scan's first characters when focus reaches the scan box mid-scan", async () => {
@@ -386,7 +406,7 @@ describe("scan bench", () => {
     assert.equal(input.value, "")
   })
 
-  it("buffers a scan while Issue details is open, and runs it after the dialog closes", async () => {
+  it("keeps a scan waiting while Issue details still needs what is missing, and runs it after Cancel", async () => {
     await mountBench()
     await scanInBox("SYN-ONE")
     await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
@@ -397,19 +417,73 @@ describe("scan bench", () => {
     await act(async () => {})
     assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), ["SYN-ONE"], "the open dialog keeps the next scan waiting")
     assert.ok(screen.getByText(/1 buffered/))
+    assert.ok(screen.getByText(/SYN-NEXT is waiting\. Finish this issue/))
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }))
     await waitFor(() => assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), ["SYN-ONE", "SYN-NEXT"]))
     assert.equal(posts("/api/scan/correct").length, 0)
   })
 
-  it("saves the verification dialog with Enter once every item is checked", async () => {
+  it("a scan while Issue details shows an unchanged saved issue saves nothing again and goes on", async () => {
+    await mountBench()
+    await scanInBox("SYN-ONE")
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+    press(screen.getByRole("button", { name: "Missing Item" }))
+    await untilDialogHasFocus()
+    press(screen.getByRole("button", { name: "SYN whole item" }))
+    fireEvent.click(screen.getByRole("button", { name: "Save issue" }))
+    await waitFor(() => assert.equal(posts("/api/scan/correct").length, 1))
+    await waitFor(() => assert.equal(document.querySelector("[data-scan-dialog]"), null))
+    press(screen.getByRole("button", { name: "Issue details" }))
+    await untilDialogHasFocus()
+    await scan("SYN-NEXT")
+    await waitFor(() => assert.deepEqual(posts("/api/scan/complete").map((call) => call.body.shipmentId), [11, 15]))
+    assert.equal(posts("/api/scan/correct").length, 1, "an unchanged issue is not saved twice (that would rebuild its claim ticket)")
+  })
+
+  it("saves an issue marked in Update issues when the next parcel is scanned, on the same saved return", async () => {
     await mountBench()
     await scanInBox("SYN-MULTI")
-    await waitFor(() => assert.ok(screen.getByRole("dialog")))
-    fireEvent.click(screen.getByRole("button", { name: /Mark all healthy/ }))
-    await waitFor(() => assert.equal((screen.getByRole("button", { name: /Confirm & save/ }) as HTMLButtonElement).disabled, false))
-    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Enter" })
-    await waitFor(() => assert.equal(posts("/api/scan/complete").length, 1))
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+    fireEvent.click(screen.getByRole("button", { name: /Update issues/ }))
+    await untilDialogHasFocus()
+    fireEvent.click(screen.getByRole("button", { name: "One more Damaged" }))
+    await scan("SYN-NEXT")
+    await waitFor(() => assert.equal(posts("/api/scan/correct").length, 1))
+    const [correction] = posts("/api/scan/correct")
+    assert.equal(correction.body.clientScanKey, posts("/api/scan/complete")[0].body.clientScanKey)
+    assert.deepEqual(
+      (correction.body.items as { itemId: number; issues: { categoryCode: string; qty: number }[] }[]).map((entry) => [
+        entry.itemId,
+        entry.issues.map((issue) => `${issue.categoryCode}:${issue.qty}`),
+      ]),
+      [
+        [201, ["damaged_product:1"]],
+        [202, []],
+      ],
+    )
+    await waitFor(() => assert.deepEqual(posts("/api/scan/complete").map((call) => call.body.shipmentId), [12, 15]))
+    assert.ok(calls.findIndex((call) => call.path === "/api/scan/correct") < calls.findIndex((call) => call.body.tracking === "SYN-NEXT"))
+  })
+
+  it("keeps the next parcel waiting while a marked issue lacks a detail, then scanning it again saves and goes on", async () => {
+    await mountBench()
+    await scanInBox("SYN-MULTI")
+    await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+    fireEvent.click(screen.getByRole("button", { name: /Update issues/ }))
+    await untilDialogHasFocus()
+    fireEvent.click(screen.getByRole("button", { name: "One more Missing Item" }))
+    await scan("SYN-NEXT")
+    await waitFor(() => assert.ok(screen.getByText(/SYN-NEXT is waiting\. Item 1: choose what is missing\./)))
+    assert.equal(posts("/api/scan/correct").length, 0, "an incomplete issue is never saved")
+    fireEvent.change(screen.getByLabelText("Missing Item: what exactly"), { target: { value: "7" } })
+    await untilDialogHasFocus()
+    await scan("SYN-NEXT")
+    await waitFor(() => assert.deepEqual(posts("/api/scan/complete").map((call) => call.body.shipmentId), [12, 15]))
+    const [correction] = posts("/api/scan/correct")
+    assert.deepEqual((correction.body.items as { issues: { categoryCode: string; subIssueId: unknown }[] }[])[0].issues.map((issue) => [issue.categoryCode, String(issue.subIssueId)]), [
+      ["missing_component", "7"],
+    ])
+    assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), ["SYN-MULTI", "SYN-NEXT"], "the code scanned twice ran once")
   })
 
   it("after a failed Meesho flyer save, the next scan is buffered, never saved as the flyer", async () => {
@@ -460,5 +534,89 @@ describe("scan bench", () => {
     await waitFor(() => assert.equal(document.querySelector("[data-scan-dialog]"), null))
     assert.equal(posts("/api/scan/correct").length, 0)
     assert.ok(screen.getByText("Healthy"))
+  })
+
+  it("never pauses on a saved parcel: the next scan goes straight on, even with the old Continuous-off setting stored", async () => {
+    localStorage.setItem("scanner_continuous_mode", "false")
+    try {
+      await mountBench()
+      await scanInBox("SYN-ONE")
+      await waitFor(() => assert.ok(screen.getByText(/Saved · #9/)))
+      await scan("SYN-NEXT")
+      await waitFor(() => assert.deepEqual(posts("/api/scan/complete").map((call) => call.body.shipmentId), [11, 15]))
+      await waitFor(() => assert.equal(screen.getByTestId("marketplace-sku").textContent, "SYN-SKU-501-XL"))
+      assert.ok(!screen.queryByRole("button", { name: /Next parcel/ }), "there is no Next button to press")
+      assert.ok(!screen.queryByRole("switch"), "there is no Continuous switch to turn off")
+    } finally {
+      localStorage.removeItem("scanner_continuous_mode")
+    }
+  })
+
+  it(`scans ${RUN_PARCELS} parcels back to back with no Next or Save click, and records every tapped issue on its own scan`, async () => {
+    await mountBench()
+    const codes = Array.from({ length: RUN_PARCELS }, (_, index) => `SYN-RUN-${index + 1}`)
+    const tapped = new Map<number, string>()
+    const oneTap = ["damaged_product", "wrong_product", "iron_send"]
+    const label: Record<string, string> = { damaged_product: "Damaged", wrong_product: "Wrong Product", iron_send: "Iron Send" }
+    for (let index = 0; index < codes.length; index++) {
+      const code = codes[index]
+      const parcel = runShipment(code)!
+      await scan(code)
+      // Every fourth parcel (multi-item): the next barcode comes while this one is still being looked up and saved.
+      if (index % 4 === 0 || index === codes.length - 1) continue
+      await waitFor(() => {
+        assert.equal(screen.getByTestId("marketplace-sku").textContent, parcel.items[0].marketplaceSku)
+        assert.ok(screen.getByText(/Saved · #/))
+        assert.equal((screen.getByRole("button", { name: "Damaged" }) as HTMLButtonElement).disabled, false)
+      })
+      if (index % 4 === 2) {
+        // A one-tap issue, then the next barcode at once, while the correction is still saving.
+        const category = oneTap[index % 3]
+        tapped.set(parcel.shipmentId, category)
+        press(screen.getByRole("button", { name: label[category] }))
+      } else if (index % 4 === 3) {
+        // An issue that needs a detail: chosen in the dialog, then the next barcode saves it and goes on. No Save click.
+        tapped.set(parcel.shipmentId, "missing_component")
+        press(screen.getByRole("button", { name: "Missing Item" }))
+        await untilDialogHasFocus()
+        press(screen.getByRole("button", { name: "SYN whole item" }))
+        await scan(codes[index + 1])
+        index += 1
+      }
+    }
+    await waitFor(() => assert.equal(posts("/api/scan/complete").length, RUN_PARCELS), { timeout: 5000 })
+    await waitFor(() => assert.equal(posts("/api/scan/correct").length, tapped.size))
+    // Each barcode looked up once, in the order scanned, and saved once as its own return.
+    assert.deepEqual(posts("/api/scan/lookup").map((call) => call.body.tracking), codes)
+    const saves = posts("/api/scan/complete")
+    assert.deepEqual(saves.map((call) => call.body.scannedTracking), codes)
+    // Multi-item parcels were saved on their scan as normal returns, every unit of every item.
+    for (const save of saves.filter((call) => (call.body.items as unknown[]).length > 1)) {
+      assert.deepEqual(
+        (save.body.items as { receivedQty: number; verified: boolean; issues: unknown[] }[]).map((entry) => [entry.receivedQty, entry.verified, entry.issues.length]),
+        [
+          [1, true, 0],
+          [2, true, 0],
+        ],
+      )
+    }
+    // Each tapped issue went to the scan of the parcel it was tapped on, with that parcel's scan key.
+    for (const correction of posts("/api/scan/correct")) {
+      const shipmentId = correction.body.shipmentId as number
+      const first = saves.find((call) => call.body.shipmentId === shipmentId)!
+      assert.equal(correction.body.clientScanKey, first.body.clientScanKey)
+      const issues = (correction.body.items as { issues: { categoryCode: string }[] }[])[0].issues
+      assert.deepEqual(issues.map((issue) => issue.categoryCode), [tapped.get(shipmentId)])
+    }
+    assert.deepEqual(new Set(posts("/api/scan/correct").map((call) => call.body.shipmentId)), new Set(tapped.keys()))
+    // A correction always reaches the server before the next parcel's lookup.
+    for (const shipmentId of tapped.keys()) {
+      const at = calls.findIndex((call) => call.path === "/api/scan/correct" && call.body.shipmentId === shipmentId)
+      const nextCode = codes[shipmentId - 1000]
+      if (nextCode) assert.ok(at < calls.findIndex((call) => call.path === "/api/scan/lookup" && call.body.tracking === nextCode))
+    }
+    assert.ok(!screen.queryByText(/NOT taken/), "no scan was refused")
+    assert.ok(!screen.queryByRole("button", { name: /Next parcel/ }), "there is no Next button to press")
+    assert.ok(!screen.queryByRole("button", { name: /Confirm & save/ }), "there is no Confirm & save to press")
   })
 })
