@@ -52,13 +52,6 @@
 .bench-input input { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; font: 600 16px var(--mono); color: var(--ink); background: transparent; }
 .bench-input input::placeholder { font-family: inherit; font-size: 13px; font-weight: 500; color: #5f6b67; }
 .bench-lookup { height: 34px; padding: 0 12px; display: inline-flex; align-items: center; gap: 6px; border: 0; border-radius: 7px; color: #fff; background: var(--green); font-weight: 700; font-size: 13px; white-space: nowrap; }
-.bench-toggle { flex: 0 0 auto; height: 44px; padding: 0 10px; display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--bench-line); border-radius: 9px; font-size: 12px; font-weight: 700; color: #4b5753; cursor: pointer; user-select: none; }
-.bench-toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
-.bench-toggle-track { width: 32px; height: 18px; border-radius: 9px; background: #cbd5d1; position: relative; transition: background .15s; }
-.bench-toggle-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: transform .15s; }
-.bench-toggle.on .bench-toggle-track { background: var(--green); }
-.bench-toggle.on .bench-toggle-track::after { transform: translateX(14px); }
-.bench-toggle:focus-within { outline: 2px solid var(--green); outline-offset: 2px; }
 .bench-icon-btn { flex: 0 0 auto; width: 44px; height: 44px; border: 1px solid var(--bench-line); border-radius: 9px; background: #fff; font-size: 17px; line-height: 1; }
 .bench-icon-btn.on { background: var(--green-soft); border-color: #b9dccf; }
 

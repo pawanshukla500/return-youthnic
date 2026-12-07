@@ -31,7 +31,6 @@ export type ScannerState =
   | "LOOKUP"
   | "VERIFYING"
   | "SAVING"
-  | "SAVED"
   | "LOOKUP_ERROR"
   | "SAVE_ERROR"
   | "DUPLICATE"
@@ -42,7 +41,6 @@ const STATE_LABELS: Record<ScannerState, string> = {
   LOOKUP: "Looking up…",
   VERIFYING: "Verifying items",
   SAVING: "Saving…",
-  SAVED: "Saved — paused",
   LOOKUP_ERROR: "Check the last scan",
   SAVE_ERROR: "Save failed — retry",
   DUPLICATE: "Duplicate scan",
@@ -150,16 +148,10 @@ export function ScanReturns() {
   const [toast, setToast] = useState<Toast | null>(null)
   const [notice, setNotice] = useState("")
   const [remoteSaved, setRemoteSaved] = useState("")
-  const [paused, setPaused] = useState(false)
-  const pausedRef = useRef(false)
-  pausedRef.current = paused
 
   const [sound, setSound] = useState(() => storedFlag("scanner_sound_enabled", true))
   const soundRef = useRef(sound)
   soundRef.current = sound
-  const [continuous, setContinuous] = useState(() => storedFlag("scanner_continuous_mode", true))
-  const continuousRef = useRef(continuous)
-  continuousRef.current = continuous
   const [inputFocused, setInputFocused] = useState(true)
   const [fullscreen, setFullscreen] = useState(false)
 
@@ -301,7 +293,6 @@ export function ScanReturns() {
     setFailure(null)
     setDialog(null)
     setRemoteSaved("")
-    setPaused(false)
     bench.current = null
     clientKey.current = ""
     draft.current = null
@@ -331,22 +322,6 @@ export function ScanReturns() {
     } else {
       transitionTo("READY")
     }
-  }
-
-  // A window closed without saving: go on with any buffered parcel, or stay paused on the saved one.
-  const afterDialogClosed = () => {
-    if (pausedRef.current) transitionTo("SAVED")
-    else processNextOrReady()
-  }
-
-  // After a save: continuous scan goes straight on; otherwise the bench pauses on the saved parcel.
-  const continueAfterSave = () => {
-    if (!continuousRef.current) {
-      setPaused(true)
-      transitionTo("SAVED")
-      return
-    }
-    processNextOrReady()
   }
 
   const resetForNext = () => {
@@ -467,8 +442,9 @@ export function ScanReturns() {
       draft.current = null
       clearFlyer()
       setDialog(null)
-      transitionTo("SAVED")
-      continueAfterSave()
+      // Scanning is always continuous: the saved parcel stays on screen for an issue tap until the next barcode, and a
+      // barcode buffered meanwhile runs now. There is no Next button to press at 2,000+ parcels a day.
+      processNextOrReady()
     } catch (err) {
       if (shipmentRef.current?.shipmentId !== target.shipmentId) return
       if (handleAlreadyReceived(err, target)) return
@@ -646,8 +622,7 @@ export function ScanReturns() {
       return
     }
     const state = stateRef.current
-    const idle =
-      !dialogRef.current && (state === "READY" || state === "LOOKUP_ERROR" || state === "DUPLICATE" || (state === "SAVED" && !shipmentRef.current))
+    const idle = !dialogRef.current && (state === "READY" || state === "LOOKUP_ERROR" || state === "DUPLICATE")
     if (idle && !queueRef.current.length) {
       void runLookup(clean, account, null)
       return
@@ -670,11 +645,7 @@ export function ScanReturns() {
     event.preventDefault()
     const value = (scanInput.current?.value ?? tracking).trim()
     setTracking("")
-    if (!value) {
-      if (pausedRef.current) resetForNext()
-      return
-    }
-    handleBarcodeScan(value)
+    if (value) handleBarcodeScan(value)
   }
 
   // Hardware scanner input while focus is not in a text field. Runs in the capture phase so a scanner's Enter is taken
@@ -735,8 +706,8 @@ export function ScanReturns() {
     return () => window.removeEventListener("keydown", onKeyDown, true)
   }, [])
 
-  // Enter without a text field: retry a failed save, clear a duplicate, or go on from a paused saved parcel. Returns
-  // whether it acted; otherwise Enter is left alone for the open dialog (the verification dialog saves on Enter).
+  // Enter without a text field: retry a failed save, or clear a duplicate. Returns whether it acted; otherwise Enter is
+  // left alone for the open dialog (the verification dialog saves on Enter).
   const enterAction = useRef<() => boolean>(() => false)
   enterAction.current = () => {
     if (dialog?.kind === "save-error") {
@@ -744,10 +715,6 @@ export function ScanReturns() {
       return true
     }
     if (dialog) return false
-    if (pausedRef.current) {
-      resetForNext()
-      return true
-    }
     if (stateRef.current === "DUPLICATE") {
       setAlert(null)
       processNextOrReady()
@@ -817,7 +784,7 @@ export function ScanReturns() {
     draft.current = null
     setLines(savedLines.current)
     setDialog(null)
-    afterDialogClosed()
+    processNextOrReady()
   }
 
   const discardVerification = (mode: "new" | "correct") => {
@@ -830,7 +797,7 @@ export function ScanReturns() {
     setFailure(null)
     setLines(savedLines.current)
     setDialog(null)
-    afterDialogClosed()
+    processNextOrReady()
   }
 
   const toggleFullscreen = () => {
@@ -882,12 +849,6 @@ export function ScanReturns() {
           onAccountChange={(value) => {
             setAccount(value)
             scanInput.current?.focus()
-          }}
-          continuous={continuous}
-          onContinuousChange={(value) => {
-            setContinuous(value)
-            storeFlag("scanner_continuous_mode", value)
-            if (value && pausedRef.current) resetForNext()
           }}
           sound={sound}
           onSoundChange={(value) => {
@@ -997,8 +958,6 @@ export function ScanReturns() {
           line={firstItem ? lines[firstItem.itemId] : undefined}
           saved={Boolean(bench.current)}
           busy={saving || scannerState === "LOOKUP" || Boolean(shipment && !bench.current && !needsVerification(shipment))}
-          paused={paused}
-          queued={queue.length}
           onTap={tapIssue}
           onDetails={openIssueDetails}
           onEditVerification={() => {
@@ -1006,7 +965,6 @@ export function ScanReturns() {
             setDialog({ kind: "verify", mode: bench.current ? "correct" : "new", step: "verify" })
             transitionTo("VERIFYING")
           }}
-          onNext={resetForNext}
         />
       </section>
 

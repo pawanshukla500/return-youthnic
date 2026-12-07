@@ -11,24 +11,18 @@ export function IssueTray({
   line,
   saved,
   busy,
-  paused,
-  queued,
   onTap,
   onDetails,
   onEditVerification,
-  onNext,
 }: {
   categories: IssueCategory[]
   shipment: LookupShipment | null
   line: LineForm | undefined
   saved: boolean
   busy: boolean
-  paused: boolean
-  queued: number
   onTap: (category: IssueCategory) => void
   onDetails: () => void
   onEditVerification: () => void
-  onNext: () => void
 }) {
   const multi = Boolean(shipment && needsVerification(shipment))
   const current = line?.issues[0]?.categoryCode ?? ""
@@ -90,17 +84,6 @@ export function IssueTray({
             title={disabledReason || "Change what is missing, the notes or the ticket for this issue"}
           >
             Issue details
-          </button>
-        )}
-        {paused && (
-          <button
-            type="button"
-            className="bench-btn primary"
-            onClick={onNext}
-            disabled={busy}
-            title={busy ? "Saving this return…" : "Continuous scan is off: go on to the next parcel"}
-          >
-            Next parcel{queued ? ` (${queued})` : ""} <Icon name="arrow" size={15} />
           </button>
         )}
       </div>
