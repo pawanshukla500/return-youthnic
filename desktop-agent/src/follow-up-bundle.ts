@@ -18,7 +18,7 @@ export function followUpExecutionBundle(input: {
   marketplace: string
   accountName: string
   portalUrl: string
-  /** The claim's tracking ID: Flipkart reads a ticket recorded as an Incident ID by it. Servers before 1.3.50 send none. */
+  /** The claim's tracking ID: Flipkart reads a ticket recorded as an Incident ID by it. Servers before 1.3.51 send none. */
   trackingId?: string
 }): JobExecutionBundle {
   return {

@@ -627,7 +627,7 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       checkpoint: "ticket_id_missing",
       manualActionReason: confirmed
         ? `Flipkart confirmed the SPF claim for ${trackingId} ("Claim Submitted Successfully"), but its Claim ID could not be read. Search the tracking ID on the SPF Claims page and record the Claim ID.`
-        : `Submit was pressed for ${trackingId}, but Flipkart showed no confirmation and the SPF Claims list has no claim for it. Check the SPF Claims page before filing it again.`,
+        : `Submit was pressed for ${trackingId}, but Flipkart showed no confirmation and its Claim ID was not found on the SPF Claims list. Check the SPF Claims page before filing it again.`,
     }
   }
 
