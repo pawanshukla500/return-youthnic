@@ -14,7 +14,7 @@ function accountDot(name: string): string {
   return "#136c57"
 }
 
-// The scan line: account, the scan box, and the bench switches (continuous scan, sound, fullscreen).
+// The scan line: account, the scan box, and the bench switches (sound, fullscreen). Scanning is always continuous.
 export function ScanBar({
   inputRef,
   value,
@@ -24,8 +24,6 @@ export function ScanBar({
   accounts,
   account,
   onAccountChange,
-  continuous,
-  onContinuousChange,
   sound,
   onSoundChange,
   fullscreen,
@@ -39,8 +37,6 @@ export function ScanBar({
   accounts: AccountOption[]
   account: string
   onAccountChange: (value: string) => void
-  continuous: boolean
-  onContinuousChange: (value: boolean) => void
   sound: boolean
   onSoundChange: (value: boolean) => void
   fullscreen: boolean
@@ -77,14 +73,6 @@ export function ScanBar({
           Look up <Icon name="arrow" size={15} />
         </button>
       </div>
-      <label
-        className={`bench-toggle${continuous ? " on" : ""}`}
-        title={continuous ? "Continuous scan on: the bench moves to the next parcel after each save" : "Continuous scan off: the bench pauses on each saved parcel"}
-      >
-        <input type="checkbox" role="switch" checked={continuous} onChange={(event) => onContinuousChange(event.target.checked)} />
-        <span className="bench-toggle-track" aria-hidden="true" />
-        Continuous
-      </label>
       <button
         type="button"
         className={`bench-icon-btn${sound ? " on" : ""}`}
