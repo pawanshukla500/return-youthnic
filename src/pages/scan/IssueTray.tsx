@@ -4,7 +4,7 @@ import { chipLabel, orderedCategories, themeStyle } from "./issue-themes"
 import { type LineForm, needsVerification } from "./scan-logic"
 
 // The bench's bottom bar: every issue button for a single-item return (one tap records it against the saved scan), or
-// the verification button for a multi-item return, plus the actions that apply right now. Always visible.
+// Update issues for a multi-item return (saved on its scan; issues are set per item), plus the actions that apply now.
 export function IssueTray({
   categories,
   shipment,
@@ -40,16 +40,16 @@ export function IssueTray({
         <div className="bench-tray-multi">
           <span>
             {saved ? "Saved." : "Not saved yet."} {shipment.items.length} SKU{shipment.items.length === 1 ? "" : "s"} ·{" "}
-            {shipment.items.reduce((sum, item) => sum + item.expectedQty, 0)} units — issues are set per item in the verification.
+            {shipment.items.reduce((sum, item) => sum + item.expectedQty, 0)} units — an issue is set per item in Update issues.
           </span>
           <button
             type="button"
             className="bench-btn primary"
             onClick={onEditVerification}
             disabled={Boolean(disabledReason)}
-            title={disabledReason || (saved ? "Change the issues of this saved return" : "Open the item verification")}
+            title={disabledReason || "Mark an issue on an item of this saved return"}
           >
-            <Icon name="check" size={16} /> {saved ? "Update issues" : "Verify items"}
+            <Icon name="check" size={16} /> Update issues
           </button>
         </div>
       ) : (
