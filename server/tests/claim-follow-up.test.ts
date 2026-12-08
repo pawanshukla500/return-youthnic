@@ -427,7 +427,7 @@ test("leasing recovers an expired check lease before handing out work", async ()
 
 test("leasing takes the oldest due ticket, only when it is active and unleased", async () => {
   const db = fakeDb({
-    due: { id: 9, claim_id: 4, marketplace_claim_id: "AJIO-77", account_name: "vb-ajio", marketplace: "Ajio", portal_url: "https://supplier.ajio.com/returns" },
+    due: { id: 9, claim_id: 4, marketplace_claim_id: "AJIO-77", account_name: "vb-ajio", marketplace: "Ajio", portal_url: "https://supplier.ajio.com/returns", tracking_id: "SYN-AWB-77" },
   })
   const lease = await leaseNextDueFollowUp(db.pool, "agent-uuid", allAccounts)
 
@@ -437,6 +437,8 @@ test("leasing takes the oldest due ticket, only when it is active and unleased",
   assert.match(queueRead[0].sql, /f\.stage = 'scheduled'/)
   assert.match(queueRead[0].sql, /ORDER BY f\.next_check_at ASC/)
   assert.match(queueRead[0].sql, /FOR UPDATE OF f SKIP LOCKED/)
+  // The claim's tracking ID rides along: Flipkart reads a ticket recorded as an Incident ID by it.
+  assert.match(queueRead[0].sql, /COALESCE\(NULLIF\(c\.awb_snapshot, ''\), rs\.scanned_tracking, ''\) AS tracking_id/)
 
   const leaseWrite = matching(db.queries, /SET stage = 'leased'/)
   assert.equal(leaseWrite.length, 1)
@@ -449,6 +451,7 @@ test("leasing takes the oldest due ticket, only when it is active and unleased",
     accountName: "vb-ajio",
     marketplaceClaimId: "AJIO-77",
     portalUrl: "https://supplier.ajio.com/returns",
+    trackingId: "SYN-AWB-77",
   })
 })
 

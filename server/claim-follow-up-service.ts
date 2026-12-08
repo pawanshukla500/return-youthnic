@@ -675,6 +675,8 @@ export type FollowUpLease = {
   accountName: string
   marketplaceClaimId: string
   portalUrl: string
+  /** The claim's tracking ID: Flipkart's SPF search cannot find an "IN…" Incident ID, so the desktop reads those by it. */
+  trackingId: string
 }
 
 /**
@@ -715,11 +717,13 @@ export async function leaseNextDueFollowUp(
     const res = await client.query(
       `SELECT f.id, f.claim_id, f.marketplace_claim_id, f.account_name,
               COALESCE(m.name, '') AS marketplace,
-              COALESCE(mc.portal_url, '') AS portal_url
+              COALESCE(mc.portal_url, '') AS portal_url,
+              COALESCE(NULLIF(c.awb_snapshot, ''), rs.scanned_tracking, '') AS tracking_id
        FROM claim_automation_follow_ups f
        JOIN claims c ON c.id = f.claim_id
        LEFT JOIN marketplaces m ON m.id = c.marketplace_id
        LEFT JOIN marketplace_credentials mc ON mc.id = f.marketplace_credential_id
+       LEFT JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
        WHERE f.is_active = true
          AND f.stage = 'scheduled'
          AND f.next_check_at <= now()
@@ -753,6 +757,7 @@ export async function leaseNextDueFollowUp(
       accountName: String(row.account_name || ""),
       marketplaceClaimId: String(row.marketplace_claim_id || ""),
       portalUrl: String(row.portal_url || ""),
+      trackingId: String(row.tracking_id || ""),
     }
   } catch (error) {
     await client.query("ROLLBACK")
