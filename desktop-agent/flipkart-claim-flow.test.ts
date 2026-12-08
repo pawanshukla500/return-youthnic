@@ -70,7 +70,7 @@ const BUCKET_INDEX: Record<string, number> = { SELLER_PENDING: 0, PROCESSING: 1,
 
 function fakeSellerHub(
   tmpDir: string,
-  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean } = {},
+  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean } = {},
 ) {
   const page = {
     searched: "",
@@ -82,6 +82,8 @@ function fakeSellerHub(
     description: "",
     uploads: { label: [] as string[], evidence: [] as string[] },
     submitted: false,
+    submittedDescription: "",
+    success: false,
     raiseClicks: 0,
     readsSinceSearch: 0,
     listStatus: "PROCESSING",
@@ -90,7 +92,7 @@ function fakeSellerHub(
   }
   const eligibleQty = opts.eligible === false ? 0 : opts.eligibleQty ?? 1
   const existing: ExistingClaim | null = opts.existingClaim ? { status: "PROCESSING", itemId: ITEM_ID, ...(opts.existingClaim === true ? {} : opts.existingClaim) } : null
-  const claimOnFlipkart = (): ExistingClaim | null => existing || (page.submitted ? { status: "PROCESSING", itemId: ITEM_ID } : null)
+  const claimOnFlipkart = (): ExistingClaim | null => existing || (page.submitted && !opts.unlisted ? { status: "PROCESSING", itemId: ITEM_ID } : null)
   const counts = (held: ExistingClaim | null) =>
     ["Awaiting your Response", "Processing", "Approved", "Closed for No Response", "Not Approved"]
       .map((label, index) => `${held && BUCKET_INDEX[held.status || "PROCESSING"] === index ? 1 : 0}\n${label}\n`)
@@ -98,6 +100,7 @@ function fakeSellerHub(
   // Menus and Setu AI suggestions come first on the live page, the claim panel last.
   const chrome = "Orders\nPayments\nSetu AI\nWhich orders are in transit?\n"
   const text = (): string => {
+    if (page.drawer && page.success) return `${chrome}Raise New SPF Claim\nClaim Submitted Successfully\nRaise a New Claim`
     if (page.drawer && page.packetFound && !page.form) {
       return `${chrome}Raise New SPF Claim\n1 Return Packet Found\nTracking ID:\nSYN-FMPR0965034498\nSelect an affected product\nSYN Kurta Set\nItem ID: ${ITEM_ID}\n${eligibleQty}/${Math.max(eligibleQty, 1)} Eligible\nProceed to Raise Claim`
     }
@@ -121,12 +124,18 @@ function fakeSellerHub(
       page.searched = query.filter?.search || ""
       page.listStatus = query.filter?.status || "PROCESSING"
       page.readsSinceSearch = 0
-      page.drawer = page.packetFound = page.picked = page.form = false
+      // Like the live Seller Hub: a page change leaves an open claim panel (and its form) open.
     },
     async evaluate(script: string) {
       if (script.includes("isPortalLoggedIn")) return true
       if (script.includes('input[type="password"]')) return false
-      if (script.includes("fk:search-applied")) return Boolean(page.searched)
+      if (script.includes("fk:search-applied")) return Boolean(page.searched) && !opts.searchNeverApplies
+      if (script.includes("fk:close-panel")) {
+        if (!page.drawer) return true
+        // The panel's Close button throws its form away.
+        if (!opts.stuckPanel) Object.assign(page, { drawer: false, packetFound: false, picked: false, form: false, success: false, values: {}, description: "", uploads: { label: [], evidence: [] } })
+        return false
+      }
       if (script.includes("fk:press-enter")) {
         if (page.drawer) page.packetFound = true
         return true
@@ -167,12 +176,17 @@ function fakeSellerHub(
       }
       if (script.includes("fk:submit-ready")) return page.uploads.label.length === 1 && page.uploads.evidence.length >= 3 && Boolean(page.description)
       if (script.includes("isSubmitText")) {
+        // Live 2026-12-07: the panel stays open and says "Claim Submitted Successfully", with no Claim ID.
         page.submitted = true
-        page.drawer = page.form = false
+        page.submittedDescription = page.description
+        page.form = false
+        page.success = !opts.noConfirmation
+        page.drawer = page.success
         return true
       }
       if (script.includes("Boolean(document.querySelector")) {
-        if (script.includes("Search by Tracking ID")) return !page.drawer
+        // The SPF search box stays in the page behind an open panel, as on the live page.
+        if (script.includes("Search by Tracking ID")) return true
         if (script.includes("Eg. FM")) return page.drawer
         if (script.includes("Describe the specific issue")) return page.form
         return true
@@ -188,7 +202,9 @@ function fakeSellerHub(
     async detectCaptchaOrOtp() { return { challengeDetected: false } },
     async delay() {},
     async humanType(selector: string, value: string) {
-      if (selector.includes("Search by Tracking ID")) page.searched = value
+      // An open claim panel keeps the focus, so text meant for the SPF search lands in its description.
+      if (selector.includes("Search by Tracking ID") && page.form) page.description += value
+      else if (selector.includes("Search by Tracking ID")) page.searched = value
       if (selector.includes("Describe the specific issue")) page.description = value
       return true
     },
@@ -248,6 +264,50 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     assert.equal(result.stage, "completed")
     assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
     assert.ok(checkpoints.indexOf("submitting_clicked") < checkpoints.indexOf("ticket_extracted"))
+  })
+
+  it("closes the claim panel an earlier run left open before searching, then files a clean claim", async () => {
+    // Seen live 2026-12-07: a prepare run's open panel survived the next run's page change and took its search text.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-stale-"))
+    const { browser, page } = fakeSellerHub(tmpDir)
+    const evidence = makeEvidenceSet(tmpDir)
+    assert.equal((await new FlipkartAutomation(browser, makeBundle({}, true), evidence, tmpDir).execute("prepare")).stage, "prepared")
+    assert.equal(page.form, true, "the prepared form stays open, as on the live page")
+
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), evidence, tmpDir).execute("submit")
+    assert.equal(result.stage, "completed")
+    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(page.submittedDescription, "SYN-Team, we received an incorrect product against this return.", "the tracking ID never lands in the description")
+  })
+
+  it("tells a confirmed Submit from an unconfirmed one when the new claim never reaches the list", async () => {
+    for (const confirmed of [true, false]) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-unlisted-"))
+      const { browser, page } = fakeSellerHub(tmpDir, { unlisted: true, noConfirmation: !confirmed })
+      const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+      assert.equal(page.submitted, true)
+      assert.equal(result.checkpoint, "ticket_id_missing")
+      assert.match(String(result.manualActionReason), confirmed ? /Claim Submitted Successfully/ : /no confirmation/)
+    }
+  })
+
+  it("never decides 'no claim yet' from an SPF search that did not settle on the tracking ID", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-unsettled-"))
+    const { browser, page } = fakeSellerHub(tmpDir, { searchNeverApplies: true })
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.checkpoint, "spf_search_unsettled")
+    assert.equal(page.raiseClicks, 0, "no claim is started")
+    assert.equal(page.submitted, false)
+  })
+
+  it("stops for a person when an earlier claim panel will not close, and types nothing", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-stuck-"))
+    const { browser, page } = fakeSellerHub(tmpDir, { stuckPanel: true })
+    Object.assign(page, { drawer: true, packetFound: true, picked: true, form: true, description: "SYN-earlier claim" })
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.checkpoint, "claim_panel_stuck")
+    assert.equal(page.submitted, false)
+    assert.equal(page.description, "SYN-earlier claim")
   })
 
   it("does not press Submit when the server did not record the submit step", async () => {
