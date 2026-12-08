@@ -238,6 +238,7 @@ afterEach(() => {
   agentsStatus = 200
   agentsList = AGENTS
   CLAIMS[13].packetState = ""
+  CLAIMS[13].status = "manual_action_required"
   globalThis.prompt = realPrompt
 })
 
@@ -452,7 +453,8 @@ describe("Meesho parcel condition", () => {
   it("asks for Intact or Tampered on a Meesho claim saved without it, then offers Retry", async () => {
     await mountQueue()
     await openDetails(2)
-    assert.ok(screen.getByText("📦 Parcel condition not recorded"))
+    assert.ok(screen.getByText("📦 Parcel condition not recorded: will be filed as Tampered"))
+    assert.ok(screen.getByText(/files this claim as Tampered unless a supervisor records Intact/), "the default is stated, not a guess")
     fireEvent.click(screen.getByRole("button", { name: "Intact" }))
     await waitFor(() => assert.ok(screen.getByText(/Parcel recorded as Intact/)))
     const status = screen.getByRole("status")
@@ -466,9 +468,20 @@ describe("Meesho parcel condition", () => {
     await waitFor(() => assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/automation/jobs/31/retry")))
   })
 
+  it("shows no parcel choice on a Meesho claim that is already filed", async () => {
+    for (const status of ["submitted", "approved"]) {
+      cleanup()
+      CLAIMS[13].status = status
+      await mountQueue()
+      await openDetails(2)
+      assert.ok(!screen.queryByText(/will be filed as Tampered/), `no parcel choice on a ${status} claim`)
+      assert.ok(!screen.queryByRole("button", { name: "Intact" }))
+    }
+  })
+
   it("shows no parcel choice on a non-Meesho claim", async () => {
     await mountQueue()
     await openDetails(0)
-    assert.ok(!screen.queryByText("📦 Parcel condition not recorded"))
+    assert.ok(!screen.queryByText(/Parcel condition not recorded/))
   })
 })
