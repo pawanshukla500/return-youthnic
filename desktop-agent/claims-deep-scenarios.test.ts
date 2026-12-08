@@ -7,7 +7,7 @@
 //   5. Meesho Session Expired: Headless automatic claim detects expired session -> fail fast with loginRequired: true
 //   6. Meesho Duplicate Claim: Support ticket pre-check finds this order's ticket -> recorded (ticket_recovered), never refiled
 //   7. Flipkart SPF Claim: Wrong Return (Returns search, eligibility check, multi-file evidence upload, IN... Incident ID extraction)
-//   8. Myntra SPF Claim: Missing Items / Tag Loop (Isolated account session, services navigation, MYN-SPF-... extraction)
+//   8. Myntra SPF Claim: Missing Items goes to a person before the portal opens (the live form asks for a Disputed Amount)
 
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -578,62 +578,47 @@ test("Scenario 7: Flipkart SPF Claim - one evidence photo is held for a person b
   fs.rmSync(workDir, { recursive: true, force: true })
 })
 
-test("Scenario 8: Myntra SPF Claim - Missing Items / Tag Loop (Isolated account, returns services navigation, Ticket extraction)", async () => {
+test("Scenario 8: Myntra SPF Claim - a missing-items claim is held for a person before the portal opens (the live Partial Return form needs a Disputed Amount)", async () => {
+  // The full live-form flow (existing-ticket check, Apply Claim, Issue Category, uploads, ticket read-back) is in myntra-claim-flow.test.ts.
   const workDir = createTempDir("SYN-myntra-s8-")
-  const imgTag = createDummyEvidenceFile(workDir, "tag_loop.jpg")
-  const imgLabel = createDummyEvidenceFile(workDir, "myntra_label.jpg")
-
   const evidenceMap = new Map<string, string[]>([
-    ["product_images", [imgTag]],
-    ["reverse_waybill", [imgLabel]],
+    ["shipping_label", [createDummyEvidenceFile(workDir, "myntra_label.jpg")]],
+    ["product_outer_packing", [1, 2, 3, 4].map((n) => createDummyEvidenceFile(workDir, `myntra_photo_${n}.jpg`))],
   ])
-
   const state: BrowserFormState = {
     authenticated: true,
-    route: "https://partners.myntrainfo.com/returns/services",
+    route: "https://partners.myntrainfo.com/SPF",
     uploadedFiles: {},
     ticketsBefore: [],
     formSubmitted: false,
   }
-
   const browser = createSimulatedSupplierBrowser(state, workDir)
-  const originalEvaluate = browser.evaluate.bind(browser)
-  browser.evaluate = async function<T>(script: string): Promise<T> {
-    if (script.includes("isPortalLoggedIn")) return true as unknown as T
-    if (script.includes("document.body.innerText")) {
-      return (state.formSubmitted
-        ? "SPF Ticket Created: MYN-SPF-77665544. Team will evaluate within 48 hours."
-        : "Order 19882233 returned without brand tag. VMS inspection logged.") as unknown as T
-    }
-    if (script.includes("isSubmitText") || script.includes("file spf") || script.includes("raise claim")) {
-      state.formSubmitted = true
-      return true as unknown as T
-    }
-    return originalEvaluate(script)
-  }
+  let navigated = false
+  browser.navigate = async () => { navigated = true }
 
   const job = buildTestJob({
     jobId: 108,
     claimId: 508,
     marketplace: "myntra_vb",
-    accountName: "VB Export PPMP",
-    portalUrl: "https://partners.myntrainfo.com/returns",
+    accountName: "Myntra VB",
+    portalUrl: "https://partners.myntrainfo.com/",
     credentials: { username: "syn_myntra_seller", password: "syn_password", authState: {} },
     claim: {
-      orderNumber: "19882233",
-      trackingId: "MYNTRA_AWB_11",
+      orderNumber: "100000000123",
+      subOrderId: "11000000456",
+      trackingId: "SYN-MYSR11",
       marketplaceIssueCode: "missing_items",
       packetState: "Tampered",
-      claimDescription: "Tag loop missing and one set of product pieces omitted by customer.",
+      claimDescription: "SYN one set of product pieces omitted by customer.",
     },
     requireApprovalBeforeSubmit: false,
   })
 
-  const automation = new MyntraAutomation(browser, job, evidenceMap, workDir)
-  const result = await automation.execute("submit")
-
-  assert.equal(result.success, true, `Myntra claim should succeed, got: ${result.manualActionReason}`)
-  assert.equal(result.stage, "completed")
-  assert.equal(result.marketplaceClaimId, "MYN-SPF-77665544", "Must extract Myntra MYN-SPF ticket ID")
+  const result = await new MyntraAutomation(browser, job, evidenceMap, workDir).execute("submit")
+  assert.equal(result.stage, "manual_intervention_required")
+  assert.equal(result.checkpoint, "issue_needs_details")
+  assert.match(String(result.manualActionReason), /Partial Return.*disputed amount/)
+  assert.equal(navigated, false, "the portal is not opened for a claim the filer cannot complete")
+  assert.equal(state.formSubmitted, false)
   fs.rmSync(workDir, { recursive: true, force: true })
 })

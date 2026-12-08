@@ -58,7 +58,8 @@ export function resolvePortalLoginUrl(accountName: string, portalUrl: string): s
     if (!url || url.includes("/panel/v2/new/returns/claims")) return MEESHO_LOGIN_URL
   }
   // Older Flipkart logins saved "#dashboard/returns-v2", a 404 on the live Seller Hub; Test Login uses this too.
-  return url.replace("#dashboard/returns-v2", "#dashboard/returnsV2")
+  // The server's seed gives Myntra "partners.myntra.com"; the Partner Portal is partners.myntrainfo.com.
+  return url.replace("#dashboard/returns-v2", "#dashboard/returnsV2").replace("://partners.myntra.com", "://partners.myntrainfo.com")
 }
 
 export function portalLoginSavePayload(row: PortalLoginRow, username?: string, password?: string): Record<string, unknown> {
