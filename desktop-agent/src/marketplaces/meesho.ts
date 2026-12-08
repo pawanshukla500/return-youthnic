@@ -1,5 +1,6 @@
 import fs from "node:fs"
 import path from "node:path"
+import type { JobExecutionBundle } from "../agent-client.js"
 import { BaseMarketplaceAutomation, type ClaimStatusCheckResult, type MarketplaceAutomationResult } from "./base-automation.js"
 import { completePortalLogin, isPortalLoggedIn, resolvePortalLoginUrl } from "../portal-login.js"
 import { agentDataDir } from "../paths.js"
@@ -30,76 +31,108 @@ export function resolveMeeshoIssueLabel(issueCode: string): string | null {
 }
 
 /**
- * Portal "State of the packet" choice for a verified shipment condition, or null
- * when the condition is missing or unverified (Intact/Tampered only; never infer).
+ * Issue pages on Meesho's one flat "Returns/RTO & Exchange" list (/support/1/<id>), read live 2026-12-08. Opened
+ * directly when the exact-label click does not open the issue.
  */
-export function resolveMeeshoPacketLabel(packetState: string): "Intact" | "Tampered" | null {
-  const norm = (packetState || "").trim().toLowerCase()
-  if (norm === "intact") return "Intact"
-  if (norm === "tampered") return "Tampered"
-  return null
+const MEESHO_ISSUE_PAGE_IDS: Record<string, number> = { wrong_return: 1, missing_items: 2, wrong_barcode_rto: 139 }
+
+/**
+ * Portal "State of the packet" choice: Intact only for a recorded Intact, Tampered for everything else, Unknown and
+ * empty included (owner, 2026-12-08: "Tampered everywhere").
+ */
+export function resolveMeeshoPacketLabel(packetState: string): "Intact" | "Tampered" {
+  return (packetState || "").trim().toLowerCase() === "intact" ? "Intact" : "Tampered"
+}
+
+const MEESHO_FILING_ISSUE_SENTENCES: Record<string, string> = {
+  wrong_return: "We received a wrong product in the return.",
+  missing_items: "Item(s) were missing from the return.",
+  wrong_barcode_rto: "We received a wrong barcoded package in RTO.",
+  damaged_return: "We received a damaged product in the return.",
+  used_product: "We received a used product as the return.",
 }
 
 /**
- * Finds a ticket the portal already shows for one of the order references, or null.
- * Pure: takes support-table rows as cell arrays plus the claim's order references,
- * so fixtures can test it without a browser. A row counts as already-filed only
- * when it names one of the order references AND a ticket ID that is not itself one
- * of the reference numbers (order/AWB digits must not be mistaken for tickets).
+ * The short claim description the bot types into Meesho's Description box (max 1000 characters). Built only from the
+ * job bundle, so it never states a fact nobody recorded; empty values are left out. packetLabel is "" when the
+ * packet state is only the Tampered filing default, not a recorded observation.
  */
-export function findExistingTicketForOrder(rows: string[][], orderRefs: Array<string | undefined | null>): string | null {
-  const needleRuns = new Set<string>()
-  for (const ref of orderRefs) {
-    for (const digits of String(ref || "").match(/\d{8,25}/g) || []) needleRuns.add(digits)
+export function meeshoFilingDescription(
+  claim: Pick<JobExecutionBundle["claim"], "marketplaceIssueCode" | "subOrderId" | "orderNumber" | "trackingId" | "packetId" | "sku" | "missingComponents" | "affectedQuantity">,
+  packetLabel: "Intact" | "Tampered" | "",
+): string {
+  const code = (claim.marketplaceIssueCode || "").trim()
+  const missing = (claim.missingComponents || []).map((name) => String(name || "").trim()).filter(Boolean)
+  const units = Number(claim.affectedQuantity) || 0
+  const missingItems = code === "missing_items"
+  const refs: Array<[string, string | undefined]> = [
+    ["Sub Order ID", claim.subOrderId || claim.orderNumber],
+    ["AWB", claim.trackingId],
+    ["Packet ID", claim.packetId],
+    ["Ordered SKU", claim.sku],
+    ["State of the packet", packetLabel],
+  ]
+  return [
+    MEESHO_FILING_ISSUE_SENTENCES[code] || "",
+    missingItems && missing.length ? `Missing: ${missing.join(", ")}.` : "",
+    missingItems && units > 0 ? `Units affected: ${units}.` : "",
+    `${refs.filter(([, value]) => String(value || "").trim()).map(([label, value]) => `${label}: ${String(value).trim()}`).join(", ")}.`,
+    "Product images, the reverse waybill and the unpacking video are attached.",
+  ].filter(Boolean).join(" ").slice(0, 1000)
+}
+
+/** One row of Meesho's My Tickets table: Created On | Ticket ID | Issue | Last Update | Status | Actions. */
+type MeeshoTicketRow = { ticketId: string; issue: string; status: string }
+
+/**
+ * Searches Meesho's My Tickets for one sub order with the page's own search box, which matches the exact sub order id
+ * (never a sibling item or the bare order number). The rows name no order, so this is the only way to tie a ticket to
+ * its sub order (verified live 2026-12-08). Resolves { applied, rows, seen }: rows newest first, seen the unfiltered
+ * list's ticket IDs. The unfiltered list counts once two reads 500 ms apart agree. applied is true only once the chip
+ * naming this sub order shows and the table shows "No Results" or fewer rows than the unfiltered list, the same on two
+ * reads in a row (a loading table can flash either); applied false never means "no ticket".
+ * shortcut: a filtered table no shorter than the unfiltered one reads as not applied (an account whose whole first page
+ * is this sub order's tickets, or a "No Results" flash over 500 ms taken as the unfiltered list); upgrade if Meesho shows
+ * a result count.
+ */
+export function meeshoTicketSearchScript(subOrderId: string): string {
+  return `/*ms:ticket-search*/(async () => {
+  const want = ${JSON.stringify(subOrderId)};
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const rows = () => Array.from(document.querySelectorAll('tr'))
+    .map((tr) => Array.from(tr.querySelectorAll('td')).map((td) => (td.textContent || '').trim().replace(/\\s+/g, ' ')))
+    .filter((cells) => /^\\d{9,15}$/.test(cells[1] || ''))
+    .map((cells) => ({ ticketId: cells[1], issue: cells[2] || '', status: cells[4] || '' }));
+  const noResults = () => /no results/i.test((document.querySelector('main') || document.body).innerText || '');
+  // Rows first: a ticket's Last Update can itself say "no results".
+  const table = () => { const found = rows(); return found.length ? found.map((row) => row.ticketId).join(',') : noResults() ? 'none' : ''; };
+  let box = null;
+  for (let i = 0; i < 10 && !box; i++) { box = document.querySelector('input[type="search"]'); if (!box) await wait(500); }
+  if (!box) return { applied: false, rows: [] };
+  let unfiltered = table();
+  let settled = false;
+  for (let i = 0; i < 8 && !settled; i++) {
+    await wait(500);
+    const now = table();
+    settled = Boolean(now) && now === unfiltered;
+    unfiltered = now;
   }
-  if (!needleRuns.size) return null
-  if (!Array.isArray(rows)) return null
-  for (const cells of rows) {
-    if (!Array.isArray(cells)) continue
-    const text = cells.join(" | ")
-    // Whole digit runs only: an 8-digit packet ID must not match inside another row's 18-digit sub-order.
-    if (!(text.match(/\d{8,25}/g) || []).some((run) => needleRuns.has(run))) continue
-    const ticket = (text.match(/\b\d{9,15}\b/g) || []).find((id) => !needleRuns.has(id))
-    if (ticket) return ticket
+  if (!settled) return { applied: false, rows: [] };
+  const seen = unfiltered === 'none' ? [] : unfiltered.split(',');
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(box, want);
+  box.dispatchEvent(new Event('input', { bubbles: true }));
+  for (const type of ['keydown', 'keypress', 'keyup']) box.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+  let last = '';
+  for (let i = 0; i < 16; i++) {
+    await wait(500);
+    const chip = document.querySelector('[data-has-chips="true"]');
+    const now = chip && (chip.textContent || '').includes(want) ? table() : '';
+    // A list that re-renders unfiltered after Enter is no answer: only "No Results" or a shorter list is.
+    if (now && now === last && (now === 'none' || now.split(',').length < seen.length)) return { applied: true, rows: now === 'none' ? [] : rows(), seen };
+    last = now;
   }
-  return null
-}
-
-/**
- * True when a support row holding ticketId also names this claim's exact sub-order, suffix included as a whole token.
- * Meesho sub-orders are "<orderId>_<n>", so a sibling item's row (_1 for a claim on _2, or _10 for _1) never counts.
- */
-export function ticketRowNamesSubOrder(rows: string[][], ticketId: string, subOrderId: string | undefined | null): boolean {
-  const sub = String(subOrderId || "").trim()
-  if (!sub || !ticketId || !Array.isArray(rows)) return false
-  const token = (value: string) => new RegExp(`(^|\\D)${value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\D|$)`)
-  return rows.some((cells) => {
-    const text = Array.isArray(cells) ? cells.join(" | ") : ""
-    return token(ticketId).test(text) && token(sub).test(text)
-  })
-}
-
-/**
- * The ticket a Submit just raised, read from the Support list afterwards, or null when it is not certain which.
- * Tickets listed before Submit are not this claim's, and a row naming this exact sub-order beats a sibling item's
- * row (one order, items _1 and _2). Two candidates and no exact row is ambiguous: a person checks it.
- */
-export function ticketForSubmittedClaim(
-  afterRows: string[][],
-  ticketsBefore: string[],
-  orderRefs: Array<string | undefined | null>,
-  subOrderId: string | undefined | null,
-): string | null {
-  const before = new Set(ticketsBefore)
-  const found = (Array.isArray(afterRows) ? afterRows : []).flatMap((row) => {
-    const ticket = findExistingTicketForOrder([row], orderRefs)
-    return ticket && !before.has(ticket) ? [{ ticket, exact: ticketRowNamesSubOrder([row], ticket, subOrderId) }] : []
-  })
-  const distinct = (list: typeof found) => [...new Set(list.map((entry) => entry.ticket))]
-  const exact = distinct(found.filter((entry) => entry.exact))
-  if (exact.length) return exact.length === 1 ? exact[0] : null
-  const any = distinct(found)
-  return any.length === 1 ? any[0] : null
+  return { applied: false, rows: [] };
+})()`
 }
 
 /**
@@ -471,7 +504,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
    * verify uploads, and optionally submit the claim ticket).
    */
   async execute(action: "prepare" | "submit"): Promise<MarketplaceAutomationResult> {
-    // Fail fast: never substitute a wrong-return claim and never infer the parcel condition.
+    // Fail fast: never substitute a wrong-return claim.
     const issueLabel = resolveMeeshoIssueLabel(this.job.claim.marketplaceIssueCode)
     if (!issueLabel) {
       return {
@@ -481,12 +514,19 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       }
     }
     const packetState = resolveMeeshoPacketLabel(this.job.claim.packetState)
-    if (!packetState) {
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        manualActionReason: `Parcel condition is "${this.job.claim.packetState || "unknown"}", not a verified Intact/Tampered observation. An operator must confirm the shipment condition before Meesho filing.`,
-      }
+    const packetNote = /^(intact|tampered)$/i.test((this.job.claim.packetState || "").trim())
+      ? ""
+      : ` (Tampered by default; the claim's parcel condition was "${(this.job.claim.packetState || "").trim() || "empty"}")`
+    // A page hiccup before Submit: "failed" makes the server queue the job again with backoff until its attempts run
+    // out (never once submitting_clicked is stored, which the server checks too). An approved run holds the submitting
+    // lease, where the server reads any failure as "after Submit", so it stops for a person instead (as on Flipkart).
+    const retryLater = async (checkpoint: string, reason: string): Promise<MarketplaceAutomationResult> => {
+      const shot = path.join(this.workDir, `${checkpoint}-meesho-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      logger.warn(`Meesho Job #${this.job.jobId}: ${reason}`)
+      return action === "submit"
+        ? { success: false, stage: "manual_intervention_required", screenshotPath: shot, checkpoint, manualActionReason: `${reason} Retry this claim.` }
+        : { success: false, stage: "failed", screenshotPath: shot, checkpoint, manualActionReason: reason } // the queued stage shows the retry
     }
     const subOrderId = (this.job.claim.subOrderId || this.job.claim.orderNumber || "").trim()
     if (subOrderId.includes(",")) {
@@ -497,16 +537,20 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         manualActionReason: `This scan has issues on more than one sub-order (${subOrderId}). Meesho takes one sub-order per ticket, so an operator must file each one by hand; the bot will not pick one.`,
       }
     }
-    // Only the description a person wrote or approved is typed; the bot never writes one from a template.
-    const description = (this.job.claim.claimDescription || this.job.claim.claimContent || "").trim()
-    if (!description) {
+    // Meesho's form requires both (AWB Number*, Packet ID*); a retry cannot fill a value the claim does not have.
+    // My Tickets' search matches only the exact "<order>_<item>" sub order, so a bare order number would find "No Results".
+    const subOrderName = subOrderId ? `Sub Order ID with its item number (${subOrderId} has none)` : "Sub Order ID"
+    const missingIds = [[subOrderName, /_\d+$/.test(subOrderId) ? subOrderId : ""], ["AWB", this.job.claim.trackingId], ["Packet ID", this.job.claim.packetId]].filter(([, value]) => !String(value || "").trim()).map(([name]) => name)
+    if (missingIds.length) {
       return {
         success: false,
         stage: "manual_intervention_required",
-        checkpoint: "description_missing",
-        manualActionReason: "This claim has no description. An operator must write what was observed before Meesho filing; the bot will not invent one.",
+        checkpoint: "claim_ids_missing",
+        manualActionReason: `This claim has no ${missingIds.join(" or ")}, which Meesho's claim form requires. Add it to the claim, then run it again; nothing was filed.`,
       }
     }
+    // The bot writes the description from the bundle's facts (owner, 2026-12-08), not the operator's free text.
+    const description = meeshoFilingDescription(this.job.claim, packetNote ? "" : packetState)
     const portalLoginUrl = resolvePortalLoginUrl("Meesho", this.job.portalUrl)
     logger.info(`Starting Meesho claim automation for Job #${this.job.jobId} (Sub-Order: ${this.job.claim.subOrderId}, Action: ${action})...`)
 
@@ -533,7 +577,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     }
 
     await this.reportCheckpoint("portal_authenticated", "Signed in to Meesho Supplier Panel.")
-    logger.info("Opening the Meesho Support page for this seller...")
+    logger.info("Opening Meesho My Tickets for this seller...")
     const panelUrl = await this.browser.evaluate<string>(`window.location.href`)
     const slug = panelUrl.match(/\/(?:growth|experience)\/([^/]+)/)?.[1]
     if (!slug) {
@@ -552,42 +596,44 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
           : "Meesho is signed in, but the seller panel address was not found. Open Support in the browser, then run this claim again.",
       }
     }
-    const supportUrl = `https://supplier.meesho.com/panel/v3/new/experience/${slug}/support`
-    await this.browser.navigate(supportUrl)
-    await this.waitForContent()
-    const { ids: ticketsBefore, rows: ticketRows } = await this.readSupportTicketsSnapshot(2500)
-    logger.info(`Meesho shows ${ticketsBefore.length} recent tickets before this claim.`)
-
-    // F7: an already-filed claim for this order must not be filed again. The
-    // support table names the order reference next to its ticket; order/AWB
-    // digit runs are excluded from the ticket candidates so they are never
-    // mistaken for a filed ticket.
-    const alreadyFiled = findExistingTicketForOrder(ticketRows, [
-      this.job.claim.subOrderId,
-      this.job.claim.orderNumber,
-      this.job.claim.trackingId,
-      this.job.claim.packetId,
-    ])
+    // F7: one ticket per sub order. My Tickets rows name no order, so Meesho's own search by this exact sub order says
+    // whether one exists; a search that did not take effect is never read as "no ticket".
+    const ticketsUrl = `https://supplier.meesho.com/panel/v3/new/experience/${slug}/support/tickets/1`
+    const sameIssue = (rows: MeeshoTicketRow[]) => rows.filter((row) => row.issue.trim().toLowerCase() === issueLabel.toLowerCase())
+    const seenBefore = new Set<string>()
+    const ticketsBefore = await this.searchTicketsForSubOrder(ticketsUrl, subOrderId, seenBefore)
+    if (!ticketsBefore) {
+      return retryLater("ticket_search_unsettled", `Meesho's My Tickets search for sub order ${subOrderId} did not take effect, so it is not known whether a ticket already exists. Nothing was filed.`)
+    }
+    logger.info(`Meesho shows ${ticketsBefore.length} ticket(s) for sub order ${subOrderId} before this claim.`)
+    // A Reclaim is a person's call for a new ticket beside the earlier one: a listed ticket neither stops it nor is its.
+    const reclaim = this.job.claimStatus === "reclaim"
+    const alreadyFiled = reclaim ? "" : sameIssue(ticketsBefore)[0]?.ticketId
     if (alreadyFiled) {
-      logger.warn(`Meesho already shows ticket ${alreadyFiled} for this order; not filing again.`)
-      // Recorded on its own only when the row names this exact sub-order: a sibling item's ticket must not land on this claim.
-      const exactSubOrder = ticketRowNamesSubOrder(ticketRows, alreadyFiled, this.job.claim.subOrderId)
+      logger.warn(`Meesho already shows ticket ${alreadyFiled} for sub order ${subOrderId}; not filing again.`)
       // An account that needs approval records a ticket only from an approved (submitting) run, as on Flipkart.
-      if (!exactSubOrder || (action === "prepare" && this.job.requireApprovalBeforeSubmit)) {
+      if (action === "prepare" && this.job.requireApprovalBeforeSubmit) {
         return {
           success: false,
           stage: "manual_intervention_required",
           checkpoint: "duplicate_ticket_found",
-          manualActionReason: exactSubOrder
-            ? `Meesho already shows ticket ${alreadyFiled} for this order. Approve this job to record it, or record the ticket by hand; it will not be filed again.`
-            : `Meesho already shows ticket ${alreadyFiled} for this order. Verify on the portal instead of filing again.`,
+          manualActionReason: `Meesho already shows ticket ${alreadyFiled} for sub order ${subOrderId}. Approve this job to record it, or record the ticket by hand; it will not be filed again.`,
         }
       }
       // An earlier run that filed it but could not report back, or a ticket raised by hand: record it, never refile.
       const shot = path.join(this.workDir, `recovered-meesho-${this.job.jobId}.png`)
       await this.browser.captureScreenshot(shot)
-      await this.reportCheckpoint("ticket_extracted", `Ticket ${alreadyFiled} was already on Meesho's Support list for this order; recorded without filing again.`)
+      await this.reportCheckpoint("ticket_extracted", `Ticket ${alreadyFiled} was already on Meesho's My Tickets for sub order ${subOrderId}; recorded without filing again.`)
       return { success: true, stage: "completed", marketplaceClaimId: alreadyFiled, screenshotPath: shot, checkpoint: "ticket_recovered" }
+    }
+    if (ticketsBefore.length && !reclaim) {
+      // A ticket under another issue may already cover this return, so a person decides; the bot never files beside it.
+      return {
+        success: false,
+        stage: "manual_intervention_required",
+        checkpoint: "duplicate_ticket_found",
+        manualActionReason: `Meesho already has ${ticketsBefore.map((row) => `ticket ${row.ticketId} (issue ${row.issue || "not shown"})`).join(", ")} for sub order ${subOrderId}; check it before filing this claim.`,
+      }
     }
 
     logger.info(`Selecting issue category: ${issueLabel}...`)
@@ -600,116 +646,43 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       return (href.includes("/support/1/") && !href.endsWith("/support/1") && !href.endsWith("/support/1/")) || Boolean(raiseVisible)
     }
 
-    openedIssue = await issueOpen()
+    // The search left the bot on My Tickets, never an issue page, so the issue is always opened from the Returns list.
     if (!openedIssue) {
-      // Determine return type (Courier Return / RTO vs Customer Return)
-      const isWrongBarcodeRto = this.job.claim.marketplaceIssueCode === "wrong_barcode_rto"
-      const rawReturnType = (this.job.claim.returnType || "").trim()
-      const isRto = isWrongBarcodeRto || /rto|courier/i.test(rawReturnType)
-      const isCustomerReturn = !isRto && /customer/i.test(rawReturnType)
-
-      if (!isRto && !isCustomerReturn) {
-        return {
-          success: false,
-          stage: "manual_intervention_required",
-          manualActionReason: `Return type for claim ${this.job.claimId} is unverified ("${rawReturnType || "unspecified"}"). Operator review is required to select between Customer Return and Courier Return / RTO before filing.`,
-        }
-      }
-
-      // Enforce navigation to Returns / RTO category (/support/1)
+      // /support/1 is one flat list of issue buttons beside a "Reduce RTO and returns" side link, so only an exact
+      // label match is safe here: a partial match on "RTO" opened that promo page (job 794, 2026-12-08).
+      const returnsUrl = `https://supplier.meesho.com/panel/v3/new/experience/${slug}/support/1`
       const currentUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
       if (!currentUrl.includes("/support/1")) {
-        logger.info(`Opening Returns / RTO category (/support/1)...`)
-        const returnsCategoryUrl = `https://supplier.meesho.com/panel/v3/new/experience/${slug}/support/1`
-        await this.browser.navigate(returnsCategoryUrl)
+        logger.info(`Opening Returns/RTO & Exchange (/support/1)...`)
+        await this.browser.navigate(returnsUrl)
         await this.waitForContent()
         await this.delay(1500)
       }
-
-      const tryOpenIssueInCurrentTab = async (attempts: number): Promise<void> => {
-        for (let attempt = 0; attempt < attempts && !openedIssue; attempt++) {
-          if (attempt % 2 === 0) {
-            await this.browser.clickVisibleLabel(issueLabel)
-          } else {
-            const dom = await this.browser.clickLabelInDom(issueLabel)
-            await this.delay(1500)
-            if (dom.href && !(await issueOpen())) {
-              await this.browser.navigate(dom.href)
-              await this.waitForContent()
-            }
-          }
-          await this.delay(1500)
-          openedIssue = await issueOpen()
-        }
+      for (let attempt = 0; attempt < 3 && !openedIssue; attempt++) {
+        await this.browser.clickByExactText(issueLabel)
+        await this.delay(1500)
+        openedIssue = await issueOpen()
       }
-
-      const selectSubcategoryTab = async (tabs: readonly string[], label: string): Promise<void> => {
-        logger.info(`Return type is ${label}. Selecting ${label} subcategory...`)
-        for (const tab of tabs) {
-          const clicked = await this.browser.clickVisibleLabel(tab)
-          if (clicked) {
-            await this.delay(1000)
-            break
-          }
-        }
-      }
-
-      // Check for subcategory tabs (Customer Return vs Courier Return / RTO)
-      if (isRto) {
-        await selectSubcategoryTab(["Courier Return", "Courier Return (RTO)", "RTO", "RTO Returns"], "Courier Return / RTO")
-      } else {
-        await selectSubcategoryTab(["Customer Return", "Customer Returns"], "Customer Return")
-      }
-
-      await tryOpenIssueInCurrentTab(6)
-
-      // Legacy RTO claims marked with a Customer Return issue code (e.g. "wrong_return")
-      // live on Meesho's Customer Return tab rather than Courier Return; retry that tab
-      // with the exact same issueLabel without substituting another issue code.
-      const isCustomerCategoryCode = ["wrong_return", "missing_items", "damaged_return", "used_product"].includes(
-        this.job.claim.marketplaceIssueCode,
-      )
-      if (!openedIssue && isRto && isCustomerCategoryCode) {
-        await selectSubcategoryTab(["Customer Return", "Customer Returns"], "Customer Return")
-        await tryOpenIssueInCurrentTab(4)
-      }
-
-      if (!openedIssue) {
-        const pickedByAi = await this.tryAiControlFallback(
-          "select_issue_category",
-          `Open issue category matching "${issueLabel}"`,
-          'button, a, [role="button"], [role="listitem"], [role="tab"]',
-        )
-        if (pickedByAi) {
-          await this.delay(1500)
-          openedIssue = await issueOpen()
-        }
+      const issuePageId = MEESHO_ISSUE_PAGE_IDS[this.job.claim.marketplaceIssueCode]
+      if (!openedIssue && issuePageId) {
+        logger.info(`Opening the issue page directly (/support/1/${issuePageId})...`)
+        await this.browser.navigate(`${returnsUrl}/${issuePageId}`)
+        await this.waitForContent()
+        await this.delay(1500)
+        openedIssue = await issueOpen()
       }
     }
     if (!openedIssue) {
-      const href = await this.browser.evaluate<string>(`window.location.href`)
-      const rtoHint =
-        /rto|courier/i.test(this.job.claim.returnType || "") && this.job.claim.marketplaceIssueCode === "wrong_return"
-          ? " Note: this RTO claim still carries Customer Return issue 'wrong_return' (verify if it needs 'wrong_barcode_rto')."
-          : ""
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        checkpoint: "category_open_failed",
-        manualActionReason: `The Meesho issue page for "${issueLabel}" did not open (page: ${href}). An operator must navigate to the right category by hand.${rtoHint}`,
-      }
+      const href = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
+      return retryLater("category_open_failed", `The Meesho issue page for "${issueLabel}" did not open (page: ${href}).`)
     }
 
     await this.reportCheckpoint("category_opened", `Opened Meesho issue category: ${issueLabel}.`)
     logger.info("Clicking 'Raise a Ticket'...")
     let openedForm = false
     const subOrderInputSelector = 'input[placeholder*="Sub Order" i], input[placeholder*="suborder" i], input[name*="suborder" i], input[name*="sub_order" i], input[id*="suborder" i], input[id*="sub_order" i]'
-    for (let attempt = 0; attempt < 6 && !openedForm; attempt++) {
-      if (attempt % 2 === 0) {
-        await this.browser.clickVisibleLabel("Raise a Ticket")
-      } else {
-        await this.browser.clickLabelInDom("Raise a Ticket")
-      }
+    for (let attempt = 0; attempt < 3 && !openedForm; attempt++) {
+      await this.browser.clickByExactText("Raise a Ticket")
       await this.delay(1500)
       openedForm = await this.browser.evaluate<boolean>(`Boolean(document.querySelector(${JSON.stringify(subOrderInputSelector)}))`)
     }
@@ -721,12 +694,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       }
     }
     if (!openedForm) {
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        checkpoint: "raise_ticket_form_missing",
-        manualActionReason: "The Meesho Raise a Ticket form did not open. An operator must open it in the browser window, then run this claim again.",
-      }
+      return retryLater("raise_ticket_form_missing", "The Meesho Raise a Ticket form did not open.")
     }
 
     // Step 6: Fill the Claim Form
@@ -735,13 +703,29 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     // Sub-order ID / Order ID input
     const hasSubOrderInput = await this.waitForSelector(subOrderInputSelector, 12000)
     if (!hasSubOrderInput) {
-      const blockedScreenshot = path.join(this.workDir, `login-required-job-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(blockedScreenshot)
+      return retryLater("sub_order_box_missing", "The Meesho claim form has no Sub Order Number box (the page may not have loaded, or the session ended).")
+    }
+
+    // The page the bot opened decides the issue, so the form's "Issue" box must name this claim's issue: a renumbered
+    // /support/1/<id> must never file it under another one.
+    const issueShown = await this.browser.evaluate<string>(`
+      (() => {
+        const label = Array.from(document.querySelectorAll('label')).find((el) => /^\\s*issue\\b/i.test(el.textContent || ''));
+        const scope = label && (label.closest('div[class*="field"], div[class*="form"], div[class*="item"], div, section') || label.parentElement);
+        const button = scope && (scope.querySelector('button[aria-haspopup="listbox"], button[aria-expanded], [role="combobox"]') || scope.querySelector('button'));
+        return button ? (button.textContent || '').trim().replace(/\\s+/g, ' ') : '';
+      })()
+    `).catch(() => "")
+    if (String(issueShown || "").toLowerCase() !== issueLabel.toLowerCase()) {
+      if (!issueShown) return retryLater("issue_unconfirmed", `The Meesho claim form did not show its Issue box, so "${issueLabel}" could not be confirmed. Nothing was filed.`)
+      const shot = path.join(this.workDir, `issue-mismatch-meesho-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
       return {
         success: false,
         stage: "manual_intervention_required",
-        screenshotPath: blockedScreenshot,
-        manualActionReason: "Meesho claim form is not open. Finish the supplier login in the browser window, then run this claim again.",
+        checkpoint: "issue_mismatch",
+        screenshotPath: shot,
+        manualActionReason: `The Meesho claim form opened for issue "${issueShown}", not "${issueLabel}". Nothing was filed; file this claim by hand.`,
       }
     }
 
@@ -808,7 +792,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       }
     }
 
-    // Packet condition: Meesho uses a listbox dropdown labelled "State of the packet". packetState is the verified claim condition (fail-fast above).
+    // Packet condition: Meesho uses a listbox dropdown labelled "State of the packet". packetState is Intact or Tampered (the default).
     let packetSelected = false
     for (let attempt = 0; attempt < 3 && !packetSelected; attempt++) {
       packetSelected = await this.browser.evaluate<boolean>(`
@@ -833,18 +817,9 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       if (!packetSelected) await this.delay(1000)
     }
     if (!packetSelected) {
-      const shot = path.join(this.workDir, `packet-state-job-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      logger.warn(`Could not select packet state '${packetState}' on the Meesho form.`)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        checkpoint: "packet_state_unselected",
-        screenshotPath: shot,
-        manualActionReason: `Meesho did not accept packet state "${packetState}". Pick Intact or Tampered in the open browser, then run this claim again.`,
-      }
+      return retryLater("packet_state_unselected", `Meesho did not accept packet state "${packetState}".`)
     }
-    logger.info(`Selected packet state: ${packetState}.`)
+    logger.info(`Selected packet state: ${packetState}${packetNote}.`)
 
     // Callback Number (ported from the legacy filer): an empty callback field can
     // keep the portal's Submit disabled, stalling an otherwise valid claim. The
@@ -890,7 +865,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       }
     }
 
-    await this.reportCheckpoint("details_filled", "Filled Sub Order, AWB, Packet ID, and Packet State.")
+    await this.reportCheckpoint("details_filled", `Filled Sub Order, AWB, Packet ID, and Packet State ${packetState}${packetNote}.`)
 
     // Evidence Media Upload (Images & Video)
     const allFiles = Array.from(this.evidenceFilesMap.values()).flat()
@@ -909,6 +884,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     const inputIds = await this.browser.evaluate<string[]>(`Array.from(document.querySelectorAll('input[type="file"]')).map((el) => el.id).filter(Boolean)`)
     const attachedFiles = new Set<string>()
     const verifications: MeeshoUploadVerification[] = []
+    let badEvidence = false // a missing or unacceptable file fails the same way on every run, so it is never retried
     logger.info(`Attaching evidence to ${inputIds.length} Meesho upload boxes with portal-ack verification.`)
     for (let index = 0; index < inputIds.length; index++) {
       const rawId = inputIds[index]
@@ -946,6 +922,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         }
         // No evidence mapped to this mandatory box: do not guess and do not retry blindly.
         fail("no evidence file mapped to this upload box")
+        badEvidence = true
         continue
       }
       // Unpacking-video gate (ported from the legacy filer): Meesho accepts only
@@ -971,6 +948,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         }
         if (gateFailure) {
           fail(`unpacking video rejected before upload (${path.basename(gateFailure.f)}): ${gateFailure.reason}`)
+          badEvidence = true
           continue
         }
       }
@@ -978,6 +956,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       const localBad = chosen.map((f) => ({ f, check: checkMeeshoEvidenceFileLocal(f) })).find((c) => !c.check.ok)
       if (localBad) {
         fail(`local file rejected for ${localBad.f}: ${localBad.check.reason}`)
+        badEvidence = true
         continue
       }
       // Single attach attempt: no blind repeats when the outcome is uncertain.
@@ -1032,12 +1011,15 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     }
     const failures = verifications.filter((v) => !v.ok)
     if (failures.length) {
-      // Mandatory attachments unverified: never report `prepared`. Keep the
-      // browser open (manual_intervention_required holds it) for operator recovery.
-      const shot = path.join(this.workDir, `upload-unverified-job-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
+      // Mandatory attachments unverified: never report `prepared`. A portal upload hiccup is retried; a bad file
+      // goes to a person.
       const summary = summarizeMeeshoUploadFailures(failures)
       const verified = verifications.filter((v) => v.ok).length
+      if (!badEvidence) {
+        return retryLater("evidence_upload_unverified", `Meesho did not acknowledge ${failures.length} mandatory attachment(s) (${verified}/${verifications.length} verified). Failed: ${summary}. Nothing was filed.`)
+      }
+      const shot = path.join(this.workDir, `upload-unverified-job-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
       logger.warn(`Meesho evidence unverified (${failures.length}/${verifications.length} boxes): ${summary}.`)
       return {
         success: false,
@@ -1047,43 +1029,33 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       }
     }
     if (!verifications.length) {
-      const shot = path.join(this.workDir, `no-upload-boxes-job-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        manualActionReason: "Meesho showed no file-upload boxes on the claim form. Open the form in the browser, then run this claim again.",
-      }
+      return retryLater("upload_boxes_missing", "Meesho showed no file-upload boxes on the claim form.")
     }
 
     await this.reportCheckpoint("evidence_uploaded", `Verified ${verifications.length} evidence upload(s) on Meesho form.`)
 
-    if (description) {
-      const descReady = await this.browser.evaluate<boolean>(`
-        (() => {
-          const areas = Array.from(document.querySelectorAll('textarea'));
-          // Visibility filter (ported from the legacy filer): hidden template
-          // textareas must not swallow the description. Fall back to the last
-          // textarea only when none is visible.
-          const isVisible = (el) => el.offsetParent !== null
-            && el.getAttribute('aria-hidden') !== 'true'
-            && el.getAttribute('tabindex') !== '-1';
-          const visible = areas.filter(isVisible);
-          const target = visible[visible.length - 1] || areas[areas.length - 1];
-          if (!target) return false;
-          target.id = 'return-claim-description';
-          return true;
-        })()
-      `)
-      if (descReady) {
-        logger.info("Entering claim description...")
-        await this.humanType("#return-claim-description", description)
-        await this.delay(300)
-      }
+    const descReady = await this.browser.evaluate<boolean>(`
+      (() => {
+        const areas = Array.from(document.querySelectorAll('textarea'));
+        // Visibility filter (ported from the legacy filer): hidden template
+        // textareas must not swallow the description. Fall back to the last
+        // textarea only when none is visible.
+        const isVisible = (el) => el.offsetParent !== null
+          && el.getAttribute('aria-hidden') !== 'true'
+          && el.getAttribute('tabindex') !== '-1';
+        const visible = areas.filter(isVisible);
+        const target = visible[visible.length - 1] || areas[areas.length - 1];
+        if (!target) return false;
+        target.id = 'return-claim-description';
+        return true;
+      })()
+    `)
+    logger.info("Entering claim description...")
+    if (!descReady || !(await this.humanType("#return-claim-description", description))) {
+      return retryLater("description_not_taken", "The Meesho Description box did not take the claim description.")
     }
-
-    await this.reportCheckpoint("description_filled", "Entered dynamic claim description.")
+    await this.delay(300)
+    await this.reportCheckpoint("description_filled", "Entered the claim description.")
 
     // Step 7: Capture Prepared Screenshot (safe no-op if surface hidden)
     const prepScreenshot = path.join(this.workDir, `prepared-meesho-job-${this.job.jobId}.png`)
@@ -1126,11 +1098,13 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
           .filter((text) => text.length > 8)
           .slice(0, 3)
       `)
-      const disabledShot = path.join(this.workDir, `submit-disabled-job-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(disabledShot)
       const meeshoSays = Array.isArray(fieldErrors) ? fieldErrors.join(" | ") : ""
       const emptyList = Array.isArray(emptyFields) ? emptyFields.join(", ") : "none found"
-      logger.warn(`Meesho kept Submit disabled. ${meeshoSays ? `Meesho says: ${meeshoSays}` : `Empty fields: ${emptyList}`}`)
+      // Disabled with no message from Meesho is a page that has not settled; a message is Meesho refusing the claim.
+      if (!meeshoSays) return retryLater("submit_disabled", `Meesho kept Submit disabled. Empty fields: ${emptyList}.`)
+      const disabledShot = path.join(this.workDir, `submit-disabled-job-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(disabledShot)
+      logger.warn(`Meesho kept Submit disabled. Meesho says: ${meeshoSays}`)
       if (detectMeeshoEarlyBlocker(meeshoSays)) {
         return {
           success: false,
@@ -1143,9 +1117,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         success: false,
         stage: "manual_intervention_required",
         screenshotPath: disabledShot,
-        manualActionReason: meeshoSays
-          ? `Meesho blocked this claim: ${meeshoSays.slice(0, 400)}`
-          : `Meesho kept Submit disabled. Empty fields: ${emptyList}. Finish the form in the open browser.`,
+        manualActionReason: `Meesho blocked this claim: ${meeshoSays.slice(0, 400)}`,
       }
     }
 
@@ -1155,13 +1127,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     // stops, so only an auto-submit run (no approval) must have this record before it may press Submit.
     const submitRecorded = await this.reportCheckpoint("submitting_clicked", "Pressing Submit on the Meesho form; a retry must not file it again.")
     if (action !== "submit" && !submitRecorded) {
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        checkpoint: "submit_not_recorded",
-        screenshotPath: prepScreenshot,
-        manualActionReason: "The server did not confirm the submit step, so Submit was not pressed. Retry this claim.",
-      }
+      return retryLater("submit_not_recorded", "The server did not confirm the submit step, so Submit was not pressed.")
     }
     logger.info(`Submitting Meesho ticket (Job #${this.job.jobId})...`)
     let submitted = await this.browser.evaluate<boolean>(meeshoSubmitClickScript()).catch(() => false)
@@ -1196,20 +1162,23 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
 
     // Extract Ticket ID BEFORE taking the post-submit screenshot so an OS window surface error
     // can never drop a confirmed ticket ID after Submit was already clicked.
-    const known = new Set(ticketsBefore)
+    // Tickets listed before Submit (the account's recent ones, a Reclaim's earlier one) are never this claim's.
+    const known = new Set<string>([...seenBefore, ...ticketsBefore.map((row) => row.ticketId)])
     for (const value of [this.job.claim.subOrderId, this.job.claim.orderNumber, this.job.claim.trackingId, this.job.claim.packetId]) {
       for (const digits of String(value || "").match(/\d{8,25}/g) || []) known.add(digits)
     }
     let extractedTicketId = ""
     const started = Date.now()
     while (!extractedTicketId && Date.now() - started < 16000) {
-      const confirmation = await this.browser.evaluate<{ href: string; text: string }>(`
+      const confirmation = await this.browser.evaluate<{ href: string; text: string; cells?: number }>(`
         ({
           href: window.location.href || '',
-          text: (document.body && document.body.innerText) || ''
+          text: (document.body && document.body.innerText) || '',
+          cells: document.querySelectorAll('td').length
         })
-      `).catch(() => ({ href: "", text: "" }))
-      extractedTicketId = extractTicketIdFromConfirmation(confirmation.href, confirmation.text, known)
+      `).catch(() => ({ href: "", text: "", cells: 0 }))
+      // A ticket list names other sub orders' tickets: only a /ticket/<id> address is read there, the search finds ours.
+      extractedTicketId = extractTicketIdFromConfirmation(confirmation.href, confirmation.cells ? "" : confirmation.text, known)
       if (!extractedTicketId) await this.delay(1000)
     }
     const formStillOpen = await this.browser.evaluate<boolean>(`Boolean(document.querySelector(${JSON.stringify(subOrderInputSelector)}))`).catch(() => false)
@@ -1224,29 +1193,14 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         manualActionReason: `Meesho kept the claim form open with errors: ${formErrors.slice(0, 3).join(" | ").slice(0, 400)}`,
       }
     }
+    // This claim's ticket is one My Tickets now lists for this sub order under this issue that it did not list before.
+    let newTickets: string[] = []
     if (!extractedTicketId && !formStillOpen) {
-      await this.browser.navigate(supportUrl)
-      await this.waitForContent()
-      const { ids: after, rows: afterRows } = await this.readSupportTicketsSnapshot(6000)
-      // Exact ticket ID matching: confirm the ticket row actually corresponds to this order/AWB
-      const matchedByOrder = ticketForSubmittedClaim(afterRows, ticketsBefore, [
-        this.job.claim.subOrderId,
-        this.job.claim.orderNumber,
-        this.job.claim.trackingId,
-        this.job.claim.packetId,
-      ], this.job.claim.subOrderId)
-      if (matchedByOrder) {
-        extractedTicketId = matchedByOrder
-      } else if (ticketsBefore.length === 0 && after.length === 1 && !known.has(after[0])) {
-        // Zero-prior ticket account fallback: exactly 1 new ticket appeared on a clean account
-        extractedTicketId = after[0]
-      } else if (after.length > 0) {
-        logger.warn(
-          `Meesho shows tickets [${after.join(", ")}], but none matched order references ` +
-          `[${[this.job.claim.subOrderId, this.job.claim.orderNumber, this.job.claim.trackingId].filter(Boolean).join(", ")}]. ` +
-          `Refusing to associate unverified ticket ID.`
-        )
+      for (let attempt = 0; attempt < 3 && !newTickets.length; attempt++) {
+        if (attempt) await this.delay(5000)
+        newTickets = sameIssue((await this.searchTicketsForSubOrder(ticketsUrl, subOrderId)) || []).map((row) => row.ticketId).filter((id) => !known.has(id))
       }
+      if (newTickets.length === 1) extractedTicketId = newTickets[0]
     }
     await this.browser.captureScreenshot(confScreenshot)
 
@@ -1256,9 +1210,11 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         stage: "manual_intervention_required",
         checkpoint: "ticket_id_missing",
         screenshotPath: confScreenshot,
-        manualActionReason: formErrors.length
-          ? `Meesho did not raise the ticket: ${formErrors.slice(0, 3).join(" | ")}`
-          : "Meesho form closed but no ticket matching this order/AWB was verified on the portal. Check the open browser or My Tickets before retrying.",
+        manualActionReason: newTickets.length > 1
+          ? `Meesho lists ${newTickets.length} new tickets (${newTickets.join(", ")}) for sub order ${subOrderId} under "${issueLabel}" after Submit. Check which one is this claim's on My Tickets; none was recorded.`
+          : formErrors.length
+            ? `Meesho did not raise the ticket: ${formErrors.slice(0, 3).join(" | ")}`
+            : `Meesho form closed but My Tickets showed no new ticket for sub order ${subOrderId}. Check the open browser or My Tickets before retrying.`,
       }
     }
 
@@ -1628,42 +1584,19 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
   }
 
   /**
-   * Reads support ticket IDs and table rows from /support, switching briefly to the
-   * "My Tickets" tab when the default Help view has no inline ticket table.
+   * This sub order's rows on My Tickets (newest first), or null when Meesho's search did not take effect in 2 tries.
+   * seen collects the unfiltered list's ticket IDs.
    */
-  private async readSupportTicketsSnapshot(waitMs: number): Promise<{ ids: string[]; rows: string[][] }> {
-    let ids = await this.readRecentTicketIds(Math.min(waitMs, 2500))
-    let rows = await this.readTicketTableRows()
-    if (!ids.length && !rows.length) {
-      const switchedToMyTickets = await this.browser.evaluate<boolean>(`
-        (() => {
-          const target = Array.from(document.querySelectorAll('a, button, [role="tab"], div, span'))
-            .find((el) => /^\\s*my tickets\\s*$/i.test(el.textContent || '') && el.getBoundingClientRect().width > 0);
-          if (!target || typeof target.click !== 'function') return false;
-          target.click();
-          return true;
-        })()
-      `).catch(() => false)
-      if (switchedToMyTickets) {
-        ids = await this.readRecentTicketIds(waitMs)
-        rows = await this.readTicketTableRows()
+  private async searchTicketsForSubOrder(ticketsUrl: string, subOrderId: string, seen?: Set<string>): Promise<MeeshoTicketRow[] | null> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await this.browser.navigate(ticketsUrl)
+      await this.waitForContent()
+      const result = await this.browser.evaluate<{ applied: boolean; rows: MeeshoTicketRow[]; seen?: string[] }>(meeshoTicketSearchScript(subOrderId)).catch(() => null)
+      if (result?.applied && Array.isArray(result.rows)) {
+        for (const id of result.seen || []) seen?.add(id)
+        return result.rows
       }
     }
-    return { ids, rows }
-  }
-
-  /** Reads the numeric ticket IDs in Meesho's "Recently raised tickets" table on the Support page. */
-  private async readRecentTicketIds(timeoutMs: number): Promise<string[]> {
-    const maxPolls = Math.max(1, Math.ceil(timeoutMs / 1000))
-    for (let poll = 0; poll < maxPolls; poll++) {
-      const ids = await this.browser.evaluate<string[]>(`
-        Array.from(document.querySelectorAll('tr td'))
-          .map((td) => (td.textContent || '').trim())
-          .filter((text) => /^\\d{9,15}$/.test(text))
-      `)
-      if (ids && ids.length) return ids
-      if (poll < maxPolls - 1) await this.delay(1000)
-    }
-    return []
+    return null
   }
 }
