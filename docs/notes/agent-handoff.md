@@ -4538,6 +4538,11 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not run locally:** the DB-gated tests (CI runs them); the new desktop against the live portal (the warehouse runs it after updating).
 - **Open:** correct the 25 records with the operator route after deploy (list verified 2026-12-08); claim 796 (FMPR1011720846) is Not Approved on Flipkart (missing front-view image), reopenable within 7 days.
 - **The next agent must not:** store a Flipkart Claim ID as the ticket; take an Incident ID from another claim's panel or minute; overwrite a stored Incident ID automatically.
+- **Done 2026-12-08, about 14:40 UTC:**
+  - The 25 desktop-filed Flipkart records (claims 776–821, jobs 795–819) were corrected to their Incident IDs through `POST /api/claims/:id/flipkart-incident`. For each one the job, the follow-up and the Return Register were verified afterwards.
+  - All 228 Flipkart tickets are now `IN…` Incident IDs.
+  - The warehouse is still on 1.3.56 (heartbeat at 14:49 UTC) until someone clicks Update. Until then its new Flipkart filings record the Claim ID, and the next ticket check corrects it.
+
 ### 2026-12-08, Claude Code (Opus 5.5), Meesho filing on the live Supplier Panel: exact navigation, ticket search by sub order, short descriptions, Tampered default (`desktop-app` 1.3.59 + `web-app` + `mobile-app` v1.0.176)
 - **Why:** the owner asked why the Meesho claims fail, and for the desktop to file Meesho claims end to end: choose the reason ("I have received wrong return", "Item/s are missing in my return", "I have received a wrong barcoded package in RTO"), write a short, clear description, upload the evidence, submit, and store the ticket ID. Owner decisions (AskUserQuestion, 2026-12-08):
   - **Parcel condition:** "Tampered everywhere". This replaces the morning rule that the condition had to be picked, with no default.
