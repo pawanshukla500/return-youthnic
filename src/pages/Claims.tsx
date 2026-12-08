@@ -6,7 +6,6 @@ import {
   CLAIM_STATUS_LABELS,
   CLAIM_STATUS_TONES,
   type AccountOption,
-  type AutomationAgent,
   type AutomationJob,
   type ClaimAgentDecision,
   type ClaimDetail,
@@ -15,7 +14,6 @@ import {
   type ClaimScanSearchRow,
   type ClaimStatus,
   type ClaimTemplate,
-  type MarketplaceCredential,
   type MeeshoClaimDraft,
 } from "../types"
 import { DataTable, Icon, MarketplaceBadge, Modal, Badge } from "../ui"
@@ -35,6 +33,7 @@ import {
 import { useWorkspace } from "../workspace"
 import { useLiveChanges } from "../live"
 import { ClaimsOverview } from "./claims/ClaimsOverview"
+import { DesktopAutomationTab } from "./claims/DesktopAutomation"
 
 const NEXT_STATUSES: Record<ClaimStatus, ClaimStatus[]> = {
   pending_evidence: [],
@@ -421,6 +420,13 @@ function ClaimDetailModal({
   const [ticketInput, setTicketInput] = useState("")
   const [tracking, setTracking] = useState(false)
   const [teaching, setTeaching] = useState(false)
+  const [packetSaving, setPacketSaving] = useState(false)
+  const [packetSaved, setPacketSaved] = useState("")
+  // Saving removes the focused Intact/Tampered button: focus moves to the confirmation, which is announced.
+  const packetStatusRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (packetSaved) packetStatusRef.current?.focus()
+  }, [packetSaved])
 
   const copyText = (val: string, key: string) => {
     if (!val) return
@@ -447,8 +453,8 @@ function ClaimDetailModal({
       })
       .catch((err: Error) => setError(err.message))
 
-    // Fetch matching automation job
-    api<{ rows: AutomationJob[] }>(`/api/automation/jobs?search=${claimId}`)
+    // Fetch matching automation job (search never matched a claim id, so ask by claimId)
+    api<{ rows: AutomationJob[] }>(`/api/automation/jobs?claimId=${claimId}`)
       .then((d) => {
         const matching = d.rows.find((j) => j.claimId === claimId)
         if (matching) setAutomationJob(matching)
@@ -534,6 +540,21 @@ function ClaimDetailModal({
     }
   }
 
+  const savePacketState = async (packetState: "Intact" | "Tampered") => {
+    if (!window.confirm(`Record the parcel of claim #${claimId} as ${packetState}?`)) return
+    setPacketSaving(true)
+    setError("")
+    try {
+      await api(`/api/claims/${claimId}/packet-state`, { method: "POST", body: JSON.stringify({ packetState }) })
+      setPacketSaved(packetState)
+      load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to record the parcel condition.")
+    } finally {
+      setPacketSaving(false)
+    }
+  }
+
   const handleManualResolve = async () => {
     const ticket = manualClaimRef.trim()
     if (!ticket || !claim) return
@@ -613,6 +634,10 @@ function ClaimDetailModal({
   const purgedMedia = claim.media.filter((m) => m.purgedAt)
   const evidencePurged = activeMedia.length === 0 && purgedMedia.length > 0
   const keepsEvidence = claim.marketplace.toLowerCase() === "ajio"
+  // Meesho needs Intact or Tampered; the bot never guesses it (owner decision 2026-12-08).
+  const needsPacketState = /meesho/i.test(claim.marketplace) && (!claim.packetState || claim.packetState === "Unknown")
+  const packetBlocked = !canApprove ? "Only a supervisor or administrator can record the parcel condition." : packetSaving ? "Saving the parcel condition…" : ""
+  const jobRetryable = automationJob?.stage === "failed" || automationJob?.stage === "manual_intervention_required"
   const manualTicketBlocked = !canApprove ? "Only a supervisor or administrator can record a ticket ID." : !manualClaimRef.trim() ? "Enter the ticket ID from the marketplace portal." : ""
 
   return (
@@ -767,6 +792,34 @@ function ClaimDetailModal({
               )}
             </div>
           </div>
+
+          {needsPacketState && (
+            <div className="claim-manual-ticket">
+              <div>
+                <strong>📦 Parcel condition not recorded</strong>
+                <p>Meesho asks whether the parcel arrived Intact or Tampered, and the bot will not guess. Check the unboxing video, then choose.</p>
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                {(["Intact", "Tampered"] as const).map((state) => (
+                  <button
+                    key={state}
+                    type="button"
+                    className="btn secondary"
+                    disabled={Boolean(packetBlocked)}
+                    title={packetBlocked || `Record the parcel as ${state}`}
+                    onClick={() => void savePacketState(state)}
+                  >
+                    {state}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+          {packetSaved && (
+            <div ref={packetStatusRef} role="status" tabIndex={-1} style={{ background: "#ecfdf5", padding: "10px 14px", borderRadius: 6, fontSize: 13, color: "#065f46" }}>
+              ✅ Parcel recorded as {packetSaved}.{jobRetryable ? " Use Retry Automation below so the claim bot files with it." : ""}
+            </div>
+          )}
 
           {/* Filed by hand: the ticket ID moves the claim to Claim Submitted and starts tracking it */}
           {canEnterManualTicket(claim.status) && (
@@ -1914,260 +1967,6 @@ function ManualRequiredTab({ onResolved }: { onResolved: () => void }) {
             onResolved()
           }}
         />
-      )}
-    </div>
-  )
-}
-
-type JobFilter = "all" | "active" | "manual" | "not_eligible" | "completed"
-
-const JOB_FILTERS: { id: JobFilter; label: string }[] = [
-  { id: "all", label: "All" },
-  { id: "active", label: "In progress" },
-  { id: "manual", label: "Needs manual action" },
-  { id: "not_eligible", label: "Not eligible (manual)" },
-  { id: "completed", label: "Filed" },
-]
-
-function jobMatchesFilter(job: AutomationJob, filter: JobFilter): boolean {
-  if (filter === "all") return true
-  if (filter === "not_eligible") return job.stage === "not_eligible"
-  if (filter === "manual") return job.stage === "manual_intervention_required" || job.stage === "failed"
-  if (filter === "completed") return job.stage === "completed"
-  return !["not_eligible", "manual_intervention_required", "failed", "completed"].includes(job.stage)
-}
-
-function jobStageLabel(stage: string): string {
-  if (stage === "not_eligible") return "not eligible · manual"
-  return stage
-}
-
-function DesktopAutomationTab() {
-  const [agents, setAgents] = useState<AutomationAgent[]>([])
-  const [jobs, setJobs] = useState<AutomationJob[]>([])
-  const [credentials, setCredentials] = useState<MarketplaceCredential[]>([])
-  const [loading, setLoading] = useState(true)
-  const [selectedJob, setSelectedJob] = useState<AutomationJob | null>(null)
-  const [jobFilter, setJobFilter] = useState<JobFilter>("all")
-  const shownJobs = jobs.filter((job) => jobMatchesFilter(job, jobFilter))
-
-  const loadData = () => {
-    setLoading(true)
-    Promise.all([
-      api<{ agents: AutomationAgent[] }>("/api/automation/agents"),
-      api<{ rows: AutomationJob[] }>("/api/automation/jobs"),
-      api<{ credentials: MarketplaceCredential[] }>("/api/automation/credentials"),
-    ])
-      .then(([a, j, c]) => {
-        setAgents(a.agents)
-        setJobs(j.rows)
-        setCredentials(c.credentials)
-      })
-      .finally(() => setLoading(false))
-  }
-
-  useEffect(() => {
-    loadData()
-    const timer = setInterval(loadData, 8000)
-    return () => clearInterval(timer)
-  }, [])
-
-  if (loading && !agents.length) return <Loading label="Loading desktop automation dashboard…" />
-
-  return (
-    <div style={{ display: "grid", gap: 24 }}>
-      {/* Agents Overview Card */}
-      <section className="panel">
-        <div className="panel-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-          <div>
-            <h2>Connected 24/7 Desktop Claim Processing Bots</h2>
-            <p>Always-on background automation bot running on the server PC processing marketplace claims</p>
-          </div>
-          <button className="btn secondary small" onClick={loadData}>↻ Refresh</button>
-        </div>
-
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 16, margin: "16px 0" }}>
-          {agents.length === 0 ? (
-            <div style={{ padding: 20, textAlign: "center", background: "#f8fafc", borderRadius: 8, gridColumn: "1 / -1" }}>
-              <p style={{ margin: 0, color: "var(--muted)" }}>
-                No desktop bots currently connected. Run the 24/7 claim bot on the server PC (<code>npm run bot</code> or double-click <code>START-BOT.bat</code>).
-              </p>
-            </div>
-          ) : (
-            agents.map((ag) => (
-              <div key={ag.id} style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 14, background: ag.status === "online" ? "#f0fdf4" : "#fff" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong>{ag.agentName}</strong>
-                  <Badge tone={ag.status === "online" ? "success" : ag.status === "busy" ? "warning" : "neutral"}>
-                    {ag.status}
-                  </Badge>
-                </div>
-                <div style={{ fontSize: 12, color: "var(--muted)", marginTop: 6 }}>
-                  Host: {ag.hostname} · OS: {ag.platform} · v{ag.version}
-                </div>
-                <div style={{ fontSize: 11, color: "var(--muted)", marginTop: 4 }}>
-                  Last Heartbeat: {new Date(ag.lastHeartbeatAt).toLocaleTimeString("en-IN")}
-                </div>
-              </div>
-            ))
-          )}
-        </div>
-      </section>
-
-      {/* Marketplace Credentials & Settings */}
-      <section className="panel">
-        <div className="panel-head">
-          <div>
-            <h2>Marketplace Portals & Automation Configuration</h2>
-            <p>Seller portal login endpoints, automation modes, and submission approval rules</p>
-          </div>
-        </div>
-
-        <DataTable
-          columns={[
-            {
-              key: "marketplaceName",
-              header: "Marketplace",
-              render: (row) => <MarketplaceBadge name={row.marketplaceName} />,
-            },
-            { key: "accountName", header: "Account Name", render: (row) => <strong>{row.accountName}</strong> },
-            {
-              key: "portalUrl",
-              header: "Portal Endpoint",
-              render: (row) => <span style={{ fontSize: 12, fontFamily: "monospace" }}>{row.portalUrl}</span>,
-            },
-            { key: "usernameMasked", header: "Portal Username", render: (row) => row.usernameMasked || "—" },
-            {
-              key: "automationMode",
-              header: "Browser Mode",
-              render: (row) => (
-                <span className="badge neutral">{row.automationMode}</span>
-              ),
-            },
-            {
-              key: "requireApprovalBeforeSubmit",
-              header: "Approval Required",
-              render: (row) => (
-                <Badge tone={row.requireApprovalBeforeSubmit ? "warning" : "neutral"}>
-                  {row.requireApprovalBeforeSubmit ? "Yes (Pre-Approval)" : "Direct Submit"}
-                </Badge>
-              ),
-            },
-          ]}
-          rows={credentials}
-          rowKey={(row) => String(row.id)}
-        />
-      </section>
-
-      {/* Automation Jobs Queue */}
-      <section className="panel">
-        <div className="panel-head">
-          <div>
-            <h2>Automated Claims Processing Queue</h2>
-            <p>Live marketplace submission tasks and execution status. Orders the marketplace refuses are never claimed; they wait under “Not eligible” for a manual check.</p>
-          </div>
-        </div>
-
-        <div role="tablist" aria-label="Filter claim bot jobs" style={{ display: "flex", flexWrap: "wrap", gap: 8, margin: "4px 0 12px" }}>
-          {JOB_FILTERS.map((filter) => {
-            const count = jobs.filter((job) => jobMatchesFilter(job, filter.id)).length
-            return (
-              <button
-                key={filter.id}
-                type="button"
-                role="tab"
-                aria-selected={jobFilter === filter.id}
-                className={jobFilter === filter.id ? "btn primary small" : "btn secondary small"}
-                onClick={() => setJobFilter(filter.id)}
-              >
-                {filter.label} ({count})
-              </button>
-            )
-          })}
-        </div>
-
-        <DataTable
-          columns={[
-            {
-              key: "stage",
-              header: "Stage",
-              render: (row) => (
-                <Badge
-                  tone={
-                    row.stage === "completed"
-                      ? "success"
-                      : row.stage === "failed"
-                        ? "danger"
-                        : row.stage === "not_eligible" || row.stage === "manual_intervention_required"
-                          ? "warning"
-                          : row.stage === "prepared"
-                            ? "purple"
-                            : "blue"
-                  }
-                >
-                  {jobStageLabel(row.stage)}
-                </Badge>
-              ),
-            },
-            { key: "marketplace", header: "Marketplace", render: (row) => <MarketplaceBadge name={row.marketplace} /> },
-            { key: "trackingId", header: "AWB / Order", render: (row) => <div><strong>{row.trackingId}</strong><small style={{ display: "block", color: "var(--muted)" }}>{row.orderNumber}</small></div> },
-            { key: "claimReason", header: "Reason", render: (row) => row.claimReason },
-            {
-              key: "marketplaceClaimId",
-              header: "Marketplace Ref ID",
-              render: (row) => (row.marketplaceClaimId ? <span style={{ fontFamily: "monospace", fontWeight: 700, color: "#065f46" }}>{row.marketplaceClaimId}</span> : "—"),
-            },
-            { key: "attempts", header: "Attempts", render: (row) => `${row.attempts}/${row.maxAttempts}` },
-            {
-              key: "actions",
-              header: "",
-              render: (row) => (
-                <button className="btn secondary small" onClick={() => setSelectedJob(row)}>
-                  Inspect Job
-                </button>
-              ),
-            },
-          ]}
-          rows={shownJobs}
-          rowKey={(row) => String(row.id)}
-        />
-      </section>
-
-      {/* Job Details Modal */}
-      {selectedJob && (
-        <Modal onClose={() => setSelectedJob(null)} wide>
-          <div className="modal-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-            <h2>Automation Job #{selectedJob.id} · {selectedJob.marketplace}</h2>
-            <button className="btn-icon" onClick={() => setSelectedJob(null)}><Icon name="close" /></button>
-          </div>
-          <div className="modal-body" style={{ display: "grid", gap: 16 }}>
-            <div style={{ background: "#f8fafc", padding: 14, borderRadius: 8, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-              <div><strong>Stage:</strong> {selectedJob.stage}</div>
-              <div><strong>Order:</strong> {selectedJob.orderNumber}</div>
-              <div><strong>AWB:</strong> {selectedJob.trackingId}</div>
-              <div><strong>Marketplace Claim ID:</strong> {selectedJob.marketplaceClaimId || "Pending"}</div>
-            </div>
-
-            {selectedJob.manualActionReason && (
-              <div style={{ background: "#fef3c7", padding: 12, borderRadius: 6, color: "#92400e" }}>
-                ⚠️ <strong>Intervention reason:</strong> {selectedJob.manualActionReason}
-              </div>
-            )}
-
-            <div>
-              <h4>Execution Timeline & Agent Logs</h4>
-              <div style={{ background: "#0f172a", color: "#e2e8f0", padding: 12, borderRadius: 6, maxHeight: 200, overflowY: "auto", fontFamily: "monospace", fontSize: 12 }}>
-                {selectedJob.logs.map((l, i) => (
-                  <div key={i} style={{ marginBottom: 4 }}>
-                    <span style={{ color: "#94a3b8" }}>[{l.timestamp.split("T")[1]?.slice(0, 8)}]</span>{" "}
-                    <span style={{ color: l.level === "error" ? "#f87171" : "#34d399" }}>[{l.level.toUpperCase()}]</span>{" "}
-                    {l.message}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </Modal>
       )}
     </div>
   )

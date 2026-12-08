@@ -1312,6 +1312,49 @@ async function lockScopedClaim(
   return result.rows[0]
 }
 
+/**
+ * C5: record the Meesho parcel condition a claim was saved without. packet_state_snapshot is what the desktop's job
+ * bundle reads; Unknown is never accepted, so the desktop never files on a guessed condition.
+ */
+export async function setClaimPacketState(
+  db: pg.Pool,
+  actor: Actor,
+  scope: AccountScope,
+  claimId: number,
+  value: unknown,
+): Promise<{ marketplaceId: number; packetState: string }> {
+  const packetState = normalizeMeeshoPacketState(value)
+  if (packetState === "Unknown") throw new ServiceError(400, "Choose Intact or Tampered.")
+  const client = await db.connect()
+  try {
+    await client.query("BEGIN")
+    const params: unknown[] = [claimId]
+    const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
+    const found = await client.query(
+      `SELECT c.marketplace_id, c.packet_state_snapshot, COALESCE(m.name, '') AS marketplace
+       FROM claims c LEFT JOIN marketplaces m ON m.id = c.marketplace_id
+       WHERE c.id = $1 AND ${scopeCondition}
+       FOR UPDATE OF c`,
+      params,
+    )
+    const row = found.rows[0]
+    if (!row) throw new ServiceError(404, "Claim not found.")
+    if (!/meesho/i.test(String(row.marketplace))) throw new ServiceError(409, "Parcel condition is recorded for Meesho claims only.")
+    await client.query(`UPDATE claims SET packet_state_snapshot = $2, updated_at = now() WHERE id = $1`, [claimId, packetState])
+    await auditClaimChange(client, actor.id, "claim.packet_state_set", String(claimId), {
+      from: String(row.packet_state_snapshot || ""),
+      to: packetState,
+    })
+    await client.query("COMMIT")
+    return { marketplaceId: Number(row.marketplace_id), packetState }
+  } catch (error) {
+    await client.query("ROLLBACK")
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
 export async function addClaimMedia(
   db: pg.Pool,
   actor: Actor,

@@ -4481,3 +4481,50 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not run:** a real Submit on either account (the post-Submit page is unseen); the VB account (separate sign-in); the native Windows adapter on this form; a video upload on the live form.
 - **Open for the owner:** (1) the trial claims need one Myntra VB and one Myntra EJ return captured on the phone (label + 4 or more photos + video); none is waiting on the server today. Then a yes per claim. (2) The filer ticks Myntra's declaration on each claim. (3) Do not add `myntra vb,myntra ej` to `CLAIM_AUTOMATION_MARKETPLACES` until both trials have their tickets checked on the SPF page and the warehouse PC runs 1.3.54 or newer: the live Myntra credentials have approval off, so jobs would be filed with no human step.
 - **The next agent must not:** add Myntra to `CLAIM_AUTOMATION_MARKETPLACES` before the two trials; take a ticket from the SPF list that is not this Order Line ID's row; read eligibility from anything but the claim box; press Save Progress; file "own product" or "Partial Return" claims without the extra field the form asks for.
+
+### 2026-12-08, Claude Code (Opus 5.5), fully automatic Meesho and Flipkart: auto login, one active desktop, status view, parcel condition (`desktop-app` 1.3.55 + `web-app` 1.3.56 + `mobile-app`)
+- **Why:** the owner asked for Meesho and Flipkart claims to be filed and their ticket IDs stored with no routine human step, one PC at a time, with login, worker and claim status visible in the web app. Owner decisions (AskUserQuestion, 2026-12-08):
+  - **Login:** the desktop presses Log in itself, and a person steps in only for a captcha or a code. This reverses the 4 Dec fill-only rule.
+  - **Flipkart `wrong_barcode_rto`:** files as Main Product, "I received a wrong product".
+  - **Meesho parcel condition:** required in the phone app, never defaulted.
+- **Found in production (read-only, console API):**
+  - Meesho filed nothing from 1 to 7 Dec. The phone sent parcel condition `Unknown` by default, and the desktop rightly refuses to file on it. Jobs 787–794 (claims 802–809) are held.
+  - 5 Flipkart RTO jobs stopped `issue_type_unmapped`: 796, 803, 806, 814, 819.
+  - Job 797 stopped on the description typing race, which was fixed in 1.3.53.
+  - The warehouse agent went offline at 07:27 UTC mid-job 817, most likely because the PC slept.
+- **Changed (`desktop-app` 1.3.55, PR #165):**
+  - `portal-login.ts`: fills the login and presses Log in / Next. It holds for a person on a captcha or one-time code (detected by page structure, then by words), and holds on a refused password, kept as a fingerprint so a corrected password is still tried. At most 2 unattended presses per panel per 30 min, persisted.
+  - Heartbeat (`agent-client.ts`, contract C1): status, job, version, per-panel state and last error, with local paths scrubbed.
+  - `powerSaveBlocker` keeps Windows from suspending the bot.
+  - The operator sign-in is cleared only on 401/403.
+  - Evidence downloads use the agent media route.
+  - `completeJob` retries; an unacknowledged ticket is held with its number (`job-progress.ts`).
+  - Flipkart: RTO mapping; transient stops before Submit return `failed` (queued again).
+  - Meesho: a ticket listed for this exact sub-order is recorded (`ticket_recovered`). After Submit, the new ticket for this exact item is taken, never a sibling's (`ticketForSubmittedClaim`).
+  - Ticket checks sign in again with the latest filing's login (memory only).
+- **Changed (`web-app` 1.3.56, PR #166):**
+  - Single active desktop (C3) for poll, follow-ups and claim-agent pending, under an advisory lock.
+  - `GET /api/automation/agents` gains `active` and scoped panels.
+  - New routes: `GET /api/automation/jobs/:id/media/:mediaId` (agent key) and `POST /api/claims/:id/packet-state` (Supervisor/Admin, audited).
+  - Job list `claimStatus` and `leaseExpiresAt`; log levels; approval resets attempts; operator-task dedupe.
+  - Claims → Desktop automation status view (`src/pages/claims/DesktopAutomation.tsx`).
+- **Changed (`mobile-app`, PR #164):** the Meesho State of the Packet picker starts on Select…, and a claim cannot be saved until Intact or Tampered is chosen. A claim already filed is exempt.
+- **Ran:**
+  - `desktop-app` (with #163 merged in): `npm run typecheck`, `npm run build` and `npm run desktop:build` exit 0. `npm test`: 1,556 tests, 1,462 pass, 0 fail, 94 skipped. After the last Meesho fix, the Meesho suites passed 60/60.
+  - `web-app`: typecheck and build exit 0. `npm test`: 1,548 tests, 1,447 pass, 0 fail, 101 skipped.
+  - Android (offline Gradle, JDK 21): 199 unit tests pass; PR #164 CI including the emulator test is green.
+  - An adversarial review fixed 18 findings in total, each with a mutation check. `/ponytail-review` found one more (the post-Submit Meesho sibling ticket), now fixed.
+- **Not run:**
+  - A live portal login with the new click. It happens on the warehouse once it updates.
+  - Whether Meesho or Flipkart show reCAPTCHA on login.
+  - The DB-gated C3 tests locally; CI runs them.
+- **Open for the owner:**
+  1. Wake the warehouse PC and click Update to 1.3.55. The desktop never installs updates by itself.
+  2. Set the parcel condition (Intact or Tampered, as seen at the bench) on Meesho claims 802–809 in Claims, then press Retry.
+  3. After the update, retry Flipkart jobs 797, 796, 803, 806, 814 and 819, and check 817.
+- **The next agent must not:**
+  - default a Meesho parcel condition to Intact;
+  - let a second desktop lease while another holds a live lease;
+  - record a Meesho ticket whose row names a sibling sub-order;
+  - put a local path or secret in a heartbeat;
+  - bring back fill-only login without the owner's word.

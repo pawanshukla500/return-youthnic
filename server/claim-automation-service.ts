@@ -79,6 +79,8 @@ export type AutomationAgentRow = {
   lastHeartbeatAt: string
   currentTaskInfo: Record<string, unknown>
   isAuthorized: boolean
+  /** C3: this agent may file now (activeFilingAgentId). */
+  active: boolean
 }
 
 export type AutomationJobRow = {
@@ -101,6 +103,8 @@ export type AutomationJobRow = {
   submissionScreenshotPath: string
   manualActionReason: string
   logs: Array<{ timestamp: string; level: string; message: string }>
+  claimStatus: string
+  leaseExpiresAt: string | null
   agentName: string | null
   startedAt: string | null
   completedAt: string | null
@@ -218,6 +222,51 @@ export async function authenticateAutomationAgent(
   return { id: Number(row.id), uuid: String(row.agent_uuid) }
 }
 
+/**
+ * C3, one desktop files at a time: the active agent is the authorized one that holds a live job lease, or is not
+ * offline and sent a heartbeat in the last 90 s, and leased a job most recently. Null when no agent qualifies; then
+ * whoever asks may file.
+ * A live lease qualifies on its own: a paused desktop reports offline, and heartbeats go stale over a server restart,
+ * while the job it leased is still being filed.
+ * An agent holding a live lease ranks first: started_at keeps a re-queued job's first lease time, so without that a
+ * desktop coming back online could outrank the one still filing.
+ */
+export async function activeFilingAgentId(db: pg.Pool | pg.PoolClient): Promise<number | null> {
+  const res = await db.query(
+    `SELECT a.id
+     FROM claim_automation_agents a
+     JOIN claim_automation_jobs j ON j.agent_id = a.id
+     WHERE a.is_authorized = true
+       AND j.started_at IS NOT NULL
+     GROUP BY a.id
+     HAVING bool_or(j.lease_expires_at > now()) OR (a.status <> 'offline' AND a.last_heartbeat_at > now() - INTERVAL '90 seconds')
+     ORDER BY COALESCE(bool_or(j.lease_expires_at > now()), false) DESC, max(j.started_at) DESC, a.id
+     LIMIT 1`,
+  )
+  return res.rows[0] ? Number(res.rows[0].id) : null
+}
+
+export async function isActiveFilingAgent(db: pg.Pool | pg.PoolClient, agentId: number): Promise<boolean> {
+  const active = await activeFilingAgentId(db)
+  return active === null || active === agentId
+}
+
+/** Serializes every filing lease, so two desktops never both find no active agent and lease at once. */
+const FILING_LOCK_SQL = "SELECT pg_advisory_xact_lock(hashtext('claim_automation_filing'))"
+
+/**
+ * C2: a scoped user sees only the panels of their marketplaces, and the job the desktop is on only when it is one of
+ * them. `marketplaceNames` are lower case.
+ */
+export function scopeAgentTaskInfo(info: Record<string, unknown>, marketplaceNames: ReadonlySet<string>): Record<string, unknown> {
+  const { marketplace, activeJobId, panels, ...rest } = info
+  const inScope = (name: unknown) => marketplaceNames.has(String(name ?? "").trim().toLowerCase())
+  const scoped: Record<string, unknown> = { ...rest }
+  if (Array.isArray(panels)) scoped.panels = panels.filter((panel) => inScope((panel as { name?: unknown } | null)?.name))
+  if (inScope(marketplace)) Object.assign(scoped, { marketplace, activeJobId })
+  return scoped
+}
+
 export async function recordAgentHeartbeat(
   db: pg.Pool,
   agentUuid: string,
@@ -236,6 +285,7 @@ export async function recordAgentHeartbeat(
 }
 
 export async function listAutomationAgents(db: pg.Pool): Promise<AutomationAgentRow[]> {
+  const activeId = await activeFilingAgentId(db)
   const res = await db.query(
     `SELECT id, agent_uuid, agent_name, hostname, platform, version,
             CASE
@@ -258,6 +308,8 @@ export async function listAutomationAgents(db: pg.Pool): Promise<AutomationAgent
     lastHeartbeatAt: r.last_heartbeat_at instanceof Date ? r.last_heartbeat_at.toISOString() : String(r.last_heartbeat_at),
     currentTaskInfo: (r.current_task_info || {}) as Record<string, unknown>,
     isAuthorized: Boolean(r.is_authorized),
+    // With no active agent, any live authorized agent may file (the first to poll becomes the active one).
+    active: activeId === null ? Boolean(r.is_authorized) && r.computed_status !== "offline" : Number(r.id) === activeId,
   }))
 }
 
@@ -626,6 +678,7 @@ export async function pollNextAutomationJob(
   const client = await db.connect()
   try {
     await client.query("BEGIN")
+    await client.query(FILING_LOCK_SQL)
 
     // Find agent id
     const agentRes = await client.query(
@@ -648,6 +701,8 @@ export async function pollNextAutomationJob(
            lease_expires_at = NULL,
            last_error = 'Submission lease expired; verify the marketplace portal before retrying.',
            manual_action_reason = 'The desktop lost contact during submission. Verify whether the marketplace created a ticket before retrying.',
+           logs = logs || jsonb_build_array(jsonb_build_object('timestamp', now(), 'level', 'error',
+             'message', 'Submission lease expired; verify the marketplace portal before retrying.')),
            updated_at = now()
        WHERE (stage = 'submitting' OR (stage IN ('downloading_media', 'opening_portal', 'filling_form') AND checkpoint = $1))
          AND lease_expires_at IS NOT NULL
@@ -696,6 +751,10 @@ export async function pollNextAutomationJob(
              WHEN attempts >= max_attempts THEN 'Failed after 3 attempts: Desktop worker lease expired before completion.'
              ELSE manual_action_reason
            END,
+           logs = logs || jsonb_build_array(jsonb_build_object('timestamp', now(), 'level', 'error', 'message', CASE
+             WHEN attempts >= max_attempts THEN 'Failed after 3 attempts: Desktop worker lease expired before completion.'
+             ELSE 'Desktop worker lease expired; queued for retry.'
+           END)),
            updated_at = now()
        WHERE stage IN ('downloading_media', 'opening_portal', 'filling_form')
          AND lease_expires_at IS NOT NULL
@@ -745,7 +804,8 @@ export async function pollNextAutomationJob(
               mc.id,
               'queued',
               CASE WHEN mc.automation_mode = 'headless' THEN 'headless' ELSE 'visible' END,
-              '[{"level":"info","message":"Queued existing eligible claim for desktop automation."}]'::jsonb
+              jsonb_build_array(jsonb_build_object('timestamp', now(), 'level', 'info',
+                'message', 'Queued existing eligible claim for desktop automation.'))
        FROM missing
        LEFT JOIN LATERAL (
          SELECT id, automation_mode
@@ -756,6 +816,12 @@ export async function pollNextAutomationJob(
        ) mc ON true`,
       backfillParams,
     )
+
+    // C3: the housekeeping above runs for any agent; only the active one gets a job.
+    if (!(await isActiveFilingAgent(client, agentId))) {
+      await client.query("COMMIT")
+      return null
+    }
 
     // Select oldest queued job or approved job ready for submission, parking any
     // duplicate already-ticketed jobs iteratively on this single connection.
@@ -862,8 +928,7 @@ export async function pollNextAutomationJob(
             `UPDATE claims SET status = 'manual_action_required', remarks = COALESCE(remarks, '') || '\n' || $2, updated_at = now() WHERE id = $1`,
             [candidate.claim_id, dupReason],
           )
-          await client.query("COMMIT")
-          await client.query("BEGIN")
+          // Same transaction: committing here would release the filing lock mid-poll. The parked row no longer matches.
           continue
         }
       }
@@ -1173,8 +1238,9 @@ export async function updateJobProgress(
         ? (rawReason.startsWith("Failed after ") ? rawReason : `Failed after ${attempts} attempts: ${rawReason}`)
         : data.manualActionReason
 
+    const level = data.stage === "failed" || data.stage === "manual_intervention_required" ? "error" : data.stage === "not_eligible" ? "warn" : "info"
     const newLog = data.logMessage
-      ? JSON.stringify([{ timestamp: new Date().toISOString(), level: "info", message: data.logMessage }])
+      ? JSON.stringify([{ timestamp: new Date().toISOString(), level, message: data.logMessage }])
       : "[]"
 
     const setClauses: string[] = [
@@ -1680,6 +1746,8 @@ export async function approveJobForSubmission(
     await client.query(
       `UPDATE claim_automation_jobs
        SET stage = 'approved',
+           attempts = 0,
+           next_retry_at = NULL,
            updated_at = now(),
            logs = logs || $2::jsonb
        WHERE id = $1`,
@@ -1932,7 +2000,7 @@ export async function resolveManualClaim(
 export async function listAutomationJobs(
   db: pg.Pool,
   scope: AccountScope,
-  filter: { stage?: string; marketplaceId?: number; search?: string; page?: number; pageSize?: number } = {},
+  filter: { stage?: string; marketplaceId?: number; claimId?: number; search?: string; page?: number; pageSize?: number } = {},
 ): Promise<{ rows: AutomationJobRow[]; total: number; page: number; pageSize: number }> {
   const page = Math.max(1, filter.page || 1)
   const pageSize = Math.min(100, Math.max(1, filter.pageSize || 25))
@@ -1950,6 +2018,10 @@ export async function listAutomationJobs(
   if (filter.marketplaceId) {
     params.push(filter.marketplaceId)
     conditions.push(`c.marketplace_id = $${params.length}`)
+  }
+  if (filter.claimId) {
+    params.push(filter.claimId)
+    conditions.push(`j.claim_id = $${params.length}`)
   }
   if (filter.search) {
     params.push(`%${filter.search.trim()}%`)
@@ -1976,7 +2048,7 @@ export async function listAutomationJobs(
             j.stage, j.checkpoint, j.browser_mode, j.attempts, j.max_attempts,
             j.next_retry_at, j.failure_reason,
             j.marketplace_claim_id, j.submission_screenshot_path,
-            j.manual_action_reason, j.logs, a.agent_name,
+            j.manual_action_reason, j.logs, a.agent_name, c.status AS claim_status, j.lease_expires_at,
             j.started_at, j.completed_at, j.created_at, j.updated_at
      FROM claim_automation_jobs j
      JOIN claims c ON c.id = j.claim_id
@@ -2011,6 +2083,8 @@ export async function listAutomationJobs(
     submissionScreenshotPath: String(r.submission_screenshot_path || ""),
     manualActionReason: String(r.manual_action_reason || ""),
     logs: (Array.isArray(r.logs) ? r.logs : []) as AutomationJobRow["logs"],
+    claimStatus: String(r.claim_status || ""),
+    leaseExpiresAt: r.lease_expires_at instanceof Date ? r.lease_expires_at.toISOString() : null,
     agentName: r.agent_name ? String(r.agent_name) : null,
     startedAt: r.started_at instanceof Date ? r.started_at.toISOString() : null,
     completedAt: r.completed_at instanceof Date ? r.completed_at.toISOString() : null,
@@ -3003,7 +3077,7 @@ export async function updateExistingClaimForSubmission(
         await client.query(
           `UPDATE claim_automation_jobs
            SET stage = 'queued',
-               attempts = CASE WHEN stage IN ('failed', 'manual_intervention_required', 'not_eligible') THEN 0 ELSE attempts END,
+               attempts = CASE WHEN stage IN ('failed', 'manual_intervention_required', 'not_eligible', 'prepared', 'approved') THEN 0 ELSE attempts END,
                agent_id = NULL,
                lease_expires_at = NULL,
                next_retry_at = NULL,

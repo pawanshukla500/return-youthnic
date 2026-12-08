@@ -1,11 +1,11 @@
 {
-  "versionCode": 10165,
-  "versionName": "1.0.165",
+  "versionCode": 10173,
+  "versionName": "1.0.173",
   "minRequiredVersionCode": 10001,
-  "sha256": "c1b7347a4e1b742dfc9b06c6409e649ae205b5e44e6757dbef6cb52e32535044",
-  "sizeBytes": 3923012,
-  "notes": "Official Android Release APK for Return Scanning App (v1.0.165). Built from commit 967a48ec73aa6762156816ab0d9c6a9e46be78bf.",
-  "publishedAt": "2026-12-05T06:33:25Z",
-  "downloadUrl": "https://github.com/pawanshukla500/return-youthnic/releases/download/v1.0.165/ReturnScan-v1.0.165.apk",
-  "pageUrl": "https://github.com/pawanshukla500/return-youthnic/releases/tag/v1.0.165"
+  "sha256": "4e211ef92ac5dcc6303d28835f50fbd2461f0a42bb6656fa6a07a6b067f4aaf9",
+  "sizeBytes": 3939403,
+  "notes": "Official Android Release APK for Return Scanning App (v1.0.173). Built from commit 88db063ecd7a2b77e855db8fcfdfc3d18f4b5f36.",
+  "publishedAt": "2026-12-08T09:36:37Z",
+  "downloadUrl": "https://github.com/pawanshukla500/return-youthnic/releases/download/v1.0.173/ReturnScan-v1.0.173.apk",
+  "pageUrl": "https://github.com/pawanshukla500/return-youthnic/releases/tag/v1.0.173"
 }

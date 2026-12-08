@@ -1,7 +1,6 @@
 import type { Express, RequestHandler } from "express"
 import { getPool } from "./db.js"
 import { actorOf, requireAdmin, requireSupervisorOrAdmin, scopeOf, sendError } from "./http.js"
-import { ServiceError } from "./register-service.js"
 import { publishChange } from "./live.js"
 import {
   approveJobForSubmission,
@@ -9,6 +8,7 @@ import {
   completeJobSubmission,
   createOrQueueAutomationJob,
   getJobExecutionBundle,
+  isActiveFilingAgent,
   listAutomationAgents,
   listAutomationJobs,
   getPortalLoginForSetup,
@@ -20,12 +20,22 @@ import {
   resolveClaimScanId,
   retryAutomationJob,
   saveMarketplaceCredential,
+  scopeAgentTaskInfo,
   scopeForAutomationAgent,
   syncClaimTicketToRegister,
   updateExistingClaimForSubmission,
   updateJobProgress,
 } from "./claim-automation-service.js"
-import { createClaim, getClaim, purgeFiledClaimEvidenceFor } from "./claims-service.js"
+import {
+  createClaim,
+  getClaim,
+  getClaimMediaMeta,
+  isEvidenceStorageConfigured,
+  purgeFiledClaimEvidenceFor,
+  setClaimPacketState,
+} from "./claims-service.js"
+import { sendStoredEvidence } from "./evidence-stream.js"
+import { accessibleAccounts, ServiceError } from "./register-service.js"
 import { normalizeMeeshoPacketState } from "./meesho-claims.js"
 import { mountAiMemoryRoutes } from "./ai-memory-routes.js"
 import {
@@ -34,7 +44,7 @@ import {
   recordFollowUpResult,
   type FollowUpOutcome,
 } from "./claim-follow-up-service.js"
-import { pendingBatch, storeDecision } from "./claim-agent/store.js"
+import { budgetFromEnv, pendingBatch, spentUsd, storeDecision } from "./claim-agent/store.js"
 
 function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : ""
@@ -226,6 +236,20 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
     }
   })
 
+  // C5: a supervisor records the Meesho parcel condition (Intact or Tampered) a claim was saved without.
+  app.post("/api/claims/:id/packet-state", requireUser, requireSupervisorOrAdmin, async (req, res, next) => {
+    try {
+      const id = positiveId(req.params.id)
+      if (!id) throw new ServiceError(404, "Claim not found.")
+      const actor = actorOf(req)
+      const result = await setClaimPacketState(getPool(), actor, scopeOf(req), id, (req.body ?? {}).packetState)
+      publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actor.id })
+      res.json({ ok: true, packetState: result.packetState })
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
   // -------------------------------------------------------------------------------------------------------------
   // Windows Desktop EXE Automation Agent Endpoints
   // -------------------------------------------------------------------------------------------------------------
@@ -311,6 +335,26 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
       await authenticateAutomationAgent(getPool(), credentials.uuid, credentials.apiKey, id)
       const bundle = await getJobExecutionBundle(getPool(), id)
       res.json(bundle)
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  // C4: the desktop downloads a leased job's evidence with its agent key; the file must belong to that job's claim.
+  app.get("/api/automation/jobs/:id/media/:mediaId", async (req, res, next) => {
+    try {
+      const id = positiveId(req.params.id)
+      const mediaId = positiveId(req.params.mediaId)
+      if (!id || !mediaId) throw new ServiceError(404, "Media not found.")
+      const db = getPool()
+      const credentials = agentCredentials(req)
+      await authenticateAutomationAgent(db, credentials.uuid, credentials.apiKey, id)
+      const job = await db.query(`SELECT claim_id FROM claim_automation_jobs WHERE id = $1`, [id])
+      const meta = await getClaimMediaMeta(db, await scopeForAutomationAgent(db, credentials.uuid), Number(job.rows[0]?.claim_id), mediaId)
+      if (!isEvidenceStorageConfigured()) {
+        throw new ServiceError(503, "Evidence storage is not configured. Set up Firebase credentials to retrieve media.")
+      }
+      await sendStoredEvidence(req, res, meta)
     } catch (error) {
       sendError(res, error, next)
     }
@@ -410,7 +454,11 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
     try {
       const credentials = agentCredentials(req)
       const db = getPool()
-      await authenticateAutomationAgent(db, credentials.uuid, credentials.apiKey)
+      const agent = await authenticateAutomationAgent(db, credentials.uuid, credentials.apiKey)
+      if (!(await isActiveFilingAgent(db, agent.id))) {
+        res.json({ tickets: [], budget: budgetFromEnv(), spent: await spentUsd(db) })
+        return
+      }
       res.json(await pendingBatch(db, await scopeForAutomationAgent(db, credentials.uuid), Number(req.query.limit) || 5))
     } catch (error) {
       sendError(res, error, next)
@@ -435,9 +483,14 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
   // Admin & Supervisor Operations (Dashboard, Jobs, Credentials, Approvals)
   // -------------------------------------------------------------------------------------------------------------
 
-  app.get("/api/automation/agents", requireUser, requireSupervisorOrAdmin, async (_req, res, next) => {
+  app.get("/api/automation/agents", requireUser, requireSupervisorOrAdmin, async (req, res, next) => {
     try {
+      const scope = scopeOf(req)
       const agents = await listAutomationAgents(getPool())
+      if (!scope.all) {
+        const names = new Set((await accessibleAccounts(getPool(), scope)).map((account) => account.name.toLowerCase()))
+        for (const agent of agents) agent.currentTaskInfo = scopeAgentTaskInfo(agent.currentTaskInfo, names)
+      }
       res.json({ agents })
     } catch (error) {
       sendError(res, error, next)
@@ -450,6 +503,7 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
       const result = await listAutomationJobs(getPool(), scopeOf(req), {
         stage: text(q.stage) || undefined,
         marketplaceId: positiveId(q.marketplaceId) || undefined,
+        claimId: positiveId(q.claimId) || undefined,
         search: text(q.search) || undefined,
         page: positiveId(q.page) || 1,
         pageSize: positiveId(q.pageSize) || 25,

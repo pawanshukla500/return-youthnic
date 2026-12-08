@@ -2,6 +2,7 @@ import type pg from "pg"
 import { accountCondition, type AccountScope } from "./access.js"
 import { auditClaimChange, claimTransitionError, isValidStatus, updateClaimStatus, type ClaimStatus } from "./claims-service.js"
 import { ServiceError, type Actor } from "./register-service.js"
+import { isActiveFilingAgent } from "./claim-automation-service.js"
 import { nextEligibleCheckAt } from "./nightly-window.js"
 
 /**
@@ -711,6 +712,12 @@ export async function leaseNextDueFollowUp(
            updated_at = now()
        WHERE stage = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at < now()`,
     )
+
+    // C3: ticket checks drive the same supplier browser, so only the active filing desktop gets one.
+    if (!(await isActiveFilingAgent(client, agentId))) {
+      await client.query("COMMIT")
+      return null
+    }
 
     const params: unknown[] = []
     const scopeCondition = accountCondition(scope, "c.marketplace_id", params)

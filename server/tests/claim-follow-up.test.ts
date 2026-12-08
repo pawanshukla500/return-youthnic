@@ -355,12 +355,22 @@ test("a ticket that cannot be found is retried, then stopped like a failure", ()
 type Captured = { sql: string; params: unknown[] }
 
 function fakeDb(
-  options: { agentAuthorized?: boolean; due?: Record<string, unknown> | null; lease?: Record<string, unknown> | null; claim?: Record<string, unknown> } = {},
+  options: {
+    agentAuthorized?: boolean
+    due?: Record<string, unknown> | null
+    lease?: Record<string, unknown> | null
+    claim?: Record<string, unknown>
+    activeAgentId?: number
+  } = {},
 ) {
   const queries: Captured[] = []
   const client = {
     query: async (sql: string, params: unknown[] = []) => {
       queries.push({ sql, params })
+      // The single-worker check (C3): which agent files now; none unless the test says so.
+      if (/JOIN claim_automation_jobs j ON j\.agent_id = a\.id/.test(sql)) {
+        return { rows: options.activeAgentId ? [{ id: options.activeAgentId }] : [], rowCount: options.activeAgentId ? 1 : 0 }
+      }
       // The manual status change's scoped claim read.
       if (options.claim && /FROM claims c WHERE c\.id = \$1/.test(sql)) return { rows: [options.claim], rowCount: 1 }
       if (/FROM claim_automation_agents/.test(sql)) {
@@ -468,6 +478,17 @@ test("an unauthorized agent leases nothing", async () => {
   const db = fakeDb({ agentAuthorized: false, due: { id: 9 } })
   assert.equal(await leaseNextDueFollowUp(db.pool, "agent-uuid", allAccounts), null)
   assert.equal(matching(db.queries, /FOR UPDATE OF f SKIP LOCKED/).length, 0)
+})
+
+test("only the active filing desktop leases a ticket check (C3)", async () => {
+  const due = { id: 9, claim_id: 4, marketplace_claim_id: "SYN-77", account_name: "SYN-acct", marketplace: "Meesho" }
+  const other = fakeDb({ due, activeAgentId: 12 })
+  assert.equal(await leaseNextDueFollowUp(other.pool, "agent-uuid", allAccounts), null)
+  assert.equal(matching(other.queries, /f\.next_check_at <= now\(\)/).length, 0, "the queue is not read for another desktop")
+  assert.equal(matching(other.queries, /SET stage = 'scheduled',/).length, 1, "expired leases are still recovered")
+  assert.equal(other.queries.at(-1)?.sql, "COMMIT")
+  const self = fakeDb({ due, activeAgentId: 11 })
+  assert.equal((await leaseNextDueFollowUp(self.pool, "agent-uuid", allAccounts))?.followUpId, 9)
 })
 
 test("an idle queue leases nothing and still commits", async () => {
