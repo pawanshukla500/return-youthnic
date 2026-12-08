@@ -87,9 +87,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
     private var selectedIssueCode = ClaimMarketplaceConfig.MEESHO_ISSUES[0].code
     private var selectedIssueLabel = ClaimMarketplaceConfig.MEESHO_ISSUES[0].label
-    // Parcel condition options: operator-observed shipment state, never assumed. "Unknown" is the Select… placeholder.
-    private val packetStates = ClaimMarketplaceConfig.PACKET_STATES
+    // State of the Packet options of the marketplace on screen (applyFlipkartChrome sets them and the spinner's adapter):
+    // Meesho starts on Tampered, Ajio on its Select… placeholder (Unknown).
+    private var packetStates: List<Pair<String, String>> = emptyList()
     private var selectedPacketState = "Unknown"
+    // The state the operator picked and the return it was picked for (returnKey; blank: none was loaded). Saved with the
+    // screen, so one Android recreates (process death, a uiMode, locale or font-scale change) puts it back on that return.
+    private var packetPick: String? = null
+    private var packetPickReturn = ""
 
     // Captured evidence files keyed by fieldKey
     private data class CapturedFile(
@@ -275,6 +280,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        packetPick = savedInstanceState?.getString(STATE_PACKET_PICK)
+        packetPickReturn = savedInstanceState?.getString(STATE_PACKET_PICK_RETURN).orEmpty()
         binding = ActivityClaimCaptureBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
@@ -285,6 +292,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
         setupMarketplaceDropdown()
         setupListeners()
         applyMarketplaceUi(selectedMarketplace, rebuildDefaultCards = true)
+        // A restored pick shows at once; the lookup keeps it on its return or judges another return afresh.
+        packetPick?.let { pick ->
+            val restoredIdx = packetStates.indexOfFirst { it.first == ClaimMarketplaceConfig.packetStateFor(selectedMarketplace, pick) }
+            if (restoredIdx >= 0) {
+                selectedPacketState = packetStates[restoredIdx].first
+                binding.spinnerStateOfPacket.setSelection(restoredIdx, false)
+            }
+        }
 
         restoreEvidenceDraft()
         observeQueuedUploads()
@@ -381,16 +396,18 @@ class ClaimCaptureActivity : AppCompatActivity() {
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
-        // State of the Packet: operator-observed condition, never assumed.
-        binding.spinnerStateOfPacket.adapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_dropdown_item,
-            packetStates.map { it.second }
-        )
-        binding.spinnerStateOfPacket.setSelection(0)
+        // State of the Packet: its options and adapter follow the marketplace (applyFlipkartChrome). Its own restore would
+        // land after a fast lookup and put back the wrong marketplace's position; the saved packetPick is used instead.
+        binding.spinnerStateOfPacket.isSaveEnabled = false
         binding.spinnerStateOfPacket.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
-                selectedPacketState = packetStates.getOrNull(position)?.first ?: "Unknown"
+                val picked = packetStates.getOrNull(position)?.first ?: "Unknown"
+                // The code moves the spinner only to the state it has just set, so any other state is the operator's pick.
+                if (picked != selectedPacketState) {
+                    packetPick = picked
+                    packetPickReturn = lookupData?.let { ClaimPayload.returnKey(it) }.orEmpty()
+                }
+                selectedPacketState = picked
                 // Change only the state line, so a description the operator already edited is kept.
                 ClaimMarketplaceConfig.withPacketState(binding.etClaimContent.text?.toString().orEmpty(), selectedPacketState)
                     ?.let { binding.etClaimContent.setText(it) }
@@ -656,9 +673,20 @@ class ClaimCaptureActivity : AppCompatActivity() {
             binding.tvPacketIdHelp.visibility = View.VISIBLE
             binding.tvLabelClaimTitle.visibility = View.VISIBLE
             binding.layoutClaimTitle.visibility = View.VISIBLE
-            // Keep the spinner in step with the submitted value when switching back to a packet marketplace.
-            val stateIdx = packetStates.indexOfFirst { it.first == selectedPacketState }
-            if (stateIdx >= 0) binding.spinnerStateOfPacket.setSelection(stateIdx, false)
+            val options = ClaimMarketplaceConfig.packetStatesFor(spec)
+            if (options != packetStates) {
+                // New options start on their first (Meesho: Tampered), so a Meesho default never carries over to Ajio.
+                packetStates = options
+                selectedPacketState = options.first().first
+                binding.spinnerStateOfPacket.adapter = ArrayAdapter(
+                    this,
+                    android.R.layout.simple_spinner_dropdown_item,
+                    options.map { it.second }
+                )
+            }
+            // A state these options lack (the hidden marketplaces' Unknown) becomes the first; the spinner shows the value sent.
+            selectedPacketState = ClaimMarketplaceConfig.packetStateFor(spec, selectedPacketState)
+            binding.spinnerStateOfPacket.setSelection(packetStates.indexOfFirst { it.first == selectedPacketState }, false)
         }
         renderMissingComponentSelector()
     }
@@ -833,6 +861,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
         val sameReturn = ClaimPayload.sameReturn(lookupData, data)
         val keepEvidence = sameReturn || (lookupData == null && ClaimPayload.isReturn(evidenceReturnKey, data))
         val droppedEvidence = if (keepEvidence) 0 else clearCapturedEvidence()
+        val pick = packetPick?.takeIf { ClaimPayload.packetPickIsFor(packetPickReturn, lookupData, data) }
         lookupData = data
         if (ClaimMarketplaceConfig.isTwoSection(selectedMarketplace)) {
             selectedMissingLabels = data.missingItems
@@ -940,14 +969,16 @@ class ClaimCaptureActivity : AppCompatActivity() {
         binding.etAwbNumber.setText(resolvedAwb)
         binding.etPacketId.setText(resolvedPacketId)
 
-        // The same parcel restored after Android killed the app keeps the pick the operator already made.
-        val restoredPick = keepEvidence && selectedPacketState != "Unknown"
-        if (!sameReturn && !restoredPick) {
-            // A different parcel is judged afresh: its saved claim's state, else Select…, never the previous return's.
-            val savedPacketIdx = packetStates.indexOfFirst { it.first.equals(existing?.packetState, ignoreCase = true) }.coerceAtLeast(0)
-            selectedPacketState = packetStates[savedPacketIdx].first
-            binding.spinnerStateOfPacket.setSelection(savedPacketIdx, false)
+        // The operator's own pick for this parcel wins: made before it loaded, or before Android recreated the screen. A
+        // different parcel is judged afresh: its saved claim's state, else Tampered (Ajio: Select…), never the previous
+        // return's.
+        if (pick != null || !sameReturn) {
+            selectedPacketState = ClaimMarketplaceConfig.packetStateFor(selectedMarketplace, pick ?: existing?.packetState)
+            val savedPacketIdx = packetStates.indexOfFirst { it.first == selectedPacketState }
+            if (savedPacketIdx >= 0) binding.spinnerStateOfPacket.setSelection(savedPacketIdx, false)
         }
+        packetPick = pick
+        packetPickReturn = ClaimPayload.returnKey(data)
 
         // Pre-select existing claim issue (or detected scan issue) when loading a new return/marketplace
         if (!sameReturn || marketplaceChanged) {
@@ -1677,10 +1708,6 @@ class ClaimCaptureActivity : AppCompatActivity() {
             showMessage("Select at least one missing component for the Flipkart claim.")
             return false
         }
-        ClaimMarketplaceConfig.packetStateBlockMessage(selectedMarketplace, selectedPacketState, lookupData?.existingClaim?.status)?.let {
-            showMessage(it)
-            return false
-        }
         // The claim carries the looked-up return's details, so the form must show a return the server found. When it
         // does not (the lookup failed, or the sub order was changed), look it up now and let the operator check it.
         if (ClaimPayload.confirmedLookup(lookupData, subOrder, awb) == null) {
@@ -1756,7 +1783,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             subOrderId = formOrder,
             awb = binding.etAwbNumber.text?.toString()?.trim().orEmpty(),
             packetId = if (isFlipkart) "NA" else binding.etPacketId.text?.toString()?.trim().orEmpty().ifBlank { "NA" },
-            packetState = if (isFlipkart || ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) || ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) "Unknown" else selectedPacketState,
+            packetState = if (isFlipkart || ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) || ClaimMarketplaceConfig.isMyntraSection(selectedMarketplace)) "Unknown" else ClaimMarketplaceConfig.packetStateFor(selectedMarketplace, selectedPacketState),
             issueCode = selectedIssueCode,
             issueLabel = selectedIssueLabel,
             title = if (isFlipkart) "$selectedIssueLabel - Order $formOrder".take(200) else binding.etClaimTitle.text?.toString()?.trim().orEmpty(),
@@ -1771,11 +1798,6 @@ class ClaimCaptureActivity : AppCompatActivity() {
         if (isFlipkart && selectedIssueCode == "missing_items" && selectedMissingComponents().isEmpty()) {
             showStep(1)
             showMessage("Select at least one missing component for the Flipkart missing-items claim.")
-            return
-        }
-        ClaimMarketplaceConfig.packetStateBlockMessage(selectedMarketplace, form.packetState, lookupData?.existingClaim?.status)?.let {
-            showStep(1)
-            showMessage(it)
             return
         }
         if (form.content.length > 2000) {
@@ -2022,6 +2044,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
         Snackbar.make(binding.root, msg, Snackbar.LENGTH_LONG).show()
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        packetPick?.let {
+            outState.putString(STATE_PACKET_PICK, it)
+            outState.putString(STATE_PACKET_PICK_RETURN, packetPickReturn)
+        }
+    }
+
     override fun onDestroy() {
         super.onDestroy()
     }
@@ -2048,6 +2078,10 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
         /** The one key [lookupOrder] orders return lookups under. */
         private const val LOOKUP = "return_lookup"
+
+        /** Saved-state keys of [packetPick] and [packetPickReturn]. */
+        private const val STATE_PACKET_PICK = "state_packet_pick"
+        private const val STATE_PACKET_PICK_RETURN = "state_packet_pick_return"
 
         private const val MAX_IMAGE_BYTES = 25L * 1024L * 1024L
         private const val MAX_VIDEO_BYTES = 200L * 1024L * 1024L

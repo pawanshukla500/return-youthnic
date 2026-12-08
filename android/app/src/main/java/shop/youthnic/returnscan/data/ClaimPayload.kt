@@ -93,6 +93,14 @@ object ClaimPayload {
     fun sameReturn(previous: ClaimReturnLookup?, next: ClaimReturnLookup): Boolean =
         previous != null && isReturn(returnKey(previous), next)
 
+    /**
+     * True when a State of the packet the operator picked for [pickReturnKey] ([returnKey]; blank when no return was
+     * loaded) belongs to [next], the return a lookup loads over [previous]: it was picked for that return (also on a
+     * screen Android recreated), or before any return was loaded. Another return is judged afresh.
+     */
+    fun packetPickIsFor(pickReturnKey: String, previous: ClaimReturnLookup?, next: ClaimReturnLookup): Boolean =
+        isReturn(pickReturnKey, next) || (pickReturnKey.isBlank() && previous == null)
+
     /** The SKU a claim names: the looked-up return's first item, master SKU first. Blank without a lookup. */
     fun sku(lookup: ClaimReturnLookup?): String {
         val item = lookup?.items?.firstOrNull() ?: return ""

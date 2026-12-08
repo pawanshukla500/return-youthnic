@@ -314,6 +314,22 @@ class ClaimPayloadTest {
     }
 
     @Test
+    fun theOperatorsParcelStatePickStaysOnlyOnTheReturnItWasPickedFor() {
+        val other = lookup.copy(subOrderId = "SYN-SUB-2", awb = "SYN-AWB-0002", trackingNumber = "SYN-AWB-0002")
+        val key = ClaimPayload.returnKey(lookup)
+        // Picked for this return: kept when it loads again, also on a recreated screen where nothing is loaded yet.
+        assertTrue(ClaimPayload.packetPickIsFor(key, lookup, lookup))
+        assertTrue(ClaimPayload.packetPickIsFor(key, null, lookup))
+        assertTrue(ClaimPayload.packetPickIsFor(key, null, lookup.copy(subOrderId = " syn-sub-1 ")))
+        // Never carried to another return, loaded over it or onto a recreated screen.
+        assertFalse(ClaimPayload.packetPickIsFor(key, lookup, other))
+        assertFalse(ClaimPayload.packetPickIsFor(key, null, other))
+        // Picked before any return was loaded: it is for the first return that loads, never for one loaded later.
+        assertTrue(ClaimPayload.packetPickIsFor("", null, lookup))
+        assertFalse(ClaimPayload.packetPickIsFor("", other, lookup))
+    }
+
+    @Test
     fun theClaimScreenDropsEvidenceWhenALookupLoadsAnotherReturn() {
         // The screen cannot be inflated in a unit test, so read its source: before a lookup replaces lookupData, the
         // evidence captured for the old return is checked and, for another return, deleted.
