@@ -25,6 +25,12 @@ describe("follow-up execution bundle", () => {
     assert.equal(bundle.portalUrl, "https://supplier.meesho.com/panel/v2/new/returns/claims")
   })
 
+  it("carries the claim's tracking ID when the server sends one (Flipkart reads Incident ID tickets by it)", () => {
+    assert.equal(bundle.claim.trackingId, "")
+    const withTracking = followUpExecutionBundle({ claimId: 42, marketplace: "Flipkart", accountName: "SYN", portalUrl: "", trackingId: "SYN-FMPR0000000001" })
+    assert.equal(withTracking.claim.trackingId, "SYN-FMPR0000000001")
+  })
+
   it("carries no evidence, because a status check uploads nothing", () => {
     assert.deepEqual(bundle.evidenceFiles, [])
   })

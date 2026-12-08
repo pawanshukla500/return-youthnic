@@ -338,6 +338,19 @@ export const SAFETY_CHECKS_SCRIPT = `/*fk:safety*/(async () => {
     return out;
   })()`
 
+/**
+ * Closes a "Raise New SPF Claim" panel left open by an earlier run; true once none is open. A page change does not close
+ * it, and while it is open it keeps the keyboard focus, so the SPF search typed into its description (seen live 2026-12-07).
+ */
+export const CLOSE_CLAIM_PANEL_SCRIPT = `/*fk:close-panel*/(() => {
+    const title = Array.from(document.querySelectorAll('*')).find((e) => e.childElementCount === 0 && (e.textContent || '').trim() === 'Raise New SPF Claim' && e.offsetParent !== null);
+    if (!title) return true;
+    const header = title.closest('[class*="HeaderArea"]');
+    const close = document.querySelector('[data-testid$="claim-drawer-button"]') || (header && header.querySelector('button'));
+    if (close) close.click();
+    return false;
+  })()`
+
 /** The "Quantity Affected" stepper: `step` 0 reads the number, +1/-1 presses + or - first (no-op when disabled). */
 export function quantityScript(step: 0 | 1 | -1): string {
   return `/*fk:quantity*/(() => {
@@ -423,9 +436,15 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       logger.warn(`Flipkart Job #${this.job.jobId}: ${reason}`)
       return { success: false, stage, screenshotPath: shot, checkpoint, manualActionReason: reason }
     }
+    if (!(await this.closeClaimPanel())) {
+      return stop("claim_panel_stuck", "A Raise New SPF Claim panel from an earlier claim would not close. Close it in the open browser, then retry this claim.")
+    }
 
     // Step 1: one SPF claim per return. A claim Flipkart already holds for this tracking ID is never raised again.
     const existingText = await this.searchSpfClaims(trackingId)
+    if (existingText === null) {
+      return stop("spf_search_unsettled", `Flipkart's SPF Claims search for tracking ID ${trackingId} did not settle, so it is not known whether a claim exists. Retry this claim.`)
+    }
     const existing = readFlipkartSpfSearch(existingText)
     if (existing.found === "unreadable") {
       return stop("spf_page_unreadable", "The Flipkart SPF Claims page did not load its status counts. Retry this claim.")
@@ -574,13 +593,21 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     const confScreenshot = path.join(this.workDir, `submitted-flipkart-${this.job.jobId}.png`)
     await this.browser.captureScreenshot(confScreenshot)
     const postUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
-    const found = extractFlipkartIncidentId(postUrl, await this.pageText(), claim.orderNumber)
+    const postText = await this.pageText()
+    // The live panel answers a filed claim with "Claim Submitted Successfully" and no ID (seen 2026-12-07).
+    const confirmed = /claim submitted successfully/i.test(postText)
+    const found = extractFlipkartIncidentId(postUrl, postText, claim.orderNumber)
     // An ID that was already on the page before Submit belongs to an earlier claim.
     const fromPage = found && found !== shownBefore ? found : null
     // The SPF Claims list searched by this tracking ID (empty before Submit) names the new claim's Claim ID, which is
     // what the ticket follow-up searches by; the page's own message is the fallback.
-    const listText = await this.searchSpfClaims(trackingId)
-    const fromList = readFlipkartSpfSearch(listText).found === "one" ? findFlipkartClaimIdInList(listText, claim.subOrderId) : null
+    // A new claim can take a few seconds to reach the list, so it is read up to three times.
+    let fromList: string | null = null
+    for (let attempt = 0; attempt < 3 && !fromList; attempt++) {
+      if (attempt) await this.delay(10000)
+      const listText = await this.searchSpfClaims(trackingId)
+      fromList = listText && readFlipkartSpfSearch(listText).found === "one" ? findFlipkartClaimIdInList(listText, claim.subOrderId) : null
+    }
     const incidentId = fromList || fromPage
 
     if (incidentId) {
@@ -601,7 +628,9 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       stage: "manual_intervention_required",
       screenshotPath: confScreenshot,
       checkpoint: "ticket_id_missing",
-      manualActionReason: `Flipkart SPF claim was submitted for ${trackingId}, but its Claim ID could not be read. Search the tracking ID on the SPF Claims page and record the Claim ID.`,
+      manualActionReason: confirmed
+        ? `Flipkart confirmed the SPF claim for ${trackingId} ("Claim Submitted Successfully"), but its Claim ID could not be read. Search the tracking ID on the SPF Claims page and record the Claim ID.`
+        : `Submit was pressed for ${trackingId}, but Flipkart showed no confirmation and its Claim ID was not found on the SPF Claims list. Check the SPF Claims page before filing it again.`,
     }
   }
 
@@ -609,10 +638,16 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     return this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
   }
 
-  /** The SPF Claims page (Processing list) searched by tracking ID; returns its text once the search has settled. */
-  private async searchSpfClaims(trackingId: string): Promise<string> {
+  /**
+   * The SPF Claims page (Processing list) searched by tracking ID: its text once the search has settled on it, "" when
+   * the page or its search box is not there, and null when the search never settled, so no caller reads another
+   * search's counts as this tracking ID's.
+   */
+  private async searchSpfClaims(trackingId: string): Promise<string | null> {
     await this.browser.navigate(flipkartSpfClaimUrl(""))
     if (!(await this.waitForSelector(SPF_SEARCH_INPUT, 15000))) return ""
+    // Never type the search while a claim panel holds the focus: it would land in that claim's description.
+    if (!(await this.closeClaimPanel())) return ""
     // The whole account's counts, once loaded: a search result only counts when it differs from them.
     let unsearched = ""
     for (let i = 0; i < 15 && readFlipkartSpfSearch(unsearched).found === "unreadable"; i++) {
@@ -627,12 +662,22 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       await this.delay(1000)
       const text = await this.pageText()
       const applied = await this.browser.evaluate<boolean>(`/*fk:search-applied*/decodeURIComponent(location.hash).includes(${JSON.stringify(trackingId)})`).catch(() => false)
-      // Two equal reads after the search reached the URL and the counts changed: they are this tracking ID's counts.
-      if (applied && text === last && text !== unsearched && readFlipkartSpfSearch(text).found !== "unreadable") return text
+      // Two equal reads after the search reached the URL: they are this tracking ID's counts once they differ from the
+      // whole account's, or when both say "no claims" (an account with none at all).
+      const search = readFlipkartSpfSearch(text)
+      if (applied && text === last && search.found !== "unreadable" && (text !== unsearched || search.found === "none")) return text
       last = text
     }
-    // Same counts as the whole account (an account with no claims at all), or the page never settled.
-    return last
+    return null
+  }
+
+  /** Closes a leftover claim panel, waiting up to about 5 s; false when it stays open. */
+  private async closeClaimPanel(): Promise<boolean> {
+    for (let i = 0; i < 6; i++) {
+      if (await this.browser.evaluate<boolean>(CLOSE_CLAIM_PANEL_SCRIPT).catch(() => false)) return true
+      await this.delay(800)
+    }
+    return false
   }
 
   /** Attaches files one at a time to a form section's file box; each must end as exactly one new picture. */
@@ -666,11 +711,14 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
   /**
    * Reads one SPF claim on the SPF Claims page. A search by claim ID puts it in exactly one status bucket (the
    * bucket's own words are the status); an approved or not-approved claim's details panel adds the amount or
-   * Flipkart's reason.
+   * Flipkart's reason. The search finds a Claim ID or a tracking ID but never an "IN…" Incident ID (checked live
+   * 2026-12-07), so a ticket recorded as an Incident ID is read by its claim's tracking ID when the server sent one.
    */
   async checkClaimStatus(marketplaceClaimId: string): Promise<ClaimStatusCheckResult> {
     const claimId = (marketplaceClaimId || "").trim()
     if (!claimId) return { supported: true, statusText: "", note: "Empty Flipkart claim reference; nothing to read." }
+    const trackingId = (this.job.claim?.trackingId || "").trim()
+    const byTracking = !/^\d{20,25}$/.test(claimId) && Boolean(trackingId)
     try {
       // The Seller Hub is one page app: until the search for this claim has run, the cards show the previous claim's
       // or the whole account's counts. A reading counts only with this claim on the page, or with every count at 0.
@@ -678,7 +726,10 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
         const search = readFlipkartSpfSearch(t)
         return search.found === "none" || (search.found !== "unreadable" && t.includes(claimId))
       }
-      let text = await this.openSpfPage(flipkartSpfClaimUrl(claimId), searched)
+      const read = (): Promise<string | null> => byTracking ? this.searchSpfClaims(trackingId) : this.openSpfPage(flipkartSpfClaimUrl(claimId), searched)
+      const unsettled: ClaimStatusCheckResult = { supported: true, statusText: "", note: `Flipkart's SPF Claims search for tracking ID ${trackingId} (ticket ${claimId}) did not settle; the next check tries again.` }
+      let text = await read()
+      if (text === null) return unsettled
       if (readFlipkartSpfSearch(text).found === "unreadable") {
         const login = await completePortalLogin(this.browser, {
           marketplace: "Flipkart",
@@ -691,23 +742,25 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
         if (!login.ok) {
           return { supported: true, statusText: "", loginRequired: true, note: "Flipkart session expired; sign in again to check claim status." }
         }
-        text = await this.openSpfPage(flipkartSpfClaimUrl(claimId), searched)
+        text = await read()
+        if (text === null) return unsettled
         if (readFlipkartSpfSearch(text).found === "unreadable") {
           return { supported: true, statusText: "", loginRequired: true, note: "Flipkart session expired; sign in again to check claim status." }
         }
       }
-      if (!searched(text)) {
+      if (!byTracking && !searched(text)) {
         return { supported: true, statusText: "", note: `The Flipkart SPF Claims page did not show claim ${claimId}; check it there.` }
       }
       const search = readFlipkartSpfSearch(text)
       if (search.found === "unreadable") {
         return { supported: true, statusText: "", note: "The Flipkart SPF Claims page did not load its status counts." }
       }
+      const searchedFor = byTracking ? `tracking ID ${trackingId} (ticket ${claimId})` : claimId
       if (search.found === "none") {
-        return { supported: true, statusText: "", note: `No SPF claim matches ${claimId} on this Flipkart account.` }
+        return { supported: true, statusText: "", note: `No SPF claim matches ${searchedFor} on this Flipkart account.` }
       }
       if (search.found === "many") {
-        return { supported: true, statusText: "", note: `${claimId} matches more than one SPF claim; check it on the SPF Claims page.` }
+        return { supported: true, statusText: "", note: `${searchedFor} matches more than one SPF claim; check it on the SPF Claims page.` }
       }
       const shot = path.join(this.workDir, `spf-claim-${claimId.replace(/[^0-9a-z]+/gi, "")}.png`)
       if (search.found === "auto_approved") {
@@ -716,15 +769,21 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       }
       if (search.found !== "one") return { supported: true, statusText: "", note: `Claim ${claimId} could not be read on the SPF Claims page.` }
       const bucket = search.bucket
+      // The details panel opens by Claim ID: the ticket itself, or the one listed for the tracking ID.
+      const detailsId = !byTracking ? claimId : findFlipkartClaimIdInList(
+        bucket.status === "PROCESSING" ? text : await this.openSpfPage(flipkartSpfClaimUrl(trackingId, bucket.status), (t) => /\d{20,25}/.test(t)),
+      )
       let statusText = bucket.label
-      let note = `Claim ${claimId} read from the Flipkart SPF Claims page.`
+      let note = byTracking
+        ? `Ticket ${claimId} read from the Flipkart SPF Claims page by tracking ID ${trackingId}${detailsId ? ` (Claim ID ${detailsId})` : ""}.`
+        : `Claim ${claimId} read from the Flipkart SPF Claims page.`
       if (bucket.status === "AUTO_CLOSE") {
         // Flipkart closed it because nobody answered; the reason wording is what the server's rules read as final.
         statusText = `${bucket.label} | Reason: closed without a seller response`
       }
-      if (bucket.status === "APPROVED" || bucket.status === "REJECTED") {
+      if ((bucket.status === "APPROVED" || bucket.status === "REJECTED") && detailsId) {
         const details = readFlipkartSpfDetails(
-          await this.openSpfPage(flipkartSpfClaimUrl(claimId, bucket.status, true), (t) => t.includes("Claim Details") && t.includes(claimId)),
+          await this.openSpfPage(flipkartSpfClaimUrl(detailsId, bucket.status, true), (t) => t.includes("Claim Details") && t.includes(detailsId)),
         )
         if (bucket.status === "APPROVED") {
           note = [details.approvedAmount && `Final Approved Amount: ${details.approvedAmount}`, details.approvalReason && `Approval Reason: ${details.approvalReason}`]
