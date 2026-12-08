@@ -254,23 +254,43 @@ export function describeFlipkartSafetyChecks(checks: Array<{ name: string; statu
   return checks.map((check) => `${check.name}: ${check.status || "not shown"}${check.reason ? ` (${check.reason})` : ""}`).join("; ")
 }
 
-/** The find and search boxes search on Enter (they have no button the page reacts to from a script). */
-function pressEnterScript(selector: string): string {
+/**
+ * The find and search boxes search on Enter (they have no button the page reacts to from a script). The box is first set
+ * to exactly `want`: the desktop browser also types with real keystrokes, and one arriving late can leave an extra
+ * character, which searches for a tracking ID that does not exist (four eligible returns ruled out on 2026-12-08).
+ */
+export function pressEnterScript(selector: string, want: string): string {
   return `/*fk:press-enter*/(() => {
     const el = document.querySelector(${JSON.stringify(selector)});
     if (!el) return false;
+    const want = ${JSON.stringify(want)};
+    if (el.value !== want) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, want);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
     for (const type of ['keydown', 'keypress', 'keyup']) {
       el.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, charCode: type === 'keypress' ? 13 : 0, bubbles: true, cancelable: true }));
     }
-    return true;
+    return el.value === want;
   })()`
 }
 
-/** One step of a form dropdown (react-select): "open" its menu, "pick" an exact option, or read its "value". */
-function selectScript(field: string, step: "open" | "pick" | "value", option = ""): string {
+/**
+ * One step of a form dropdown (react-select): "open" its menu, "pick" an exact option, or read its "value". The list
+ * opens on its input's focus event, which a page without focus (the desktop's background view) never fires, so "open"
+ * sends it when the mousedown left the list closed (seen on the warehouse PC and reproduced 2026-12-08).
+ */
+export function selectScript(field: string, step: "open" | "pick" | "value", option = ""): string {
   const action = {
     value: `const value = box.querySelector('.Select-value-label, .Select-value'); return value ? (value.textContent || '').trim() : '';`,
-    open: `const control = box.querySelector('.Select-control'); if (!control) return false; fire(control, ['mousedown']); return true;`,
+    open: `const control = box.querySelector('.Select-control'); if (!control) return false; fire(control, ['mousedown']);
+    const input = box.querySelector('.Select-input input') || box.querySelector('input:not([type="hidden"])');
+    if (input && !box.querySelector('.Select-option')) {
+      input.focus();
+      input.dispatchEvent(new FocusEvent('focus'));
+      input.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
+    }
+    return true;`,
     pick: `const pick = Array.from(box.querySelectorAll('.Select-option')).find((o) => (o.textContent || '').trim() === ${JSON.stringify(option)});
     if (!pick) return false; fire(pick, ['mousedown', 'mouseup', 'click']); return true;`,
   }[step]
@@ -350,6 +370,13 @@ export const CLOSE_CLAIM_PANEL_SCRIPT = `/*fk:close-panel*/(() => {
     if (close) close.click();
     return false;
   })()`
+
+/** Whether the SPF page's URL carries exactly this search (seen live 2026-12-08); a longer, mistyped one contains it. */
+export function spfSearchAppliedScript(search: string): string {
+  return `/*fk:search-applied*/(() => {
+    try { return JSON.parse(decodeURIComponent(location.hash.split('?query=')[1] || '{}')).filter.search === ${JSON.stringify(search)} } catch (e) { return false }
+  })()`
+}
 
 /** The "Quantity Affected" stepper: `step` 0 reads the number, +1/-1 presses + or - first (no-op when disabled). */
 export function quantityScript(step: 0 | 1 | -1): string {
@@ -482,14 +509,18 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       (await this.waitForSelector(FIND_RETURN_INPUT, 8000))
     if (!opened) return stop("raise_claim_missing", "Flipkart's Raise New Claim panel did not open. Check the SPF Claims page in the open browser.")
     await this.humanType(FIND_RETURN_INPUT, trackingId)
-    await this.delay(300)
-    await this.browser.evaluate(pressEnterScript(FIND_RETURN_INPUT)).catch(() => false)
+    // An answer of "no return packet" is asked twice more before the claim is ruled not eligible.
     let foundText = ""
     let packets: number | null = null
-    for (let i = 0; i < 15 && packets === null; i++) {
-      await this.delay(1000)
-      foundText = await this.pageText()
-      packets = readFlipkartReturnSearch(foundText)
+    for (let attempt = 0; attempt < 3 && (attempt === 0 || packets === 0); attempt++) {
+      await this.delay(attempt ? 3000 : 300)
+      await this.browser.evaluate(pressEnterScript(FIND_RETURN_INPUT, trackingId)).catch(() => false)
+      packets = null
+      for (let i = 0; i < 15 && packets === null; i++) {
+        await this.delay(1000)
+        foundText = await this.pageText()
+        packets = readFlipkartReturnSearch(foundText)
+      }
     }
     // Only the claim panel (last on the page) speaks for this return; menus and Setu AI suggestions sit above it.
     const blocker = detectFlipkartEarlyBlocker(foundText.slice(Math.max(0, foundText.lastIndexOf("Raise New SPF Claim"))))
@@ -512,7 +543,12 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       return stop("claim_form_missing", "Flipkart's claim form did not open after Proceed to Raise Claim.")
     }
     // Flipkart's own checks (OBD, flyer, OTC) are read-only on the form; they are recorded with the claim's progress.
-    const safety = await this.browser.evaluate<Array<{ name: string; status: string; reason: string }>>(SAFETY_CHECKS_SCRIPT).catch(() => [])
+    // The section loads after the form opens (empty on every warehouse run 2026-12-08), so it is read up to three times.
+    let safety: Array<{ name: string; status: string; reason: string }> = []
+    for (let i = 0; i < 3 && !(Array.isArray(safety) && safety.length); i++) {
+      if (i) await this.delay(1500)
+      safety = await this.browser.evaluate<Array<{ name: string; status: string; reason: string }>>(SAFETY_CHECKS_SCRIPT).catch(() => [])
+    }
     const safetyNote = Array.isArray(safety) && safety.length ? ` Safety verifications: ${describeFlipkartSafetyChecks(safety)}.` : ""
     await this.reportCheckpoint("category_opened", `Opened the Flipkart SPF claim form for ${trackingId}. Issue: ${issueLabel}.${safetyNote}`)
 
@@ -656,12 +692,12 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     }
     await this.humanType(SPF_SEARCH_INPUT, trackingId)
     await this.delay(300)
-    await this.browser.evaluate(pressEnterScript(SPF_SEARCH_INPUT)).catch(() => false)
+    await this.browser.evaluate(pressEnterScript(SPF_SEARCH_INPUT, trackingId)).catch(() => false)
     let last = ""
     for (let i = 0; i < 15; i++) {
       await this.delay(1000)
       const text = await this.pageText()
-      const applied = await this.browser.evaluate<boolean>(`/*fk:search-applied*/decodeURIComponent(location.hash).includes(${JSON.stringify(trackingId)})`).catch(() => false)
+      const applied = await this.browser.evaluate<boolean>(spfSearchAppliedScript(trackingId)).catch(() => false)
       // Two equal reads after the search reached the URL: they are this tracking ID's counts once they differ from the
       // whole account's, or when both say "no claims" (an account with none at all).
       const search = readFlipkartSpfSearch(text)
