@@ -846,7 +846,11 @@ describe("Meesho end-to-end claim automation flow", () => {
       const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 135 }), ev.filesMap, ev.dir).execute("prepare")
       assert.equal(result.stage, stage, result.manualActionReason)
       assert.equal(result.marketplaceClaimId, stage === "completed" ? "900000000701" : undefined, `the list's ticket ${OTHER_TICKET.ticketId} is never taken`)
-      if (stage !== "completed") assert.equal(result.checkpoint, "ticket_id_missing")
+      if (stage !== "completed") {
+        assert.equal(result.checkpoint, "ticket_id_missing")
+        // My Tickets was never read, which is not "no new ticket": the person is told so, and not to file again.
+        assert.match(result.manualActionReason || "", /search did not take effect \(search_chip_missing on .*\), so the new ticket was not read\..*do not file it again/)
+      }
     }
   })
 

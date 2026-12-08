@@ -1200,10 +1200,14 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     }
     // This claim's ticket is one My Tickets now lists for this sub order under this issue that it did not list before.
     let newTickets: string[] = []
+    // Set while no search after Submit took effect: then My Tickets was never read, which is not "no new ticket".
+    let unreadAfterSubmit = ""
     if (!extractedTicketId && !formStillOpen) {
       for (let attempt = 0; attempt < 3 && !newTickets.length; attempt++) {
         if (attempt) await this.delay(5000)
-        newTickets = sameIssue((await this.searchTicketsForSubOrder(ticketsUrl, subOrderId)) || []).map((row) => row.ticketId).filter((id) => !known.has(id))
+        const found = await this.searchTicketsForSubOrder(ticketsUrl, subOrderId)
+        unreadAfterSubmit = found ? "" : this.lastTicketSearchMiss
+        newTickets = sameIssue(found || []).map((row) => row.ticketId).filter((id) => !known.has(id))
       }
       if (newTickets.length === 1) extractedTicketId = newTickets[0]
     }
@@ -1219,7 +1223,9 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
           ? `Meesho lists ${newTickets.length} new tickets (${newTickets.join(", ")}) for sub order ${subOrderId} under "${issueLabel}" after Submit. Check which one is this claim's on My Tickets; none was recorded.`
           : formErrors.length
             ? `Meesho did not raise the ticket: ${formErrors.slice(0, 3).join(" | ")}`
-            : `Meesho form closed but My Tickets showed no new ticket for sub order ${subOrderId}. Check the open browser or My Tickets before retrying.`,
+            : unreadAfterSubmit
+              ? `Meesho form closed after Submit, but its My Tickets search did not take effect (${unreadAfterSubmit}), so the new ticket was not read. Find sub order ${subOrderId} on My Tickets and record its ticket by hand; do not file it again.`
+              : `Meesho form closed but My Tickets showed no new ticket for sub order ${subOrderId}. Check the open browser or My Tickets before retrying.`,
       }
     }
 
