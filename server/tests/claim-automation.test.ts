@@ -18,6 +18,9 @@ import {
   updateJobProgress,
   retryAutomationJob,
   approveJobForSubmission,
+  listAutomationAgents,
+  listAutomationJobs,
+  scopeAgentTaskInfo,
 } from "../claim-automation-service.js"
 import { ServiceError } from "../register-service.js"
 import type pg from "pg"
@@ -542,6 +545,13 @@ test("pollNextAutomationJob: backfills missing queued jobs for scoped ready Mees
   assert.ok(uncertain, "expired submissions are parked")
   assert.match(uncertain.sql, /checkpoint = \$1\)\)/)
   assert.deepEqual(uncertain.params, ["submitting_clicked"])
+  // C6: every lease recovery leaves an error entry in the job log; the backfill's first entry has a timestamp.
+  const errorEntry = /logs = logs \|\| jsonb_build_array\(jsonb_build_object\('timestamp', now\(\), 'level', 'error'/
+  assert.match(uncertain.sql, errorEntry)
+  const recovered = queries.find((q) => q.sql.includes("WHERE stage IN ('downloading_media', 'opening_portal', 'filling_form')"))
+  assert.match(String(recovered?.sql), errorEntry)
+  assert.match(String(recovered?.sql), /'Desktop worker lease expired; queued for retry\.'\s+END\)\)/)
+  assert.match(backfill.sql, /jsonb_build_object\('timestamp', now\(\), 'level', 'info'/)
   const lease = queries.find((q) => q.sql.includes("WHERE j.stage IN ('queued', 'approved')"))
   assert.ok(lease)
   assert.deepEqual(lease.params.slice(-1), [automationMarketplaces()])
@@ -569,7 +579,11 @@ test("retry and approve refuse a job on a marketplace the desktop no longer file
   // Control: the same job on a marketplace the desktop files is accepted by both.
   marketplace = "Meesho"
   assert.equal(await serviceErrorCode(approveJobForSubmission(pool, actor, { all: true }, 7)), -1)
-  assert.ok(writes.some((sql) => sql.includes("SET stage = 'approved'")))
+  const approved = writes.find((sql) => sql.includes("SET stage = 'approved'"))
+  assert.ok(approved)
+  // An exhausted job (attempts = max) would never lease again, so approval gives it fresh attempts.
+  assert.match(approved, /attempts = 0,/)
+  assert.match(approved, /next_retry_at = NULL,/)
   writes.length = 0
   assert.equal(await serviceErrorCode(retryAutomationJob(pool, actor, { all: true }, 7)), -1)
   assert.ok(writes.some((sql) => sql.includes("SET stage = 'queued'")))
@@ -663,4 +677,132 @@ test("getJobExecutionBundle: sends the scan's missing parts, affected units and 
   assert.equal(bundle.claim.affectedQuantity, 2)
   assert.equal(bundle.claim.obdRemarks, "NoIssues")
   assert.equal(bundle.claim.obdCheck, "not_recorded")
+})
+
+test("single worker (C3): the poll locks first, and an agent that is not the active one gets no job", async () => {
+  const queries: Array<{ sql: string; params: unknown[] }> = []
+  let activeId = 8
+  const client = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      if (sql.includes("JOIN claim_automation_jobs j ON j.agent_id = a.id")) return { rows: activeId ? [{ id: activeId }] : [] }
+      if (sql.includes("FROM claim_automation_agents")) return { rows: [{ id: 7 }] }
+      return { rows: [] }
+    },
+    release: () => undefined,
+  }
+  const pool = { connect: async () => client } as unknown as pg.Pool
+  const selectsJob = () => queries.some((q) => q.sql.includes("WHERE j.stage IN ('queued', 'approved')"))
+
+  assert.equal(await pollNextAutomationJob(pool, "SYN-agent-2", { all: true }), null)
+  assert.deepEqual(queries.slice(0, 2).map((q) => q.sql), ["BEGIN", "SELECT pg_advisory_xact_lock(hashtext('claim_automation_filing'))"])
+  assert.equal(selectsJob(), false, "another agent is active: no job is selected")
+  assert.ok(queries.some((q) => q.sql.includes("WHERE stage IN ('downloading_media', 'opening_portal', 'filling_form')")), "lease recovery still runs")
+  assert.equal(queries.at(-1)?.sql, "COMMIT")
+  const active = queries.find((q) => q.sql.includes("JOIN claim_automation_jobs j ON j.agent_id = a.id"))
+  assert.match(String(active?.sql), /a\.is_authorized = true/)
+  // A live lease qualifies on its own, so the status and heartbeat filters sit in HAVING, never in WHERE.
+  assert.match(String(active?.sql), /HAVING bool_or\(j\.lease_expires_at > now\(\)\) OR \(a\.status <> 'offline' AND a\.last_heartbeat_at > now\(\) - INTERVAL '90 seconds'\)/)
+  assert.doesNotMatch(String(active?.sql), /WHERE[\s\S]*(a\.status|a\.last_heartbeat_at)[\s\S]*GROUP BY/)
+  assert.match(String(active?.sql), /ORDER BY COALESCE\(bool_or\(j\.lease_expires_at > now\(\)\), false\) DESC, max\(j\.started_at\) DESC/)
+
+  // The active agent itself, or no active agent at all: the poll goes on to select a job.
+  for (const id of [7, 0]) {
+    activeId = id
+    queries.length = 0
+    await pollNextAutomationJob(pool, "SYN-agent-1", { all: true })
+    assert.equal(selectsJob(), true, `active agent ${id || "none"}`)
+  }
+})
+
+test("agents list (C2/C3): marks the active agent; with none, every live authorized agent may file", async () => {
+  let activeRows: Array<{ id: number }> = [{ id: 2 }]
+  const agent = (id: number, status: string, authorized = true) => ({
+    id,
+    agent_uuid: `SYN-agent-${id}`,
+    agent_name: `SYN agent ${id}`,
+    computed_status: status,
+    last_heartbeat_at: new Date("2026-12-08T10:00:00.000Z"),
+    current_task_info: { status: "idle" },
+    is_authorized: authorized,
+  })
+  const db = {
+    query: async (sql: string) =>
+      sql.includes("JOIN claim_automation_jobs j ON j.agent_id = a.id")
+        ? { rows: activeRows }
+        : { rows: [agent(1, "online"), agent(2, "busy"), agent(3, "offline"), agent(4, "online", false)] },
+  } as unknown as pg.Pool
+  assert.deepEqual((await listAutomationAgents(db)).map((a) => a.active), [false, true, false, false])
+  activeRows = []
+  assert.deepEqual((await listAutomationAgents(db)).map((a) => a.active), [true, true, false, false])
+})
+
+test("agents list (C2): a scoped user sees only their marketplaces' panels, and the job only when it is theirs", () => {
+  const lastError = { message: "SYN-error", at: "2026-12-08T10:00:00.000Z" }
+  const info = {
+    status: "busy",
+    version: "SYN-1.3.53",
+    activeJobId: 41,
+    marketplace: "Flipkart",
+    panels: [{ key: "meesho", name: "Meesho" }, { key: "flipkart", name: "Flipkart" }, { key: "myntra_vb", name: "Myntra VB" }],
+    lastError,
+  }
+  assert.deepEqual(scopeAgentTaskInfo(info, new Set(["meesho"])), {
+    status: "busy",
+    version: "SYN-1.3.53",
+    lastError,
+    panels: [{ key: "meesho", name: "Meesho" }],
+  })
+  const flipkart = scopeAgentTaskInfo(info, new Set(["flipkart", "myntra vb"]))
+  assert.equal(flipkart.marketplace, "Flipkart")
+  assert.equal(flipkart.activeJobId, 41)
+  assert.deepEqual((flipkart.panels as Array<{ name: string }>).map((p) => p.name), ["Flipkart", "Myntra VB"])
+  assert.deepEqual(scopeAgentTaskInfo({}, new Set(["meesho"])), {}, "an older desktop's empty info stays empty")
+})
+
+test("job progress (C6): the log entry's level follows the reported stage", async () => {
+  const cases: Array<[string, string]> = [["failed", "error"], ["manual_intervention_required", "error"], ["not_eligible", "warn"], ["filling_form", "info"]]
+  for (const [stage, level] of cases) {
+    const { pool, queries } = fakePool()
+    await updateJobProgress(pool, 7, { stage, logMessage: "SYN-log" }, 9)
+    const update = queries.find((q) => q.sql.includes("UPDATE claim_automation_jobs"))
+    const [entry] = JSON.parse(String(update?.params[2]))
+    assert.equal(entry.level, level, stage)
+    assert.ok(!Number.isNaN(Date.parse(entry.timestamp)), "every entry has a timestamp")
+  }
+})
+
+test("jobs list (C6): rows carry the claim status and the lease expiry", async () => {
+  const at = new Date("2026-12-08T10:15:00.000Z")
+  const db = {
+    query: async (sql: string) =>
+      sql.includes("COUNT(*)")
+        ? { rows: [{ total: 1 }] }
+        : {
+            rows: [{
+              id: 1, claim_id: 2, marketplace: "Meesho", account_name: "SYN-acct", order_number: "SYN-ORD", tracking_id: "SYN-AWB",
+              claim_reason: "SYN reason", stage: "filling_form", browser_mode: "visible", attempts: 1, max_attempts: 3, logs: [],
+              claim_status: "processing", lease_expires_at: at, created_at: at, updated_at: at,
+            }],
+          },
+  } as unknown as pg.Pool
+  const { rows } = await listAutomationJobs(db, { all: true })
+  assert.equal(rows[0].claimStatus, "processing")
+  assert.equal(rows[0].leaseExpiresAt, at.toISOString())
+})
+
+test("jobs list: a claimId filter matches the job's claim exactly, so the claim pop-up finds its job", async () => {
+  const queries: Array<{ sql: string; params: unknown[] }> = []
+  const db = {
+    query: async (sql: string, params: unknown[]) => {
+      queries.push({ sql, params })
+      return sql.includes("COUNT(*)") ? { rows: [{ total: 0 }] } : { rows: [] }
+    },
+  } as unknown as pg.Pool
+  await listAutomationJobs(db, { all: true }, { claimId: 4521 })
+  for (const q of queries) {
+    const at = q.params.indexOf(4521)
+    assert.ok(at >= 0, "the claim id is bound as a parameter")
+    assert.ok(q.sql.includes(`j.claim_id = $${at + 1}`), "and compared with the job's claim")
+  }
 })

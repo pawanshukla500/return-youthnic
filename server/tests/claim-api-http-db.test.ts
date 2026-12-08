@@ -13,6 +13,11 @@
 //    in another account is never found, scoped or not.
 //  - POST /api/claims/unified-create with the body the app builds (ClaimPayload.build) files the claim on the saved
 //    scan, and the same call again updates that claim; a scan in another account is refused and nothing is written.
+//  - GET /api/automation/agents shows a supervisor scoped to Meesho only the Meesho panel of a desktop's heartbeat.
+//  - GET /api/automation/jobs/:id/media/:mediaId answers only the agent that leased the job, for its own claim's files.
+//  - POST /api/claims/:id/packet-state records Intact or Tampered on a Meesho claim in scope, audited, and nothing else.
+//  - GET /api/automation/claim-agent/pending hands ticket readings only to the active filing desktop (C3).
+import crypto from "node:crypto"
 import { after, before, describe, test } from "node:test"
 import assert from "node:assert/strict"
 import { once } from "node:events"
@@ -23,6 +28,7 @@ import pg from "pg"
 import type { AccountScope } from "../access.js"
 import { createDeviceSession } from "../auth.js"
 import { mountClaimAutomationRoutes } from "../claim-automation-routes.js"
+import { isEvidenceStorageConfigured } from "../claims-service.js"
 import { applySchema, connectionSettingsFor, getPool } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
 import { mountRegisterRoutes } from "../register-routes.js"
@@ -61,6 +67,11 @@ let meeshoAwb = ""
 let meeshoScanId = 0
 let flipkartAwb = ""
 let flipkartScanId = 0
+let courierId = 0
+let skuId = 0
+let supervisorActor: Actor
+let supervisorToken = ""
+let scopedSupervisorToken = ""
 
 type Created = { id: number; tracking: string; itemId: number }
 
@@ -114,9 +125,12 @@ async function makeUser(label: string, role: string, hasAll: boolean, marketplac
   return { id, name }
 }
 
-function call(path: string, init: { method?: string; body?: unknown; auth?: boolean } = {}) {
-  const headers: Record<string, string> = { "User-Agent": USER_AGENT }
-  if (init.auth !== false) headers.Authorization = `Bearer ${token}`
+function call(
+  path: string,
+  init: { method?: string; body?: unknown; auth?: boolean; token?: string; headers?: Record<string, string> } = {},
+) {
+  const headers: Record<string, string> = { "User-Agent": USER_AGENT, ...init.headers }
+  if (init.auth !== false) headers.Authorization = `Bearer ${init.token ?? token}`
   if (init.body !== undefined) headers["Content-Type"] = "application/json"
   return fetch(`${base}${path}`, {
     method: init.method ?? "GET",
@@ -163,8 +177,8 @@ describe("http: the phone's claim calls", () => {
     await ensureReferenceData(pool)
     meeshoId = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = 'Meesho'`)).rows[0].id)
     flipkartId = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = 'Flipkart'`)).rows[0].id)
-    const courierId = Number((await pool.query(`INSERT INTO couriers (name) VALUES ($1) RETURNING id`, [`SYN-${run}-COURIER`])).rows[0].id)
-    const skuId = Number((await pool.query(
+    courierId = Number((await pool.query(`INSERT INTO couriers (name) VALUES ($1) RETURNING id`, [`SYN-${run}-COURIER`])).rows[0].id)
+    skuId = Number((await pool.query(
       `INSERT INTO skus (code, name, color_name, color_hex, key_detail, brand_label, set_contents, image_url)
        VALUES ($1, 'SYN product', 'SYN', '#000000', '', '', '', '') RETURNING id`,
       [`SYN-${run}-SKU`],
@@ -181,6 +195,10 @@ describe("http: the phone's claim calls", () => {
     flipkartScanId = await benchScan(flipkart, supervisor, { all: true })
 
     token = (await createDeviceSession(pool, operator.id, { rememberDevice: false, userAgent: USER_AGENT })).token
+    supervisorActor = supervisor
+    supervisorToken = (await createDeviceSession(pool, supervisor.id, { rememberDevice: false, userAgent: USER_AGENT })).token
+    const scopedSupervisor = await makeUser("ScopedSupervisor", "Supervisor", false, [meeshoId])
+    scopedSupervisorToken = (await createDeviceSession(pool, scopedSupervisor.id, { rememberDevice: false, userAgent: USER_AGENT })).token
 
     const app = express()
     app.use(express.json({ limit: "2mb" }))
@@ -267,5 +285,162 @@ describe("http: the phone's claim calls", () => {
     })
     assert.equal(res.status, 404)
     assert.equal(await claimsForScan(flipkartScanId), 0)
+  })
+  // A claim on a fresh bench scan, saved by the all-accounts supervisor.
+  async function claimFor(label: string, marketplaceId: number, packetState = ""): Promise<number> {
+    const ret = await makeReturn(label, marketplaceId, courierId, skuId)
+    const scanId = await benchScan(ret, supervisorActor, { all: true })
+    const claim = await pool.query(
+      `INSERT INTO claims (receipt_scan_id, marketplace_id, claim_reason, created_by, status, packet_state_snapshot)
+       VALUES ($1, $2, 'SYN damaged return', $3, 'manual_action_required', $4) RETURNING id`,
+      [scanId, marketplaceId, supervisorActor.id, packetState],
+    )
+    return Number(claim.rows[0].id)
+  }
+
+  test("http: a supervisor scoped to Meesho sees only the Meesho panel of a desktop, and no Flipkart job", { skip: skip || false }, async () => {
+    const uuid = `SYN-${run}-AGENT-PANELS`
+    const info = {
+      status: "busy",
+      version: "SYN-1.3.53",
+      activeJobId: 41,
+      marketplace: "Flipkart",
+      panels: [
+        { key: "meesho", name: "Meesho", automated: true, state: "idle" },
+        { key: "flipkart", name: "Flipkart", automated: true, state: "filing" },
+      ],
+    }
+    await pool.query(
+      `INSERT INTO claim_automation_agents (agent_uuid, agent_name, api_key_hash, is_authorized, current_task_info)
+       VALUES ($1, $2, 'SYN-HASH', true, $3::jsonb)`,
+      [uuid, `SYN panels ${run}`, JSON.stringify(info)],
+    )
+    assert.equal((await call("/api/automation/agents")).status, 403, "an operator cannot list desktops")
+
+    const scoped = await call("/api/automation/agents", { token: scopedSupervisorToken })
+    assert.equal(scoped.status, 200)
+    const seen = ((await scoped.json()) as { agents: Array<Record<string, any>> }).agents.find((a) => a.agentUuid === uuid)
+    assert.ok(seen, "the desktop is listed")
+    assert.equal(typeof seen.active, "boolean")
+    assert.deepEqual(seen.currentTaskInfo.panels.map((p: { name: string }) => p.name), ["Meesho"])
+    assert.equal(seen.currentTaskInfo.marketplace, undefined, "the Flipkart job is out of scope")
+    assert.equal(seen.currentTaskInfo.activeJobId, undefined)
+    assert.equal(seen.currentTaskInfo.version, "SYN-1.3.53")
+
+    const all = await call("/api/automation/agents", { token: supervisorToken })
+    const full = ((await all.json()) as { agents: Array<Record<string, any>> }).agents.find((a) => a.agentUuid === uuid)
+    assert.equal(full?.currentTaskInfo.panels.length, 2, "an all-accounts supervisor sees every panel")
+    assert.equal(full?.currentTaskInfo.activeJobId, 41)
+  })
+
+  test("http: a leased job's evidence answers only its agent, and only for files of the job's claim", { skip: skip || false }, async () => {
+    const key = `SYN-${run}-AGENT-KEY`
+    const uuid = `SYN-${run}-AGENT-MEDIA`
+    const agentId = Number((await pool.query(
+      `INSERT INTO claim_automation_agents (agent_uuid, agent_name, api_key_hash, is_authorized, registered_by_user_id)
+       VALUES ($1, $2, $3, true, $4) RETURNING id`,
+      [uuid, `SYN media ${run}`, crypto.createHash("sha256").update(key).digest("hex"), supervisorActor.id],
+    )).rows[0].id)
+    const claimId = await claimFor("MEDIA", meeshoId)
+    const otherClaimId = await claimFor("MEDIA-OTHER", meeshoId)
+    const job = async (claim: number, agent: number | null) => Number((await pool.query(
+      `INSERT INTO claim_automation_jobs (claim_id, stage, agent_id, lease_expires_at)
+       VALUES ($1, 'downloading_media', $2, now() + INTERVAL '15 minutes') RETURNING id`,
+      [claim, agent],
+    )).rows[0].id)
+    const media = async (claim: number) => Number((await pool.query(
+      `INSERT INTO claim_media (claim_id, field_key, storage_object_path, mime_type, original_filename, uploaded_by)
+       VALUES ($1, 'unboxing_video', $2, 'video/mp4', 'SYN.mp4', $3) RETURNING id`,
+      [claim, `SYN/${run}/${claim}.mp4`, supervisorActor.id],
+    )).rows[0].id)
+    const jobId = await job(claimId, agentId)
+    const notLeasedJobId = await job(otherClaimId, null)
+    const mediaId = await media(claimId)
+    const otherMediaId = await media(otherClaimId)
+    const agentHeaders = { "X-Agent-UUID": uuid, "X-Agent-Key": key }
+
+    assert.equal((await call(`/api/automation/jobs/${jobId}/media/${mediaId}`, { auth: false })).status, 401)
+    assert.equal(
+      (await call(`/api/automation/jobs/${jobId}/media/${mediaId}`, { auth: false, headers: { ...agentHeaders, "X-Agent-Key": "SYN-wrong" } })).status,
+      401,
+    )
+    assert.equal((await call(`/api/automation/jobs/${notLeasedJobId}/media/${otherMediaId}`, { auth: false, headers: agentHeaders })).status, 404, "a job this agent did not lease")
+    assert.equal((await call(`/api/automation/jobs/${jobId}/media/${otherMediaId}`, { auth: false, headers: agentHeaders })).status, 404, "a file of another claim")
+    // Past every check, the file is streamed from storage; without Firebase the route says storage is not configured.
+    const own = await call(`/api/automation/jobs/${jobId}/media/${mediaId}`, { auth: false, headers: agentHeaders })
+    if (!isEvidenceStorageConfigured()) assert.equal(own.status, 503)
+    else assert.notEqual(own.status, 401)
+    // Not left behind as work for other checks.
+    await pool.query(`UPDATE claims SET status = 'rejected' WHERE id = ANY($1::int[])`, [[claimId, otherClaimId]])
+  })
+
+  test("http: packet-state records Intact or Tampered on a Meesho claim in scope, audited, and refuses the rest", { skip: skip || false }, async () => {
+    const meeshoClaim = await claimFor("PACKET", meeshoId, "Unknown")
+    const flipkartClaim = await claimFor("PACKET-FK", flipkartId)
+    const set = (claimId: number, packetState: string, tok = scopedSupervisorToken) =>
+      call(`/api/claims/${claimId}/packet-state`, { method: "POST", token: tok, body: { packetState } })
+    const stored = async (claimId: number) =>
+      String((await pool.query(`SELECT packet_state_snapshot FROM claims WHERE id = $1`, [claimId])).rows[0].packet_state_snapshot)
+
+    assert.equal((await set(meeshoClaim, "Intact", token)).status, 403, "an operator cannot set it")
+    assert.equal((await set(meeshoClaim, "Unknown")).status, 400, "Unknown is never accepted")
+    assert.equal(await stored(meeshoClaim), "Unknown")
+
+    const ok = await set(meeshoClaim, "tampered")
+    assert.equal(ok.status, 200)
+    assert.deepEqual(await ok.json(), { ok: true, packetState: "Tampered" })
+    assert.equal(await stored(meeshoClaim), "Tampered", "the column the desktop's job bundle reads")
+    const audit = await pool.query(
+      `SELECT details FROM register_audit_log WHERE action = 'claim.packet_state_set' AND entity_id = $1`,
+      [String(meeshoClaim)],
+    )
+    assert.deepEqual(audit.rows.map((r) => r.details), [{ from: "Unknown", to: "Tampered" }])
+
+    assert.equal((await set(flipkartClaim, "Intact")).status, 404, "a claim outside the user's accounts")
+    assert.equal((await set(flipkartClaim, "Intact", supervisorToken)).status, 409, "Meesho claims only")
+    assert.equal(await stored(flipkartClaim), "")
+  })
+  test("http: claim-agent readings go only to the active filing desktop", { skip: skip || false }, async () => {
+    const key = `SYN-${run}-PENDING-KEY`
+    const uuid = `SYN-${run}-AGENT-PENDING`
+    await pool.query(
+      `INSERT INTO claim_automation_agents (agent_uuid, agent_name, api_key_hash, is_authorized, registered_by_user_id)
+       VALUES ($1, $2, $3, true, $4)`,
+      [uuid, `SYN pending ${run}`, crypto.createHash("sha256").update(key).digest("hex"), supervisorActor.id],
+    )
+    // Another desktop is live and leased a job just now, so it is the active one.
+    const activeAgent = Number((await pool.query(
+      `INSERT INTO claim_automation_agents (agent_uuid, agent_name, api_key_hash, is_authorized, status, last_heartbeat_at)
+       VALUES ($1, $2, 'SYN-HASH', true, 'online', now()) RETURNING id`,
+      [`SYN-${run}-AGENT-ACTIVE`, `SYN active ${run}`],
+    )).rows[0].id)
+    const filedClaim = await claimFor("PENDING-FILED", meeshoId)
+    await pool.query(
+      `INSERT INTO claim_automation_jobs (claim_id, stage, agent_id, started_at) VALUES ($1, 'completed', $2, now())`,
+      [filedClaim, activeAgent],
+    )
+    // One undecided ticket reading in scope.
+    const claimId = await claimFor("PENDING", meeshoId)
+    const followUpId = Number((await pool.query(
+      `INSERT INTO claim_automation_follow_ups (claim_id, marketplace_id, marketplace_claim_id, check_count, history)
+       VALUES ($1, $2, $3, 1, $4::jsonb) RETURNING id`,
+      [claimId, meeshoId, `SYN-${run}-T-PENDING`, JSON.stringify([{ outcome: "status_read", statusText: `SYN-${run} under review` }])],
+    )).rows[0].id)
+    const pending = async () => {
+      const res = await call("/api/automation/claim-agent/pending?limit=20", { auth: false, headers: { "X-Agent-UUID": uuid, "X-Agent-Key": key } })
+      assert.equal(res.status, 200)
+      return (await res.json()) as { tickets: unknown[]; budget: unknown; spent: unknown }
+    }
+    try {
+      const refused = await pending()
+      assert.deepEqual(refused.tickets, [], "a desktop that is not the active one gets no readings")
+      assert.ok("budget" in refused && "spent" in refused, "the response keeps its shape")
+      await pool.query(`UPDATE claim_automation_agents SET status = 'offline' WHERE id = $1`, [activeAgent])
+      assert.ok((await pending()).tickets.length > 0, "with no other desktop active it gets the readings")
+    } finally {
+      await pool.query(`UPDATE claim_automation_agents SET status = 'offline' WHERE id = $1`, [activeAgent])
+      // Not left behind as an undecided reading for the claim-agent checks.
+      await pool.query(`UPDATE claim_automation_follow_ups SET check_count = 0 WHERE id = $1`, [followUpId])
+    }
   })
 })

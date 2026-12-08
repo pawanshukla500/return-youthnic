@@ -3,7 +3,7 @@ import "../../desktop/renderer/test-setup/register-dom.ts"
 import { after, afterEach, before, describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
-import type { ClaimDetail, ClaimMediaRow } from "../types"
+import type { AutomationAgent, AutomationJob, AutomationPanelStatus, ClaimDetail, ClaimMediaRow } from "../types"
 import { WorkspaceContext, type WorkspaceValue } from "../workspace"
 import { Claims } from "./Claims"
 
@@ -12,6 +12,9 @@ const realSetInterval = globalThis.setInterval
 const realSetTimeout = globalThis.setTimeout
 const realFetch = globalThis.fetch
 const realConfirm = globalThis.confirm
+const realPrompt = globalThis.prompt
+let agentsStatus = 200
+let agentsList: AutomationAgent[] = []
 let calls: { method: string; path: string; search: string; body: Record<string, unknown> }[] = []
 
 function media(id: number, extra: Partial<ClaimMediaRow> = {}): ClaimMediaRow {
@@ -80,7 +83,69 @@ function claim(id: number, status: string, mediaRows: ClaimMediaRow[]): ClaimDet
 const CLAIMS: Record<number, ClaimDetail> = {
   11: claim(11, "ready_for_claim", [media(1), media(2)]),
   12: claim(12, "submitted", [media(3, { active: false, purgedAt: "2026-12-04T12:00:00.000Z" })]),
+  // A Meesho claim saved without its parcel condition.
+  13: { ...claim(13, "manual_action_required", []), marketplaceId: 1, marketplace: "Meesho" },
 }
+
+const ago = (ms: number) => new Date(Date.now() - ms).toISOString()
+
+function panel(key: string, name: string, extra: Partial<AutomationPanelStatus> = {}): AutomationPanelStatus {
+  return { key, name, automated: true, state: "idle", reloginRequired: false, sessionSavedAt: null, lastResult: null, lastResultAt: null, consecutiveErrors: 0, ...extra }
+}
+
+function agent(id: number, extra: Partial<AutomationAgent>): AutomationAgent {
+  return {
+    id, agentUuid: `SYN-UUID-${id}`, agentName: `SYN-PC-${id}`, hostname: `SYN-HOST-${id}`, platform: "win32", version: "1.3.50",
+    status: "online", lastHeartbeatAt: ago(20_000), currentTaskInfo: {}, isAuthorized: true, active: false, ...extra,
+  }
+}
+
+const AGENTS: AutomationAgent[] = [
+  agent(1, {
+    active: true,
+    currentTaskInfo: {
+      status: "busy",
+      version: "1.3.54",
+      activeJobId: 31,
+      marketplace: "Meesho",
+      panels: [
+        panel("meesho", "Meesho", { sessionSavedAt: ago(3_600_000) }),
+        panel("flipkart", "Flipkart", { sessionSavedAt: ago(3_600_000), reloginRequired: true }),
+        panel("myntra_vb", "Myntra VB", { sessionSavedAt: ago(3_600_000), consecutiveErrors: 2, lastResult: "SYN-Login button not found" }),
+        panel("amazon", "Amazon"),
+      ],
+      lastError: { message: "SYN-Timeout on submit", at: ago(120_000) },
+    },
+  }),
+  agent(2, { currentTaskInfo: { status: "idle" } }),
+  agent(3, { status: "offline", lastHeartbeatAt: ago(10 * 86_400_000) }),
+]
+
+function job(id: number, claimId: number, stage: string, extra: Partial<AutomationJob> = {}): AutomationJob {
+  return {
+    id, claimId, marketplace: "Meesho", accountName: "Meesho", orderNumber: `SYN-ORDER-${claimId}`, trackingId: `SYN-AWB-${claimId}`,
+    claimReason: "SYN reason", claimTitle: "SYN", stage, checkpoint: "", browserMode: "headful", attempts: 1, maxAttempts: 3,
+    nextRetryAt: null, failureReason: "", marketplaceClaimId: "", submissionScreenshotPath: "", manualActionReason: "", logs: [],
+    claimStatus: "manual_action_required", leaseExpiresAt: null, agentName: "SYN-PC-1", startedAt: null, completedAt: null,
+    createdAt: ago(600_000), updatedAt: ago(300_000), ...extra,
+  }
+}
+
+const JOBS: AutomationJob[] = [
+  job(31, 13, "manual_intervention_required", {
+    orderNumber: "SYN-ORDER-P31", // no "13" inside: only a claimId filter finds this job, as on the real server
+    trackingId: "SYN-AWB-P31",
+    checkpoint: "packet_state",
+    manualActionReason: "SYN-Parcel condition not recorded",
+    leaseExpiresAt: ago(60_000), // a stopped job: a past lease here is not a lost worker
+    logs: [
+      { level: "info", message: "SYN-entry from before timestamps" },
+      { timestamp: "2026-12-08T10:00:00.000Z", level: "warn", message: "SYN-warned" },
+      { timestamp: "2026-12-08T10:01:00.000Z", level: "error", message: "SYN-stopped" },
+    ],
+  }),
+  job(32, 14, "submitting", { checkpoint: "upload_evidence", leaseExpiresAt: ago(60_000), claimStatus: "processing" }),
+]
 
 function metrics(raised: number, approved: number, rejected: number, submitted: number, open: number, value: number) {
   const decided = approved + rejected
@@ -104,6 +169,7 @@ function json(status: number, body: unknown): Response {
 }
 
 before(() => {
+  agentsList = AGENTS
   ;(globalThis as { WebSocket?: unknown }).WebSocket = undefined
   globalThis.setInterval = ((handler: () => void, ms?: number) => {
     const id = realSetInterval(handler, ms)
@@ -139,7 +205,27 @@ before(() => {
     }
     const detail = url.pathname.match(/^\/api\/claims\/(\d+)$/)
     if (detail) return json(200, { claim: CLAIMS[Number(detail[1])] })
-    if (url.pathname === "/api/automation/jobs") return json(200, { rows: [] })
+    if (url.pathname === "/api/automation/jobs") {
+      // Mirrors listAutomationJobs: claimId matches the job's claim, search only the order, AWB, title and ticket.
+      const claimId = Number(url.searchParams.get("claimId") || 0)
+      const search = (url.searchParams.get("search") || "").toLowerCase()
+      const rows = JOBS.filter((j) => (!claimId || j.claimId === claimId)
+        && (!search || [j.orderNumber, j.trackingId, j.claimTitle, j.marketplaceClaimId].some((v) => v.toLowerCase().includes(search))))
+      return json(200, { rows, total: 140, page: 1, pageSize: 100 })
+    }
+    if (url.pathname === "/api/automation/agents") return agentsStatus === 403 ? json(403, { error: "Forbidden" }) : json(200, { agents: agentsList })
+    if (url.pathname === "/api/automation/follow-ups") return json(200, { rows: [], total: 4, summary: { active: 4, due: 1, dueSoon: 0, resolved: 0, stopped: 0, withErrors: 2 } })
+    if (url.pathname === "/api/automation/credentials") return json(200, { credentials: [] })
+    if (url.pathname === "/api/tasks") {
+      return json(200, { tasks: [{ id: 5, claimId: 13, marketplaceId: 1, marketplace: "Meesho", kind: "expired_session", title: "SYN-Meesho sign-in expired", note: "SYN-captcha", status: "open", owner: "", source: "desktop", createdAt: ago(900_000), updatedAt: ago(900_000), resolvedAt: null }] })
+    }
+    if (url.pathname === "/api/tasks/5/resolve") return json(200, { task: {} })
+    if (/^\/api\/automation\/jobs\/\d+\/retry$/.test(url.pathname)) return json(200, { ok: true })
+    const packet = url.pathname.match(/^\/api\/claims\/(\d+)\/packet-state$/)
+    if (packet) {
+      CLAIMS[Number(packet[1])].packetState = String(body.packetState)
+      return json(200, { ok: true, packetState: body.packetState })
+    }
     if (/^\/api\/claims\/\d+\/manual-resolve$/.test(url.pathname)) return json(200, { ok: true })
     if (url.pathname === "/api/sync/state") return json(200, { cursor: 1 })
     return json(404, { error: "not stubbed" })
@@ -149,6 +235,10 @@ before(() => {
 afterEach(() => {
   cleanup()
   calls = []
+  agentsStatus = 200
+  agentsList = AGENTS
+  CLAIMS[13].packetState = ""
+  globalThis.prompt = realPrompt
 })
 
 after(() => {
@@ -160,6 +250,7 @@ after(() => {
   globalThis.setTimeout = realSetTimeout
   globalThis.fetch = realFetch
   globalThis.confirm = realConfirm
+  globalThis.prompt = realPrompt
 })
 
 const workspace: WorkspaceValue = {
@@ -265,3 +356,102 @@ describe("claims overview", () => {
   })
 })
 
+async function openAutomation(waitFor_: () => void) {
+  await mountQueue()
+  fireEvent.click(screen.getByRole("button", { name: /Desktop EXE Automation/ }))
+  await waitFor(waitFor_)
+}
+
+describe("desktop automation tab", () => {
+  it("warns when two PCs are online, marks the active PC and shows each marketplace sign-in", async () => {
+    await openAutomation(() => assert.ok(screen.getByRole("alert")))
+    assert.equal(screen.getByRole("alert").textContent, "2 PCs are online. Only one should run the claim bot.")
+    assert.equal(screen.getAllByText("Active PC").length, 1)
+    // The first "SYN-PC-1" is the card heading; the jobs table names the PC too.
+    const card = screen.getAllByText("SYN-PC-1")[0].parentElement?.parentElement as HTMLElement
+    assert.ok(card.textContent?.includes("Active PC"), "the active badge is on SYN-PC-1")
+    assert.ok(card.textContent?.includes("Busy"), "a PC working a job reads Busy")
+    assert.ok(card.textContent?.includes("v1.3.54"), "the heartbeat version wins over the registered one")
+    assert.ok(screen.getByText(/SYN-Timeout on submit/))
+    assert.ok(screen.getByText("Meesho: Signed in").classList.contains("success"))
+    assert.ok(screen.getByText("Flipkart: Needs sign-in").classList.contains("warning"))
+    assert.ok(screen.getByText("Myntra VB: SYN-Login button not found").classList.contains("danger"))
+    assert.equal(screen.getByText("Amazon: Not set up").className, "badge neutral")
+    assert.ok(screen.getByText("SYN-PC-3").closest("details"), "a PC offline for 10 days is folded away")
+    assert.ok(screen.getByText("Tracking 4 tickets, 1 due. 2 ticket checks with errors, stopped ones included.", { exact: false }))
+  })
+
+  it("lists the newest 100 jobs with their PC, step and lease, and resolves an operator task", async () => {
+    await openAutomation(() => assert.ok(screen.getByText("SYN-AWB-14")))
+    assert.ok(calls.some((c) => c.path === "/api/automation/jobs" && c.search === "?pageSize=100"))
+    assert.ok(screen.getByText(/Showing 2 of 140 jobs/))
+    assert.equal(screen.getAllByText("Lease expired, worker offline").length, 1, "only the in-flight job with a past lease")
+    assert.ok(screen.getByText("SYN-Parcel condition not recorded"), "the reason sits under the step")
+    globalThis.prompt = () => " SYN signed in again "
+    fireEvent.click(screen.getByRole("button", { name: "Resolve" }))
+    // Boolean asserts: a failed assert.equal(element, null) inspects the whole DOM node and runs out of memory.
+    await waitFor(() => assert.ok(!screen.queryByText("SYN-Meesho sign-in expired"), "the resolved task leaves the list"))
+    // The stub still lists task 5 open, like a poll that left before the resolve committed.
+    const before = calls.filter((c) => c.path === "/api/tasks").length
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/ }))
+    await waitFor(() => assert.ok(calls.filter((c) => c.path === "/api/tasks").length > before))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.ok(!screen.queryByText("SYN-Meesho sign-in expired"), "a stale poll does not bring the resolved task back")
+    const resolve = calls.find((c) => c.path === "/api/tasks/5/resolve")
+    assert.equal(resolve?.method, "PATCH")
+    assert.deepEqual(resolve?.body, { resolution: "SYN signed in again" })
+  })
+
+  it("opens a job whose log has an entry with no timestamp, and colours entries by level", async () => {
+    await openAutomation(() => assert.ok(screen.getByText("SYN-AWB-P31")))
+    fireEvent.click(screen.getAllByRole("button", { name: "Inspect Job" })[0])
+    await waitFor(() => assert.ok(screen.getByText(/SYN-entry from before timestamps/)))
+    assert.ok(screen.getByText("[--:--:--]"))
+    const warn = screen.getByText(/SYN-warned/).closest("[data-level]") as HTMLElement
+    const error = screen.getByText(/SYN-stopped/).closest("[data-level]") as HTMLElement
+    assert.equal(warn.style.color, "#fbbf24", "warn is amber")
+    assert.equal(error.style.color, "#f87171", "error is red")
+  })
+
+  it("gives no two-PC warning when only one PC is online", async () => {
+    agentsList = [AGENTS[1], AGENTS[2]]
+    await openAutomation(() => assert.ok(screen.getByText("SYN-PC-2")))
+    assert.ok(!screen.queryByRole("alert"), "one online PC and one offline PC is the normal setup")
+  })
+
+  it("shows no Active PC badge while every live PC may file", async () => {
+    // Before any PC leases a job the server marks each live PC active.
+    agentsList = [{ ...AGENTS[0], active: true }, { ...AGENTS[1], active: true }]
+    await openAutomation(() => assert.ok(screen.getByRole("alert")))
+    assert.ok(!screen.queryByText("Active PC"), "a badge on both would not tell the operator which PC files")
+  })
+
+  it("shows a refused claim-bot list as a supervisor-only note and still renders the jobs", async () => {
+    agentsStatus = 403
+    await openAutomation(() => assert.ok(screen.getByText("Only a supervisor or administrator can see the claim bots.")))
+    assert.ok(screen.getByText("SYN-AWB-P31"), "the job queue still loads")
+    assert.ok(screen.getByText("SYN-Meesho sign-in expired"), "operator tasks still load")
+  })
+})
+
+describe("Meesho parcel condition", () => {
+  it("asks for Intact or Tampered on a Meesho claim saved without it, then offers Retry", async () => {
+    await mountQueue()
+    await openDetails(2)
+    assert.ok(screen.getByText("📦 Parcel condition not recorded"))
+    fireEvent.click(screen.getByRole("button", { name: "Intact" }))
+    await waitFor(() => assert.ok(screen.getByText(/Parcel recorded as Intact/)))
+    assert.deepEqual(calls.find((c) => c.path === "/api/claims/13/packet-state")?.body, { packetState: "Intact" })
+    await waitFor(() => assert.ok(!screen.queryByRole("button", { name: "Tampered" }), "the choice goes once the claim has it"))
+    await waitFor(() => assert.ok(screen.getByText(/Use Retry Automation below/), "the modal found the claim's job by claimId"))
+    assert.ok(calls.some((c) => c.path === "/api/automation/jobs" && c.search === "?claimId=13"))
+    fireEvent.click(screen.getByRole("button", { name: "Retry Automation" }))
+    await waitFor(() => assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/automation/jobs/31/retry")))
+  })
+
+  it("shows no parcel choice on a non-Meesho claim", async () => {
+    await mountQueue()
+    await openDetails(0)
+    assert.ok(!screen.queryByText("📦 Parcel condition not recorded"))
+  })
+})

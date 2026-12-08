@@ -21,6 +21,10 @@
 //    claims whose follow-up was stopped; a supervisor's Track starts or re-arms one open claim inside scope.
 //  - Teach it: a supervisor's verdict on unclear ticket text moves the claim through the manual status path, stops the
 //    ticket, and the learned phrase decides the next check that reads the same wording with other numbers.
+//  - One desktop files at a time (C3): a second online agent gets no job while the first is live; it takes over when the
+//    first holds no live lease and its heartbeat is older than 90 s or it says it is offline. A live lease keeps an
+//    offline desktop active. The file's agents are unauthorized at the end, so their live leases steer no later poll.
+//  - Approve and a claim edit reset a spent job's attempts, so an exhausted prepared job can still be filed.
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
 import pg from "pg"
@@ -31,6 +35,7 @@ import {
   completeJobSubmission,
   pollNextAutomationJob,
   retryAutomationJob,
+  updateExistingClaimForSubmission,
   updateJobProgress,
 } from "../claim-automation-service.js"
 import {
@@ -179,6 +184,8 @@ before(async () => {
 })
 
 after(async () => {
+  // A live lease keeps its agent active (C3) for 15 minutes, which would refuse the next test files' agents.
+  if (pool && agent1) await pool.query(`UPDATE claim_automation_agents SET is_authorized = false WHERE id = ANY($1::int[])`, [[agent1, agent2]])
   if (pool) await pool.end()
 })
 
@@ -566,4 +573,89 @@ test("db: a taught phrase moves the claim, stops its ticket, and decides the nex
   )
   assert.equal(await errCode(teachClaimStatus(pool, supervisor, scope, shortClaim, "rejected")), 409)
   assert.equal((await claimRow(shortClaim)).status, "submitted")
+})
+
+test("db: one desktop files at a time; another takes over when the first goes quiet or offline (C3)", { skip: skip || false }, async () => {
+  const live = async (label: string) => Number((await pool.query(
+    `INSERT INTO claim_automation_agents (agent_uuid, agent_name, api_key_hash, is_authorized, status, last_heartbeat_at)
+     VALUES ($1, $2, 'SYN-HASH', true, 'online', now()) RETURNING id`,
+    [`SYN-${run}-${label}`, `SYN ${label} ${run}`],
+  )).rows[0].id)
+  const first = await live("LIVE-A")
+  const second = await live("LIVE-B")
+  const claims: number[] = []
+  const queuedJob = async (label: string) => {
+    const claimId = await makeClaim(label)
+    claims.push(claimId)
+    return makeJob(claimId, await makeCredential(`${label}-ACCT`, false), "queued")
+  }
+  try {
+    // Earlier tests left agent 1 holding live leases, which would make it the active agent here.
+    await pool.query(`UPDATE claim_automation_agents SET is_authorized = false WHERE id = ANY($1::int[])`, [[agent1, agent2]])
+    const jobA = await queuedJob("SOLO-1")
+    const jobB = await queuedJob("SOLO-2")
+    assert.equal((await pollNextAutomationJob(pool, `SYN-${run}-LIVE-A`, scope))?.jobId, jobA, "with no active agent the first to poll files")
+    assert.equal(await pollNextAutomationJob(pool, `SYN-${run}-LIVE-B`, scope), null, "a second online agent gets no job")
+    assert.equal((await jobRow(jobB)).stage, "queued", "the refused poll leaves the job queued")
+
+    // The first desktop stops sending heartbeats while still holding its lease: it stays the active one.
+    await pool.query(`UPDATE claim_automation_agents SET last_heartbeat_at = now() - INTERVAL '91 seconds' WHERE id = $1`, [first])
+    assert.equal(await pollNextAutomationJob(pool, `SYN-${run}-LIVE-B`, scope), null, "a live lease outlasts a stale heartbeat")
+
+    // Its job done and its heartbeat older than 90 s, the second takes over.
+    await pool.query(`UPDATE claim_automation_jobs SET stage = 'completed', lease_expires_at = NULL WHERE id = $1`, [jobA])
+    assert.equal((await pollNextAutomationJob(pool, `SYN-${run}-LIVE-B`, scope))?.jobId, jobB, "the second agent takes over")
+
+    // Back again, the first is no longer the agent that leased last, so it waits.
+    await pool.query(`UPDATE claim_automation_agents SET last_heartbeat_at = now() WHERE id = $1`, [first])
+    const jobC = await queuedJob("SOLO-3")
+    assert.equal(await pollNextAutomationJob(pool, `SYN-${run}-LIVE-A`, scope), null, "the agent that leased last stays active")
+
+    // The active desktop says it is offline (paused) while its job runs on: the other one still waits.
+    await pool.query(`UPDATE claim_automation_agents SET status = 'offline' WHERE id = $1`, [second])
+    assert.equal(await pollNextAutomationJob(pool, `SYN-${run}-LIVE-A`, scope), null, "an offline desktop with a live lease stays active")
+
+    // Once that job is done, the other one files.
+    await pool.query(`UPDATE claim_automation_jobs SET stage = 'completed', lease_expires_at = NULL WHERE id = $1`, [jobB])
+    assert.equal((await pollNextAutomationJob(pool, `SYN-${run}-LIVE-A`, scope))?.jobId, jobC)
+
+    // The second comes back while the first still holds its lease on a job first leased long ago (a re-queued job keeps
+    // its first started_at), and both finished their earlier jobs: the desktop mid-job keeps filing.
+    await pool.query(`UPDATE claim_automation_jobs SET started_at = now() - INTERVAL '1 day' WHERE id = $1`, [jobC])
+    await pool.query(`UPDATE claim_automation_agents SET status = 'online', last_heartbeat_at = now() WHERE id = $1`, [second])
+    const jobD = await queuedJob("SOLO-4")
+    assert.equal(await pollNextAutomationJob(pool, `SYN-${run}-LIVE-B`, scope), null, "a live lease outranks a later started_at")
+    assert.equal((await jobRow(jobD)).stage, "queued")
+  } finally {
+    // Live agents, live leases and leasable claims would steer the later polls.
+    await pool.query(`UPDATE claim_automation_agents SET status = 'offline', is_authorized = false WHERE id = ANY($1::int[])`, [[first, second]])
+    await pool.query(`UPDATE claim_automation_agents SET is_authorized = true WHERE id = ANY($1::int[])`, [[agent1, agent2]])
+    await pool.query(`UPDATE claims SET status = 'rejected' WHERE id = ANY($1::int[])`, [claims])
+  }
+})
+
+test("db: approving an exhausted prepared job resets its attempts so it leases for submission", { skip: skip || false }, async () => {
+  const claimId = await makeClaim("APPR-RESET")
+  await pool.query(`UPDATE claims SET status = 'waiting_for_approval' WHERE id = $1`, [claimId])
+  const jobId = await makeJob(claimId, await makeCredential("APPR-RESET-APPR", true), "prepared")
+  await pool.query(`UPDATE claim_automation_jobs SET attempts = 3, next_retry_at = now() + INTERVAL '1 hour' WHERE id = $1`, [jobId])
+  await approveJobForSubmission(pool, supervisor, scope, jobId)
+  const row = await pool.query(`SELECT stage, attempts, next_retry_at FROM claim_automation_jobs WHERE id = $1`, [jobId])
+  assert.deepEqual(row.rows[0], { stage: "approved", attempts: 0, next_retry_at: null })
+  const leased = await pollNextAutomationJob(pool, agentUuid1, scope)
+  assert.equal(leased?.jobId, jobId)
+  assert.equal(leased?.stage, "submitting")
+})
+
+test("db: editing a claim whose job is prepared re-queues it with fresh attempts", { skip: skip || false }, async () => {
+  const claimId = await makeClaim("EDIT-RESET")
+  await pool.query(`UPDATE claims SET status = 'waiting_for_approval', claim_title = $2 WHERE id = $1`, [claimId, `SYN-${run} edit title`])
+  const jobId = await makeJob(claimId, await makeCredential("EDIT-RESET-APPR", true), "prepared")
+  await pool.query(`UPDATE claim_automation_jobs SET attempts = 3 WHERE id = $1`, [jobId])
+  const result = await updateExistingClaimForSubmission(pool, supervisor, scope, claimId, {})
+  assert.equal(result.requeued, true)
+  const row = await pool.query(`SELECT stage, attempts FROM claim_automation_jobs WHERE id = $1`, [jobId])
+  assert.deepEqual(row.rows[0], { stage: "queued", attempts: 0 })
+  // Not left behind as a leasable job for the next test files.
+  await pool.query(`UPDATE claims SET status = 'rejected' WHERE id = $1`, [claimId])
 })

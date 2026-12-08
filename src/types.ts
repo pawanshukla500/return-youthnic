@@ -984,6 +984,29 @@ export type ClaimListResult = {
 
 // ---- Desktop Claim Automation & Agent Sync ----
 
+/** One supplier panel in the desktop heartbeat (C1). Never carries a local path or secret. */
+export type AutomationPanelStatus = {
+  key: string
+  name: string
+  automated: boolean
+  state: string
+  reloginRequired: boolean
+  sessionSavedAt: string | null
+  lastResult: string | null
+  lastResultAt: string | null
+  consecutiveErrors: number
+}
+
+/** What the desktop sends on every heartbeat (C1); every field optional because older desktops send less. */
+export type AutomationAgentTaskInfo = {
+  status?: "idle" | "busy"
+  version?: string
+  activeJobId?: number | null
+  marketplace?: string
+  panels?: AutomationPanelStatus[]
+  lastError?: { message: string; at: string } | null
+}
+
 export type AutomationAgent = {
   id: number
   agentUuid: string
@@ -993,8 +1016,10 @@ export type AutomationAgent = {
   version: string
   status: "online" | "busy" | "offline" | "error"
   lastHeartbeatAt: string
-  currentTaskInfo: Record<string, unknown>
+  currentTaskInfo: AutomationAgentTaskInfo
   isAuthorized: boolean
+  /** C3: the one agent allowed to file now, decided by the server. */
+  active?: boolean
 }
 
 export type AutomationJob = {
@@ -1016,12 +1041,42 @@ export type AutomationJob = {
   marketplaceClaimId: string
   submissionScreenshotPath: string
   manualActionReason: string
-  logs: Array<{ timestamp: string; level: string; message: string }>
+  // Entries written before C6 may lack a timestamp or level.
+  logs: Array<{ timestamp?: string; level?: string; message: string }>
+  claimStatus?: string
+  leaseExpiresAt?: string | null
   agentName: string | null
   startedAt: string | null
   completedAt: string | null
   createdAt: string
   updatedAt: string
+}
+
+/** GET /api/automation/follow-ups `summary` (server/claim-follow-up-service.ts). */
+export type FollowUpSummary = {
+  active: number
+  due: number
+  dueSoon: number
+  resolved: number
+  stopped: number
+  withErrors: number
+}
+
+/** GET /api/tasks (server/operator-tasks.ts). */
+export type OperatorTask = {
+  id: number
+  claimId: number
+  marketplaceId: number
+  marketplace: string
+  kind: string
+  title: string
+  note: string
+  status: "open" | "resolved"
+  owner: string
+  source: string
+  createdAt: string
+  updatedAt: string
+  resolvedAt: string | null
 }
 
 export type MarketplaceCredential = {

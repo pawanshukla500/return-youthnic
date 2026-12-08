@@ -121,10 +121,17 @@ export async function createTask(
   }
   const title = String(input.title || "").trim().slice(0, 300)
   if (!title) throw new ServiceError(400, "A title is required.")
-  const scoped = await scopedMarketplace(db, scope, {
-    claimId: Number(input.claimId) || 0,
-    marketplace: String(input.marketplace || ""),
-  })
+  const claimId = Number(input.claimId) || 0
+  const scoped = await scopedMarketplace(db, scope, { claimId, marketplace: String(input.marketplace || "") })
+  // A desktop raises the same task on every failed cycle; one open task per kind, marketplace (and claim) is enough.
+  // shortcut: two creates at the same instant can still both insert; add a partial unique index if that shows up.
+  const existing = await db.query(
+    `SELECT ${TASK_COLUMNS} FROM operator_tasks
+     WHERE status = 'open' AND kind = $1 AND marketplace_id = $2 AND ($3::int = 0 OR claim_id = $3)
+     ORDER BY id LIMIT 1`,
+    [kind, scoped.marketplaceId, claimId],
+  )
+  if (existing.rows[0]) return rowOf(existing.rows[0])
   const note = String(input.note || "").trim().slice(0, 2000)
   const owner = String(input.owner || "").trim().slice(0, 120)
   const source = input.source === "operator" ? "operator" : "worker"
@@ -133,7 +140,7 @@ export async function createTask(
     `INSERT INTO operator_tasks (claim_id, marketplace_id, marketplace, kind, title, note, status, owner, source, history, created_at, updated_at)
      VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9::jsonb, now(), now())
      RETURNING ${TASK_COLUMNS}`,
-    [Number(input.claimId) || 0, scoped.marketplaceId, scoped.marketplace, kind, title, note, owner, source, history],
+    [claimId, scoped.marketplaceId, scoped.marketplace, kind, title, note, owner, source, history],
   )
   return rowOf(res.rows[0])
 }

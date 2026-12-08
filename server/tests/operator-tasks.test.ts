@@ -45,8 +45,10 @@ function taskRow(overrides: Record<string, unknown> = {}): Record<string, unknow
 const allAccounts: AccountScope = { all: true }
 const oneAccount: AccountScope = { all: false, marketplaceIds: [7] }
 
-function claimLookup(hasClaim: boolean, marketplaceId = 7, name = "Meesho") {
+function claimLookup(hasClaim: boolean, marketplaceId = 7, name = "Meesho", openTask: Record<string, unknown> | null = null) {
   return (sql: string) => {
+    if (/FROM operator_tasks\s+WHERE status = 'open'/.test(sql)) return openTask ? [openTask] : []
+    if (/SELECT id FROM marketplaces WHERE lower\(name\)/.test(sql)) return [{ id: marketplaceId }]
     if (/FROM claims c LEFT JOIN marketplaces/.test(sql)) {
       return hasClaim ? [{ id: marketplaceId, name }] : []
     }
@@ -88,6 +90,22 @@ test("creation verifies the claim is in scope and writes history", async () => {
   const history = JSON.parse(String(insert?.params[8]))
   assert.equal(history[0].by, "worker")
   assert.match(history[0].note, /SYN-Panel gave no state/)
+})
+
+test("creation returns the open task of the same kind and marketplace instead of a duplicate", async () => {
+  const open = taskRow({ id: 5, kind: "expired_session", claim_id: 0 })
+  const db = fakeDb(claimLookup(true, 7, "Meesho", open))
+  const task = await createTask(db.pool, oneAccount, { marketplace: "Meesho", kind: "expired_session", title: "SYN-Log in again" })
+  assert.equal(task.id, 5)
+  assert.equal(db.queries.filter((q) => /^INSERT INTO operator_tasks/.test(q.sql)).length, 0)
+  const lookup = db.queries.find((q) => /FROM operator_tasks\s+WHERE status = 'open'/.test(q.sql))
+  assert.match(String(lookup?.sql), /\(\$3::int = 0 OR claim_id = \$3\)/)
+  assert.deepEqual(lookup?.params, ["expired_session", 7, 0])
+  // With a claim, the claim is part of the match.
+  const forClaim = fakeDb(claimLookup(true))
+  await createTask(forClaim.pool, oneAccount, { claimId: 42, kind: "tracking_failure", title: "SYN-T" })
+  assert.deepEqual(forClaim.queries.find((q) => /FROM operator_tasks\s+WHERE status = 'open'/.test(q.sql))?.params, ["tracking_failure", 7, 42])
+  assert.equal(forClaim.queries.filter((q) => /^INSERT INTO operator_tasks/.test(q.sql)).length, 1)
 })
 
 test("creation refuses claims outside the scope", async () => {
