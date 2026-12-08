@@ -130,19 +130,27 @@ export function DesktopAutomationTab() {
   const [credentials, setCredentials] = useState<MarketplaceCredential[]>([])
   const [errors, setErrors] = useState<Partial<Record<Feed, string>>>({})
   const [loaded, setLoaded] = useState(false)
-  const [selectedJob, setSelectedJob] = useState<AutomationJob | null>(null)
+  // The row picked for Inspect; the modal shows its newest copy from each poll, so stage and logs keep updating.
+  const [pickedJob, setSelectedJob] = useState<AutomationJob | null>(null)
   const [jobFilter, setJobFilter] = useState<JobFilter>("all")
   const [resolvingTask, setResolvingTask] = useState(0)
   const [taskError, setTaskError] = useState("")
   // A poll already in flight when a task is resolved still lists it open; never let it back in.
   const resolvedTasks = useRef(new Set<number>())
+  // Polls that overlap can answer out of order: a feed keeps only answers newer than the one it shows.
+  const pollSeq = useRef(0)
+  const shownSeq = useRef<Partial<Record<Feed, number>>>({})
+  const selectedJob = pickedJob ? jobs.find((job) => job.id === pickedJob.id) ?? pickedJob : null
   const shownJobs = jobs.filter((job) => jobMatchesFilter(job, jobFilter))
   const now = Date.now()
 
   const loadData = () => {
+    const seq = ++pollSeq.current
     const load = <T,>(feed: Feed, path: string, apply: (data: T) => void) =>
       api<T>(path)
         .then((data) => {
+          if (seq < (shownSeq.current[feed] ?? 0)) return
+          shownSeq.current[feed] = seq
           apply(data)
           setErrors((e) => ({ ...e, [feed]: "" }))
         })
@@ -259,7 +267,7 @@ export function DesktopAutomationTab() {
             <p>Sign-ins that expired, approvals and other steps the bot left for a person. Resolve a task once it is done.</p>
           </div>
         </div>
-        {taskError && <div className="form-error" style={{ margin: "12px 0" }}>{taskError}</div>}
+        {taskError && <div className="form-error" role="alert" style={{ margin: "12px 0" }}>{taskError}</div>}
         {errors.tasks ? (
           <p style={{ color: "var(--muted)", padding: "12px 0", margin: 0 }}>{errors.tasks}</p>
         ) : (

@@ -28,6 +28,7 @@ import pg from "pg"
 import type { AccountScope } from "../access.js"
 import { createDeviceSession } from "../auth.js"
 import { mountClaimAutomationRoutes } from "../claim-automation-routes.js"
+import { activeFilingAgentId } from "../claim-automation-service.js"
 import { isEvidenceStorageConfigured } from "../claims-service.js"
 import { applySchema, connectionSettingsFor, getPool } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
@@ -403,11 +404,11 @@ describe("http: the phone's claim calls", () => {
   test("http: claim-agent readings go only to the active filing desktop", { skip: skip || false }, async () => {
     const key = `SYN-${run}-PENDING-KEY`
     const uuid = `SYN-${run}-AGENT-PENDING`
-    await pool.query(
+    const pendingAgent = Number((await pool.query(
       `INSERT INTO claim_automation_agents (agent_uuid, agent_name, api_key_hash, is_authorized, registered_by_user_id)
-       VALUES ($1, $2, $3, true, $4)`,
+       VALUES ($1, $2, $3, true, $4) RETURNING id`,
       [uuid, `SYN pending ${run}`, crypto.createHash("sha256").update(key).digest("hex"), supervisorActor.id],
-    )
+    )).rows[0].id)
     // Another desktop is live and leased a job just now, so it is the active one.
     const activeAgent = Number((await pool.query(
       `INSERT INTO claim_automation_agents (agent_uuid, agent_name, api_key_hash, is_authorized, status, last_heartbeat_at)
@@ -435,10 +436,21 @@ describe("http: the phone's claim calls", () => {
       const refused = await pending()
       assert.deepEqual(refused.tickets, [], "a desktop that is not the active one gets no readings")
       assert.ok("budget" in refused && "spent" in refused, "the response keeps its shape")
+      // Once it holds the newest live lease it is the active desktop, whatever other test files left in the database.
       await pool.query(`UPDATE claim_automation_agents SET status = 'offline' WHERE id = $1`, [activeAgent])
-      assert.ok((await pending()).tickets.length > 0, "with no other desktop active it gets the readings")
+      const ownClaim = await claimFor("PENDING-OWN", meeshoId)
+      await pool.query(
+        `INSERT INTO claim_automation_jobs (claim_id, stage, agent_id, started_at, lease_expires_at)
+         VALUES ($1, 'filling_form', $2, now(), now() + INTERVAL '15 minutes')`,
+        [ownClaim, pendingAgent],
+      )
+      assert.equal(await activeFilingAgentId(pool), pendingAgent, "the desktop holding the newest live lease is the active one")
+      assert.ok((await pending()).tickets.length > 0, "the active desktop gets the readings")
     } finally {
       await pool.query(`UPDATE claim_automation_agents SET status = 'offline' WHERE id = $1`, [activeAgent])
+      // Its live lease would keep it active for the next test files' agents.
+      await pool.query(`UPDATE claim_automation_jobs SET stage = 'completed', lease_expires_at = NULL WHERE agent_id = $1`, [pendingAgent])
+      await pool.query(`UPDATE claim_automation_agents SET is_authorized = false WHERE id = ANY($1::int[])`, [[pendingAgent, activeAgent]])
       // Not left behind as an undecided reading for the claim-agent checks.
       await pool.query(`UPDATE claim_automation_follow_ups SET check_count = 0 WHERE id = $1`, [followUpId])
     }

@@ -413,6 +413,20 @@ describe("desktop automation tab", () => {
     assert.equal(error.style.color, "#f87171", "error is red")
   })
 
+  it("keeps an open Inspect window up to date when a poll brings the job's next step", async () => {
+    await openAutomation(() => assert.ok(screen.getByText("SYN-AWB-P31")))
+    fireEvent.click(screen.getAllByRole("button", { name: "Inspect Job" })[0])
+    await waitFor(() => assert.ok(screen.getByText(/SYN-stopped/)))
+    const saved = JOBS[0]
+    JOBS[0] = { ...saved, logs: [...saved.logs, { timestamp: "2026-12-08T10:02:00.000Z", level: "info", message: "SYN-queued again" }] }
+    try {
+      fireEvent.click(screen.getByRole("button", { name: /Refresh/ }))
+      await waitFor(() => assert.ok(screen.getByText(/SYN-queued again/), "the open window shows the newest copy of the job"))
+    } finally {
+      JOBS[0] = saved
+    }
+  })
+
   it("gives no two-PC warning when only one PC is online", async () => {
     agentsList = [AGENTS[1], AGENTS[2]]
     await openAutomation(() => assert.ok(screen.getByText("SYN-PC-2")))
@@ -441,6 +455,9 @@ describe("Meesho parcel condition", () => {
     assert.ok(screen.getByText("📦 Parcel condition not recorded"))
     fireEvent.click(screen.getByRole("button", { name: "Intact" }))
     await waitFor(() => assert.ok(screen.getByText(/Parcel recorded as Intact/)))
+    const status = screen.getByRole("status")
+    assert.ok(/Parcel recorded as Intact/.test(status.textContent || ""), "the confirmation is announced")
+    await waitFor(() => assert.ok(document.activeElement === status, "focus moves from the removed button to the confirmation"))
     assert.deepEqual(calls.find((c) => c.path === "/api/claims/13/packet-state")?.body, { packetState: "Intact" })
     await waitFor(() => assert.ok(!screen.queryByRole("button", { name: "Tampered" }), "the choice goes once the claim has it"))
     await waitFor(() => assert.ok(screen.getByText(/Use Retry Automation below/), "the modal found the claim's job by claimId"))

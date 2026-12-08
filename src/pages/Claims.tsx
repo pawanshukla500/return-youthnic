@@ -422,6 +422,11 @@ function ClaimDetailModal({
   const [teaching, setTeaching] = useState(false)
   const [packetSaving, setPacketSaving] = useState(false)
   const [packetSaved, setPacketSaved] = useState("")
+  // Saving removes the focused Intact/Tampered button: focus moves to the confirmation, which is announced.
+  const packetStatusRef = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    if (packetSaved) packetStatusRef.current?.focus()
+  }, [packetSaved])
 
   const copyText = (val: string, key: string) => {
     if (!val) return
@@ -811,7 +816,7 @@ function ClaimDetailModal({
             </div>
           )}
           {packetSaved && (
-            <div style={{ background: "#ecfdf5", padding: "10px 14px", borderRadius: 6, fontSize: 13, color: "#065f46" }}>
+            <div ref={packetStatusRef} role="status" tabIndex={-1} style={{ background: "#ecfdf5", padding: "10px 14px", borderRadius: 6, fontSize: 13, color: "#065f46" }}>
               ✅ Parcel recorded as {packetSaved}.{jobRetryable ? " Use Retry Automation below so the claim bot files with it." : ""}
             </div>
           )}
