@@ -80,6 +80,29 @@ export function ticketRowNamesSubOrder(rows: string[][], ticketId: string, subOr
 }
 
 /**
+ * The ticket a Submit just raised, read from the Support list afterwards, or null when it is not certain which.
+ * Tickets listed before Submit are not this claim's, and a row naming this exact sub-order beats a sibling item's
+ * row (one order, items _1 and _2). Two candidates and no exact row is ambiguous: a person checks it.
+ */
+export function ticketForSubmittedClaim(
+  afterRows: string[][],
+  ticketsBefore: string[],
+  orderRefs: Array<string | undefined | null>,
+  subOrderId: string | undefined | null,
+): string | null {
+  const before = new Set(ticketsBefore)
+  const found = (Array.isArray(afterRows) ? afterRows : []).flatMap((row) => {
+    const ticket = findExistingTicketForOrder([row], orderRefs)
+    return ticket && !before.has(ticket) ? [{ ticket, exact: ticketRowNamesSubOrder([row], ticket, subOrderId) }] : []
+  })
+  const distinct = (list: typeof found) => [...new Set(list.map((entry) => entry.ticket))]
+  const exact = distinct(found.filter((entry) => entry.exact))
+  if (exact.length) return exact.length === 1 ? exact[0] : null
+  const any = distinct(found)
+  return any.length === 1 ? any[0] : null
+}
+
+/**
  * Matches one row of the Meesho Support ticket table against a ticket reference.
  * Pure: takes table rows as cell arrays so fixtures can test it without a browser.
  * Returns the row's non-reference cells as the portal status text, plus a
@@ -1206,12 +1229,12 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       await this.waitForContent()
       const { ids: after, rows: afterRows } = await this.readSupportTicketsSnapshot(6000)
       // Exact ticket ID matching: confirm the ticket row actually corresponds to this order/AWB
-      const matchedByOrder = findExistingTicketForOrder(afterRows, [
+      const matchedByOrder = ticketForSubmittedClaim(afterRows, ticketsBefore, [
         this.job.claim.subOrderId,
         this.job.claim.orderNumber,
         this.job.claim.trackingId,
         this.job.claim.packetId,
-      ])
+      ], this.job.claim.subOrderId)
       if (matchedByOrder) {
         extractedTicketId = matchedByOrder
       } else if (ticketsBefore.length === 0 && after.length === 1 && !known.has(after[0])) {
