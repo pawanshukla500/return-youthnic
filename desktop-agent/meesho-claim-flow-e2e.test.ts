@@ -785,7 +785,7 @@ describe("Meesho end-to-end claim automation flow", () => {
       const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 133 }), ev.filesMap, ev.dir).execute(action)
       assert.equal(result.checkpoint, "ticket_search_unsettled", `${action}: ${result.manualActionReason}`)
       assert.equal(result.stage, action === "prepare" ? "failed" : "manual_intervention_required")
-      assert.match(result.manualActionReason || "", /search for sub order SYN-SUB-1001_1 did not take effect/)
+      assert.match(result.manualActionReason || "", /search for sub order SYN-SUB-1001_1 did not take effect \(search_chip_missing on \S+, 0 rows listed, page: "/, "the reason names why and where")
       assert.deepEqual(state.searches, ["SYN-SUB-1001_1", "SYN-SUB-1001_1"], "searched twice")
       assert.equal(state.routes!.filter((route) => route === TICKETS_URL).length, 2, "My Tickets is loaded afresh for each try")
       assert.equal(state.formSubmitted, false)
@@ -1199,13 +1199,30 @@ describe("Meesho My Tickets search script", () => {
     })
   })
 
-  it("never reads a search that did not take effect as no ticket", async () => {
-    for (const mode of ["no-chip", "chip-only", "late-list"] as const) {
-      assert.deepEqual(await search([OTHER_TICKET, mine], mode), { applied: false, rows: [] }, mode)
-      assert.deepEqual(await search([OTHER_TICKET], mode), { applied: false, rows: [] }, mode)
+  it("never reads a search that did not take effect as no ticket, and says why for the job log", async () => {
+    const missed = async (tickets: SynTicket[], mode?: TicketsPageMode) => {
+      const result = (await search(tickets, mode)) as { applied: boolean; rows: unknown[]; why?: string; at?: string; sample?: string }
+      assert.equal(result.applied, false, mode)
+      assert.deepEqual(result.rows, [], mode)
+      assert.ok(typeof result.at === "string" && typeof result.sample === "string", `${mode}: where and what the page showed`)
+      return result.why
+    }
+    const expected = { "no-chip": "search_chip_missing", "chip-only": "list_not_filtered", "late-list": "list_not_loaded" } as const
+    for (const mode of Object.keys(expected) as Array<keyof typeof expected>) {
+      assert.equal(await missed([OTHER_TICKET, mine], mode), expected[mode], mode)
+      assert.equal(await missed([OTHER_TICKET], mode), expected[mode], mode)
     }
     // The documented shortcut: when every listed ticket is this sub order's, the filtered table cannot be told apart.
-    assert.deepEqual(await search([mine]), { applied: false, rows: [] })
+    assert.equal(await missed([mine]), "list_not_filtered")
+  })
+
+  it("says no_search_box when My Tickets has no search box", async () => {
+    const window = new Window({ settings: { timer: { maxTimeout: 1 } } })
+    window.document.body.innerHTML = "<main><p>SYN page without the ticket search</p></main>"
+    const result = JSON.parse(JSON.stringify(await (window as unknown as { eval(code: string): unknown }).eval(meeshoTicketSearchScript(sub)))) as { applied: boolean; why?: string; sample?: string }
+    assert.equal(result.applied, false)
+    assert.equal(result.why, "no_search_box")
+    assert.match(result.sample || "", /SYN page without the ticket search/)
   })
 
   it("waits out a No Results flash while the filtered table loads", async () => {

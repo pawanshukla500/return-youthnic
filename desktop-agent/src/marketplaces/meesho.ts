@@ -106,32 +106,37 @@ export function meeshoTicketSearchScript(subOrderId: string): string {
   const noResults = () => /no results/i.test((document.querySelector('main') || document.body).innerText || '');
   // Rows first: a ticket's Last Update can itself say "no results".
   const table = () => { const found = rows(); return found.length ? found.map((row) => row.ticketId).join(',') : noResults() ? 'none' : ''; };
+  // Why a search did not take effect, for the job log: the desktop's own view cannot be watched from outside.
+  const miss = (why) => ({ applied: false, rows: [], why, at: location.pathname, listed: rows().length,
+    sample: ((document.querySelector('main') || document.body || {}).innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120) });
   let box = null;
   for (let i = 0; i < 10 && !box; i++) { box = document.querySelector('input[type="search"]'); if (!box) await wait(500); }
-  if (!box) return { applied: false, rows: [] };
+  if (!box) return miss('no_search_box');
   let unfiltered = table();
   let settled = false;
-  for (let i = 0; i < 8 && !settled; i++) {
+  for (let i = 0; i < 12 && !settled; i++) {
     await wait(500);
     const now = table();
     settled = Boolean(now) && now === unfiltered;
     unfiltered = now;
   }
-  if (!settled) return { applied: false, rows: [] };
+  if (!settled) return miss('list_not_loaded');
   const seen = unfiltered === 'none' ? [] : unfiltered.split(',');
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(box, want);
   box.dispatchEvent(new Event('input', { bubbles: true }));
   for (const type of ['keydown', 'keypress', 'keyup']) box.dispatchEvent(new KeyboardEvent(type, { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
   let last = '';
-  for (let i = 0; i < 16; i++) {
+  let chipSeen = false;
+  for (let i = 0; i < 14; i++) {
     await wait(500);
     const chip = document.querySelector('[data-has-chips="true"]');
+    chipSeen = chipSeen || Boolean(chip && (chip.textContent || '').includes(want));
     const now = chip && (chip.textContent || '').includes(want) ? table() : '';
     // A list that re-renders unfiltered after Enter is no answer: only "No Results" or a shorter list is.
     if (now && now === last && (now === 'none' || now.split(',').length < seen.length)) return { applied: true, rows: now === 'none' ? [] : rows(), seen };
     last = now;
   }
-  return { applied: false, rows: [] };
+  return miss(chipSeen ? 'list_not_filtered' : 'search_chip_missing');
 })()`
 }
 
@@ -603,7 +608,7 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     const seenBefore = new Set<string>()
     const ticketsBefore = await this.searchTicketsForSubOrder(ticketsUrl, subOrderId, seenBefore)
     if (!ticketsBefore) {
-      return retryLater("ticket_search_unsettled", `Meesho's My Tickets search for sub order ${subOrderId} did not take effect, so it is not known whether a ticket already exists. Nothing was filed.`)
+      return retryLater("ticket_search_unsettled", `Meesho's My Tickets search for sub order ${subOrderId} did not take effect (${this.lastTicketSearchMiss}), so it is not known whether a ticket already exists. Nothing was filed.`)
     }
     logger.info(`Meesho shows ${ticketsBefore.length} ticket(s) for sub order ${subOrderId} before this claim.`)
     // A Reclaim is a person's call for a new ticket beside the earlier one: a listed ticket neither stops it nor is its.
@@ -1587,15 +1592,23 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
    * This sub order's rows on My Tickets (newest first), or null when Meesho's search did not take effect in 2 tries.
    * seen collects the unfiltered list's ticket IDs.
    */
+  /** Why the last My Tickets search did not take effect (reason, page path, text sample), for the job log. */
+  private lastTicketSearchMiss = ""
+
   private async searchTicketsForSubOrder(ticketsUrl: string, subOrderId: string, seen?: Set<string>): Promise<MeeshoTicketRow[] | null> {
     for (let attempt = 0; attempt < 2; attempt++) {
       await this.browser.navigate(ticketsUrl)
       await this.waitForContent()
-      const result = await this.browser.evaluate<{ applied: boolean; rows: MeeshoTicketRow[]; seen?: string[] }>(meeshoTicketSearchScript(subOrderId)).catch(() => null)
+      type SearchResult = { applied: boolean; rows: MeeshoTicketRow[]; seen?: string[]; why?: string; at?: string; listed?: number; sample?: string }
+      const result: SearchResult = await this.browser
+        .evaluate<SearchResult>(meeshoTicketSearchScript(subOrderId))
+        .catch((err: unknown) => ({ applied: false, rows: [], why: `script_error ${String((err as Error)?.message || err).slice(0, 80)}` }))
       if (result?.applied && Array.isArray(result.rows)) {
         for (const id of result.seen || []) seen?.add(id)
         return result.rows
       }
+      this.lastTicketSearchMiss = `${result?.why || "unknown"} on ${result?.at || "?"}, ${result?.listed ?? 0} rows listed, page: "${result?.sample || ""}"`
+      logger.warn(`Meesho My Tickets search for ${subOrderId} did not take effect (try ${attempt + 1}): ${this.lastTicketSearchMiss}`)
     }
     return null
   }
