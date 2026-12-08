@@ -21,6 +21,8 @@ import { isSupervisorOrAdminUser } from "../access"
 import {
   CLAIM_QUEUE_TABS,
   canEnterManualTicket,
+  incidentDisabledReason,
+  isFlipkartClaimId,
   type ClaimQueueTab,
   statusesForQueueTab,
   isUnclearReading,
@@ -422,6 +424,8 @@ function ClaimDetailModal({
   const [teaching, setTeaching] = useState(false)
   const [packetSaving, setPacketSaving] = useState(false)
   const [packetSaved, setPacketSaved] = useState("")
+  const [incidentInput, setIncidentInput] = useState("")
+  const [savingIncident, setSavingIncident] = useState(false)
   // Saving removes the focused Intact/Tampered button: focus moves to the confirmation, which is announced.
   const packetStatusRef = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -581,6 +585,22 @@ function ClaimDetailModal({
     }
   }
 
+  const saveIncident = async (claimIdStored: string) => {
+    const incidentId = incidentInput.trim().toUpperCase()
+    if (!window.confirm(`Save Incident ID ${incidentId} as the ticket of claim #${claimId}? It replaces Flipkart's Claim ID ${claimIdStored}.`)) return
+    setSavingIncident(true)
+    setError("")
+    try {
+      await api(`/api/claims/${claimId}/flipkart-incident`, { method: "POST", body: JSON.stringify({ incidentId }) })
+      setIncidentInput("")
+      load()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to save the Incident ID.")
+    } finally {
+      setSavingIncident(false)
+    }
+  }
+
   const trackTicket = async () => {
     setTracking(true)
     setError("")
@@ -639,6 +659,11 @@ function ClaimDetailModal({
   const packetBlocked = !canApprove ? "Only a supervisor or administrator can record the parcel condition." : packetSaving ? "Saving the parcel condition…" : ""
   const jobRetryable = automationJob?.stage === "failed" || automationJob?.stage === "manual_intervention_required"
   const manualTicketBlocked = !canApprove ? "Only a supervisor or administrator can record a ticket ID." : !manualClaimRef.trim() ? "Enter the ticket ID from the marketplace portal." : ""
+  // Flipkart's ticket is the Incident ID; a stored SPF Claim ID is waiting for it (owner decision 2026-12-08).
+  // Same order as the server (follow-up, completed job, Return Register).
+  const storedTicket = followUp?.marketplaceClaimId || (automationJob?.stage === "completed" ? automationJob.marketplaceClaimId : "") || claim.registerTicketCode || ""
+  const needsIncidentId = /flipkart/i.test(claim.marketplace) && isFlipkartClaimId(storedTicket)
+  const incidentBlocked = incidentDisabledReason(canApprove, incidentInput)
 
   return (
     <>
@@ -818,6 +843,33 @@ function ClaimDetailModal({
           {packetSaved && (
             <div ref={packetStatusRef} role="status" tabIndex={-1} style={{ background: "#ecfdf5", padding: "10px 14px", borderRadius: 6, fontSize: 13, color: "#065f46" }}>
               ✅ Parcel recorded as {packetSaved}.{jobRetryable ? " Use Retry Automation below so the claim bot files with it." : ""}
+            </div>
+          )}
+
+          {needsIncidentId && (
+            <div className="claim-manual-ticket">
+              <div>
+                <strong>⚠️ This is Flipkart's Claim ID; the Incident ID is still being looked up</strong>
+                <p>
+                  Stored: <code>{storedTicket}</code>. The ticket is the Incident ID (IN and 20 digits) in the claim's conversation on
+                  Flipkart. The bot looks it up at its next ticket check, or enter it here.
+                </p>
+              </div>
+              <form className="claim-manual-ticket-form" onSubmit={(e) => { e.preventDefault(); void saveIncident(storedTicket) }}>
+                <input
+                  type="text"
+                  aria-label="Flipkart Incident ID"
+                  placeholder="IN + 20 digits"
+                  maxLength={30}
+                  value={incidentInput}
+                  disabled={!canApprove || savingIncident}
+                  title={canApprove ? "" : incidentBlocked}
+                  onChange={(e) => setIncidentInput(e.target.value)}
+                />
+                <button type="submit" className="btn primary" disabled={Boolean(incidentBlocked) || savingIncident} title={incidentBlocked || "Save the Incident ID as this claim's ticket"}>
+                  {savingIncident ? "Saving…" : "Save Incident ID"}
+                </button>
+              </form>
             </div>
           )}
 

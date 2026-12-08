@@ -909,6 +909,8 @@ export type ClaimDetail = ClaimRow & {
   missingEvidence: string[]
   followUp?: ClaimFollowUp | null
   agentDecision?: ClaimAgentDecision | null
+  /** The Return Register ticket of the claim's scan; the last place a ticket is looked for. */
+  registerTicketCode?: string
 }
 
 export type ClaimScanSearchRow = {

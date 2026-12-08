@@ -257,6 +257,23 @@ test("resolveManualClaim works without existing job row, sets submitted, creates
   assert.ok(queries.some((q) => q.sql.includes("INSERT INTO claim_tickets")))
 })
 
+test("resolveManualClaim refuses a Flipkart Claim ID as the ticket and writes nothing; an Incident ID is saved", async () => {
+  const flipkartClaim = (sql: string) =>
+    sql.includes("FROM claims c") && sql.includes("FOR UPDATE OF c")
+      ? { rows: [{ id: 56, marketplace_id: 2, status: "manual_action_required", receipt_scan_id: 0, marketplace: "Flipkart" }] }
+      : sql.includes("INSERT INTO claim_automation_jobs") ? { rows: [{ id: 802 }] } : { rows: [] }
+  const refused = fakePool(flipkartClaim)
+  await assert.rejects(
+    () => resolveManualClaim(refused.pool, actor, scope, 56, { marketplaceClaimId: " 20261208125325484788908 " }),
+    (e: unknown) => (e as { status?: number }).status === 400 && /Enter the Incident ID \(IN \+ 20 digits\)/.test(String((e as Error).message)),
+  )
+  assert.ok(!refused.queries.some((q) => /^\s*(INSERT|UPDATE)/.test(q.sql)), "nothing is written")
+  assert.ok(refused.queries.some((q) => q.sql === "ROLLBACK"))
+  const saved = fakePool(flipkartClaim)
+  const out = await resolveManualClaim(saved.pool, actor, scope, 56, { marketplaceClaimId: "IN26120812532588356078" })
+  assert.equal(out.marketplaceClaimId, "IN26120812532588356078")
+})
+
 const rawDbUrl = process.env.TEST_DATABASE_URL?.trim() || ""
 const dbSkip = (() => {
   if (!rawDbUrl) return "Set TEST_DATABASE_URL to a dedicated test DB to run DB autonomous-loop checks."

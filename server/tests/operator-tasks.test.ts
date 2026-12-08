@@ -108,6 +108,24 @@ test("creation returns the open task of the same kind and marketplace instead of
   assert.equal(forClaim.queries.filter((q) => /^INSERT INTO operator_tasks/.test(q.sql)).length, 1)
 })
 
+test("a server-raised flag deduped on its title is not hidden by another open task of its kind for the claim", async () => {
+  const open = taskRow({ id: 11, title: "SYN-Flipkart: error needs review" })
+  // The fake answers like the database: with a title in the match, only the same title is found.
+  const handler = (sql: string, params: unknown[]) =>
+    /FROM operator_tasks\s+WHERE status = 'open'/.test(sql) ? (params[3] === undefined || params[3] === open.title ? [open] : []) : claimLookup(true)(sql)
+  const flag = fakeDb(handler)
+  const task = await createTask(flag.pool, oneAccount, { claimId: 42, kind: "tracking_failure", title: "SYN-Incident ID not found", dedupeOnTitle: true })
+  assert.equal(task.id, 9, "a new task, not the open one")
+  const lookup = flag.queries.find((q) => /FROM operator_tasks\s+WHERE status = 'open'/.test(q.sql))
+  assert.match(String(lookup?.sql), /AND title = \$4/)
+  assert.deepEqual(lookup?.params, ["tracking_failure", 7, 42, "SYN-Incident ID not found"])
+  assert.equal(flag.queries.filter((q) => /^INSERT INTO operator_tasks/.test(q.sql)).length, 1)
+  // The same flag again reuses its own open task.
+  const again = fakeDb(handler)
+  assert.equal((await createTask(again.pool, oneAccount, { claimId: 42, kind: "tracking_failure", title: open.title as string, dedupeOnTitle: true })).id, 11)
+  assert.equal(again.queries.filter((q) => /^INSERT INTO operator_tasks/.test(q.sql)).length, 0)
+})
+
 test("creation refuses claims outside the scope", async () => {
   const db = fakeDb(claimLookup(false))
   await assert.rejects(
