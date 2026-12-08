@@ -269,25 +269,53 @@ class ClaimImageStoreUiTest {
     }
 
     @Test
-    fun meeshoParcelStateStartsOnSelectAndBothProceedAndSubmitRefuseWithoutIt() {
-        // The rule is ClaimMarketplaceConfig.packetStateBlockMessage (ClaimMarketplaceConfigTest); this pins its wiring.
+    fun meeshoParcelStateStartsOnTamperedFollowsTheMarketplaceAndIsNeverRefused() {
+        // The rule is ClaimMarketplaceConfig.packetStateFor / packetStatesFor (ClaimMarketplaceConfigTest); this pins its wiring.
         val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
-        assertTrue(capture.contains("private val packetStates = ClaimMarketplaceConfig.PACKET_STATES"))
-        assertTrue("The spinner must start on the Select… placeholder", capture.contains("binding.spinnerStateOfPacket.setSelection(0)"))
+        assertFalse("Proceed and Submit no longer refuse a Meesho claim over its parcel state", capture.contains("packetStateBlockMessage"))
+        assertFalse("The spinner no longer starts on a placeholder", capture.contains("binding.spinnerStateOfPacket.setSelection(0)"))
+        val chrome = capture.substringAfter("private fun applyFlipkartChrome(").substringBefore("private fun selectedMissingComponents(")
+        assertTrue("The options follow the marketplace", chrome.contains("val options = ClaimMarketplaceConfig.packetStatesFor(spec)"))
+        assertTrue("New options start on their first (Meesho: Tampered)", chrome.contains("selectedPacketState = options.first().first"))
+        assertTrue("A state the options lack becomes the default", chrome.contains("selectedPacketState = ClaimMarketplaceConfig.packetStateFor(spec, selectedPacketState)"))
+        // The operator's pick (ClaimPayload.packetPickIsFor, ClaimPayloadTest) is kept apart from selectedPacketState and saved
+        // with the screen: the spinner's own restore raced the lookup and was read against the wrong marketplace's options.
+        assertTrue("The spinner's own restore is off", capture.contains("binding.spinnerStateOfPacket.isSaveEnabled = false"))
+        val save = capture.substringAfter("override fun onSaveInstanceState(").substringBefore("override fun onDestroy(")
+        assertTrue(
+            "The pick and its return are saved and read back under the same keys",
+            save.contains("outState.putString(STATE_PACKET_PICK, it)") && save.contains("outState.putString(STATE_PACKET_PICK_RETURN, packetPickReturn)") &&
+                capture.contains("packetPick = savedInstanceState?.getString(STATE_PACKET_PICK)") &&
+                capture.contains("packetPickReturn = savedInstanceState?.getString(STATE_PACKET_PICK_RETURN).orEmpty()")
+        )
+        val create = capture.substringAfter("override fun onCreate(").substringBefore("restoreEvidenceDraft()")
+        assertTrue(
+            "A restored pick shows on the picker before the lookup answers",
+            create.contains("packetPick?.let { pick ->") && create.contains("binding.spinnerStateOfPacket.setSelection(restoredIdx, false)")
+        )
+        val listener = capture.substringAfter("binding.spinnerStateOfPacket.onItemSelectedListener").substringBefore("onNothingSelected")
+        assertTrue(
+            "Only a state the code did not just set is recorded as the operator's pick, for the return on screen",
+            listener.contains("if (picked != selectedPacketState) {") &&
+                listener.contains("packetPickReturn = lookupData?.let { ClaimPayload.packetPickKey(it) }.orEmpty()")
+        )
+        val beforeReplace = capture.substringAfter("private fun populateReturnDetails(").substringBefore("lookupData = data")
+        assertTrue(
+            "The pick is matched against the return loaded before this lookup",
+            beforeReplace.contains("val pick = packetPick?.takeIf { ClaimPayload.packetPickIsFor(packetPickReturn, lookupData, data) }")
+        )
         val populate = capture.substringAfter("private fun populateReturnDetails(").substringBefore("// Pre-select existing claim issue")
         assertTrue(
-            "A different return must not keep the previous return's parcel state",
-            populate.contains("if (!sameReturn && !restoredPick) {") && populate.contains("existing?.packetState, ignoreCase = true) }.coerceAtLeast(0)")
+            "The operator's pick for this return wins; a different return takes its saved claim's state, else the default",
+            populate.contains("if (pick != null || !sameReturn) {") &&
+                populate.contains("selectedPacketState = ClaimMarketplaceConfig.packetStateFor(selectedMarketplace, pick ?: existing?.packetState)") &&
+                populate.contains("packetPick = pick") && populate.contains("packetPickReturn = ClaimPayload.packetPickKey(data)")
         )
-        assertTrue(
-            "The same parcel restored after a kill must keep the operator's pick",
-            populate.contains("val restoredPick = keepEvidence && selectedPacketState != \"Unknown\"")
-        )
-        // Both refusals pass the existing claim's status so an already-filed claim can still take photos.
-        val proceed = capture.substringAfter("private fun validateStep1(").substringBefore("private fun benchScanBlockMessage(")
-        assertTrue("Proceed must refuse a Meesho claim with no parcel state", proceed.contains("packetStateBlockMessage(selectedMarketplace, selectedPacketState, lookupData?.existingClaim?.status)"))
         val submit = capture.substringAfter("private fun submitCompleteClaim(").substringBefore("api.unifiedCreateClaim(body)")
-        assertTrue("Submit must refuse a Meesho claim with no parcel state", submit.contains("packetStateBlockMessage(selectedMarketplace, form.packetState, lookupData?.existingClaim?.status)"))
+        assertTrue(
+            "Meesho never sends Unknown; the hidden marketplaces still do",
+            submit.contains("\"Unknown\" else ClaimMarketplaceConfig.packetStateFor(selectedMarketplace, selectedPacketState),")
+        )
         val spinner = capture.substringAfter("binding.spinnerStateOfPacket.onItemSelectedListener").substringBefore("onNothingSelected")
         assertTrue("Picking a state must not regenerate an edited description", spinner.contains("ClaimMarketplaceConfig.withPacketState(binding.etClaimContent.text"))
     }
