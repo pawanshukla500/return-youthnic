@@ -654,8 +654,9 @@ function ClaimDetailModal({
   const purgedMedia = claim.media.filter((m) => m.purgedAt)
   const evidencePurged = activeMedia.length === 0 && purgedMedia.length > 0
   const keepsEvidence = claim.marketplace.toLowerCase() === "ajio"
-  // Meesho needs Intact or Tampered; the bot never guesses it (owner decision 2026-12-08).
-  const needsPacketState = /meesho/i.test(claim.marketplace) && (!claim.packetState || claim.packetState === "Unknown")
+  // Meesho needs Intact or Tampered; the desktop files an unrecorded one as Tampered (owner decision 2026-12-08).
+  // Unfiled claims only: once filed, the portal already has the condition and recording one here would not change it.
+  const needsPacketState = /meesho/i.test(claim.marketplace) && (!claim.packetState || claim.packetState === "Unknown") && canEnterManualTicket(claim.status)
   const packetBlocked = !canApprove ? "Only a supervisor or administrator can record the parcel condition." : packetSaving ? "Saving the parcel condition…" : ""
   const jobRetryable = automationJob?.stage === "failed" || automationJob?.stage === "manual_intervention_required"
   const manualTicketBlocked = !canApprove ? "Only a supervisor or administrator can record a ticket ID." : !manualClaimRef.trim() ? "Enter the ticket ID from the marketplace portal." : ""
@@ -821,8 +822,8 @@ function ClaimDetailModal({
           {needsPacketState && (
             <div className="claim-manual-ticket">
               <div>
-                <strong>📦 Parcel condition not recorded</strong>
-                <p>Meesho asks whether the parcel arrived Intact or Tampered, and the bot will not guess. Check the unboxing video, then choose.</p>
+                <strong>📦 Parcel condition not recorded: will be filed as Tampered</strong>
+                <p>Meesho asks whether the parcel arrived Intact or Tampered. The claim bot files this claim as Tampered unless a supervisor records Intact. Check the unboxing video, then choose.</p>
               </div>
               <div style={{ display: "flex", gap: 8 }}>
                 {(["Intact", "Tampered"] as const).map((state) => (

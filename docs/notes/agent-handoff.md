@@ -4538,3 +4538,39 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not run locally:** the DB-gated tests (CI runs them); the new desktop against the live portal (the warehouse runs it after updating).
 - **Open:** correct the 25 records with the operator route after deploy (list verified 2026-12-08); claim 796 (FMPR1011720846) is Not Approved on Flipkart (missing front-view image), reopenable within 7 days.
 - **The next agent must not:** store a Flipkart Claim ID as the ticket; take an Incident ID from another claim's panel or minute; overwrite a stored Incident ID automatically.
+- **Done 2026-12-08, about 14:40 UTC:**
+  - The 25 desktop-filed Flipkart records (claims 776–821, jobs 795–819) were corrected to their Incident IDs through `POST /api/claims/:id/flipkart-incident`. For each one the job, the follow-up and the Return Register were verified afterwards.
+  - All 228 Flipkart tickets are now `IN…` Incident IDs.
+  - The warehouse is still on 1.3.56 (heartbeat at 14:49 UTC) until someone clicks Update. Until then its new Flipkart filings record the Claim ID, and the next ticket check corrects it.
+
+### 2026-12-08, Claude Code (Opus 5.5), Meesho filing on the live Supplier Panel: exact navigation, ticket search by sub order, short descriptions, Tampered default (`desktop-app` 1.3.59 + `web-app` + `mobile-app` v1.0.176)
+- **Why:** the owner asked why the Meesho claims fail, and for the desktop to file Meesho claims end to end: choose the reason ("I have received wrong return", "Item/s are missing in my return", "I have received a wrong barcoded package in RTO"), write a short, clear description, upload the evidence, submit, and store the ticket ID. Owner decisions (AskUserQuestion, 2026-12-08):
+  - **Parcel condition:** "Tampered everywhere". This replaces the morning rule that the condition had to be picked, with no default.
+  - **Live trial:** "Yes, submit 809" once the fix ships and the warehouse updates.
+- **Found (production, read-only):** all 224 completed Meesho jobs were imported from Meesho's ticket CSV; the desktop had never filed Meesho. Job 794 (claim 809, `wrong_barcode_rto`) stopped `category_open_failed` on `/services/yqcue/ipp/reduce-rto-and-returns`: the tab step clicked "RTO" by partial text and hit the "Reduce RTO and returns" side link. Claims 802 and 803 had parcel state Unknown; 804–809 were already Tampered but never retried. Jobs 1, 3, 8 and 9 (Oct–Nov, waiting for approval) are past Meesho's 7-day window and were left alone.
+- **Read live (browser pane, signed in by the owner, nothing submitted):**
+  - **Returns list:** `/support/1` is one flat list of issue buttons, with no Customer/Courier Return tabs.
+  - **Issue pages:** `/support/1/1` (wrong return), `/1/2` (missing items), `/1/139` (wrong barcoded RTO), each with a "Raise a Ticket" button leading to `/create`.
+  - **Form fields:** Issue (prefilled), Sub Order Number, AWB, State of the packet (Intact/Tampered), Packet ID, uploads, Description (1000), Callback Number. Upload ids: customer `_6/_7/_8/_9/_12`, RTO `_6/_7/_8/_10`.
+  - **My Tickets:** rows carry no sub order. Its search box matches the exact sub order: `348549381546945728_1` returns `796014930722`; the bare order number returns nothing; claim 809 returns nothing.
+  - **Scripts checked live:** the desktop's own packet-state, Issue-box and ticket-search scripts all returned the expected results on the live pages.
+- **Changed (`desktop-app` 1.3.59, `meesho.ts`):**
+  - **Navigation:** an exact-label issue click with a `/support/1/<id>` fallback, and the Issue box must name the claim's issue (`issue_mismatch` / `issue_unconfirmed`). The tab step, the return-type gate and the AI category fallback are removed.
+  - **Ticket lookup:** My Tickets search by exact sub order, both before filing (same issue → `ticket_recovered`, another issue → `duplicate_ticket_found`, none → file; a Reclaim files beside the earlier ticket) and after Submit (the one new same-issue ticket is stored). The dead row-matching helpers are removed.
+  - **Description and parcel:** `meeshoFilingDescription` (short, facts only) replaces the operator's text. `resolveMeeshoPacketLabel` returns Intact only when recorded, otherwise Tampered.
+  - **Retries:** `retryLater` sends pre-Submit page hiccups back to the queue (`failed`) on prepare runs.
+  - **Stops before the portal:** `claim_ids_missing` when the AWB, Packet ID or item-numbered sub order is missing.
+- **Changed (`mobile-app`, PR #167, APK v1.0.176):** the Meesho picker starts on Tampered, with Intact as the other choice. The operator's pick is kept per return (return key plus expected return id) across screen recreation.
+- **Changed (`web-app`):** the claim modal's parcel note says an unrecorded condition files as Tampered, and it shows only on unfiled claims. The fallback release manifest now follows v1.0.176.
+- **Ran:**
+  - Desktop: `npm run typecheck`, `npm run build` and `npm run desktop:build` exit 0. `npm test`: 1,598 tests, 1,497 pass, 0 fail, 101 skipped (DB-gated).
+  - Meesho suites: 126/126, with mutation checks for every fix.
+  - Android: 200 unit tests pass; the emulator flow passed 4/4 (fixer run).
+  - Web: `Claims.dom.test.tsx` 15/15; `mobile-app.test.ts` 15/15.
+- **Not run:** a real Meesho upload, Submit or ticket read. The first is claim 809 on the warehouse after it updates to 1.3.59.
+- **Open for the owner:** update the warehouse PC to 1.3.59, then retry Meesho jobs 787–794 (claims 802–809). Claim 809 is the approved live trial.
+- **The next agent must not:**
+  - click Meesho issues or tabs by partial text;
+  - match Meesho tickets by order numbers in My Tickets rows;
+  - default the Meesho parcel condition to Intact;
+  - file a Meesho claim whose sub-order search did not take effect.
