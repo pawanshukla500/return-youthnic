@@ -206,7 +206,8 @@ by rules alone. It never runs alongside filing or a ticket check. Details:
 | Panel | Mode | Confirmation rule |
 |---|---|---|
 | Meesho | Fully automatic | Filed only on a **new 9–15 digit Meesho ticket** absent before Submit |
-| Myntra VB / Myntra EJ / Ajio | Assisted | Prepares form + evidence, waits for operator; never auto-completes |
+| Myntra VB / Myntra EJ | Files on the live SPF form (1.3.54); queued only once `myntra vb` / `myntra ej` is in `CLAIM_AUTOMATION_MARKETPLACES` | Partner Portal `/SPF` (picks FBM/PPMP/MDirect if a fresh sign-in asks): searches the SPF list by the 12-digit Order ID; a ticket already listed for this Order Line ID (or shown by the claim search as View Claim) is recorded instead of raised again. Create New Claim → search the Order ID → the item's Apply Claim (`/SPF?type=new&id=…`), checked against the form's Order Release Id and Order Line ID. The exact Issue Category, the mobile description (read back), 1 shipping label, 4–10 product photos and the video, each checked to land once, then the declaration. Filed only on a **new 7–8 digit Ticket Number** read back from the SPF list for this Order Line ID. "Wrong Returns-Received own product" (needs the received SKU) and "Partial Return" (needs a disputed amount), "No valid orders found", or a list search that does not answer stop for a person. Live form notes: `docs/notes/myntra-spf-claim-flow.md` |
+| Ajio | Assisted | Prepares form + evidence, waits for operator; never auto-completes |
 | Amazon | Assisted | SAFE-T categorized filing (Contents 2 + Package/Label 2 + Serial 1, JPEG/PNG, mobile-stored description); unknown inputs pause for manual review |
 | Flipkart | Files on the live SPF form (1.3.45; parts, quantity, OBD and recovery 1.3.47); queued only once `flipkart` is in `CLAIM_AUTOMATION_MARKETPLACES` | SPF Claims → Raise New Claim → "Issue(s) with a received return packet": finds the return by tracking ID, Issue Area "Main Product" + the exact Issue Type (wrong → "I received a wrong product", damaged → "I received a damaged product", used → "I received a used product", a set missing Top/Bottom/Dupatta → "One of the components was missing from product", Complete Product missing → "Product was missing from the received return"), Quantity Affected = the scan's affected units (never above Flipkart's eligible count), the mobile description (cut to 1000), 1 Shipping Label + 4–5 photos (each checked to land once). The form's 3 Safety Verifications (OBD, Flyer ID, OTC) are read-only and written to the job log. Filed only on a **new 23-digit Claim ID** read back from the SPF list by tracking ID. A claim Flipkart already holds for this tracking ID **and item** is recorded with its Claim ID instead of raised again (a run that filed but lost contact, or a hand-raised claim). Blank OBD Remarks, a missing-items claim with no parts named, an ineligible product, another item's existing claim, or an issue type the form lacks stops for a person |
 
@@ -463,8 +464,10 @@ Full server setup, health checks, systemd and Docker are in
 
 ## 11. Honestly not yet done
 
-- Full auto-filing for Amazon/Myntra/Ajio (assisted today; writing
-  untested portal scripts would be mock automation). Flipkart's filer (1.3.45) was
+- Full auto-filing for Amazon/Ajio (assisted today; writing
+  untested portal scripts would be mock automation). Myntra's filer (1.3.54) was
+  built from the live form read on 2026-12-08 but has not pressed Submit yet; it stays
+  off the server queue until one trial claim per account (VB, EJ) is filed and checked. Flipkart's filer (1.3.45) was
   walked step by step on the live form up to Submit; it stays off the server queue until
   one real claim per account has been filed and its Claim ID checked. Until then only
   Meesho is useful in headless remote mode.

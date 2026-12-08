@@ -1,20 +1,36 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import { Window } from "happy-dom"
 import {
-  MYNTRA_SPF_ISSUE_LABELS,
+  MyntraAutomation,
+  RELATIONSHIP_SCRIPT,
+  applyClaimHrefScript,
+  buildMyntraDescription,
+  declarationScript,
   detectMyntraEarlyBlocker,
   extractMyntraTicketId,
-  myntraSubmitClickScript,
-  parseMyntraTicketRow,
+  myntraOversizeFile,
+  myntraSearchClickScript,
+  myntraSelectScript,
+  myntraSubmitScript,
+  myntraUploadSectionScript,
+  pickMyntraEvidence,
+  readMyntraClaimRows,
+  readMyntraFormReturn,
+  readMyntraSearch,
   resolveMyntraIssueLabel,
-  resolveMyntraUploadField,
-  MyntraAutomation,
 } from "./src/marketplaces/myntra.js"
+import { resolvePortalLoginUrl } from "./src/portal-login.js"
 import type { JobExecutionBundle } from "./src/agent-client.js"
 import type { SupplierBrowserApi } from "./src/browser-adapter.js"
 
+// Page text in the shape of the live SPF pages (2026-12-08), with synthetic numbers in the live formats.
+const LIST_TEXT = "Style\tTicket Number\tOrder ID\tOrder Line ID\tReturn ID\tIssue Category\tCreated On\tUpdated On\tStatus\n\n\nYouthnic\n\nSYN Kurti Set\n\nSeller SKU: SYN-1\n\n\t10000077\t100000000999\t11000000999\t100000000111\tWrong Returns-Received other seller's product\t02 Dec 2026\t03 Dec 2026\t\nRejected\n\nYouthnic\n\nSYN Kurta\n\nSeller SKU: SYN-2\n\n\t9000001\t100000000888\t11000000888\t---\tReturn Not Received\t30 Nov 2026\tabout 6 hours ago\t\nPaid"
+const SEARCH_HEAD = "Create New SPF Claim\nSearch Style IDs/ Returns eligible for SPF\nBusiness Model\nPPMP\nSJIT\nOrder ID/ Return ID/ Tracking ID\nSearch\nFor delayed Return and Return not received, Please upload fileHere"
+const SEARCH_TEXT = `${SEARCH_HEAD}\nStyle\tTicket ID\tOrder Release ID\tOrder Line ID\tTracking Number\tReturn ID\tReturn Created Date\tAction\n\n\nYouthnic\n\nSYN Kurti\n\nSeller SKU: SYN-3\n\n\t---\t100000000123\t11000000456\tSYN-MYEC1\t100000000789\t27 Nov 2026, 10:51 AM\tApply Claim\n\n\nYouthnic\n\nSYN Kurti\n\nSeller SKU: SYN-4\n\n\t10000003\t100000000123\t11000000457\tSYN-MYSP1\t---\t---\tView Claim`
+
 describe("Myntra issue reason mapping", () => {
-  it("maps known claim issue codes to Myntra SPF categories", () => {
+  it("maps every app code to the live form's exact Issue Category", () => {
     assert.equal(resolveMyntraIssueLabel("wrong_return_other_seller"), "Wrong Returns-Received other seller's product")
     assert.equal(resolveMyntraIssueLabel("wrong_return_own_product"), "Wrong Returns-Received own product")
     assert.equal(resolveMyntraIssueLabel("damaged_return"), "Damaged Returns")
@@ -25,6 +41,7 @@ describe("Myntra issue reason mapping", () => {
     assert.equal(resolveMyntraIssueLabel("fake_product"), "Fake Returns")
     assert.equal(resolveMyntraIssueLabel("missing_items"), "Partial Return")
     assert.equal(resolveMyntraIssueLabel("used_product"), "Used Returns")
+    assert.equal(resolveMyntraIssueLabel("wrong_return"), "Wrong Returns-Received other seller's product")
   })
 
   it("returns null for unknown or empty issue codes to pause for manual review", () => {
@@ -34,157 +51,215 @@ describe("Myntra issue reason mapping", () => {
   })
 })
 
-describe("Myntra early blocker detection", () => {
-  it("flags returns that are not eligible for SPF or already claimed", () => {
-    assert.ok(detectMyntraEarlyBlocker("SPF claim already filed for this return"))
-    assert.ok(detectMyntraEarlyBlocker("Return not delivered to seller yet"))
-    assert.ok(detectMyntraEarlyBlocker("TAT window expired: claims must be raised within 7 days"))
-    assert.ok(detectMyntraEarlyBlocker("Not eligible for SPF compensation"))
+describe("Myntra SPF page text", () => {
+  it("reads the claim rows of the SPF list and of the claim search", () => {
+    assert.deepEqual(readMyntraClaimRows(LIST_TEXT), [
+      { ticket: "10000077", orderId: "100000000999", lineId: "11000000999", canApply: false },
+      { ticket: "9000001", orderId: "100000000888", lineId: "11000000888", canApply: false },
+    ])
+    assert.deepEqual(readMyntraClaimRows(SEARCH_TEXT), [
+      { ticket: null, orderId: "100000000123", lineId: "11000000456", canApply: true },
+      { ticket: "10000003", orderId: "100000000123", lineId: "11000000457", canApply: false },
+    ])
   })
 
-  it("returns null for ordinary portal text", () => {
-    assert.equal(detectMyntraEarlyBlocker("Return package delivered to warehouse"), null)
+  it("tells this order's answer from a page still showing other orders", () => {
+    assert.deepEqual(readMyntraSearch("All Claims\nNO DATA FOUND", "100000000123"), { found: "none" })
+    assert.deepEqual(readMyntraSearch(`${SEARCH_HEAD}\nError in fetching claim : No valid orders found /api/spf/fetchNewClaim?fetchAccio=true&id=1`, "100000000123"), { found: "none" })
+    assert.equal(readMyntraSearch(LIST_TEXT, "100000000999"), null, "the whole account's list holds other orders too")
+    assert.equal(readMyntraSearch(SEARCH_HEAD, "100000000123"), null, "nothing answered yet")
+    const search = readMyntraSearch(SEARCH_TEXT, "100000000123")
+    assert.equal(search?.found === "rows" && search.rows.length, 2)
+  })
+
+  it("reads which return an open claim form is for", () => {
+    assert.deepEqual(readMyntraFormReturn("New SPF Claim\nOrder Release Id:\n100000000123\nReturn ID:\n100000000789\nOrder Line ID:\n11000000456\n"), {
+      orderId: "100000000123",
+      lineId: "11000000456",
+    })
+    assert.deepEqual(readMyntraFormReturn(LIST_TEXT), { orderId: "", lineId: "" }, "the list's column headers are not a form")
+  })
+
+  it("takes a 7-8 digit ticket Myntra names, never one already on the page or an unlabelled number", () => {
+    assert.equal(extractMyntraTicketId("Claim raised. Ticket Number: 10000009"), "10000009")
+    assert.equal(extractMyntraTicketId("Ticket ID: 9000009 created"), "9000009")
+    assert.equal(extractMyntraTicketId("Ticket Number: 10000009", "older page: Ticket Number: 10000009"), null)
+    assert.equal(extractMyntraTicketId("Order 100000000123 saved, item 11000000456"), null)
+    assert.equal(extractMyntraTicketId(LIST_TEXT), null, "the list's rows are read by the list parser, not this fallback")
+    assert.equal(extractMyntraTicketId("Ticket Number: 123456789"), null, "9 digits is not an SPF ticket")
+  })
+
+  it("reads a blocker from the claim search box's own line only", () => {
+    assert.equal(
+      detectMyntraEarlyBlocker(`${SEARCH_HEAD}\nError in fetching claim : No valid orders found /api/spf/fetchNewClaim?fetchAccio=true&id=1`),
+      "Error in fetching claim : No valid orders found /api/spf/fetchNewClaim?fetchAccio=true&id=1",
+    )
+    assert.equal(detectMyntraEarlyBlocker(SEARCH_TEXT), null, "the box's own notes (delayed return, return not received) are not blockers")
     assert.equal(detectMyntraEarlyBlocker(""), null)
   })
 })
 
-describe("Myntra Ticket ID extraction", () => {
-  const orderNumber = "123456789012"
-
-  it("extracts explicit MYN-SPF, SPF, TKT, and INC references", () => {
-    assert.equal(
-      extractMyntraTicketId("https://partners.myntrainfo.com", "Claim recorded. Ticket: MYN-SPF-882910.", orderNumber),
-      "MYN-SPF-882910",
-    )
-    assert.equal(
-      extractMyntraTicketId("https://partners.myntrainfo.com", "SPF-772910 has been created for your return.", orderNumber),
-      "SPF-772910",
-    )
-    assert.equal(
-      extractMyntraTicketId("https://partners.myntrainfo.com", "Ticket Raised: TKT-100293.", orderNumber),
-      "TKT-100293",
-    )
-    assert.equal(
-      extractMyntraTicketId("https://partners.myntrainfo.com", "Incident recorded: INC992837.", orderNumber),
-      "INC992837",
-    )
+describe("Myntra evidence", () => {
+  it("takes the label from its slot, up to 10 product photos and the video", () => {
+    const files = new Map([
+      ["shipping_label", ["/SYN/label.jpg"]],
+      ["product_outer_packing", Array.from({ length: 12 }, (_, i) => `/SYN/p${i}.jpg`)],
+      ["damaged_product_outer_packaging_video", ["/SYN/v.mp4"]],
+    ])
+    const picked = pickMyntraEvidence(files)
+    assert.equal(picked.label, "/SYN/label.jpg")
+    assert.equal(picked.photos.length, 10)
+    assert.equal(picked.photos.includes("/SYN/label.jpg"), false)
+    assert.equal(picked.video, "/SYN/v.mp4")
+    assert.equal(pickMyntraEvidence(new Map([["reverse_waybill", ["/SYN/w.png"]]])).label, "/SYN/w.png", "an older waybill slot counts as the label")
   })
 
-  it("extracts labelled ticket numbers while ignoring order digits", () => {
-    const text = `Order ${orderNumber} SPF claim created. Ticket ID: 987654321.`
-    assert.equal(extractMyntraTicketId("https://partners.myntrainfo.com", text, orderNumber), "987654321")
+  it("names a file over its box's limit (label 5 MB, photos 3 MB, video 200 MB)", () => {
+    const evidence = { label: "/SYN/label.jpg", photos: ["/SYN/p1.jpg"], video: "/SYN/v.mp4" }
+    const mb = (n: number) => n * 1024 * 1024
+    assert.equal(myntraOversizeFile(evidence, () => mb(3)), null)
+    assert.match(String(myntraOversizeFile(evidence, (f) => (f.endsWith("p1.jpg") ? mb(3) + 1 : 0))), /p1\.jpg .* at most 3 MB/)
+    assert.match(String(myntraOversizeFile(evidence, (f) => (f.endsWith("label.jpg") ? mb(6) : 0))), /at most 5 MB/)
+    assert.match(String(myntraOversizeFile(evidence, (f) => (f.endsWith(".mp4") ? mb(201) : 0))), /at most 200 MB/)
   })
 
-  it("returns null when no distinct ticket reference is present", () => {
-    const text = `Order ${orderNumber} received in hub. Awaiting claim.`
-    assert.equal(extractMyntraTicketId("https://partners.myntrainfo.com", text, orderNumber), null)
-  })
-})
-
-describe("Myntra ticket row parsing", () => {
-  const rows = [
-    ["MYN-SPF-101", "Wrong Item", "Approved", "2026-11-20"],
-    ["MYN-SPF-102", "Tag Loop Broken", "Rejected: Tag missing", "2026-11-21"],
-    ["MYN-SPF-103", "Missing Item", "Under Investigation", "2026-11-22"],
-  ]
-
-  it("matches rows and normalizes approved, rejected, and under_review statuses", () => {
-    assert.deepEqual(parseMyntraTicketRow(rows, "MYN-SPF-101"), {
-      statusText: "Wrong Item | Approved | 2026-11-20",
-      normalizedStatus: "approved",
-    })
-    assert.deepEqual(parseMyntraTicketRow(rows, "MYN-SPF-102"), {
-      statusText: "Tag Loop Broken | Rejected: Tag missing | 2026-11-21",
-      normalizedStatus: "rejected",
-    })
-    assert.deepEqual(parseMyntraTicketRow(rows, "MYN-SPF-103"), {
-      statusText: "Missing Item | Under Investigation | 2026-11-22",
-      normalizedStatus: "under_review",
-    })
+  it("keeps the app's claim text, with Windows line breaks normalised", () => {
+    const claim = { claimDescription: "SYN line 1\r\nSYN line 2", claimContent: "", orderNumber: "100000000123", subOrderId: "11000000456", trackingId: "SYN-T" }
+    assert.equal(buildMyntraDescription(claim, "Damaged Returns"), "SYN line 1\nSYN line 2")
+    assert.match(buildMyntraDescription({ ...claim, claimDescription: "" }, "Damaged Returns"), /Order Line ID: 11000000456\n.*\nIssue: Damaged Returns/)
   })
 
-  it("returns null for unknown ticket rows", () => {
-    assert.equal(parseMyntraTicketRow(rows, "MYN-SPF-999"), null)
-    assert.equal(parseMyntraTicketRow([], "MYN-SPF-101"), null)
-    assert.equal(parseMyntraTicketRow(rows, ""), null)
+  it("the server seed's partners.myntra.com address opens the Partner Portal", () => {
+    assert.equal(resolvePortalLoginUrl("Myntra EJ", "https://partners.myntra.com/returns"), "https://partners.myntrainfo.com/returns")
+    assert.equal(resolvePortalLoginUrl("Myntra VB", "https://partners.myntrainfo.com/"), "https://partners.myntrainfo.com/")
   })
 })
 
-describe("Myntra upload field mapping", () => {
-  it("maps input labels to correct evidence fields including tag_loop", () => {
-    assert.equal(resolveMyntraUploadField("shipping_label_input"), "label_image")
-    assert.equal(resolveMyntraUploadField("outer_package_photo"), "outer_package")
-    assert.equal(resolveMyntraUploadField("vms_tag_loop_photo"), "tag_loop")
-    assert.equal(resolveMyntraUploadField("product_sku_image"), "product_image")
-    assert.equal(resolveMyntraUploadField("unboxing_video_file"), "unboxing_video")
-    assert.equal(resolveMyntraUploadField("additional_proof"), "attachment")
+/** Runs a filer script in happy-dom against markup shaped like the live form. */
+function page(html: string) {
+  const window = new Window()
+  window.document.body.innerHTML = html
+  const run = (script: string): unknown => (window as unknown as { eval(code: string): unknown }).eval(script)
+  return { document: window.document, run }
+}
+
+describe("Myntra form scripts on the live markup", () => {
+  // Myntra's own select (aui-input-select): the list opens on a mousedown, or (without page focus) on the combobox's focus event.
+  function issueCategory(opensOn: "mousedown" | "focus") {
+    const p = page(`<div class="aui-field-container"><label class="aui-field-title"><span>Issue Category *</span></label><div class="aui-input-select-trigger"><div class="aui-input-select-control"><div class="aui-input-select-input-container"><div class="aui-input-select-value" title=""><input class="aui-input-select-input" placeholder="Issue Category" readonly value=""></div><input class="aui-input-select-input" role="combobox" aria-controls="uikit-select-3-options" placeholder=" " value=""></div></div></div></div>`)
+    const control = p.document.querySelector(".aui-input-select-control")!
+    const combo = p.document.querySelector('input[role="combobox"]')!
+    const shown = p.document.querySelector('input[placeholder="Issue Category"]') as unknown as { value: string }
+    let opened = 0
+    const open = () => {
+      if (p.document.getElementById("uikit-select-3-options")) return
+      opened++
+      const list = p.document.createElement("ul")
+      list.id = "uikit-select-3-options"
+      list.setAttribute("role", "listbox")
+      list.innerHTML = ["Damaged Returns", "Wrong Returns-Received other seller's product"]
+        .map((name) => `<li role="option"><div><label><input type="radio" value="ok"><span> </span></label></div>${name}</li>`).join("")
+      for (const item of Array.from(list.querySelectorAll("li"))) {
+        item.addEventListener("click", () => { shown.value = (item.textContent || "").trim(); list.remove() })
+      }
+      p.document.body.appendChild(list)
+    }
+    if (opensOn === "mousedown") control.addEventListener("mousedown", open)
+    else {
+      // The desktop's background view: focus() moves the focus but the page fires no focus event, so only a sent one opens it.
+      let silent = false
+      const nativeFocus = (combo as unknown as { focus: () => void }).focus.bind(combo)
+      ;(combo as unknown as { focus: () => void }).focus = () => { silent = true; nativeFocus(); silent = false }
+      combo.addEventListener("focus", () => { if (!silent) open() })
+    }
+    return { run: p.run, opened: () => opened }
+  }
+
+  it("opens the Issue Category list, picks the exact option and reads it back, with or without page focus", () => {
+    for (const opensOn of ["mousedown", "focus"] as const) {
+      const select = issueCategory(opensOn)
+      assert.equal(select.run(myntraSelectScript("open")), true)
+      assert.equal(select.opened(), 1, `opened once (${opensOn})`)
+      assert.equal(select.run(myntraSelectScript("pick", "Wrong Returns-Received other seller's product")), true)
+      assert.equal(select.run(myntraSelectScript("value")), "Wrong Returns-Received other seller's product")
+    }
+    const select = issueCategory("mousedown")
+    select.run(myntraSelectScript("open"))
+    assert.equal(select.run(myntraSelectScript("pick", "Wrong Returns")), false, "a partial wording is not an option")
   })
 
-  it("returns null for unmapped inputs", () => {
-    assert.equal(resolveMyntraUploadField("custom_other_input"), null)
-    assert.equal(resolveMyntraUploadField(""), null)
+  const uploadSections = `
+    <div><div class="aui-layout-stack"><div class="aui-text-body"><span>Upload photo proof of <b> shipping label </b></span><span>*</span></div><p>(Maximum 1 Images, max size per image should be 5MB)</p></div>
+      <div class="aui-grid-container"><div class="aui-grid-column"><div class="p-imageVideoProofs-module-css-uploadBox"><div class="p-imageVideoProofs-module-css-imageBox"><div><img src="https://myntrascmuistaticassets.blob.core.windows.net/spf-claims/SYN_1"></div><button>remove</button></div></div></div></div></div>
+    <div><div class="aui-layout-stack"><div class="aui-text-body"><span>Upload photo proof of <b>product &amp; outer packing.</b></span><span>*</span></div></div>
+      <div class="aui-grid-container">
+        <div class="aui-grid-column"><div class="p-imageVideoProofs-module-css-uploadBox"><div><div class="p-imageVideoProofs-module-css-addMore"><button type="button"></button><p>Add Image</p><input hidden type="file" accept="image/*" id="free"></div></div></div></div>
+        <div class="aui-grid-column"><div class="p-imageVideoProofs-module-css-uploadBox"><div><div class="p-imageVideoProofs-module-css-addMore"><button type="button" disabled></button><p>Add Image</p><input hidden type="file" accept="image/*" id="locked"></div></div></div></div>
+      </div></div>`
+
+  it("counts a section's uploads and tags only its free file box", () => {
+    const p = page(uploadSections)
+    assert.equal(p.run(myntraUploadSectionScript("Upload photo proof of shipping label", "label")), 1)
+    assert.equal(p.document.querySelectorAll('[data-return-app-upload="label"]').length, 0, "a full label box has no input to tag")
+    assert.equal(p.run(myntraUploadSectionScript("Upload photo proof of product & outer packing", "photos")), 0, "the label's upload is not counted here")
+    assert.equal(p.document.querySelector('[data-return-app-upload="photos"]')?.id, "free")
+    assert.equal(p.run(myntraUploadSectionScript("Upload video proof of damaged product or outer packaging", "video")), -1)
+  })
+
+  it("chooses FBM/PPMP/MDirect, never OR/SOR/JIT, then DONE", () => {
+    const p = page(`<div class="aui-modal-modal"><h2>Select Relationship Type</h2>
+      <div><label><input type="radio" name="rel" id="or"><span></span></label><div><h3>OR/SOR/JIT</h3><p>If you have an Outright, Sell or Return, Just in Time relationship with Myntra, select this option</p></div></div>
+      <div><label><input type="radio" name="rel" id="fbm"><span></span></label><div><h3>FBM/PPMP/MDirect</h3><p>If you have marketplace relationship with Myntra, select this option</p></div></div>
+      <button id="done">DONE</button></div>`)
+    let done = 0
+    p.document.getElementById("done")!.addEventListener("click", () => done++)
+    assert.equal(p.run(RELATIONSHIP_SCRIPT), true)
+    assert.equal((p.document.getElementById("fbm") as unknown as { checked: boolean }).checked, true)
+    assert.equal((p.document.getElementById("or") as unknown as { checked: boolean }).checked, false)
+    assert.equal(done, 1)
+    assert.equal(page("<p>Seller Protection Fund</p>").run(RELATIONSHIP_SCRIPT), true, "no box, nothing to do")
+  })
+
+  it("ticks the declaration and reads it back", () => {
+    const p = page(`<div class="aui-layout-stack p-applyClaim-module-css-checkBox"><div><input type="checkbox" class="aui-input-checkbox-target"><div class="aui-input-checkbox-checkbox-input" role="checkbox"></div></div><p>I confirm that the information &amp; evidences provided by me via this ticket is true</p></div>`)
+    assert.equal(p.run(declarationScript(false)), false)
+    assert.equal(p.run(declarationScript(true)), true)
+    assert.equal(p.run(declarationScript(true)), true, "an already ticked box is not unticked")
+  })
+
+  it("presses only the form's own enabled Submit, never Save Progress", () => {
+    const p = page(`<button id="scroller">Save Progress</button><button id="btn" disabled>Submit</button>`)
+    const clicks: string[] = []
+    for (const id of ["scroller", "btn"]) p.document.getElementById(id)!.addEventListener("click", () => clicks.push(id))
+    assert.equal(p.run(myntraSubmitScript(false)), false, "disabled until the form is complete")
+    assert.equal(p.run(myntraSubmitScript(true)), false)
+    ;(p.document.getElementById("btn") as unknown as { disabled: boolean }).disabled = false
+    assert.equal(p.run(myntraSubmitScript(false)), true)
+    assert.deepEqual(clicks, [], "a readiness check clicks nothing")
+    assert.equal(p.run(myntraSubmitScript(true)), true)
+    assert.deepEqual(clicks, ["btn"])
+  })
+
+  it("finds the Apply Claim link of this item's row and the right Search button", () => {
+    const p = page(`<button id="list-search">Search</button><div class="aui-modal-modal"><button id="modal-search">Search</button><table>
+      <tr><td>SYN</td><td>---</td><td>100000000123</td><td>11000000457</td><td><a href="/SPF?type=new&id=100000000700">Apply Claim</a></td></tr>
+      <tr><td>SYN</td><td>---</td><td>100000000123</td><td>11000000456</td><td><a href="/SPF?type=new&id=100000000789">Apply Claim</a></td></tr></table></div>`)
+    assert.equal(p.run(applyClaimHrefScript("11000000456")), "/SPF?type=new&id=100000000789")
+    assert.equal(p.run(applyClaimHrefScript("11000000999")), "")
+    const clicks: string[] = []
+    for (const id of ["list-search", "modal-search"]) p.document.getElementById(id)!.addEventListener("click", () => clicks.push(id))
+    p.run(myntraSearchClickScript(true))
+    p.run(myntraSearchClickScript(false))
+    assert.deepEqual(clicks, ["modal-search", "list-search"])
   })
 })
 
 describe("Myntra VB and EJ account separation", () => {
-  const dummyBrowser: SupplierBrowserApi = {
-    profileDirectory: "/tmp",
-    async connectToPage() {},
-    async send() { return {} },
-    async navigate() {},
-    async evaluate<T>() { return false as unknown as T },
-    async captureScreenshot() { return "" },
-    async detectCaptchaOrOtp() { return { challengeDetected: false } },
-    async delay() {},
-    async humanType() { return true },
-    async humanClick() { return true },
-    async clickByTextIncludes() { return true },
-    async clickByExactText() { return true },
-    async clickVisibleLabel() { return true },
-    async clickLabelInDom() { return { clicked: true, href: "" } },
-    async uploadViaChooser() { return true },
-    async setFileInputFiles() { return true },
-    async close() {},
-  }
-
-  function makeJob(accountName: string): JobExecutionBundle {
-    return {
-      jobId: 601,
-      claimId: 950,
-      stage: "ready_for_claim",
-      claimStatus: "ready_for_claim",
-      marketplace: "Myntra",
-      accountName,
-      portalUrl: "https://partners.myntrainfo.com/returns",
-      credentials: { username: "SYN-USER", password: "SYN-PASSWORD", authState: {} },
-      automationMode: "assisted",
-      requireApprovalBeforeSubmit: true,
-      claim: {
-        orderNumber: "12345678",
-        subOrderId: "12345678-1",
-        trackingId: "SYN-AWB",
-        packetId: "SYN-PKT",
-        sku: "SYN-SKU",
-        customerName: "SYN",
-        totalPrice: 999,
-        packetState: "Intact",
-        marketplaceIssueCode: "wrong_return",
-        claimReason: "Wrong item",
-        claimTitle: "Title",
-        claimDescription: "Desc",
-        claimContent: "",
-        remarks: "",
-        returnType: "Customer Return",
-      },
-      evidenceFiles: [],
-    }
-  }
+  const dummyBrowser = { profileDirectory: "/tmp" } as unknown as SupplierBrowserApi
+  const job = (accountName: string) => ({ accountName, marketplace: "Myntra", claim: {}, credentials: {} }) as unknown as JobExecutionBundle
 
   it("isolates VB and EJ accounts under separate marketplace names", () => {
-    const vb = new MyntraAutomation(dummyBrowser, makeJob("Myntra VB"))
-    assert.equal(vb.marketplaceName, "Myntra VB")
-
-    const ej = new MyntraAutomation(dummyBrowser, makeJob("Myntra EJ"))
-    assert.equal(ej.marketplaceName, "Myntra EJ")
+    assert.equal(new MyntraAutomation(dummyBrowser, job("Myntra VB")).marketplaceName, "Myntra VB")
+    assert.equal(new MyntraAutomation(dummyBrowser, job("Myntra EJ")).marketplaceName, "Myntra EJ")
   })
 })

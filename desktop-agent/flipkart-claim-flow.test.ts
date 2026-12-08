@@ -6,7 +6,7 @@ import path from "node:path"
 import type { JobExecutionBundle } from "./src/agent-client.js"
 import type { SupplierBrowserApi } from "./src/browser-adapter.js"
 import { Window } from "happy-dom"
-import { FlipkartAutomation, flipkartSpfClaimUrl, pressEnterScript, selectScript, spfSearchAppliedScript } from "./src/marketplaces/flipkart.js"
+import { exactValueScript, FlipkartAutomation, flipkartSpfClaimUrl, pressEnterScript, selectScript, spfSearchAppliedScript } from "./src/marketplaces/flipkart.js"
 
 const ITEM_ID = "338582940046707100"
 const TRACKING = "SYN-FMPR0965034498"
@@ -169,7 +169,11 @@ function fakeSellerHub(
         return Boolean(option)
       }
       if (script.includes("fk:select-value")) return page.values[script.includes("Issue Area of Affected Item") ? "area" : "type"] || ""
-      if (script.includes("fk:description")) return page.description
+      if (script.includes("fk:exact-value")) {
+        // The script sets the box to exactly the claim text, then the page shows what it holds.
+        page.description = JSON.parse(script.match(/const want = ("(?:[^"\\]|\\.)*")/)?.[1] || '""')
+        return page.description
+      }
       if (script.includes("fk:safety")) {
         page.safetyRead = true
         // The live section is missing until about 3 s after the form opens (first reads on the warehouse PC were empty).
@@ -227,7 +231,7 @@ function fakeSellerHub(
       if (selector.includes("Search by Tracking ID") && page.form) page.description += value
       else if (selector.includes("Search by Tracking ID")) page.searched = typed
       if (selector.includes("Eg. FM")) page.findValue = typed
-      if (selector.includes("Describe the specific issue")) page.description = value
+      if (selector.includes("Describe the specific issue")) page.description = typed
       return true
     },
     async humanClick() { return true },
@@ -657,6 +661,19 @@ describe("Flipkart search boxes after a late keystroke", () => {
     const ok = (window as unknown as { eval(code: string): unknown }).eval(pressEnterScript('input[placeholder^="Eg. FM"]', "SYN-FMPR0965034498"))
     assert.equal(ok, true)
     assert.deepEqual(searchedWith, ["SYN-FMPR0965034498"])
+  })
+
+  it("sets the description box to exactly the claim text after a late keystroke", () => {
+    const window = new Window()
+    window.document.body.innerHTML = '<textarea placeholder="Describe the specific issue"></textarea>'
+    const box = window.document.querySelector("textarea") as unknown as { value: string; addEventListener: (type: string, fn: () => void) => void }
+    const text = 'SYN-Team,\n\nWe received a wrong product. "Order" SYN-1\n\nRegards,\nSYN Claim Team'
+    box.value = text + "m" // the last character typed twice
+    const seen: string[] = []
+    box.addEventListener("input", () => seen.push(box.value))
+    const held = (window as unknown as { eval(code: string): unknown }).eval(exactValueScript('textarea[placeholder^="Describe the specific issue"]', text))
+    assert.equal(held, text)
+    assert.deepEqual(seen, [text], "the page hears one input event with the exact text")
   })
 
   it("counts the SPF search as applied only for exactly the tracking ID", () => {
