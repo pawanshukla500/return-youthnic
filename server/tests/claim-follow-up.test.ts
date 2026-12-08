@@ -1466,6 +1466,9 @@ function fakeIncidentClient(claim: Record<string, unknown> | null, register?: { 
   return { client: client as unknown as pg.PoolClient, pool: { connect: async () => client } as unknown as pg.Pool, queries }
 }
 
+// Writes a correction made (reads, locks and lookups are not writes).
+const writes = (queries: Captured[]) => queries.filter((q) => /^\s*(UPDATE|INSERT)/i.test(q.sql)).length
+
 const flipkartClaim = (ticket: string, extra: Record<string, unknown> = {}) =>
   ({ marketplace_id: 7, receipt_scan_id: 0, marketplace: "Flipkart", ticket, register_status: "", ...extra })
 
@@ -1494,9 +1497,9 @@ test("a correction keeps the same Incident ID and never overwrites another store
     const db = fakeIncidentClient(flipkartClaim(stored, { receipt_scan_id: 5 }))
     const result = await applyFlipkartIncidentId(db.client, 5, allAccounts, 4, FK_INCIDENT, "operator")
     assert.deepEqual([result.result, result.from, result.to], ["mismatch", stored, FK_INCIDENT])
-    assert.equal(db.queries.length, 1, `${stored}: nothing is written`)
+    assert.equal(writes(db.queries), 0, `${stored}: nothing is written`)
   }
-  assert.equal(same.queries.length, 1, "the same Incident ID writes nothing")
+  assert.equal(writes(same.queries), 0, "the same Incident ID writes nothing")
 })
 
 test("a person cannot record an Incident ID on a claim with no ticket (a CLM- placeholder counts as none)", async () => {
@@ -1507,7 +1510,7 @@ test("a person cannot record an Incident ID on a claim with no ticket (a CLM- pl
       (e: unknown) => e instanceof ServiceError && e.status === 409 && /no ticket yet; record it with Save ticket/.test(e.message),
       `${stored || "none"}: manual-resolve files and tracks it`,
     )
-    assert.equal(db.queries.length, 1, `${stored || "none"}: nothing is written`)
+    assert.equal(writes(db.queries), 0, `${stored || "none"}: nothing is written`)
   }
 })
 
@@ -1527,10 +1530,31 @@ test("an Incident ID entered by hand on the register is kept when the follow-up 
   const db = fakeIncidentClient(flipkartClaim(FK_CLAIM_ID, { receipt_scan_id: 5, register_ticket: handTyped, register_status: "Raised" }), { id: 3, ticket_code: handTyped, status: "Raised" })
   const result = await applyFlipkartIncidentId(db.client, null, allAccounts, 4, FK_INCIDENT, "follow_up")
   assert.deepEqual([result.result, result.from, result.to], ["mismatch", handTyped.toUpperCase(), FK_INCIDENT])
-  assert.equal(db.queries.length, 1, "nothing is written")
+  assert.equal(writes(db.queries), 0, "nothing is written")
   // The same Incident ID on the register lets the job and follow-up catch up.
   const caughtUp = fakeIncidentClient(flipkartClaim(FK_CLAIM_ID, { receipt_scan_id: 5, register_ticket: FK_INCIDENT, register_status: "Raised" }), { id: 3, ticket_code: FK_INCIDENT, status: "Raised" })
   assert.equal((await applyFlipkartIncidentId(caughtUp.client, null, allAccounts, 4, FK_INCIDENT, "follow_up")).result, "changed")
+})
+
+test("any other ticket on the Return Register is kept and flagged: another Claim ID, or another Incident ID when the job already has this one", async () => {
+  const otherClaimId = "20261208000000000000777"
+  const db = fakeIncidentClient(flipkartClaim(FK_CLAIM_ID, { receipt_scan_id: 5, register_ticket: otherClaimId, register_status: "Raised" }), { id: 3, ticket_code: otherClaimId, status: "Raised" })
+  const result = await applyFlipkartIncidentId(db.client, null, allAccounts, 4, FK_INCIDENT, "follow_up")
+  assert.deepEqual([result.result, result.from], ["mismatch", otherClaimId])
+  assert.equal(writes(db.queries), 0, "a different Claim ID on the register is never overwritten")
+  const otherIncident = "IN26120800000000000077"
+  const caught = fakeIncidentClient(flipkartClaim(FK_INCIDENT, { receipt_scan_id: 5, register_ticket: otherIncident, register_status: "Raised" }), { id: 3, ticket_code: otherIncident, status: "Raised" })
+  const same = await applyFlipkartIncidentId(caught.client, null, allAccounts, 4, FK_INCIDENT, "follow_up")
+  assert.deepEqual([same.result, same.from], ["mismatch", otherIncident], "the job already holds it, but the register disagrees: flagged, not 'unchanged'")
+  assert.equal(writes(caught.queries), 0)
+})
+
+test("the register status is read under a lock when the ticket is corrected, so a status changed meanwhile is kept", async () => {
+  const db = fakeIncidentClient(flipkartClaim(FK_CLAIM_ID, { receipt_scan_id: 5, register_ticket: FK_CLAIM_ID, register_status: "Raised" }), { id: 3, ticket_code: FK_CLAIM_ID, status: "Approved" })
+  assert.equal((await applyFlipkartIncidentId(db.client, null, allAccounts, 4, FK_INCIDENT, "follow_up")).result, "changed")
+  const lock = matching(db.queries, /FROM claim_tickets WHERE receipt_scan_id = \$1 ORDER BY id DESC LIMIT 1 FOR UPDATE/)
+  assert.equal(lock.length, 1, "the register row is locked")
+  assert.deepEqual(matching(db.queries, /UPDATE claim_tickets/)[0].params, [3, FK_INCIDENT, "Approved"], "the locked status, not the earlier read")
 })
 
 test("an Incident ID belongs to a Claim ID only when posted in its minute or the next one", async () => {
@@ -1546,7 +1570,7 @@ test("an Incident ID belongs to a Claim ID only when posted in its minute or the
   const db = fakeIncidentClient(flipkartClaim(claimId))
   const result = await applyFlipkartIncidentId(db.client, 5, allAccounts, 4, "IN26010100000000000001", "operator")
   assert.deepEqual([result.result, result.from], ["mismatch", claimId])
-  assert.equal(db.queries.length, 1, "nothing is written")
+  assert.equal(writes(db.queries), 0, "nothing is written")
   const own = fakeIncidentClient(flipkartClaim(claimId))
   assert.equal((await applyFlipkartIncidentId(own.client, 5, allAccounts, 4, "IN26120812532588356078", "operator")).result, "changed")
 })

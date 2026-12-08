@@ -642,11 +642,22 @@ export async function applyFlipkartIncidentId(
   const stored = String(row.ticket || "")
   // CLM-<id> is the register's placeholder before a claim is filed (unified-create, syncClaimTicketToRegister).
   const from = /^CLM-[0-9-]+$/i.test(stored) ? "" : stored
+  const receiptScanId = Number(row.receipt_scan_id || 0)
+  // The register row is read again under a lock: its ticket guards the correction and its status is kept as it is now,
+  // so a status a person changes meanwhile is never reverted.
+  const register = receiptScanId
+    ? (await client.query(
+        `SELECT id, ticket_code, status FROM claim_tickets WHERE receipt_scan_id = $1 ORDER BY id DESC LIMIT 1 FOR UPDATE`,
+        [receiptScanId],
+      )).rows[0]
+    : undefined
+  const registerTicket = String(register?.ticket_code || "").trim().toUpperCase()
+  // Any other ticket on the Return Register (another Incident ID, another Claim ID, a typed value) is kept and flagged.
+  if (registerTicket && !/^CLM-[0-9-]+$/.test(registerTicket) && registerTicket !== to && registerTicket !== from.toUpperCase()) {
+    return { result: "mismatch", from: registerTicket, to, marketplaceId }
+  }
   if (from.toUpperCase() === to) return { result: "unchanged", from, to, marketplaceId }
   if (from && !(isFlipkartClaimId(from) && flipkartIncidentMatchesClaimId(to, from))) return { result: "mismatch", from, to, marketplaceId }
-  // A different Incident ID typed on the Return Register while the job or follow-up still holds the Claim ID is kept.
-  const registerTicket = String(row.register_ticket || "").trim().toUpperCase()
-  if (isFlipkartIncidentId(registerTicket) && registerTicket !== to) return { result: "mismatch", from: registerTicket, to, marketplaceId }
   if (!from && source === "operator") {
     throw new ServiceError(409, "This claim has no ticket yet; record it with Save ticket (manual-resolve).")
   }
@@ -670,9 +681,8 @@ export async function applyFlipkartIncidentId(
       [claimId, to, from],
     )
   }
-  const receiptScanId = Number(row.receipt_scan_id || 0)
   if (receiptScanId) {
-    const kept = String(row.register_status || "")
+    const kept = String(register?.status || "")
     const status = (["Draft", "Review", "Approved", "Rejected"].includes(kept) ? kept : "Raised") as "Draft" | "Raised" | "Review" | "Approved" | "Rejected"
     await syncClaimTicketToRegister(client, { receiptScanId, ticketCode: to, status, actorId })
   }
