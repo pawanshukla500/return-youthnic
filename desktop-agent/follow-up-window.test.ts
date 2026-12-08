@@ -5,6 +5,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import {
+  nextFollowUpDelayMs,
   nightlyFollowUpOnly,
   nightlyWindowStatus,
   shouldSkipFollowUpCycle,
@@ -43,4 +44,10 @@ test("window status exposes the next window for the dashboard", () => {
   const optedIn = nightlyWindowStatus(OUTSIDE_WINDOW, { FOLLOWUP_NIGHTLY_ONLY: "1" } as NodeJS.ProcessEnv)
   assert.equal(optedIn.nightlyOnly, true)
   assert.equal(optedIn.inWindow, false)
+})
+
+test("a cycle that checked a ticket looks for the next one after about a minute; an idle cycle waits the interval", () => {
+  assert.equal(nextFollowUpDelayMs(true, 1_800_000), 60_000)
+  assert.equal(nextFollowUpDelayMs(false, 1_800_000), 1_800_000)
+  assert.equal(nextFollowUpDelayMs(true, 30_000), 30_000, "never slower than a shorter configured interval")
 })

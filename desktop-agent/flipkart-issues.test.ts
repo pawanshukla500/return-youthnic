@@ -47,8 +47,8 @@ describe("Flipkart issue reason mapping", () => {
     assert.deepEqual(flipkartMissingComponents({ claimDescription: "SYN damaged item" }), [])
   })
 
-  it("sends wrong_barcode_rto to a person: the received-packet form has no such type", () => {
-    assert.equal(resolveFlipkartIssueLabel("wrong_barcode_rto"), null)
+  it("files wrong_barcode_rto as a wrong product: the received-packet form has no wrong-barcode type", () => {
+    assert.equal(resolveFlipkartIssueLabel("wrong_barcode_rto"), "I received a wrong product")
   })
 
   it("returns null for unknown or empty issue codes to pause for manual review", () => {

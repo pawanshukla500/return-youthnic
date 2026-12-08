@@ -41,3 +41,11 @@ export function nightlyWindowStatus(now: Date, env: NodeJS.ProcessEnv = process.
     msUntilWindow: msUntilNightlyWindow(now),
   }
 }
+
+/** After a cycle that checked a ticket, the next due ticket is looked up this soon instead of a whole idle interval. */
+const FOLLOW_UP_BUSY_DELAY_MS = 60_000
+
+/** Delay before the next follow-up cycle: about a minute while tickets are being checked, the idle interval otherwise. */
+export function nextFollowUpDelayMs(checkedTicket: boolean, idleIntervalMs: number): number {
+  return checkedTicket ? Math.min(FOLLOW_UP_BUSY_DELAY_MS, idleIntervalMs) : idleIntervalMs
+}

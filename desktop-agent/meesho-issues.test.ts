@@ -18,6 +18,8 @@ import {
   resolveMeeshoIssueLabel,
   resolveMeeshoPacketLabel,
   resolveMeeshoUploadField,
+  ticketForSubmittedClaim,
+  ticketRowNamesSubOrder,
   summarizeMeeshoUploadFailures,
   validateMeeshoVideoForUpload,
 } from "./src/marketplaces/meesho.js"
@@ -175,6 +177,30 @@ describe("Meesho already-filed check", () => {
     const rows = [["Ticket 900000000201", "Sub Order 123490000001567890_1", "Resolved"]]
     assert.equal(findExistingTicketForOrder(rows, ["SYN-SUB-NEW", "90000001"]), null)
     assert.equal(findExistingTicketForOrder(rows, ["123490000001567890_1"]), "900000000201")
+  })
+
+  it("counts a ticket row as this claim's only when it names the exact sub-order, suffix included", () => {
+    const rows = [["Ticket 900000000101", "Sub Order 900000000000000001_10", "Open"]]
+    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", "900000000000000001_10"), true)
+    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", "900000000000000001_1"), false, "_1 is not _10")
+    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", "900000000000000001_2"), false, "a sibling item")
+    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", ""), false)
+  })
+
+  it("after Submit takes the new ticket for this exact sub-order, never a sibling item's older one", () => {
+    // Synthetic values in the real shape (pure digit runs). Item _1 was filed earlier as 900000000301; _2 is filed now.
+    const sibling = ["Ticket 900000000301", "Sub Order 900000000000000001_1", "Open"]
+    const mine = ["Ticket 900000000302", "Sub Order 900000000000000001_2", "Open"]
+    const refs = ["900000000000000001_2", "900000000000000001"]
+    // The list read before Submit came back empty (still loading): the exact row still wins over the sibling listed first.
+    assert.equal(ticketForSubmittedClaim([sibling, mine], [], refs, "900000000000000001_2"), "900000000302")
+    // The sibling's ticket was listed before Submit: it is never this claim's.
+    assert.equal(ticketForSubmittedClaim([sibling], ["900000000301"], refs, "900000000000000001_2"), null)
+    // Rows that show only the order: one new ticket is this claim's; two is ambiguous and goes to a person.
+    const orderOnly = (ticket: string) => [`Ticket ${ticket}`, "Order 900000000000000001", "Open"]
+    assert.equal(ticketForSubmittedClaim([orderOnly("900000000303")], [], refs, "900000000000000001_2"), "900000000303")
+    assert.equal(ticketForSubmittedClaim([orderOnly("900000000303"), orderOnly("900000000304")], [], refs, "900000000000000001_2"), null)
+    assert.equal(ticketForSubmittedClaim([], [], refs, "900000000000000001_2"), null)
   })
 })
 
