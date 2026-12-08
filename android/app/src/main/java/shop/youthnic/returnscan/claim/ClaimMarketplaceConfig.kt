@@ -152,8 +152,8 @@ object ClaimMarketplaceConfig {
         spec.key == Key.MYNTRA_VB || spec.key == Key.MYNTRA_EJ
 
     /**
-     * State of the Packet options (value to label). The first is the "Select…" placeholder: nothing chosen yet, sent as
-     * Unknown, which the server also reads as not chosen. Intact and Tampered are what the operator saw at the bench.
+     * State of the Packet options (value to label) for every marketplace but Meesho. Only Ajio shows the picker; its first
+     * option, "Select…", is the placeholder sent as Unknown, which the server also reads as not chosen.
      */
     val PACKET_STATES: List<Pair<String, String>> = listOf(
         "Unknown" to "Select…",
@@ -162,18 +162,25 @@ object ClaimMarketplaceConfig {
     )
 
     /**
-     * Why the claim cannot be saved yet, or null when it can. A Meesho claim needs the parcel condition the operator saw,
-     * Intact or Tampered, never a default (owner decision 2026-12-08). Other marketplaces send their hidden default.
-     * A claim already filed on the portal is exempt: its parcel state no longer matters, and Unknown keeps the filed one.
+     * Meesho's options: Tampered first, so the picker starts on it, and Intact for a parcel the operator saw sealed. No
+     * placeholder: a Meesho claim is never sent as Unknown (owner decision 2026-12-08, "Tampered everywhere").
      */
-    fun packetStateBlockMessage(spec: MarketplaceSpec, packetState: String, existingClaimStatus: String? = null): String? =
-        if (spec.key == Key.MEESHO && packetState != "Intact" && packetState != "Tampered" &&
-            !isPostSubmissionStatus(existingClaimStatus)
-        ) {
-            "Select the State of the packet: Intact or Tampered. A Meesho claim cannot be saved until one is chosen."
-        } else {
-            null
-        }
+    val MEESHO_PACKET_STATES: List<Pair<String, String>> = listOf(
+        "Tampered" to "Tampered",
+        "Intact" to "Intact"
+    )
+
+    fun packetStatesFor(spec: MarketplaceSpec): List<Pair<String, String>> =
+        if (spec.key == Key.MEESHO) MEESHO_PACKET_STATES else PACKET_STATES
+
+    /**
+     * The option [state] names on [spec]'s picker (any case), else the picker's first option: Tampered on Meesho, Unknown
+     * elsewhere. A loaded return starts on its saved claim's state, and Unknown or a blank never reaches a Meesho claim.
+     */
+    fun packetStateFor(spec: MarketplaceSpec, state: String?): String {
+        val options = packetStatesFor(spec)
+        return options.firstOrNull { it.first.equals(state?.trim(), ignoreCase = true) }?.first ?: options.first().first
+    }
 
     /** [description] with only its "State of the packet:" line set to [packetState], or null when it has no such line. */
     fun withPacketState(description: String, packetState: String): String? {
@@ -849,7 +856,7 @@ object ClaimMarketplaceConfig {
     fun guidelinesBody(spec: MarketplaceSpec): String = when (spec.key) {
         Key.MEESHO ->
             "For Meesho Support tickets:\n" +
-                "• Select the State of the packet you saw: Intact or Tampered. The claim cannot be saved until one is chosen.\n" +
+                "• State of the packet starts on Tampered. Change it to Intact only if the parcel arrived sealed and untouched.\n" +
                 "• Turnaround time (TAT) is 7 calendar days inclusive.\n" +
                 "• Unpacking video must be recorded in 480p SD MP4 and under 25 MB.\n" +
                 "• Images of received product and reverse waybill are mandatory."

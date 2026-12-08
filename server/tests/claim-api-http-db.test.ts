@@ -16,6 +16,8 @@
 //  - GET /api/automation/agents shows a supervisor scoped to Meesho only the Meesho panel of a desktop's heartbeat.
 //  - GET /api/automation/jobs/:id/media/:mediaId answers only the agent that leased the job, for its own claim's files.
 //  - POST /api/claims/:id/packet-state records Intact or Tampered on a Meesho claim in scope, audited, and nothing else.
+//  - POST /api/claims/:id/flipkart-incident replaces a stored Flipkart Claim ID with the Incident ID on the job, follow-up
+//    and register (status kept), audited; refuses an operator, a bad format, another account, a stored Incident ID, Meesho.
 //  - GET /api/automation/claim-agent/pending hands ticket readings only to the active filing desktop (C3).
 import crypto from "node:crypto"
 import { after, before, describe, test } from "node:test"
@@ -29,6 +31,7 @@ import type { AccountScope } from "../access.js"
 import { createDeviceSession } from "../auth.js"
 import { mountClaimAutomationRoutes } from "../claim-automation-routes.js"
 import { activeFilingAgentId } from "../claim-automation-service.js"
+import { mountClaimsRoutes } from "../claims-routes.js"
 import { isEvidenceStorageConfigured } from "../claims-service.js"
 import { applySchema, connectionSettingsFor, getPool } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
@@ -206,6 +209,8 @@ describe("http: the phone's claim calls", () => {
     const requireUser = makeRequireUser(() => "")
     mountRegisterRoutes(app, requireUser)
     mountClaimAutomationRoutes(app, requireUser)
+    // POST /api/claims/:id/manual-resolve lives here (the Incident ID test checks its Claim ID refusal).
+    mountClaimsRoutes(app, requireUser)
     server = app.listen(0, "127.0.0.1")
     await once(server, "listening")
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
@@ -400,6 +405,94 @@ describe("http: the phone's claim calls", () => {
     assert.equal((await set(flipkartClaim, "Intact")).status, 404, "a claim outside the user's accounts")
     assert.equal((await set(flipkartClaim, "Intact", supervisorToken)).status, 409, "Meesho claims only")
     assert.equal(await stored(flipkartClaim), "")
+  })
+  test("http: flipkart-incident replaces a stored Flipkart Claim ID on the job, follow-up and register, and nothing else", { skip: skip || false }, async () => {
+    // Real-shaped ids, unique per run: claim_tickets.ticket_code is unique across runs on the same database. The Incident
+    // ID is posted in the Claim ID's minute (2026-12-08 12:53), as on Flipkart.
+    const digits = String(Date.now()).padStart(13, "0")
+    const claimIdTicket = `202612081253${digits.slice(-11)}`
+    const incident = `IN2612081253${digits.slice(-10)}`
+    const claimId = await claimFor("INCIDENT", flipkartId)
+    const scanId = Number((await pool.query(`SELECT receipt_scan_id FROM claims WHERE id = $1`, [claimId])).rows[0].receipt_scan_id)
+    // What an older desktop's filing left: the SPF Claim ID on the completed job, the follow-up and the register.
+    await pool.query(`UPDATE claims SET status = 'submitted' WHERE id = $1`, [claimId])
+    const jobId = Number((await pool.query(
+      `INSERT INTO claim_automation_jobs (claim_id, stage, marketplace_claim_id, completed_at) VALUES ($1, 'completed', $2, now()) RETURNING id`,
+      [claimId, claimIdTicket],
+    )).rows[0].id)
+    // Stopped, so no other test file's desktop leases it.
+    await pool.query(
+      `INSERT INTO claim_automation_follow_ups (claim_id, job_id, marketplace_id, marketplace_claim_id, is_active, stage, stop_reason)
+       VALUES ($1, $2, $3, $4, false, 'stopped', 'SYN-test')`,
+      [claimId, jobId, flipkartId, claimIdTicket],
+    )
+    await pool.query(
+      `INSERT INTO claim_tickets (receipt_scan_id, ticket_code, status, rejection_reason, created_by) VALUES ($1, $2, 'Review', '', $3)`,
+      [scanId, claimIdTicket, supervisorActor.id],
+    )
+    const save = (id: number, incidentId: string, tok = supervisorToken) =>
+      call(`/api/claims/${id}/flipkart-incident`, { method: "POST", token: tok, body: { incidentId } })
+    const stored = async () => ({
+      job: String((await pool.query(`SELECT marketplace_claim_id FROM claim_automation_jobs WHERE id = $1`, [jobId])).rows[0].marketplace_claim_id),
+      followUp: String((await pool.query(`SELECT marketplace_claim_id FROM claim_automation_follow_ups WHERE claim_id = $1`, [claimId])).rows[0].marketplace_claim_id),
+      register: (await pool.query(`SELECT ticket_code, status FROM claim_tickets WHERE receipt_scan_id = $1`, [scanId])).rows[0],
+    })
+
+    assert.equal((await save(claimId, incident, token)).status, 403, "an operator cannot record it")
+    assert.equal((await save(claimId, claimIdTicket)).status, 400, "a Claim ID is never accepted as the ticket")
+    assert.equal((await save(claimId, `${incident}1`)).status, 400, "IN and exactly 20 digits")
+    assert.equal((await save(claimId, incident, scopedSupervisorToken)).status, 404, "a claim outside the user's accounts")
+    assert.equal((await save(claimId, `IN2612081300${digits.slice(-10)}`)).status, 409, "an Incident ID from another minute is another claim's")
+    assert.deepEqual(await stored(), { job: claimIdTicket, followUp: claimIdTicket, register: { ticket_code: claimIdTicket, status: "Review" } })
+
+    const ok = await save(claimId, incident.toLowerCase())
+    assert.equal(ok.status, 200, await ok.clone().text())
+    assert.deepEqual(await ok.json(), { ok: true, from: claimIdTicket, to: incident, changed: true })
+    assert.deepEqual(await stored(), { job: incident, followUp: incident, register: { ticket_code: incident, status: "Review" } }, "the register keeps its status")
+    const logs = (await pool.query(`SELECT logs FROM claim_automation_jobs WHERE id = $1`, [jobId])).rows[0].logs as Array<{ message: string }>
+    assert.ok(logs.some((entry) => entry.message.includes(`Flipkart Claim ID ${claimIdTicket} kept as information`)))
+    const history = await pool.query(
+      `SELECT h.reason FROM claim_ticket_history h JOIN claim_tickets t ON t.id = h.claim_ticket_id WHERE t.receipt_scan_id = $1`,
+      [scanId],
+    )
+    assert.ok(history.rows.some((row) => row.reason === `Ticket replaced ${claimIdTicket} with ${incident}`), "the replaced ticket stays auditable")
+    const audit = await pool.query(
+      `SELECT actor_user_id, details FROM register_audit_log WHERE action = 'claim.ticket_corrected' AND entity_id = $1`,
+      [String(claimId)],
+    )
+    assert.deepEqual(audit.rows, [{ actor_user_id: supervisorActor.id, details: { from: claimIdTicket, to: incident, source: "operator" } }])
+
+    const again = await save(claimId, incident)
+    assert.deepEqual(await again.json(), { ok: true, from: incident, to: incident, changed: false }, "the same Incident ID changes nothing")
+    const other = `IN${digits}9999999`
+    const refused = await save(claimId, other)
+    assert.equal(refused.status, 409)
+    const body = (await refused.json()) as { from: string; to: string }
+    assert.deepEqual([body.from, body.to], [incident, other], "both ids are named")
+    assert.equal((await stored()).job, incident, "a stored Incident ID is never overwritten")
+    assert.equal((await pool.query(`SELECT COUNT(*)::int AS n FROM register_audit_log WHERE action = 'claim.ticket_corrected' AND entity_id = $1`, [String(claimId)])).rows[0].n, 1)
+
+    const meeshoClaim = await claimFor("INCIDENT-MEESHO", meeshoId)
+    assert.equal((await save(meeshoClaim, incident)).status, 409, "Flipkart claims only")
+
+    // An Incident ID entered by hand on the Return Register only (no job, no follow-up) is the stored ticket too.
+    const handFiled = await claimFor("INCIDENT-REGISTER", flipkartId)
+    const handScan = Number((await pool.query(`SELECT receipt_scan_id FROM claims WHERE id = $1`, [handFiled])).rows[0].receipt_scan_id)
+    const handTicket = `IN${digits}1111111`
+    await pool.query(
+      `INSERT INTO claim_tickets (receipt_scan_id, ticket_code, status, rejection_reason, created_by) VALUES ($1, $2, 'Raised', '', $3)`,
+      [handScan, handTicket, supervisorActor.id],
+    )
+    assert.equal((await save(handFiled, other)).status, 409, "a hand-entered register Incident ID is never overwritten")
+    assert.equal(String((await pool.query(`SELECT ticket_code FROM claim_tickets WHERE receipt_scan_id = $1`, [handScan])).rows[0].ticket_code), handTicket)
+
+    // A claim with no ticket is filed with Save ticket (manual-resolve), which refuses the Claim ID as the ticket.
+    const unfiled = await claimFor("INCIDENT-UNFILED", flipkartId)
+    assert.equal((await save(unfiled, incident)).status, 409, "no ticket yet: manual-resolve files and tracks it")
+    const resolve = await call(`/api/claims/${unfiled}/manual-resolve`, { method: "POST", token: supervisorToken, body: { marketplaceClaimId: claimIdTicket } })
+    assert.equal(resolve.status, 400, "a Claim ID is never saved as the ticket")
+    assert.match(String(((await resolve.json()) as { error?: string }).error), /Enter the Incident ID/)
+    assert.equal(String((await pool.query(`SELECT status FROM claims WHERE id = $1`, [unfiled])).rows[0].status), "manual_action_required")
   })
   test("http: claim-agent readings go only to the active filing desktop", { skip: skip || false }, async () => {
     const key = `SYN-${run}-PENDING-KEY`
