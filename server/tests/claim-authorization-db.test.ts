@@ -669,6 +669,7 @@ test("db: a Flipkart ticket check's Incident ID replaces the stored Claim ID; a 
   const digits = String(Date.now()).padStart(13, "0")
   const fixedClaimId = `202612081253${digits.slice(-11)}`
   const flaggedClaimId = `202612081254${digits.slice(-11)}`
+  const legacyClaimId = `202612081255${digits.slice(-11)}`
   const incident = `IN2612081253${digits.slice(-10)}`
   const flipkartFollowUp = async (label: string, ticket: string) => {
     const leased = await leasedFollowUp(label, "submitted")
@@ -682,6 +683,8 @@ test("db: a Flipkart ticket check's Incident ID replaces the stored Claim ID; a 
   }
   const fixed = await flipkartFollowUp("FK-INCIDENT", fixedClaimId)
   const flagged = await flipkartFollowUp("FK-NO-INCIDENT", flaggedClaimId)
+  // Each follow-up takes one check: a recorded check releases its lease.
+  const legacy = await flipkartFollowUp("FK-LEGACY", legacyClaimId)
   try {
     await recordFollowUpResult(pool, agentUuid1, fixed.followUpId, { outcome: "status_read", statusText: "SYN under review", incidentId: incident }, scope)
     const tickets = async (claimId: number) => ({
@@ -700,8 +703,9 @@ test("db: a Flipkart ticket check's Incident ID replaces the stored Claim ID; a 
     assert.deepEqual(audit.rows, [{ actor_user_id: null, details: { from: fixedClaimId, to: incident, source: "follow_up" } }])
 
     // A desktop that did not read the claim's panel (builds before 1.3.58) is never flagged.
-    await recordFollowUpResult(pool, agentUuid1, flagged.followUpId, { outcome: "status_read", statusText: "SYN under review" }, scope)
-    assert.equal((await pool.query(`SELECT 1 FROM operator_tasks WHERE claim_id = $1`, [flagged.claimId])).rowCount, 0, "no flag without incidentChecked")
+    await recordFollowUpResult(pool, agentUuid1, legacy.followUpId, { outcome: "status_read", statusText: "SYN under review" }, scope)
+    assert.equal((await pool.query(`SELECT 1 FROM operator_tasks WHERE claim_id = $1`, [legacy.claimId])).rowCount, 0, "no flag without incidentChecked")
+    assert.equal((await tickets(legacy.claimId)).followUp, legacyClaimId, "nothing is guessed either")
     await recordFollowUpResult(pool, agentUuid1, flagged.followUpId, { outcome: "status_read", statusText: "SYN under review", incidentChecked: true }, scope)
     assert.equal((await tickets(flagged.claimId)).followUp, flaggedClaimId, "nothing is guessed")
     const tasks = await pool.query(`SELECT kind, status, title FROM operator_tasks WHERE claim_id = $1`, [flagged.claimId])
@@ -709,10 +713,10 @@ test("db: a Flipkart ticket check's Incident ID replaces the stored Claim ID; a 
     assert.match(String(tasks.rows[0].title), /Flipkart Incident ID not found/)
   } finally {
     // Not left behind as open work or a ticket a later file's desktop could lease.
-    await pool.query(`UPDATE operator_tasks SET status = 'resolved', resolved_at = now() WHERE claim_id = ANY($1::int[])`, [[fixed.claimId, flagged.claimId]])
+    await pool.query(`UPDATE operator_tasks SET status = 'resolved', resolved_at = now() WHERE claim_id = ANY($1::int[])`, [[fixed.claimId, flagged.claimId, legacy.claimId]])
     await pool.query(
       `UPDATE claim_automation_follow_ups SET is_active = false, stage = 'stopped', stop_reason = 'SYN-test' WHERE id = ANY($1::int[])`,
-      [[fixed.followUpId, flagged.followUpId]],
+      [[fixed.followUpId, flagged.followUpId, legacy.followUpId]],
     )
   }
 })
