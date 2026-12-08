@@ -15,6 +15,18 @@ export function trackDisabledReason(canTrack: boolean, ticket: string): string {
   return ""
 }
 
+/** A Flipkart SPF Claim ID (20 to 25 digits). Flipkart's ticket is the Incident ID, so a stored Claim ID needs one. */
+export function isFlipkartClaimId(value: string): boolean {
+  return /^[0-9]{20,25}$/.test(String(value || "").trim())
+}
+
+/** Why Save Incident ID is disabled, or "" when it can be used (POST /api/claims/:id/flipkart-incident). */
+export function incidentDisabledReason(canSave: boolean, incidentId: string): string {
+  if (!canSave) return "Only a supervisor or administrator can record the Incident ID."
+  if (!/^IN[0-9]{20}$/.test(String(incidentId || "").trim().toUpperCase())) return "Enter the Incident ID: IN followed by 20 digits."
+  return ""
+}
+
 const STOP_REASON_LABELS: Record<string, string> = {
   ticket_resolved: "the ticket reached a final state",
   claim_settled: "the claim is already reconciled or paid",

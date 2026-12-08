@@ -39,6 +39,7 @@ import { accessibleAccounts, ServiceError } from "./register-service.js"
 import { normalizeMeeshoPacketState } from "./meesho-claims.js"
 import { mountAiMemoryRoutes } from "./ai-memory-routes.js"
 import {
+  correctFlipkartTicket,
   leaseNextDueFollowUp,
   listFollowUps,
   recordFollowUpResult,
@@ -250,6 +251,20 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
     }
   })
 
+  // A Flipkart claim's ticket is its Incident ID ("IN" + 20 digits), never the SPF Claim ID: a supervisor records it.
+  app.post("/api/claims/:id/flipkart-incident", requireUser, requireSupervisorOrAdmin, async (req, res, next) => {
+    try {
+      const id = positiveId(req.params.id)
+      if (!id) throw new ServiceError(404, "Claim not found.")
+      const actor = actorOf(req)
+      const result = await correctFlipkartTicket(getPool(), actor, scopeOf(req), id, text((req.body ?? {}).incidentId))
+      if (result.changed) publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actor.id })
+      res.json({ ok: true, from: result.from, to: result.to, changed: result.changed })
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
   // -------------------------------------------------------------------------------------------------------------
   // Windows Desktop EXE Automation Agent Endpoints
   // -------------------------------------------------------------------------------------------------------------
@@ -436,7 +451,9 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
         normalizedStatus: text(body.normalizedStatus),
         note: text(body.note),
         screenshotPath: text(body.screenshotPath),
-      })
+        incidentId: text(body.incidentId),
+        incidentChecked: body.incidentChecked === true,
+      }, await scopeForAutomationAgent(getPool(), credentials.uuid))
       await purgeFiledClaimEvidenceFor(getPool(), "claim_automation_follow_ups", id)
       if (result.marketplaceId !== null) publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId })
       res.json({ ok: true, ...result })

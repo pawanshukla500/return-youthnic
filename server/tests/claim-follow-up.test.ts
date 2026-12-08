@@ -9,17 +9,23 @@ import type pg from "pg"
 import type { AccountScope } from "../access.js"
 import {
   agreedFollowUpStatus,
+  applyFlipkartIncidentId,
   CLAIM_TICKET_PATTERNS,
   claimStatusForFollowUp,
+  correctFlipkartTicket,
   createFollowUpForJob,
   decideFollowUpStep,
   enrollUntrackedClaims,
+  flipkartIncidentMatchesClaimId,
+  flipkartTicketError,
   followUpClaimChange,
   FOLLOW_UP_INTERVAL_HOURS,
   FOLLOW_UP_MAX_CHECKS,
   FOLLOW_UP_MAX_ERROR_STREAK,
   FOLLOW_UP_TERMINAL_STATUSES,
   getClaimFollowUp,
+  isFlipkartClaimId,
+  isFlipkartIncidentId,
   isLearnablePhrase,
   isTerminalFollowUpStatus,
   isTicketNumber,
@@ -30,6 +36,7 @@ import {
   normalizeTicketPhrase,
   PAID_WITHOUT_PAYOUT_NOTE,
   recordFollowUpResult,
+  type FollowUpResultInput,
   TEACH_VERDICTS,
   teachClaimStatus,
   trackClaimTicket,
@@ -437,7 +444,7 @@ test("leasing recovers an expired check lease before handing out work", async ()
 
 test("leasing takes the oldest due ticket, only when it is active and unleased", async () => {
   const db = fakeDb({
-    due: { id: 9, claim_id: 4, marketplace_claim_id: "AJIO-77", account_name: "vb-ajio", marketplace: "Ajio", portal_url: "https://supplier.ajio.com/returns", tracking_id: "SYN-AWB-77" },
+    due: { id: 9, claim_id: 4, marketplace_claim_id: "AJIO-77", account_name: "vb-ajio", marketplace: "Ajio", portal_url: "https://supplier.ajio.com/returns", tracking_id: "SYN-AWB-77", sub_order_id: "SYN-SUB-77" },
   })
   const lease = await leaseNextDueFollowUp(db.pool, "agent-uuid", allAccounts)
 
@@ -449,6 +456,8 @@ test("leasing takes the oldest due ticket, only when it is active and unleased",
   assert.match(queueRead[0].sql, /FOR UPDATE OF f SKIP LOCKED/)
   // The claim's tracking ID rides along: Flipkart reads a ticket recorded as an Incident ID by it.
   assert.match(queueRead[0].sql, /COALESCE\(NULLIF\(c\.awb_snapshot, ''\), rs\.scanned_tracking, ''\) AS tracking_id/)
+  // So does its sub-order: the desktop keeps a sibling item's Flipkart claim out of the ticket check.
+  assert.match(queueRead[0].sql, /COALESCE\(c\.sub_order_id_snapshot, ''\) AS sub_order_id/)
 
   const leaseWrite = matching(db.queries, /SET stage = 'leased'/)
   assert.equal(leaseWrite.length, 1)
@@ -462,6 +471,7 @@ test("leasing takes the oldest due ticket, only when it is active and unleased",
     marketplaceClaimId: "AJIO-77",
     portalUrl: "https://supplier.ajio.com/returns",
     trackingId: "SYN-AWB-77",
+    subOrderId: "SYN-SUB-77",
   })
 })
 
@@ -1323,4 +1333,243 @@ test("clear readings and text too short to learn never consult the taught phrase
   const result = await recordFollowUpResult(none.pool, "agent-uuid", 9, { outcome: "status_read", statusText: UNCLEAR_TEXT })
   assert.equal(result.normalizedStatus, "unknown", "with no taught phrase the reading stays unknown")
   assert.equal(result.isActive, true)
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// Flipkart: the ticket is the Incident ID ("IN" + 20 digits), never the SPF Claim ID (20 to 25 digits)
+// ---------------------------------------------------------------------------------------------------------------
+
+const FK_CLAIM_ID = "20261208000000000000001"
+const FK_INCIDENT = "IN26120800000000000001"
+
+test("a Flipkart Incident ID is IN and 20 digits; a Claim ID is 20 to 25 digits", () => {
+  assert.equal(isFlipkartIncidentId(FK_INCIDENT), true)
+  assert.equal(isFlipkartIncidentId(` ${FK_INCIDENT.toLowerCase()} `), true, "typed in lower case or with spaces")
+  for (const bad of ["IN2612080000000000000", "IN261208000000000000011", FK_CLAIM_ID, "SYN-IN26120800000000000001", "", undefined, 7]) {
+    assert.equal(isFlipkartIncidentId(bad), false, String(bad))
+  }
+  assert.equal(isFlipkartClaimId(FK_CLAIM_ID), true)
+  assert.equal(isFlipkartClaimId("12345678901234567890"), true, "20 digits")
+  assert.equal(isFlipkartClaimId("1234567890123456789"), false, "19 digits is not a Claim ID")
+  assert.equal(isFlipkartClaimId(FK_INCIDENT), false)
+})
+
+// A fake whose claim lookup (applyFlipkartIncidentId) answers with the stored ticket, and whose operator-task writes work.
+function fakeFlipkartDb(lease: Record<string, unknown>, storedTicket: string) {
+  const db = fakeDb({ lease })
+  const query = (db.client as unknown as { query: (sql: string, params?: unknown[]) => Promise<unknown> }).query
+  ;(db.client as unknown as { query: unknown }).query = async (sql: string, params: unknown[] = []) => {
+    if (/AS register_status/.test(sql)) {
+      db.queries.push({ sql, params })
+      return { rows: [{ marketplace_id: 7, receipt_scan_id: 0, marketplace: String(lease.marketplace), ticket: storedTicket }], rowCount: 1 }
+    }
+    if (/c\.marketplace_id AS id/.test(sql)) {
+      db.queries.push({ sql, params })
+      return { rows: [{ id: 7, name: String(lease.marketplace) }], rowCount: 1 }
+    }
+    if (/INSERT INTO operator_tasks/.test(sql)) {
+      db.queries.push({ sql, params })
+      return { rows: [{ id: 1, kind: params[3], title: params[4] }], rowCount: 1 }
+    }
+    return query(sql, params)
+  }
+  return db
+}
+
+const flipkartLease = (ticket: string) => leaseRow({ marketplace: "Flipkart", marketplace_claim_id: ticket })
+
+test("a ticket check's Incident ID replaces a stored Flipkart Claim ID on the job and the follow-up, audited", async () => {
+  const db = fakeFlipkartDb(flipkartLease(FK_CLAIM_ID), FK_CLAIM_ID)
+  await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "status_read", statusText: "Claim under review", incidentId: FK_INCIDENT }, allAccounts)
+  const job = matching(db.queries, /UPDATE claim_automation_jobs SET marketplace_claim_id/)
+  assert.equal(job.length, 1)
+  assert.deepEqual(job[0].params.slice(0, 3), [4, FK_INCIDENT, FK_CLAIM_ID])
+  assert.match(String(job[0].params[3]), /Flipkart Claim ID 20261208000000000000001 kept as information/)
+  const followUp = matching(db.queries, /UPDATE claim_automation_follow_ups SET marketplace_claim_id/)
+  assert.deepEqual(followUp[0].params, [4, FK_INCIDENT, FK_CLAIM_ID])
+  const audit = matching(db.queries, /INSERT INTO register_audit_log/).find((q) => q.params[1] === "claim.ticket_corrected")
+  assert.ok(audit, "the correction is audited")
+  assert.equal(audit.params[0], null, "no person made it")
+  assert.deepEqual(JSON.parse(String(audit.params[3])), { from: FK_CLAIM_ID, to: FK_INCIDENT, source: "follow_up" })
+  assert.equal(matching(db.queries, /INSERT INTO operator_tasks/).length, 0, "nothing to review")
+})
+
+test("an Incident ID is looked up only inside the desktop's accounts", async () => {
+  const db = fakeFlipkartDb(flipkartLease(FK_CLAIM_ID), FK_CLAIM_ID)
+  await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "status_read", statusText: "Claim under review", incidentId: FK_INCIDENT }, oneAccount)
+  const lookup = matching(db.queries, /AS register_status/)[0]
+  assert.match(lookup.sql, /c\.marketplace_id = ANY\(\$2::integer\[\]\)/)
+  assert.deepEqual(lookup.params, [4, [7]])
+})
+
+test("a different stored Incident ID is never overwritten: the claim is flagged for a person", async () => {
+  const stored = "IN26120899999999999999"
+  const db = fakeFlipkartDb(flipkartLease(stored), stored)
+  await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "status_read", statusText: "Claim under review", incidentId: FK_INCIDENT }, allAccounts)
+  assert.equal(matching(db.queries, /UPDATE claim_automation_jobs SET marketplace_claim_id/).length, 0)
+  assert.equal(matching(db.queries, /UPDATE claim_automation_follow_ups SET marketplace_claim_id/).length, 0)
+  const task = matching(db.queries, /INSERT INTO operator_tasks/)
+  assert.equal(task.length, 1)
+  assert.equal(task[0].params[3], "operator_action")
+  assert.match(String(task[0].params[4]), new RegExp(`stored ${stored}, read ${FK_INCIDENT}`))
+  const dedupe = matching(db.queries, /FROM operator_tasks\s+WHERE status = 'open'/)
+  assert.match(dedupe[0].sql, /AND title = \$4/, "another open operator_action task for the claim does not hide this flag")
+})
+
+test("a status read that found no Incident ID for a stored Claim ID flags the claim and guesses nothing", async () => {
+  for (const incidentId of [undefined, "SYN-not-an-incident", FK_CLAIM_ID]) {
+    const db = fakeFlipkartDb(flipkartLease(FK_CLAIM_ID), FK_CLAIM_ID)
+    await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "status_read", statusText: "Claim under review", incidentId, incidentChecked: true }, allAccounts)
+    assert.equal(matching(db.queries, /AS register_status/).length, 0, `${incidentId}: nothing is corrected`)
+    const task = matching(db.queries, /INSERT INTO operator_tasks/)
+    assert.equal(task.length, 1, String(incidentId))
+    assert.equal(task[0].params[3], "tracking_failure")
+    assert.equal(task[0].params[4], `Flipkart Incident ID not found for claim #4 (Claim ID ${FK_CLAIM_ID}); record it by hand`)
+    const dedupe = matching(db.queries, /FROM operator_tasks\s+WHERE status = 'open'/)
+    assert.deepEqual(dedupe[0].params.slice(3), [task[0].params[4]], "deduped on its title")
+  }
+})
+
+test("a desktop that did not read the claim's panel (an older build) raises no Incident ID flag", async () => {
+  const db = fakeFlipkartDb(flipkartLease(FK_CLAIM_ID), FK_CLAIM_ID)
+  await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "status_read", statusText: "Claim under review" }, allAccounts)
+  assert.equal(matching(db.queries, /INSERT INTO operator_tasks/).length, 0, "no flag until a desktop has looked")
+  assert.equal(matching(db.queries, /AS register_status/).length, 0)
+})
+
+test("no review flag for a failed check, a stored Incident ID, or another marketplace", async () => {
+  const cases: Array<[Record<string, unknown>, FollowUpResultInput]> = [
+    [flipkartLease(FK_CLAIM_ID), { outcome: "error", note: "SYN timeout" }],
+    [flipkartLease(FK_INCIDENT), { outcome: "status_read", statusText: "Claim under review" }],
+    [leaseRow({ marketplace_claim_id: FK_CLAIM_ID }), { outcome: "status_read", statusText: "Claim under review", incidentId: FK_INCIDENT }],
+  ]
+  for (const [lease, input] of cases) {
+    const db = fakeFlipkartDb(lease, String(lease.marketplace_claim_id))
+    await recordFollowUpResult(db.pool, "agent-uuid", 9, input, allAccounts)
+    assert.equal(matching(db.queries, /INSERT INTO operator_tasks/).length, 0, `${lease.marketplace} ${input.outcome}`)
+    assert.equal(matching(db.queries, /AS register_status/).length, 0, `${lease.marketplace} ${input.outcome}`)
+  }
+})
+
+// The correction itself (S1), on a fake client whose claim lookup answers `claim` and whose register holds `register`.
+function fakeIncidentClient(claim: Record<string, unknown> | null, register?: { id: number; ticket_code: string; status: string }) {
+  const queries: Captured[] = []
+  const client = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params })
+      if (/AS register_status/.test(sql)) return { rows: claim ? [claim] : [], rowCount: claim ? 1 : 0 }
+      if (register && /SELECT id, ticket_code, status FROM claim_tickets/.test(sql)) return { rows: [register], rowCount: 1 }
+      return { rows: [], rowCount: 0 }
+    },
+    release: () => undefined,
+  }
+  return { client: client as unknown as pg.PoolClient, pool: { connect: async () => client } as unknown as pg.Pool, queries }
+}
+
+const flipkartClaim = (ticket: string, extra: Record<string, unknown> = {}) =>
+  ({ marketplace_id: 7, receipt_scan_id: 0, marketplace: "Flipkart", ticket, register_status: "", ...extra })
+
+test("a correction refuses a bad Incident ID before reading, a claim outside the scope, and another marketplace", async () => {
+  for (const bad of [FK_CLAIM_ID, "IN2612080000000000000", "SYN-IN26120800000000000001", ""]) {
+    const db = fakeIncidentClient(flipkartClaim(FK_CLAIM_ID))
+    await assert.rejects(() => applyFlipkartIncidentId(db.client, 5, allAccounts, 4, bad, "operator"), (e: unknown) => e instanceof ServiceError && e.status === 400, bad)
+    assert.equal(db.queries.length, 0, `${bad}: nothing is read`)
+  }
+  const outside = fakeIncidentClient(null)
+  await assert.rejects(() => applyFlipkartIncidentId(outside.client, 5, oneAccount, 4, FK_INCIDENT, "operator"), (e: unknown) => e instanceof ServiceError && e.status === 404)
+  assert.match(outside.queries[0].sql, /c\.marketplace_id = ANY\(\$2::integer\[\]\)/, "the scope is bound as a parameter")
+  assert.deepEqual(outside.queries[0].params, [4, [7]])
+  const meesho = fakeIncidentClient(flipkartClaim(FK_CLAIM_ID, { marketplace: "Meesho" }))
+  await assert.rejects(() => applyFlipkartIncidentId(meesho.client, 5, allAccounts, 4, FK_INCIDENT, "operator"), (e: unknown) => e instanceof ServiceError && e.status === 409)
+  assert.equal(meesho.queries.length, 1, "nothing is written")
+})
+
+test("a correction keeps the same Incident ID and never overwrites another stored ticket", async () => {
+  const same = fakeIncidentClient(flipkartClaim(FK_INCIDENT))
+  assert.equal((await applyFlipkartIncidentId(same.client, 5, allAccounts, 4, FK_INCIDENT.toLowerCase(), "operator")).result, "unchanged")
+  const typedLower = fakeIncidentClient(flipkartClaim(FK_INCIDENT.toLowerCase()))
+  assert.equal((await applyFlipkartIncidentId(typedLower.client, 5, allAccounts, 4, FK_INCIDENT, "follow_up")).result, "unchanged", "stored in lower case is the same ID")
+  assert.equal(typedLower.queries.length, 1, "and writes nothing")
+  for (const stored of ["IN26120899999999999999", "SYN-HAND-TICKET"]) {
+    const db = fakeIncidentClient(flipkartClaim(stored, { receipt_scan_id: 5 }))
+    const result = await applyFlipkartIncidentId(db.client, 5, allAccounts, 4, FK_INCIDENT, "operator")
+    assert.deepEqual([result.result, result.from, result.to], ["mismatch", stored, FK_INCIDENT])
+    assert.equal(db.queries.length, 1, `${stored}: nothing is written`)
+  }
+  assert.equal(same.queries.length, 1, "the same Incident ID writes nothing")
+})
+
+test("a person cannot record an Incident ID on a claim with no ticket (a CLM- placeholder counts as none)", async () => {
+  for (const stored of ["", "CLM-41"]) {
+    const db = fakeIncidentClient(flipkartClaim(stored, { receipt_scan_id: 5, register_ticket: stored, register_status: "Review" }), { id: 3, ticket_code: stored, status: "Review" })
+    await assert.rejects(
+      () => applyFlipkartIncidentId(db.client, 5, allAccounts, 4, FK_INCIDENT, "operator"),
+      (e: unknown) => e instanceof ServiceError && e.status === 409 && /no ticket yet; record it with Save ticket/.test(e.message),
+      `${stored || "none"}: manual-resolve files and tracks it`,
+    )
+    assert.equal(db.queries.length, 1, `${stored || "none"}: nothing is written`)
+  }
+})
+
+test("a ticket check on a CLM- placeholder gives only the register the Incident ID, its status kept", async () => {
+  const db = fakeIncidentClient(flipkartClaim("CLM-41", { receipt_scan_id: 5, register_ticket: "CLM-41", register_status: "Review" }), { id: 3, ticket_code: "CLM-41", status: "Review" })
+  const result = await applyFlipkartIncidentId(db.client, null, allAccounts, 4, FK_INCIDENT, "follow_up")
+  assert.deepEqual([result.result, result.from], ["changed", ""])
+  assert.equal(matching(db.queries, /UPDATE claim_automation_(jobs|follow_ups)/).length, 0, "no job or follow-up holds an empty ticket")
+  const register = matching(db.queries, /UPDATE claim_tickets/)
+  assert.deepEqual(register[0].params, [3, FK_INCIDENT, "Review"])
+  const audit = matching(db.queries, /INSERT INTO register_audit_log/)
+  assert.deepEqual(audit.map((q) => [q.params[0], q.params[1], JSON.parse(String(q.params[3]))]), [[null, "claim.ticket_corrected", { from: "", to: FK_INCIDENT, source: "follow_up" }]])
+})
+
+test("an Incident ID entered by hand on the register is kept when the follow-up still holds the Claim ID", async () => {
+  const handTyped = "in26120800000000000099"
+  const db = fakeIncidentClient(flipkartClaim(FK_CLAIM_ID, { receipt_scan_id: 5, register_ticket: handTyped, register_status: "Raised" }), { id: 3, ticket_code: handTyped, status: "Raised" })
+  const result = await applyFlipkartIncidentId(db.client, null, allAccounts, 4, FK_INCIDENT, "follow_up")
+  assert.deepEqual([result.result, result.from, result.to], ["mismatch", handTyped.toUpperCase(), FK_INCIDENT])
+  assert.equal(db.queries.length, 1, "nothing is written")
+  // The same Incident ID on the register lets the job and follow-up catch up.
+  const caughtUp = fakeIncidentClient(flipkartClaim(FK_CLAIM_ID, { receipt_scan_id: 5, register_ticket: FK_INCIDENT, register_status: "Raised" }), { id: 3, ticket_code: FK_INCIDENT, status: "Raised" })
+  assert.equal((await applyFlipkartIncidentId(caughtUp.client, null, allAccounts, 4, FK_INCIDENT, "follow_up")).result, "changed")
+})
+
+test("an Incident ID belongs to a Claim ID only when posted in its minute or the next one", async () => {
+  const claimId = "20261208125325484788908"
+  assert.equal(flipkartIncidentMatchesClaimId("IN26120812532588356078", claimId), true, "the live pair")
+  assert.equal(flipkartIncidentMatchesClaimId("in26120812540000000001", claimId), true, "the next minute, any case")
+  for (const other of ["IN26120812520000000001", "IN26120812550000000001", "IN26010100000000000001", "IN26120912530000000001"]) {
+    assert.equal(flipkartIncidentMatchesClaimId(other, claimId), false, other)
+  }
+  assert.equal(flipkartIncidentMatchesClaimId("IN27010100000000000001", "20261231235959000000001"), true, "across the year")
+  assert.equal(flipkartIncidentMatchesClaimId("IN26120812600000000001", "20261208125959000000001"), false, "minute 60 is not a minute")
+  // A stored Claim ID is replaced only by its own Incident ID.
+  const db = fakeIncidentClient(flipkartClaim(claimId))
+  const result = await applyFlipkartIncidentId(db.client, 5, allAccounts, 4, "IN26010100000000000001", "operator")
+  assert.deepEqual([result.result, result.from], ["mismatch", claimId])
+  assert.equal(db.queries.length, 1, "nothing is written")
+  const own = fakeIncidentClient(flipkartClaim(claimId))
+  assert.equal((await applyFlipkartIncidentId(own.client, 5, allAccounts, 4, "IN26120812532588356078", "operator")).result, "changed")
+})
+
+test("a typed Flipkart ticket may not be the Claim ID; other marketplaces and Incident IDs are untouched", () => {
+  assert.match(flipkartTicketError("Flipkart", ` ${FK_CLAIM_ID} `), /Enter the Incident ID \(IN \+ 20 digits\)/)
+  assert.equal(flipkartTicketError("Flipkart", FK_INCIDENT), "")
+  assert.equal(flipkartTicketError("Meesho", FK_CLAIM_ID), "")
+})
+
+test("the operator route's correction answers 409 with both ids on a mismatch and rolls back", async () => {
+  const stored = "IN26120899999999999999"
+  const db = fakeIncidentClient(flipkartClaim(stored))
+  await assert.rejects(
+    () => correctFlipkartTicket(db.pool, { id: 5, name: "SYN supervisor" } as Actor, allAccounts, 4, FK_INCIDENT),
+    (e: unknown) => e instanceof ServiceError && e.status === 409 && e.extra.from === stored && e.extra.to === FK_INCIDENT,
+  )
+  assert.equal(matching(db.queries, /^ROLLBACK$/).length, 1)
+  assert.equal(matching(db.queries, /^COMMIT$/).length, 0)
+  const ok = fakeIncidentClient(flipkartClaim(FK_CLAIM_ID))
+  assert.deepEqual(
+    await correctFlipkartTicket(ok.pool, { id: 5, name: "SYN supervisor" } as Actor, allAccounts, 4, FK_INCIDENT),
+    { from: FK_CLAIM_ID, to: FK_INCIDENT, changed: true, marketplaceId: 7 },
+  )
+  assert.equal(matching(ok.queries, /^COMMIT$/).length, 1)
 })

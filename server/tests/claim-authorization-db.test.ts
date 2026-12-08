@@ -25,6 +25,8 @@
 //    first holds no live lease and its heartbeat is older than 90 s or it says it is offline. A live lease keeps an
 //    offline desktop active. The file's agents are unauthorized at the end, so their live leases steer no later poll.
 //  - Approve and a claim edit reset a spent job's attempts, so an exhausted prepared job can still be filed.
+//  - Flipkart: a ticket check's Incident ID replaces the stored SPF Claim ID on the job, follow-up and register (audited);
+//    a check with no Incident ID while a Claim ID is stored raises a tracking_failure task and changes nothing.
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
 import pg from "pg"
@@ -658,4 +660,56 @@ test("db: editing a claim whose job is prepared re-queues it with fresh attempts
   assert.deepEqual(row.rows[0], { stage: "queued", attempts: 0 })
   // Not left behind as a leasable job for the next test files.
   await pool.query(`UPDATE claims SET status = 'rejected' WHERE id = $1`, [claimId])
+})
+
+test("db: a Flipkart ticket check's Incident ID replaces the stored Claim ID; a check without one flags the claim", { skip: skip || false }, async () => {
+  const flipkartId = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = 'Flipkart'`)).rows[0].id)
+  // Real-shaped ids, unique per run: the register's ticket_code is unique across runs on the same database. The Incident
+  // ID is posted in its Claim ID's minute (2026-12-08 12:53), as on Flipkart.
+  const digits = String(Date.now()).padStart(13, "0")
+  const fixedClaimId = `202612081253${digits.slice(-11)}`
+  const flaggedClaimId = `202612081254${digits.slice(-11)}`
+  const incident = `IN2612081253${digits.slice(-10)}`
+  const flipkartFollowUp = async (label: string, ticket: string) => {
+    const leased = await leasedFollowUp(label, "submitted")
+    await pool.query(`UPDATE claims SET marketplace_id = $2 WHERE id = $1`, [leased.claimId, flipkartId])
+    await pool.query(`UPDATE claim_automation_follow_ups SET marketplace_id = $2, marketplace_claim_id = $3 WHERE id = $1`, [leased.followUpId, flipkartId, ticket])
+    await pool.query(
+      `INSERT INTO claim_automation_jobs (claim_id, stage, marketplace_claim_id, completed_at) VALUES ($1, 'completed', $2, now())`,
+      [leased.claimId, ticket],
+    )
+    return leased
+  }
+  const fixed = await flipkartFollowUp("FK-INCIDENT", fixedClaimId)
+  const flagged = await flipkartFollowUp("FK-NO-INCIDENT", flaggedClaimId)
+  try {
+    await recordFollowUpResult(pool, agentUuid1, fixed.followUpId, { outcome: "status_read", statusText: "SYN under review", incidentId: incident }, scope)
+    const tickets = async (claimId: number) => ({
+      job: String((await pool.query(`SELECT marketplace_claim_id FROM claim_automation_jobs WHERE claim_id = $1`, [claimId])).rows[0].marketplace_claim_id),
+      followUp: String((await pool.query(`SELECT marketplace_claim_id FROM claim_automation_follow_ups WHERE claim_id = $1`, [claimId])).rows[0].marketplace_claim_id),
+      register: String((await pool.query(
+        `SELECT t.ticket_code FROM claim_tickets t JOIN claims c ON c.receipt_scan_id = t.receipt_scan_id WHERE c.id = $1`,
+        [claimId],
+      )).rows[0]?.ticket_code || ""),
+    })
+    assert.deepEqual(await tickets(fixed.claimId), { job: incident, followUp: incident, register: incident })
+    const audit = await pool.query(
+      `SELECT actor_user_id, details FROM register_audit_log WHERE action = 'claim.ticket_corrected' AND entity_id = $1`,
+      [String(fixed.claimId)],
+    )
+    assert.deepEqual(audit.rows, [{ actor_user_id: null, details: { from: fixedClaimId, to: incident, source: "follow_up" } }])
+
+    await recordFollowUpResult(pool, agentUuid1, flagged.followUpId, { outcome: "status_read", statusText: "SYN under review" }, scope)
+    assert.equal((await tickets(flagged.claimId)).followUp, flaggedClaimId, "nothing is guessed")
+    const tasks = await pool.query(`SELECT kind, status, title FROM operator_tasks WHERE claim_id = $1`, [flagged.claimId])
+    assert.deepEqual(tasks.rows.map((row) => [row.kind, row.status]), [["tracking_failure", "open"]])
+    assert.match(String(tasks.rows[0].title), /Flipkart Incident ID not found/)
+  } finally {
+    // Not left behind as open work or a ticket a later file's desktop could lease.
+    await pool.query(`UPDATE operator_tasks SET status = 'resolved', resolved_at = now() WHERE claim_id = ANY($1::int[])`, [[fixed.claimId, flagged.claimId]])
+    await pool.query(
+      `UPDATE claim_automation_follow_ups SET is_active = false, stage = 'stopped', stop_reason = 'SYN-test' WHERE id = ANY($1::int[])`,
+      [[fixed.followUpId, flagged.followUpId]],
+    )
+  }
 })

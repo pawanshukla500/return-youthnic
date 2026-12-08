@@ -1,9 +1,10 @@
 import type pg from "pg"
-import { accountCondition, type AccountScope } from "./access.js"
+import { accountCondition, NO_ACCOUNTS, type AccountScope } from "./access.js"
 import { auditClaimChange, claimTransitionError, isValidStatus, updateClaimStatus, type ClaimStatus } from "./claims-service.js"
 import { ServiceError, type Actor } from "./register-service.js"
-import { isActiveFilingAgent } from "./claim-automation-service.js"
+import { isActiveFilingAgent, syncClaimTicketToRegister } from "./claim-automation-service.js"
 import { nextEligibleCheckAt } from "./nightly-window.js"
+import { createTask } from "./operator-tasks.js"
 
 /**
  * Claim follow-ups (marketplace ticket tracking).
@@ -552,6 +553,162 @@ export async function trackClaimTicket(
   }
 }
 
+/**
+ * Flipkart shows two ids for an SPF claim. The ticket is the Incident ID from the claim conversation ("IN" and 20
+ * digits); the Claim ID in the SPF list (20 to 25 digits) is information only and never the ticket (owner, 2026-12-08).
+ */
+export function isFlipkartIncidentId(value: unknown): boolean {
+  return typeof value === "string" && /^IN[0-9]{20}$/.test(value.trim().toUpperCase())
+}
+
+export function isFlipkartClaimId(value: unknown): boolean {
+  return typeof value === "string" && /^[0-9]{20,25}$/.test(value.trim())
+}
+
+/** Why a ticket a person typed cannot be a Flipkart claim's ticket ("" when it can): the Claim ID never is. */
+export function flipkartTicketError(marketplace: string, ticket: string): string {
+  return /flipkart/i.test(marketplace) && isFlipkartClaimId(ticket)
+    ? "Enter the Incident ID (IN + 20 digits) from the claim conversation; the Claim ID is not the ticket."
+    : ""
+}
+
+/**
+ * Whether an Incident ID belongs to a Claim ID by time: Flipkart posts the incident under a second after the claim, so its
+ * YYMMDDHHMM (digits 1-10) is the Claim ID's digits 3-12 or the next minute. A guard only; it never builds an ID.
+ */
+export function flipkartIncidentMatchesClaimId(incidentId: string, claimId: string): boolean {
+  const claimMinute = claimId.trim().slice(2, 12)
+  const incidentMinute = incidentId.trim().toUpperCase().slice(2, 12)
+  const [yy, mo, dd, hh, mi] = (claimMinute.match(/\d\d/g) ?? []).map(Number)
+  const next = new Date(Date.UTC(2000 + yy, mo - 1, dd, hh, mi + 1))
+  const nextMinute = [next.getUTCFullYear() % 100, next.getUTCMonth() + 1, next.getUTCDate(), next.getUTCHours(), next.getUTCMinutes()]
+    .map((n) => String(n).padStart(2, "0"))
+    .join("")
+  return incidentMinute === claimMinute || incidentMinute === nextMinute
+}
+
+export type FlipkartTicketCorrection = {
+  result: "changed" | "unchanged" | "mismatch"
+  from: string
+  to: string
+  marketplaceId: number
+}
+
+/**
+ * Replace a Flipkart claim's ticket with its Incident ID, inside the caller's transaction. The stored ticket is the
+ * follow-up's, else the newest completed job's, else the Return Register's (a CLM- placeholder counts as none). Only
+ * an SPF Claim ID posted the same or the previous minute is replaced: on every job and follow-up of the claim that holds
+ * it, and on the Return Register ticket (its status kept), unless the register holds another Incident ID. The same
+ * Incident ID is a no-op; any other stored ticket is never overwritten. A person cannot record one on a claim with no
+ * ticket: manual-resolve files and tracks it.
+ */
+export async function applyFlipkartIncidentId(
+  client: pg.PoolClient,
+  actorId: number | null,
+  scope: AccountScope,
+  claimId: number,
+  incidentId: string,
+  source: "operator" | "follow_up",
+): Promise<FlipkartTicketCorrection> {
+  if (!isFlipkartIncidentId(incidentId)) {
+    throw new ServiceError(400, "The Flipkart Incident ID is IN followed by 20 digits, as in Flipkart's claim conversation.")
+  }
+  const to = incidentId.trim().toUpperCase()
+  const params: unknown[] = [claimId]
+  const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
+  const found = await client.query(
+    `SELECT c.marketplace_id, c.receipt_scan_id, COALESCE(m.name, '') AS marketplace,
+            COALESCE(
+              (SELECT NULLIF(btrim(f.marketplace_claim_id), '') FROM claim_automation_follow_ups f WHERE f.claim_id = c.id),
+              (SELECT NULLIF(btrim(j.marketplace_claim_id), '') FROM claim_automation_jobs j
+               WHERE j.claim_id = c.id AND j.stage = 'completed' ORDER BY j.id DESC LIMIT 1),
+              NULLIF(btrim(t.ticket_code), ''),
+              '') AS ticket,
+            COALESCE(t.ticket_code, '') AS register_ticket,
+            COALESCE(t.status, '') AS register_status
+     FROM claims c
+     LEFT JOIN marketplaces m ON m.id = c.marketplace_id
+     LEFT JOIN LATERAL (
+       SELECT ticket_code, status FROM claim_tickets WHERE receipt_scan_id = c.receipt_scan_id ORDER BY id DESC LIMIT 1
+     ) t ON true
+     WHERE c.id = $1 AND ${scopeCondition}
+     FOR UPDATE OF c`,
+    params,
+  )
+  const row = found.rows[0]
+  if (!row) throw new ServiceError(404, "Claim not found.")
+  if (!/flipkart/i.test(String(row.marketplace))) throw new ServiceError(409, "An Incident ID is recorded for Flipkart claims only.")
+  const marketplaceId = Number(row.marketplace_id)
+  const stored = String(row.ticket || "")
+  // CLM-<id> is the register's placeholder before a claim is filed (unified-create, syncClaimTicketToRegister).
+  const from = /^CLM-[0-9-]+$/i.test(stored) ? "" : stored
+  if (from.toUpperCase() === to) return { result: "unchanged", from, to, marketplaceId }
+  if (from && !(isFlipkartClaimId(from) && flipkartIncidentMatchesClaimId(to, from))) return { result: "mismatch", from, to, marketplaceId }
+  // A different Incident ID typed on the Return Register while the job or follow-up still holds the Claim ID is kept.
+  const registerTicket = String(row.register_ticket || "").trim().toUpperCase()
+  if (isFlipkartIncidentId(registerTicket) && registerTicket !== to) return { result: "mismatch", from: registerTicket, to, marketplaceId }
+  if (!from && source === "operator") {
+    throw new ServiceError(409, "This claim has no ticket yet; record it with Save ticket (manual-resolve).")
+  }
+
+  if (from) {
+    const log = JSON.stringify([
+      {
+        timestamp: new Date().toISOString(),
+        level: "info",
+        message: `Flipkart Incident ID ${to} recorded as the ticket; Flipkart Claim ID ${from} kept as information.`,
+      },
+    ])
+    await client.query(
+      `UPDATE claim_automation_jobs SET marketplace_claim_id = $2, logs = logs || $4::jsonb, updated_at = now()
+       WHERE claim_id = $1 AND btrim(marketplace_claim_id) = $3`,
+      [claimId, to, from, log],
+    )
+    await client.query(
+      `UPDATE claim_automation_follow_ups SET marketplace_claim_id = $2, updated_at = now()
+       WHERE claim_id = $1 AND btrim(marketplace_claim_id) = $3`,
+      [claimId, to, from],
+    )
+  }
+  const receiptScanId = Number(row.receipt_scan_id || 0)
+  if (receiptScanId) {
+    const kept = String(row.register_status || "")
+    const status = (["Draft", "Review", "Approved", "Rejected"].includes(kept) ? kept : "Raised") as "Draft" | "Raised" | "Review" | "Approved" | "Rejected"
+    await syncClaimTicketToRegister(client, { receiptScanId, ticketCode: to, status, actorId })
+  }
+  await auditClaimChange(client, actorId, "claim.ticket_corrected", String(claimId), { from, to, source })
+  return { result: "changed", from, to, marketplaceId }
+}
+
+/** A supervisor records a Flipkart claim's Incident ID (POST /api/claims/:id/flipkart-incident). */
+export async function correctFlipkartTicket(
+  db: pg.Pool,
+  actor: Actor,
+  scope: AccountScope,
+  claimId: number,
+  incidentId: string,
+): Promise<{ from: string; to: string; changed: boolean; marketplaceId: number }> {
+  const client = await db.connect()
+  try {
+    await client.query("BEGIN")
+    const result = await applyFlipkartIncidentId(client, actor.id, scope, claimId, incidentId, "operator")
+    if (result.result === "mismatch") {
+      throw new ServiceError(
+        409,
+        `Claim #${claimId} already has the ticket ${result.from}, so ${result.to} was not saved. Check on Flipkart which one is right.`,
+        { extra: { from: result.from, to: result.to } },
+      )
+    }
+    await client.query("COMMIT")
+    return { from: result.from, to: result.to, changed: result.result === "changed", marketplaceId: result.marketplaceId }
+  } catch (error) {
+    await client.query("ROLLBACK")
+    throw error
+  } finally {
+    client.release()
+  }
+}
+
 export type ClaimFollowUp = {
   isActive: boolean
   stage: string
@@ -678,6 +835,8 @@ export type FollowUpLease = {
   portalUrl: string
   /** The claim's tracking ID: Flipkart's SPF search cannot find an "IN…" Incident ID, so the desktop reads those by it. */
   trackingId: string
+  /** The claim's sub-order (Flipkart's Order Item ID): the desktop keeps a sibling item's claim out of the check. */
+  subOrderId: string
 }
 
 /**
@@ -725,7 +884,8 @@ export async function leaseNextDueFollowUp(
       `SELECT f.id, f.claim_id, f.marketplace_claim_id, f.account_name,
               COALESCE(m.name, '') AS marketplace,
               COALESCE(mc.portal_url, '') AS portal_url,
-              COALESCE(NULLIF(c.awb_snapshot, ''), rs.scanned_tracking, '') AS tracking_id
+              COALESCE(NULLIF(c.awb_snapshot, ''), rs.scanned_tracking, '') AS tracking_id,
+              COALESCE(c.sub_order_id_snapshot, '') AS sub_order_id
        FROM claim_automation_follow_ups f
        JOIN claims c ON c.id = f.claim_id
        LEFT JOIN marketplaces m ON m.id = c.marketplace_id
@@ -765,6 +925,7 @@ export async function leaseNextDueFollowUp(
       marketplaceClaimId: String(row.marketplace_claim_id || ""),
       portalUrl: String(row.portal_url || ""),
       trackingId: String(row.tracking_id || ""),
+      subOrderId: String(row.sub_order_id || ""),
     }
   } catch (error) {
     await client.query("ROLLBACK")
@@ -780,6 +941,10 @@ export type FollowUpResultInput = {
   normalizedStatus?: string
   note?: string
   screenshotPath?: string
+  /** Flipkart's Incident ID read from the claim conversation ("IN" + 20 digits); any other value is ignored. */
+  incidentId?: string
+  /** The desktop read this claim's own panel (desktops before this release never send it, and are never flagged). */
+  incidentChecked?: boolean
 }
 
 /**
@@ -845,6 +1010,8 @@ export async function recordFollowUpResult(
   agentUuid: string,
   followUpId: number,
   input: FollowUpResultInput,
+  /** The enrolling user's accounts (scopeForAutomationAgent); a Flipkart Incident ID is applied only inside them. */
+  scope: AccountScope = NO_ACCOUNTS,
 ): Promise<{ marketplaceId: number | null; stopReason: string; normalizedStatus: string; isActive: boolean; statusChanged: boolean }> {
   if (!FOLLOW_UP_OUTCOMES.includes(input.outcome)) throw new ServiceError(400, "Unknown follow-up outcome.")
 
@@ -1053,6 +1220,33 @@ export async function recordFollowUpResult(
       await syncClaimTicketFromFollowUp(client, receiptScanId, ticketCodeHint, currentClaimStatus, reason, rejectionReason)
     }
 
+    // Flipkart's ticket is the Incident ID. One the check read replaces a stored Claim ID; a different stored ticket,
+    // or a Claim ID the check found no Incident ID for, is flagged for a person and never guessed.
+    const incidentId = isFlipkartIncidentId(input.incidentId) ? String(input.incidentId).trim().toUpperCase() : ""
+    if (/flipkart/i.test(marketplace)) {
+      const claimId = Number(row.claim_id)
+      if (incidentId) {
+        const correction = await applyFlipkartIncidentId(client, null, scope, claimId, incidentId, "follow_up")
+        if (correction.result === "mismatch") {
+          await createTask(client, scope, {
+            claimId,
+            kind: "operator_action",
+            title: `Flipkart Incident ID differs for claim #${claimId}: stored ${correction.from}, read ${incidentId}`,
+            note: "The ticket check read an Incident ID that does not match the stored ticket (another Incident ID, or a Claim ID from another minute), so the stored one was kept. Check the claim on Flipkart and correct it by hand if needed.",
+            dedupeOnTitle: true,
+          })
+        }
+      } else if (input.incidentChecked === true && input.outcome === "status_read" && isFlipkartClaimId(ticketCodeHint)) {
+        await createTask(client, scope, {
+          claimId,
+          kind: "tracking_failure",
+          title: `Flipkart Incident ID not found for claim #${claimId} (Claim ID ${ticketCodeHint.trim()}); record it by hand`,
+          note: "The ticket is Flipkart's Incident ID (IN + 20 digits) from the claim conversation. Open the claim in SPF Claims and enter it in Claims > View details.",
+          dedupeOnTitle: true,
+        })
+      }
+    }
+
     await client.query(
       `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
        VALUES (NULL, 'claim.follow_up_check', 'claim_automation_follow_up', $1, $2::jsonb)`,
@@ -1065,6 +1259,7 @@ export async function recordFollowUpResult(
           statusText: statusText.slice(0, 200),
           normalizedStatus,
           ...(learnedVerdict ? { decidedBy: "learned_phrase" } : {}),
+          ...(incidentId ? { incidentId } : {}),
           stopReason: decision.stopReason,
           screenshotPath: String(input.screenshotPath || ""),
         }),

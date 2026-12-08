@@ -319,7 +319,7 @@ export function evidenceContentError(fieldType: string, content: Uint8Array): st
 
 export async function auditClaimChange(
   client: pg.PoolClient,
-  actorId: number,
+  actorId: number | null,
   action: string,
   claimId: string,
   details: Record<string, unknown>,
