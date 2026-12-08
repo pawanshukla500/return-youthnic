@@ -171,6 +171,10 @@ function fakeElectronApi(): FakeElectron {
       return this.loading
     }
     sendInputEvent(): void {}
+    throttled: boolean[] = []
+    setBackgroundThrottling(allowed: boolean): void {
+      this.throttled.push(allowed)
+    }
   }
   class FakeView {
     webContents = new FakeContents()
@@ -238,6 +242,25 @@ describe("native browser view ownership", () => {
     assert.equal(hasSupplierView("syn-adopt"), false)
     assert.equal(calls.length, baseline + 1)
     assert.equal(calls[calls.length - 1], "remove")
+    setSupplierViewHost(null)
+  })
+
+  it("turns background throttling off while a worker drives the view and back on when it closes", async () => {
+    // A detached view is a background page: throttled, it reports hidden and Meesho's My Tickets never loads its list.
+    const { host } = fakeHost()
+    setSupplierViewHost(host)
+    const electron = fakeElectronApi()
+    const options: SupplierBrowserOptions = { panelKey: "syn-throttle", profileDir: "/tmp/syn-profile-3", headless: false, port: 9333 }
+    const owner = new NativeSupplierBrowser(electron, options)
+    await owner.open()
+    const contents = (owner as unknown as { view: { webContents: { throttled: boolean[] } } }).view.webContents
+    assert.deepEqual(contents.throttled, [false], "rendered like a visible page while the worker uses it")
+    const adopter = new NativeSupplierBrowser(electron, options)
+    await adopter.open()
+    await adopter.close()
+    assert.deepEqual(contents.throttled, [false, false, true], "an adopter turns it off for its run and back on after")
+    await owner.close()
+    assert.deepEqual(contents.throttled.at(-1), true, "idle again once the worker is done")
     setSupplierViewHost(null)
   })
 

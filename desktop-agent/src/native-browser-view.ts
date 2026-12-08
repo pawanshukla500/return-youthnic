@@ -1172,6 +1172,7 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
         }
       }
       this.ownedHost = false
+      this.keepRendering(true)
       return
     }
     if (!this.host || (this.host as unknown as { isDestroyed?: () => boolean }).isDestroyed?.()) {
@@ -1214,6 +1215,22 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
     if (this.ownsView && this.view) {
       this.host.contentView.addChildView(this.view)
       this.view.setBounds({ x: 0, y: 0, width: 1280, height: 800 })
+    }
+    this.keepRendering(true)
+  }
+
+  /**
+   * A detached or hidden view is a background page to Chromium: its timers are throttled and, through the same switch,
+   * the Page Visibility API reports it hidden, so a portal that loads data only while visible (Meesho's My Tickets)
+   * never fills its list. Throttling is off only while this worker drives the view; close() turns it back on, so idle
+   * supplier pages keep the 24/7 CPU budget (AGENTS rule 13).
+   */
+  private keepRendering(on: boolean): void {
+    const contents = this.view?.webContents as { setBackgroundThrottling?: (allowed: boolean) => void } | undefined
+    try {
+      contents?.setBackgroundThrottling?.(!on)
+    } catch {
+      // a view torn down mid-call
     }
   }
 
@@ -1771,6 +1788,7 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
   }
 
   async close(): Promise<void> {
+    this.keepRendering(false)
     try {
       if (this.view) {
         if (this.ownsView) {
