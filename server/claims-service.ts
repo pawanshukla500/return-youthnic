@@ -148,6 +148,8 @@ export type ClaimDetail = ClaimRow & {
   history: ClaimStatusHistoryRow[]
   evidenceComplete: boolean
   missingEvidence: string[]
+  /** The Return Register ticket of the claim's scan (claim_tickets.ticket_code), "" when none. */
+  registerTicketCode?: string
 }
 
 // The claim queue's four tabs. "open" is not filed yet (with the bot, or a person must file it); "submitted" is
@@ -850,6 +852,7 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
             COALESCE(c.approved_amount, 0) AS approved_amount,
             COALESCE(c.paid_amount, 0) AS paid_amount,
             c.payout_reference, c.payout_date,
+            COALESCE((SELECT ct.ticket_code FROM claim_tickets ct WHERE ct.receipt_scan_id = c.receipt_scan_id ORDER BY ct.id DESC LIMIT 1), '') AS register_ticket_code,
             CASE WHEN c.claim_due_date IS NULL THEN NULL
                  ELSE c.claim_due_date - (now() AT TIME ZONE 'Asia/Kolkata')::date END AS days_remaining
      FROM claims c
@@ -932,6 +935,7 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
     packetState: String(row.packet_state_snapshot || ""),
     packetId: String(row.packet_id_snapshot || ""),
     returnType: String(row.return_type_snapshot || ""),
+    registerTicketCode: String(row.register_ticket_code || ""),
     receivedDate: row.received_date ? String(row.received_date).slice(0, 10) : "",
     dueDate: row.claim_due_date ? String(row.claim_due_date).slice(0, 10) : "",
     daysRemaining: row.days_remaining === null || row.days_remaining === undefined ? null : Number(row.days_remaining),

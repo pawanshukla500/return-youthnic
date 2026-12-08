@@ -699,7 +699,10 @@ test("db: a Flipkart ticket check's Incident ID replaces the stored Claim ID; a 
     )
     assert.deepEqual(audit.rows, [{ actor_user_id: null, details: { from: fixedClaimId, to: incident, source: "follow_up" } }])
 
+    // A desktop that did not read the claim's panel (builds before 1.3.58) is never flagged.
     await recordFollowUpResult(pool, agentUuid1, flagged.followUpId, { outcome: "status_read", statusText: "SYN under review" }, scope)
+    assert.equal((await pool.query(`SELECT 1 FROM operator_tasks WHERE claim_id = $1`, [flagged.claimId])).rowCount, 0, "no flag without incidentChecked")
+    await recordFollowUpResult(pool, agentUuid1, flagged.followUpId, { outcome: "status_read", statusText: "SYN under review", incidentChecked: true }, scope)
     assert.equal((await tickets(flagged.claimId)).followUp, flaggedClaimId, "nothing is guessed")
     const tasks = await pool.query(`SELECT kind, status, title FROM operator_tasks WHERE claim_id = $1`, [flagged.claimId])
     assert.deepEqual(tasks.rows.map((row) => [row.kind, row.status]), [["tracking_failure", "open"]])

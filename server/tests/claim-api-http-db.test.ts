@@ -31,6 +31,7 @@ import type { AccountScope } from "../access.js"
 import { createDeviceSession } from "../auth.js"
 import { mountClaimAutomationRoutes } from "../claim-automation-routes.js"
 import { activeFilingAgentId } from "../claim-automation-service.js"
+import { mountClaimsRoutes } from "../claims-routes.js"
 import { isEvidenceStorageConfigured } from "../claims-service.js"
 import { applySchema, connectionSettingsFor, getPool } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
@@ -208,6 +209,8 @@ describe("http: the phone's claim calls", () => {
     const requireUser = makeRequireUser(() => "")
     mountRegisterRoutes(app, requireUser)
     mountClaimAutomationRoutes(app, requireUser)
+    // POST /api/claims/:id/manual-resolve lives here (the Incident ID test checks its Claim ID refusal).
+    mountClaimsRoutes(app, requireUser)
     server = app.listen(0, "127.0.0.1")
     await once(server, "listening")
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`

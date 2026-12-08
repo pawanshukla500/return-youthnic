@@ -506,6 +506,19 @@ describe("Flipkart Incident ID", () => {
     await waitFor(() => assert.ok(!screen.queryByText(/This is Flipkart's Claim ID/), "the warning goes once the ticket is the Incident ID"))
   })
 
+  it("finds a Claim ID kept only on the Return Register, as the server does", async () => {
+    const saved = CLAIMS[15]
+    CLAIMS[15] = { ...saved, followUp: null, registerTicketCode: "20261208000000000000001" }
+    try {
+      await mountQueue()
+      await openDetails(3)
+      assert.ok(screen.getByText("⚠️ This is Flipkart's Claim ID; the Incident ID is still being looked up"))
+      assert.ok(screen.getByLabelText("Flipkart Incident ID"))
+    } finally {
+      CLAIMS[15] = saved
+    }
+  })
+
   it("is disabled with the reason for an operator", async () => {
     await mountQueue({ ...workspace, user: { ...workspace.user, role: "Operator" } })
     await openDetails(3)

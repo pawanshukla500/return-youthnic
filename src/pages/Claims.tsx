@@ -660,7 +660,8 @@ function ClaimDetailModal({
   const jobRetryable = automationJob?.stage === "failed" || automationJob?.stage === "manual_intervention_required"
   const manualTicketBlocked = !canApprove ? "Only a supervisor or administrator can record a ticket ID." : !manualClaimRef.trim() ? "Enter the ticket ID from the marketplace portal." : ""
   // Flipkart's ticket is the Incident ID; a stored SPF Claim ID is waiting for it (owner decision 2026-12-08).
-  const storedTicket = followUp?.marketplaceClaimId || (automationJob?.stage === "completed" ? automationJob.marketplaceClaimId : "")
+  // Same order as the server (follow-up, completed job, Return Register).
+  const storedTicket = followUp?.marketplaceClaimId || (automationJob?.stage === "completed" ? automationJob.marketplaceClaimId : "") || claim.registerTicketCode || ""
   const needsIncidentId = /flipkart/i.test(claim.marketplace) && isFlipkartClaimId(storedTicket)
   const incidentBlocked = incidentDisabledReason(canApprove, incidentInput)
 
