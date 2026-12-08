@@ -115,11 +115,17 @@ export function flipkartOrderItemId(claim?: { subOrderId?: string; orderNumber?:
  * minute. A newer message naming another incident, or the previous claim's conversation still on screen, never gives
  * its ID to this claim.
  */
-export function readFlipkartPanelIncidentId(pageText: string, claimId: string, itemId = ""): string | null {
+/** The open "Claim Details" panel's text (its last occurrence on the page) when it is this Claim ID's, else "". */
+export function flipkartClaimPanel(pageText: string, claimId: string): string {
   const at = (pageText || "").lastIndexOf("Claim Details")
-  if (at < 0 || !claimId) return null
+  if (at < 0 || !claimId) return ""
   const panel = pageText.slice(at)
-  if (panel.match(/Claim ID\s*:?\s*(\d{20,25})(?!\d)/i)?.[1] !== claimId) return null
+  return panel.match(/Claim ID\s*:?\s*(\d{20,25})(?!\d)/i)?.[1] === claimId ? panel : ""
+}
+
+export function readFlipkartPanelIncidentId(pageText: string, claimId: string, itemId = ""): string | null {
+  const panel = flipkartClaimPanel(pageText, claimId)
+  if (!panel) return null
   const want = (itemId || "").replace(/\D/g, "")
   if (want.length >= 9 && panel.match(/Order Item ID\s*:?\s*(\d+)/i)?.[1] !== want) return null
   const ids = Array.from(new Set(findFlipkartIncidentIds(panel).filter((id) => flipkartIncidentMatchesClaimId(id, claimId))))
@@ -872,7 +878,7 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       if (detailsId) {
         const panelText = await this.openSpfPage(flipkartSpfClaimUrl(detailsId, bucket.status, true), (t) => readFlipkartPanelIncidentId(t, detailsId, itemId) !== null)
         incidentId = readFlipkartPanelIncidentId(panelText, detailsId, itemId) || undefined
-        incidentChecked = (panelText.split("Claim Details")[1] || "").includes(detailsId)
+        incidentChecked = flipkartClaimPanel(panelText, detailsId) !== ""
         const details = readFlipkartSpfDetails(panelText)
         if (bucket.status === "APPROVED") {
           note = [details.approvedAmount && `Final Approved Amount: ${details.approvedAmount}`, details.approvalReason && `Approval Reason: ${details.approvalReason}`]

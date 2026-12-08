@@ -6,6 +6,7 @@ import {
   findFlipkartIncidentIds,
   flipkartIncidentMatchesClaimId,
   flipkartOrderItemId,
+  flipkartClaimPanel,
   readFlipkartPanelIncidentId,
   flipkartSubmitClickScript,
   parseFlipkartTicketRow,
@@ -303,5 +304,17 @@ describe("Flipkart in-page scripts (run inside the Seller Hub page)", () => {
     }
     assert.ok(SAFETY_CHECKS_SCRIPT.includes("/Reason for Failure:\\s*([^\\n]+)/i"))
     assert.ok(quantityScript(-1).includes("const button = -1 > 0 ? inc : -1 < 0 ? dec : null;"))
+  })
+})
+
+describe("flipkartClaimPanel", () => {
+  it("reads the open panel (the last Claim Details on the page) and only when it is this claim's", () => {
+    const claimId = "20261208125325484788908"
+    // A previous claim's panel still in the page, then the open panel last.
+    const page = `Claim Details\nApproved\nClaim ID\n20261208120000000000001\nSPF Claims\nClaim Details\nIn Processing\nClaim ID\n${claimId}\nOrder Item ID\n339900000000000002`
+    assert.ok(flipkartClaimPanel(page, claimId).includes("In Processing"), "the open panel is the last one, not an earlier one")
+    assert.equal(flipkartClaimPanel(page, "20261208125325484788999"), "", "another claim's panel")
+    assert.equal(flipkartClaimPanel("Claim Details\nIn Processing", claimId), "", "no Claim ID on the panel")
+    assert.equal(flipkartClaimPanel(page, ""), "")
   })
 })
