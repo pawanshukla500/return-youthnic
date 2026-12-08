@@ -74,7 +74,7 @@ function rowOf(r: Record<string, unknown>): OperatorTaskRow {
 const TASK_COLUMNS = `id, claim_id, marketplace_id, marketplace, kind, title, note, status,
   owner, source, history, created_at, updated_at, resolved_at`
 
-async function marketplaceIdFor(db: pg.Pool, marketplace: string): Promise<number> {
+async function marketplaceIdFor(db: pg.Pool | pg.PoolClient, marketplace: string): Promise<number> {
   const name = String(marketplace || "").trim()
   if (!name) return 0
   const res = await db.query(`SELECT id FROM marketplaces WHERE lower(name) = lower($1) LIMIT 1`, [name])
@@ -83,7 +83,7 @@ async function marketplaceIdFor(db: pg.Pool, marketplace: string): Promise<numbe
 
 /** Resolve a task's marketplace to an id the caller can see, or throw. */
 async function scopedMarketplace(
-  db: pg.Pool,
+  db: pg.Pool | pg.PoolClient,
   scope: AccountScope,
   input: { claimId: number; marketplace: string },
 ): Promise<{ marketplaceId: number; marketplace: string }> {
@@ -111,9 +111,19 @@ async function scopedMarketplace(
 }
 
 export async function createTask(
-  db: pg.Pool,
+  db: pg.Pool | pg.PoolClient,
   scope: AccountScope,
-  input: { claimId?: number; marketplace?: string; kind: string; title: string; note?: string; owner?: string; source?: string },
+  input: {
+    claimId?: number
+    marketplace?: string
+    kind: string
+    title: string
+    note?: string
+    owner?: string
+    source?: string
+    /** A server-raised flag that must not hide behind another open task of its kind for the claim: match the title too. */
+    dedupeOnTitle?: boolean
+  },
 ): Promise<OperatorTaskRow> {
   const kind = String(input.kind || "") as TaskKind
   if (!(TASK_KINDS as readonly string[]).includes(kind)) {
@@ -125,11 +135,13 @@ export async function createTask(
   const scoped = await scopedMarketplace(db, scope, { claimId, marketplace: String(input.marketplace || "") })
   // A desktop raises the same task on every failed cycle; one open task per kind, marketplace (and claim) is enough.
   // shortcut: two creates at the same instant can still both insert; add a partial unique index if that shows up.
+  const match: unknown[] = [kind, scoped.marketplaceId, claimId]
+  if (input.dedupeOnTitle) match.push(title)
   const existing = await db.query(
     `SELECT ${TASK_COLUMNS} FROM operator_tasks
-     WHERE status = 'open' AND kind = $1 AND marketplace_id = $2 AND ($3::int = 0 OR claim_id = $3)
+     WHERE status = 'open' AND kind = $1 AND marketplace_id = $2 AND ($3::int = 0 OR claim_id = $3)${input.dedupeOnTitle ? " AND title = $4" : ""}
      ORDER BY id LIMIT 1`,
-    [kind, scoped.marketplaceId, claimId],
+    match,
   )
   if (existing.rows[0]) return rowOf(existing.rows[0])
   const note = String(input.note || "").trim().slice(0, 2000)

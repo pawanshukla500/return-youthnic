@@ -318,3 +318,42 @@ test("register sync: a scan without lines records the ticket and invents no rece
   assert.equal(queries.some((q) => q.sql.includes("INSERT INTO receipt_scan_items")), false, "no invented line")
   assert.equal(queries.some((q) => q.sql.includes("INSERT INTO receipt_scan_issues")), false, "no issue without a line")
 })
+
+// Flipkart's ticket is the Incident ID. An older desktop completes with the SPF Claim ID: the filing is kept, its
+// follow-up is due at once so the next ticket check replaces it, and the job log says so. Notes reach the job log.
+test("complete: a Flipkart Claim ID is recorded with its follow-up due now and the Incident ID pending", async () => {
+  const claimIdTicket = "20261208000000000000001"
+  const { pool, queries } = leaseFakePool(leaseRow({ stage: "submitting", marketplace: "Flipkart" }))
+  await completeJobSubmission(pool, 42, { marketplaceClaimId: claimIdTicket, notes: "SYN note from the desktop" }, scope, { agentId: 9 })
+  const completion = queries.find((q) => q.sql.includes("SET stage = 'completed'"))
+  assert.equal(completion?.params[1], claimIdTicket, "the filing is never lost")
+  const log = JSON.parse(String(completion?.params[3])) as Array<{ level: string; message: string }>
+  assert.ok(log.some((entry) => entry.message === "SYN note from the desktop"), "notes are added to the job log")
+  assert.ok(log.some((entry) => entry.level === "warn" && /Incident ID is pending/.test(entry.message)))
+  const due = queries.filter((q) => /UPDATE claim_automation_follow_ups SET next_check_at = now\(\)/.test(q.sql))
+  assert.equal(due.length, 1, "the next ticket check runs at once")
+  assert.deepEqual(due[0].params, [5])
+})
+
+// A person's manual-resolve never saves the Claim ID as a Flipkart ticket; only an older desktop's completion is accepted.
+test("complete: an operator manual-resolve refuses a Flipkart Claim ID and writes nothing", async () => {
+  const { pool, queries } = leaseFakePool(leaseRow({ stage: "manual_intervention_required", agent_id: null, lease_expires_at: null, marketplace: "Flipkart" }))
+  await assert.rejects(
+    () => completeJobSubmission(pool, 42, { marketplaceClaimId: "20261208000000000000001" }, scope, { operatorOverride: true }),
+    (e: unknown) => e instanceof ServiceError && e.status === 400 && /Enter the Incident ID/.test(e.message),
+  )
+  assert.ok(!queries.some((q) => q.sql.includes("UPDATE claim_automation_jobs")), "the job is not completed")
+  const ok = leaseFakePool(leaseRow({ stage: "manual_intervention_required", agent_id: null, lease_expires_at: null, marketplace: "Flipkart" }))
+  assert.equal(await completeJobSubmission(ok.pool, 42, { marketplaceClaimId: "IN26120800000000000001" }, scope, { operatorOverride: true }), 3)
+})
+
+test("complete: a Flipkart Incident ID, or a Claim-ID-shaped ticket elsewhere, keeps the normal schedule", async () => {
+  for (const [marketplace, ticket] of [["Flipkart", "IN26120800000000000001"], ["Meesho", "20261208000000000000001"]]) {
+    const { pool, queries } = leaseFakePool(leaseRow({ stage: "submitting", marketplace }))
+    await completeJobSubmission(pool, 42, { marketplaceClaimId: ticket }, scope, { agentId: 9 })
+    const completion = queries.find((q) => q.sql.includes("SET stage = 'completed'"))
+    const log = JSON.parse(String(completion?.params[3])) as Array<{ message: string }>
+    assert.equal(log.length, 1, `${marketplace}: only the submission line`)
+    assert.ok(!queries.some((q) => q.sql.includes("SET next_check_at = now()")), `${marketplace}: no early check`)
+  }
+})

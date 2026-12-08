@@ -2,7 +2,7 @@ import crypto from "node:crypto"
 import type pg from "pg"
 import { accountCondition, scopeFor, type AccountScope } from "./access.js"
 import { ServiceError, savedScansFor, type Actor } from "./register-service.js"
-import { createFollowUpForJob } from "./claim-follow-up-service.js"
+import { createFollowUpForJob, flipkartTicketError, isFlipkartClaimId } from "./claim-follow-up-service.js"
 import {
   claimDescriptionError,
   claimReasonError,
@@ -1567,15 +1567,19 @@ export async function completeJobSubmission(
     const res = await client.query(
       `SELECT j.claim_id, j.stage, j.marketplace_claim_id, j.agent_id, j.lease_expires_at,
               COALESCE(mc.require_approval_before_submit, TRUE) AS approval_required,
-              c.marketplace_id, c.status AS claim_status
+              c.marketplace_id, c.status AS claim_status, COALESCE(m.name, '') AS marketplace
        FROM claim_automation_jobs j
        JOIN claims c ON c.id = j.claim_id
+       LEFT JOIN marketplaces m ON m.id = c.marketplace_id
        LEFT JOIN marketplace_credentials mc ON mc.id = j.marketplace_credential_id
        WHERE j.id = $1 AND ${scopeCondition}
        FOR UPDATE OF j`,
       params,
     )
     if (!res.rows[0]) throw new ServiceError(404, "Job not found.")
+    // A person never records a Flipkart Claim ID as the ticket; only an older desktop's completion is still accepted.
+    const typedTicketError = opts?.operatorOverride ? flipkartTicketError(String(res.rows[0].marketplace || ""), ticket) : ""
+    if (typedTicketError) throw new ServiceError(400, typedTicketError)
     const claimId = Number(res.rows[0].claim_id)
     const marketplaceId = Number(res.rows[0].marketplace_id)
     const jobStage = String(res.rows[0].stage || "")
@@ -1624,12 +1628,17 @@ export async function completeJobSubmission(
       }
     }
     // The ticket is recorded exactly once per job from here on.
+    const now = new Date().toISOString()
+    // A Flipkart ticket is the Incident ID. An older desktop sends the SPF Claim ID: the filing is kept, and the next
+    // ticket check (due now) looks the Incident ID up and replaces it (recordFollowUpResult), or flags the claim.
+    const incidentPending = /flipkart/i.test(String(res.rows[0].marketplace || "")) && isFlipkartClaimId(ticket)
+    const notes = String(data.notes || "").trim().slice(0, 500)
     const completedLog = JSON.stringify([
-      {
-        timestamp: new Date().toISOString(),
-        level: "info",
-        message: `Claim successfully submitted on marketplace. Ref ID: ${ticket}`,
-      },
+      { timestamp: now, level: "info", message: `Claim successfully submitted on marketplace. Ref ID: ${ticket}` },
+      ...(notes ? [{ timestamp: now, level: "info", message: notes }] : []),
+      ...(incidentPending
+        ? [{ timestamp: now, level: "warn", message: `Flipkart Claim ID ${ticket} recorded; the Incident ID is pending and the next ticket check looks it up.` }]
+        : []),
     ])
 
     await client.query(
@@ -1652,6 +1661,9 @@ export async function completeJobSubmission(
     // status until it reaches a final state (server/claim-follow-up-service.ts). One row per claim: re-filing
     // resets the timer instead of adding a second follow-up.
     await createFollowUpForJob(client, jobId, ticket)
+    if (incidentPending) {
+      await client.query(`UPDATE claim_automation_follow_ups SET next_check_at = now() WHERE claim_id = $1`, [claimId])
+    }
 
     await client.query(
       `INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by)
@@ -1890,14 +1902,17 @@ export async function resolveManualClaim(
     const claimScope = accountCondition(scope, "c.marketplace_id", claimParams)
     const claimRes = await client.query(
       `SELECT c.id, c.marketplace_id, c.status, c.receipt_scan_id, c.claim_reason,
-              c.marketplace_issue_code, c.marketplace_issue_label
+              c.marketplace_issue_code, c.marketplace_issue_label, COALESCE(m.name, '') AS marketplace
        FROM claims c
+       LEFT JOIN marketplaces m ON m.id = c.marketplace_id
        WHERE c.id = $1 AND ${claimScope}
        FOR UPDATE OF c`,
       claimParams,
     )
     if (!claimRes.rows[0]) throw new ServiceError(404, "Claim not found.")
     const claim = claimRes.rows[0]
+    const typedTicketError = flipkartTicketError(String(claim.marketplace || ""), ticket)
+    if (typedTicketError) throw new ServiceError(400, typedTicketError)
     const marketplaceId = Number(claim.marketplace_id)
     const claimStatus = String(claim.status || "")
     if (["approved", "reconciled", "paid"].includes(claimStatus)) {

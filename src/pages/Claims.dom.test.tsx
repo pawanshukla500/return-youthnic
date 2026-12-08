@@ -85,6 +85,16 @@ const CLAIMS: Record<number, ClaimDetail> = {
   12: claim(12, "submitted", [media(3, { active: false, purgedAt: "2026-12-04T12:00:00.000Z" })]),
   // A Meesho claim saved without its parcel condition.
   13: { ...claim(13, "manual_action_required", []), marketplaceId: 1, marketplace: "Meesho" },
+  // A Flipkart claim an older desktop filed with the SPF Claim ID instead of the Incident ID.
+  15: {
+    ...claim(15, "submitted", []),
+    marketplaceId: 2,
+    marketplace: "Flipkart",
+    followUp: {
+      isActive: true, stage: "scheduled", stopReason: "", marketplaceClaimId: "20261208000000000000001",
+      lastCheckedAt: null, nextCheckAt: null, statusAtLastCheck: "", lastStatusText: "",
+    },
+  },
 }
 
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString()
@@ -227,6 +237,10 @@ before(() => {
       return json(200, { ok: true, packetState: body.packetState })
     }
     if (/^\/api\/claims\/\d+\/manual-resolve$/.test(url.pathname)) return json(200, { ok: true })
+    if (url.pathname === "/api/claims/15/flipkart-incident") {
+      CLAIMS[15].followUp!.marketplaceClaimId = String(body.incidentId)
+      return json(200, { ok: true, from: "20261208000000000000001", to: body.incidentId, changed: true })
+    }
     if (url.pathname === "/api/sync/state") return json(200, { cursor: 1 })
     return json(404, { error: "not stubbed" })
   }) as typeof fetch
@@ -238,6 +252,7 @@ afterEach(() => {
   agentsStatus = 200
   agentsList = AGENTS
   CLAIMS[13].packetState = ""
+  CLAIMS[15].followUp!.marketplaceClaimId = "20261208000000000000001"
   globalThis.prompt = realPrompt
 })
 
@@ -261,9 +276,9 @@ const workspace: WorkspaceValue = {
   setClaimsBadge: () => {},
 }
 
-async function mountQueue() {
+async function mountQueue(value: WorkspaceValue = workspace) {
   render(
-    <WorkspaceContext.Provider value={workspace}>
+    <WorkspaceContext.Provider value={value}>
       <Claims />
     </WorkspaceContext.Provider>,
   )
@@ -470,5 +485,53 @@ describe("Meesho parcel condition", () => {
     await mountQueue()
     await openDetails(0)
     assert.ok(!screen.queryByText("📦 Parcel condition not recorded"))
+  })
+})
+
+describe("Flipkart Incident ID", () => {
+  it("says a stored Claim ID is not the ticket and lets a supervisor save the Incident ID", async () => {
+    await mountQueue()
+    await openDetails(3)
+    assert.ok(screen.getByText("⚠️ This is Flipkart's Claim ID; the Incident ID is still being looked up"))
+    const save = screen.getByRole("button", { name: "Save Incident ID" }) as HTMLButtonElement
+    assert.equal(save.disabled, true)
+    assert.equal(save.title, "Enter the Incident ID: IN followed by 20 digits.")
+    fireEvent.change(screen.getByLabelText("Flipkart Incident ID"), { target: { value: "20261208000000000000001" } })
+    assert.equal(save.disabled, true, "the Claim ID is never accepted as the ticket")
+    fireEvent.change(screen.getByLabelText("Flipkart Incident ID"), { target: { value: " in26120800000000000001 " } })
+    assert.equal(save.disabled, false)
+    fireEvent.click(save)
+    await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/claims/15/flipkart-incident")))
+    assert.deepEqual(calls.find((c) => c.path === "/api/claims/15/flipkart-incident")?.body, { incidentId: "IN26120800000000000001" })
+    await waitFor(() => assert.ok(!screen.queryByText(/This is Flipkart's Claim ID/), "the warning goes once the ticket is the Incident ID"))
+  })
+
+  it("finds a Claim ID kept only on the Return Register, as the server does", async () => {
+    const saved = CLAIMS[15]
+    CLAIMS[15] = { ...saved, followUp: null, registerTicketCode: "20261208000000000000001" }
+    try {
+      await mountQueue()
+      await openDetails(3)
+      assert.ok(screen.getByText("⚠️ This is Flipkart's Claim ID; the Incident ID is still being looked up"))
+      assert.ok(screen.getByLabelText("Flipkart Incident ID"))
+    } finally {
+      CLAIMS[15] = saved
+    }
+  })
+
+  it("is disabled with the reason for an operator", async () => {
+    await mountQueue({ ...workspace, user: { ...workspace.user, role: "Operator" } })
+    await openDetails(3)
+    const input = screen.getByLabelText("Flipkart Incident ID") as HTMLInputElement
+    const save = screen.getByRole("button", { name: "Save Incident ID" }) as HTMLButtonElement
+    assert.equal(input.disabled, true)
+    assert.equal(save.disabled, true)
+    assert.equal(save.title, "Only a supervisor or administrator can record the Incident ID.")
+  })
+
+  it("shows no Incident ID warning on another marketplace's claim", async () => {
+    await mountQueue()
+    await openDetails(1)
+    assert.equal(screen.queryByLabelText("Flipkart Incident ID"), null)
   })
 })

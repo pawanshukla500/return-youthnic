@@ -369,21 +369,16 @@ class ClaimImageStoreFlowTest {
     }
 
     /**
-     * Meesho stays on step 1 until the operator picks what the parcel looked like (owner decision 2026-12-08): checks that
-     * Proceed refuses on the Select… placeholder, then picks Intact. Other marketplaces send a hidden default.
+     * Meesho's State of the packet starts on Tampered (owner decision 2026-12-08, "Tampered everywhere") and the description
+     * says so; the operator may switch it to Intact, which changes the description's state line. Others send a hidden default.
      */
     private fun chooseParcelState(capture: ClaimCaptureActivity, account: SynAccount) {
         if (account.spec.key != ClaimMarketplaceConfig.Key.MEESHO) return
         val spinner = onMain { capture.findViewById<Spinner>(R.id.spinnerStateOfPacket) }
-        assertEquals("${account.name} parcel state starts on the placeholder", "Select…", onMain { spinner.selectedItem as String })
-        onMain { capture.findViewById<View>(R.id.btnProceedToUpload).performClick() }
-        assertTrue(
-            "${account.name} Proceed must ask for the State of the packet",
-            onMain { capture.findViewById<TextView>(R.id.tvClaimMessage).text.contains("State of the packet") }
-        )
-        assertFalse("${account.name} must stay on step 1", onMain { capture.findViewById<View>(R.id.btnStartGuidedCapture).isShown })
-        onMain { spinner.setSelection(ClaimMarketplaceConfig.PACKET_STATES.indexOfFirst { it.first == "Intact" }) }
         val description = onMain { capture.findViewById<EditText>(R.id.etClaimContent) }
+        assertEquals("${account.name} parcel state starts on Tampered", "Tampered", onMain { spinner.selectedItem as String })
+        waitUntil("${account.name} parcel state Tampered") { description.text.contains("State of the packet: Tampered") }
+        onMain { spinner.setSelection(ClaimMarketplaceConfig.packetStatesFor(account.spec).indexOfFirst { it.first == "Intact" }) }
         waitUntil("${account.name} parcel state Intact") { description.text.contains("State of the packet: Intact") }
     }
 

@@ -531,33 +531,51 @@ class ClaimMarketplaceConfigTest {
     }
 
     @Test
-    fun meeshoStartsOnSelectAndCannotBeSavedUntilIntactOrTamperedIsChosen() {
-        // Owner decision 2026-12-08: the spinner starts on a placeholder, never on a state the operator did not pick.
-        val (placeholder, placeholderLabel) = ClaimMarketplaceConfig.PACKET_STATES.first()
-        assertEquals("Select…", placeholderLabel)
-        assertEquals(listOf("Unknown", "Intact", "Tampered"), ClaimMarketplaceConfig.PACKET_STATES.map { it.first })
-
+    fun meeshoStartsOnTamperedOffersOnlyIntactAndTamperedAndNeverSendsUnknown() {
+        // Owner decision 2026-12-08, "Tampered everywhere": no placeholder, Tampered first so the picker starts on it.
         val meesho = ClaimMarketplaceConfig.fromName("Meesho")
-        assertNotNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, placeholder))
-        assertNotNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, ""))
-        assertNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, "Intact"))
-        assertNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, "Tampered"))
+        assertEquals(listOf("Tampered", "Intact"), ClaimMarketplaceConfig.packetStatesFor(meesho).map { it.first })
+        assertEquals(listOf("Tampered", "Intact"), ClaimMarketplaceConfig.packetStatesFor(meesho).map { it.second })
 
-        // The other five keep their hidden default (Unknown) and are never blocked by it.
+        // Nothing saved, a blank, Unknown (claims saved before this change) or junk: Tampered, never Unknown.
+        for (state in listOf(null, "", "  ", "Unknown", "unknown", "SYN-not-a-state")) {
+            assertEquals("'$state'", "Tampered", ClaimMarketplaceConfig.packetStateFor(meesho, state))
+        }
+        // A saved claim's state, or the operator's pick, wins in any case.
+        assertEquals("Intact", ClaimMarketplaceConfig.packetStateFor(meesho, "Intact"))
+        assertEquals("Intact", ClaimMarketplaceConfig.packetStateFor(meesho, " intact "))
+        assertEquals("Tampered", ClaimMarketplaceConfig.packetStateFor(meesho, "TAMPERED"))
+
+        // The others keep Select… sent as Unknown: only Ajio shows the picker; the rest send a hidden Unknown.
         for (spec in ClaimMarketplaceConfig.ALL.filter { it.key != Key.MEESHO }) {
-            assertNull(spec.displayName, ClaimMarketplaceConfig.packetStateBlockMessage(spec, "Unknown"))
+            val options = ClaimMarketplaceConfig.packetStatesFor(spec)
+            assertEquals(spec.displayName, listOf("Unknown", "Intact", "Tampered"), options.map { it.first })
+            assertEquals(spec.displayName, "Select…", options.first().second)
+            assertEquals(spec.displayName, "Unknown", ClaimMarketplaceConfig.packetStateFor(spec, null))
+            assertEquals(spec.displayName, "Unknown", ClaimMarketplaceConfig.packetStateFor(spec, "SYN-not-a-state"))
+            assertEquals(spec.displayName, "Intact", ClaimMarketplaceConfig.packetStateFor(spec, "Intact"))
         }
 
-        // Adding photos to a claim already filed (often filed by hand as Unknown) is not blocked; an open claim still is.
-        assertNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, placeholder, "submitted"))
-        assertNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, placeholder, "Approved"))
-        assertNotNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, placeholder, "pending_evidence"))
-        assertNotNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, placeholder, null))
+        // The default lands in the Meesho description, and switching to Intact changes only that line.
+        val description = ClaimMarketplaceConfig.buildTitleAndDescription(
+            spec = meesho,
+            issueCode = "wrong_return",
+            issueLabel = "I have received wrong return",
+            subOrder = "SYN-SUB-7",
+            awb = "SYN-AWB-7",
+            packetId = "SYN-FLY-7",
+            packetState = ClaimMarketplaceConfig.packetStateFor(meesho, null),
+            lookup = null
+        ).description
+        assertTrue(description.contains("State of the packet: Tampered"))
+        val intact = ClaimMarketplaceConfig.withPacketState(description, "Intact")
+        assertEquals(description.replace("State of the packet: Tampered", "State of the packet: Intact"), intact)
+        assertTrue(ClaimMarketplaceConfig.guidelinesBody(meesho).contains("starts on Tampered"))
     }
 
     @Test
     fun pickingTheParcelStateChangesOnlyTheStateLineOfAnEditedDescription() {
-        val edited = "SYN-edited opening by the operator\nState of the packet: Unknown\nPacket ID: SYN-PKT-1\nSYN-own closing"
+        val edited = "SYN-edited opening by the operator\nState of the packet: Tampered\nPacket ID: SYN-PKT-1\nSYN-own closing"
         assertEquals(
             "SYN-edited opening by the operator\nState of the packet: Intact\nPacket ID: SYN-PKT-1\nSYN-own closing",
             ClaimMarketplaceConfig.withPacketState(edited, "Intact")
