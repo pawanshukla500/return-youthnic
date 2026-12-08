@@ -285,8 +285,12 @@ async function run(opts: PortalOptions, job: JobExecutionBundle, action: "prepar
     if (checkpoint === refuse) throw new Error("SYN server refused the checkpoint")
     checkpoints.push(checkpoint)
   })
-  const result = await myntra.execute(action)
-  return { result, page, checkpoints, myntra }
+  try {
+    const result = await myntra.execute(action)
+    return { result, page, checkpoints, myntra }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
 }
 
 describe("MyntraAutomation on the live SPF claim flow", () => {
