@@ -10,16 +10,14 @@ import {
   MEESHO_VIDEO_SIZE_TOLERANCE_BYTES,
   checkMeeshoEvidenceFileLocal,
   detectMeeshoEarlyBlocker,
-  findExistingTicketForOrder,
   parseMeeshoTicketRow,
   extractMeeshoResolution,
   extractTicketIdFromConfirmation,
+  meeshoFilingDescription,
   meeshoSubmitClickScript,
   resolveMeeshoIssueLabel,
   resolveMeeshoPacketLabel,
   resolveMeeshoUploadField,
-  ticketForSubmittedClaim,
-  ticketRowNamesSubOrder,
   summarizeMeeshoUploadFailures,
   validateMeeshoVideoForUpload,
 } from "./src/marketplaces/meesho.js"
@@ -82,16 +80,18 @@ describe("Meesho portal issue mapping", () => {
 })
 
 describe("Meesho parcel-condition mapping", () => {
-  it("accepts only verified Intact/Tampered observations", () => {
+  it("files Intact only for a recorded Intact, in any case", () => {
     assert.equal(resolveMeeshoPacketLabel("Intact"), "Intact")
+    assert.equal(resolveMeeshoPacketLabel("  INTACT "), "Intact")
     assert.equal(resolveMeeshoPacketLabel("tampered"), "Tampered")
     assert.equal(resolveMeeshoPacketLabel("  TAMPERED  "), "Tampered")
   })
 
-  it("rejects Unknown and missing conditions so filing stops for review", () => {
-    assert.equal(resolveMeeshoPacketLabel("Unknown"), null)
-    assert.equal(resolveMeeshoPacketLabel(""), null)
-    assert.equal(resolveMeeshoPacketLabel("crushed"), null)
+  it("defaults Unknown, empty and anything else to Tampered (owner, 2026-12-08)", () => {
+    assert.equal(resolveMeeshoPacketLabel("Unknown"), "Tampered")
+    assert.equal(resolveMeeshoPacketLabel(""), "Tampered")
+    assert.equal(resolveMeeshoPacketLabel(undefined as unknown as string), "Tampered")
+    assert.equal(resolveMeeshoPacketLabel("crushed"), "Tampered")
   })
 })
 
@@ -127,80 +127,6 @@ describe("Meesho ticket-row parsing", () => {
     assert.equal(parseMeeshoTicketRow([["SYN-1", "Resolved"]], "SYN-9"), null)
     assert.equal(parseMeeshoTicketRow([], "SYN-1"), null)
     assert.equal(parseMeeshoTicketRow([["SYN-1", "Resolved"]], ""), null)
-  })
-})
-
-describe("Meesho already-filed check", () => {
-  it("finds the portal ticket already raised for the order", () => {
-    const rows = [
-      ["SYN-111111111", "In Progress", "2026-10-01"],
-      ["9876543210123", "Sub Order 1234567890123", "Raised", "2026-10-02"],
-    ]
-    assert.equal(findExistingTicketForOrder(rows, ["1234567890123"]), "9876543210123")
-  })
-
-  it("ignores order and AWB digit runs when there is no separate ticket", () => {
-    const rows = [
-      ["Sub Order 1234567890123", "No tickets yet"],
-    ]
-    assert.equal(findExistingTicketForOrder(rows, ["1234567890123", "AWB-9988776655443"]), null)
-  })
-
-  it("returns null when no order reference matches or nothing is listed", () => {
-    assert.equal(findExistingTicketForOrder([["9990001112223", "Raised"]], ["1234567890123"]), null)
-    assert.equal(findExistingTicketForOrder([], ["1234567890123"]), null)
-    assert.equal(findExistingTicketForOrder([["1234567890123", "Raised"]], []), null)
-    assert.equal(findExistingTicketForOrder([["1234567890123", "Raised"]], [undefined, null, ""]), null)
-  })
-
-  it("distinguishes between matching order tickets and unrelated tickets in support snapshot", () => {
-    const rows = [
-      ["Ticket 999111222333", "Sub Order 888777666555", "Resolved"],
-      ["Ticket 999444555666", "Sub Order 1234567890123", "In Progress"],
-    ]
-    // Only the ticket for order 1234567890123 matches
-    assert.equal(findExistingTicketForOrder(rows, ["1234567890123"]), "999444555666")
-    // When looking for an order not in any row, unrelated tickets are never matched
-    assert.equal(findExistingTicketForOrder(rows, ["5554443332221"]), null)
-  })
-
-  it("handles real 18-digit Meesho sub-orders and 12-digit ticket IDs without truncation", () => {
-    // Synthetic values in the real shape: the matcher reads pure digit runs, so no SYN- prefix.
-    const rows = [
-      ["Ticket 900000000101", "Sub Order 900000000000000001_1", "Resolved"],
-    ]
-    assert.equal(findExistingTicketForOrder(rows, ["900000000000000001_1"]), "900000000101")
-  })
-
-  it("matches whole digit runs, so a short packet ID inside another row's sub-order is not that row's ticket", () => {
-    // Synthetic: the 8-digit packet ID 90000001 sits inside the 18-digit sub-order of an unrelated ticket.
-    const rows = [["Ticket 900000000201", "Sub Order 123490000001567890_1", "Resolved"]]
-    assert.equal(findExistingTicketForOrder(rows, ["SYN-SUB-NEW", "90000001"]), null)
-    assert.equal(findExistingTicketForOrder(rows, ["123490000001567890_1"]), "900000000201")
-  })
-
-  it("counts a ticket row as this claim's only when it names the exact sub-order, suffix included", () => {
-    const rows = [["Ticket 900000000101", "Sub Order 900000000000000001_10", "Open"]]
-    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", "900000000000000001_10"), true)
-    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", "900000000000000001_1"), false, "_1 is not _10")
-    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", "900000000000000001_2"), false, "a sibling item")
-    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", ""), false)
-  })
-
-  it("after Submit takes the new ticket for this exact sub-order, never a sibling item's older one", () => {
-    // Synthetic values in the real shape (pure digit runs). Item _1 was filed earlier as 900000000301; _2 is filed now.
-    const sibling = ["Ticket 900000000301", "Sub Order 900000000000000001_1", "Open"]
-    const mine = ["Ticket 900000000302", "Sub Order 900000000000000001_2", "Open"]
-    const refs = ["900000000000000001_2", "900000000000000001"]
-    // The list read before Submit came back empty (still loading): the exact row still wins over the sibling listed first.
-    assert.equal(ticketForSubmittedClaim([sibling, mine], [], refs, "900000000000000001_2"), "900000000302")
-    // The sibling's ticket was listed before Submit: it is never this claim's.
-    assert.equal(ticketForSubmittedClaim([sibling], ["900000000301"], refs, "900000000000000001_2"), null)
-    // Rows that show only the order: one new ticket is this claim's; two is ambiguous and goes to a person.
-    const orderOnly = (ticket: string) => [`Ticket ${ticket}`, "Order 900000000000000001", "Open"]
-    assert.equal(ticketForSubmittedClaim([orderOnly("900000000303")], [], refs, "900000000000000001_2"), "900000000303")
-    assert.equal(ticketForSubmittedClaim([orderOnly("900000000303"), orderOnly("900000000304")], [], refs, "900000000000000001_2"), null)
-    assert.equal(ticketForSubmittedClaim([], [], refs, "900000000000000001_2"), null)
   })
 })
 
@@ -384,24 +310,47 @@ describe("Meesho claim on several sub-orders", () => {
   })
 })
 
-describe("Meesho claim without a stored description", () => {
-  it("stops for a person instead of generating a description with facts nobody observed", async () => {
-    const touched: string[] = []
-    const mockBrowser: any = new Proxy({}, {
-      get: (_target, prop) => (prop === "then" ? undefined : async () => { touched.push(String(prop)); return false }),
-    })
-    const mockJob: any = {
-      jobId: 2,
-      claimId: 2,
-      portalUrl: "",
-      credentials: { username: "", password: "" },
-      claim: { marketplaceIssueCode: "missing_items", packetState: "Intact", subOrderId: "SYN-SUB-A", claimDescription: "", claimContent: "  " },
+describe("Meesho filing description", () => {
+  const claim = {
+    marketplaceIssueCode: "wrong_return",
+    subOrderId: "SYN-SUB-1_1",
+    orderNumber: "SYN-ORD-1",
+    trackingId: "SYN-AWB-1",
+    packetId: "SYN-PKT-1",
+    sku: "SYN-SKU-1",
+  }
+
+  it("states what happened for each issue, then the order references, packet state and attachments", () => {
+    const refs = "Sub Order ID: SYN-SUB-1_1, AWB: SYN-AWB-1, Packet ID: SYN-PKT-1, Ordered SKU: SYN-SKU-1, State of the packet: Tampered."
+    const attached = "Product images, the reverse waybill and the unpacking video are attached."
+    const expected: Record<string, string> = {
+      wrong_return: "We received a wrong product in the return.",
+      missing_items: "Item(s) were missing from the return.",
+      wrong_barcode_rto: "We received a wrong barcoded package in RTO.",
+      damaged_return: "We received a damaged product in the return.",
+      used_product: "We received a used product as the return.",
     }
-    const res = await new MeeshoAutomation(mockBrowser, mockJob).execute("submit")
-    assert.equal(res.success, false)
-    assert.equal(res.stage, "manual_intervention_required")
-    assert.equal(res.checkpoint, "description_missing")
-    assert.deepEqual(touched, [])
+    for (const [code, sentence] of Object.entries(expected)) {
+      assert.equal(meeshoFilingDescription({ ...claim, marketplaceIssueCode: code }, "Tampered"), `${sentence} ${refs} ${attached}`)
+    }
+  })
+
+  it("leaves out values the bundle does not have instead of inventing them", () => {
+    const text = meeshoFilingDescription({ ...claim, sku: "", packetId: "  ", subOrderId: "" }, "Intact")
+    assert.equal(text, "We received a wrong product in the return. Sub Order ID: SYN-ORD-1, AWB: SYN-AWB-1, State of the packet: Intact. Product images, the reverse waybill and the unpacking video are attached.")
+    assert.doesNotMatch(text, /SKU|Packet ID/)
+  })
+
+  it("lists the missing parts and units on a missing-items claim only", () => {
+    const missing = { ...claim, marketplaceIssueCode: "missing_items", missingComponents: ["SYN-Top", " ", "SYN-Dupatta"], affectedQuantity: 2 }
+    assert.match(meeshoFilingDescription(missing, "Tampered"), /^Item\(s\) were missing from the return\. Missing: SYN-Top, SYN-Dupatta\. Units affected: 2\. Sub Order ID/)
+    assert.doesNotMatch(meeshoFilingDescription({ ...missing, marketplaceIssueCode: "wrong_return" }, "Tampered"), /Missing:|Units affected/)
+    assert.doesNotMatch(meeshoFilingDescription({ ...missing, missingComponents: [], affectedQuantity: 0 }, "Tampered"), /Missing:|Units affected/)
+  })
+
+  it("never exceeds Meesho's 1000-character Description limit", () => {
+    const long = { ...claim, marketplaceIssueCode: "missing_items", missingComponents: Array.from({ length: 200 }, (_, i) => `SYN-Part-${i}`) }
+    assert.equal(meeshoFilingDescription(long, "Tampered").length, 1000)
   })
 })
 

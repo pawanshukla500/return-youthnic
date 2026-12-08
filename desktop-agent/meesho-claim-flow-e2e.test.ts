@@ -2,7 +2,7 @@
 //   1. Initial interactive login -> persistent session marker & cookies survive simulated restart.
 //   2. Full-auto filing (action: "prepare", requireApprovalBeforeSubmit: false) fills every field,
 //      uploads captured image & video evidence, submits the claim, and extracts Ticket ID
-//      both from inline confirmation and 0-prior-ticket Support fallback.
+//      both from inline confirmation and the post-submit My Tickets search for the sub order.
 //   3. Expired session -> fast failure with loginRequired: true -> clears stale session marker &
 //      sets panel reloginRequired -> user re-logs in -> clears hold, requeues paused job, and
 //      completes with Ticket ID recorded against the server.
@@ -15,9 +15,10 @@ import http from "node:http"
 import os from "node:os"
 import path from "node:path"
 import { after, describe, it } from "node:test"
+import { Window } from "happy-dom"
 import type { JobExecutionBundle } from "./src/agent-client.ts"
 import { resolveBrowserAdapterKind, type SupplierBrowserApi } from "./src/browser-adapter.ts"
-import { MeeshoAutomation } from "./src/marketplaces/meesho.ts"
+import { MeeshoAutomation, meeshoFilingDescription, meeshoTicketSearchScript } from "./src/marketplaces/meesho.ts"
 import {
   clearPanelHold,
   getPanelStatuses,
@@ -42,24 +43,176 @@ type SimulatedFormState = {
   flyerId: string
   description: string
   uploadedByInputId: Record<string, string[]>
-  ticketsBefore: string[]
+  /** My Tickets: every ticket on the account, newest first. Submit puts the new ticket first. */
+  tickets: SynTicket[]
+  /** How the My Tickets search answers (default "applies"). */
+  ticketsPage?: TicketsPageMode
+  /** After Submit the My Tickets search stops taking effect. */
+  searchBreaksAfterSubmit?: boolean
+  /** Post-submit searches that do not list the new ticket yet. */
+  ticketListedAfterSearches?: number
+  /** Tickets Meesho lists for this sub order after Submit besides the new one. */
+  extraTicketsAfterSubmit?: SynTicket[]
+  /** After Submit the page is the ticket list, naming other sub orders' tickets, instead of a confirmation. */
+  listAfterSubmit?: boolean
+  /** That list is cards, not a table (no <td>). */
+  listAsCards?: boolean
+  /** Every sub order the bot searched My Tickets for. */
+  searches?: string[]
+  /** waitedMs at each of those searches. */
+  searchedAt?: number[]
   ticketAfterSubmit: string
   showTicketInline: boolean
   formSubmitted: boolean
+  /** Every page the bot reached, in order. */
+  routes?: string[]
+  /** Set when the bot clicked the "Reduce RTO and returns" side link (job 794's failure). */
+  promoClicked?: boolean
+  /** Labels whose click does nothing this run (a page hiccup). */
+  deadClicks?: string[]
+  /** Upload boxes that never show the uploaded file (a portal hiccup). */
+  noAck?: string[]
+  /** What the create form's Issue box shows instead of the issue its page id belongs to. */
+  issueShown?: string
+  /** The State of the packet dropdown does not take the choice. */
+  packetRefused?: boolean
+  /** The form shows no file-upload boxes. */
+  noUploadBoxes?: boolean
+  /** Meesho's own error text next to every upload box. */
+  ackError?: string
+  /** The Description box does not take the typed text. */
+  descriptionRefused?: boolean
+  /** Submit stays disabled, with these messages from Meesho on the form. */
+  submitDisabled?: boolean
+  fieldErrors?: string[]
+  /** Milliseconds the bot has waited; with Date.now mocked, its timed waits pass instantly. */
+  waitedMs?: number
+}
+
+const RETURNS_HOME = `https://supplier.meesho.com/panel/v3/new/experience/${SLUG}/support/1`
+const PROMO_URL = `https://supplier.meesho.com/panel/v3/new/services/${SLUG}/ipp/reduce-rto-and-returns`
+// The live Returns/RTO & Exchange page, read 2026-12-08: one flat list of issue buttons, no Customer/Courier/RTO tabs.
+// Ids 1, 2 and 139 are the live ones; the others are synthetic.
+const LIVE_ISSUES: Array<[string, number]> = [
+  ["I have received wrong return", 1],
+  ["Item/s are missing in my return", 2],
+  ["I have received damaged return", 91],
+  ["I have not received my Return/RTO shipment", 92],
+  ["I have received used product as return", 93],
+  ["I have received a wrong barcoded package in RTO", 139],
+  ["I have received an RTO in a non-barcoded package", 94],
+  ["Other Returns/RTO and Exchange related issue", 95],
+]
+const TICKETS_URL = `https://supplier.meesho.com/panel/v3/new/experience/${SLUG}/support/tickets/1`
+/** A ticket on My Tickets. Its row shows no sub order; only Meesho's search ties it to one. */
+type SynTicket = { ticketId: string; subOrderId: string; issue: string; status?: string; update?: string }
+/** Another sub order's ticket already on the account. */
+const OTHER_TICKET: SynTicket = { ticketId: "91111111101", subOrderId: "SYN-SUB-0999_1", issue: "I have received wrong return" }
+/** A newer ticket of another sub order that a list revalidating under the chip shows first. */
+const NEWER_OTHER_TICKET: SynTicket = { ticketId: "91111111103", subOrderId: "SYN-SUB-0998_1", issue: "I have received wrong return" }
+
+/**
+ * How My Tickets answers a search: "applies" as live (a chip, then the table filtered to the exact sub order or "No
+ * Results"); "no-chip" filters as you type but takes no search; "chip-only" shows the chip and never filters;
+ * "no-results-flash" shows "No Results" while the filtered table loads; "late-list" shows no table until the search is
+ * typed, then the unfiltered one. Slow as a network round trip: "slow-filter" keeps the unfiltered table 1.2 s under
+ * the chip; "revalidate" also re-renders it with NEWER_OTHER_TICKET first; "slow-list" renders the list 0.8 s after the
+ * search box; "initial-flash" shows "No Results", then renders the list in two passes (its first ticket at 0.3 s, all
+ * at 0.7 s), and filters 1.2 s after Enter.
+ */
+type TicketsPageMode = "applies" | "no-chip" | "chip-only" | "no-results-flash" | "late-list" | "slow-filter" | "revalidate" | "slow-list" | "initial-flash"
+const FILTER_MS: Partial<Record<TicketsPageMode, number>> = { "no-results-flash": 700, "slow-filter": 1200, revalidate: 1200, "initial-flash": 1200 }
+
+/**
+ * Meesho's My Tickets page as read live 2026-12-08 (tour popup, search box, live columns), running a filer script on it.
+ * Page timers are capped at 1 ms so the script's 500 ms polls pass at once; the slow modes need real time.
+ */
+function myTicketsPage(tickets: SynTicket[], mode: TicketsPageMode = "applies"): (script: string) => Promise<unknown> {
+  const slow = mode in FILTER_MS || mode === "slow-list"
+  const window = new Window(slow ? {} : { settings: { timer: { maxTimeout: 1 } } })
+  const document = window.document
+  document.body.innerHTML = '<div role="dialog"><p>Introducing update trackers</p><button>Skip</button></div><main><div class="SYN-search" data-has-chips="false"><input type="search" placeholder="Search by Sub Order ID or Ticket ID"></div><div class="SYN-list"></div></main>'
+  const bar = document.querySelector(".SYN-search")!
+  const list = document.querySelector(".SYN-list")!
+  const box = document.querySelector('input[type="search"]') as unknown as { value: string; addEventListener(type: string, listener: (event: { key?: string }) => void): void }
+  const render = (shown: SynTicket[]) => {
+    list.innerHTML = shown.length
+      ? `<table><thead><tr><th>Created On</th><th>Ticket ID</th><th>Issue</th><th>Last Update</th><th>Status</th><th>Actions</th></tr></thead><tbody>${shown
+        .map((t) => `<tr><td>4 Dec'26 | 07:20 PM</td><td>${t.ticketId}</td><td>${t.issue}</td><td>${t.update || "SYN update on your concern ... View More"}</td><td>${t.status || "Issue Raised"}</td><td>Reply</td></tr>`)
+        .join("")}</tbody></table>`
+      : "<div>No Results</div>"
+  }
+  if (mode === "initial-flash") {
+    render([])
+    window.setTimeout(() => render(tickets.slice(0, 1)), 300)
+  }
+  if (mode === "slow-list" || mode === "initial-flash") window.setTimeout(() => render(tickets), mode === "slow-list" ? 800 : 700)
+  else if (mode !== "late-list") render(tickets)
+  if (mode === "no-chip") box.addEventListener("input", () => render(tickets.filter((t) => t.subOrderId.startsWith(box.value))))
+  box.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter" || mode === "no-chip") return
+    const term = box.value
+    bar.setAttribute("data-has-chips", "true")
+    bar.insertAdjacentHTML("beforeend", `<span>${term}</span>`)
+    if (mode === "chip-only") return
+    if (mode === "late-list") return render(tickets)
+    if (mode === "no-results-flash") render([])
+    if (mode === "revalidate") render([NEWER_OTHER_TICKET, ...tickets])
+    window.setTimeout(() => render(tickets.filter((t) => t.subOrderId === term || t.ticketId === term)), FILTER_MS[mode] || 0)
+  })
+  // returnByValue: the page's result reaches the bot as plain JSON.
+  return async (script) => JSON.parse(JSON.stringify(await (window as unknown as { eval(code: string): unknown }).eval(script)))
+}
+
+const CUSTOMER_FORM_INPUTS = ["barcode_image_link_6", "product_image_link_7", "product_reverse_way_bill_link_8", "product_openingvideo_link_9", "attachments_12"]
+const RTO_FORM_INPUTS = ["product_image_link_6", "product_reverse_way_bill_link_7", "product_openingvideo_link_8", "attachments_10"]
+
+/** Clickable texts on a page. The side menu comes first in the DOM, so a partial "RTO" match lands on its promo link. */
+function liveTargets(route: string): Array<{ text: string; go: string }> {
+  const side = [{ text: "Reduce RTO and returns", go: PROMO_URL }]
+  if (route === RETURNS_HOME) return [...side, ...LIVE_ISSUES.map(([text, id]) => ({ text, go: `${RETURNS_HOME}/${id}` }))]
+  if (/\/support\/1\/\d+$/.test(route)) return [...side, { text: "Raise a Ticket", go: `${route}/create` }]
+  return side
 }
 
 function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: string): SupplierBrowserApi {
+  const go = (url: string) => {
+    state.route = url
+    state.routes?.push(url)
+  }
+  // Mirrors the adapters: exact compares the whole trimmed text, includes is a substring match (native clickVisibleLabel).
+  const click = (text: string, exact: boolean): boolean => {
+    const want = text.trim().toLowerCase()
+    const target = liveTargets(state.route).find((t) => (exact ? t.text.toLowerCase() === want : t.text.toLowerCase().includes(want)))
+    if (!target) return false
+    if (target.go === PROMO_URL) state.promoClicked = true
+    if (!state.deadClicks?.includes(target.text)) go(target.go)
+    return true
+  }
   return {
     profileDirectory: sessionDir,
     async connectToPage() {},
     async send() { return {} },
     async navigate(url: string) {
-      state.route = url
+      go(url)
       if (url.includes("/root/login") && state.authenticated) {
         state.route = `https://supplier.meesho.com/panel/v3/new/growth/${SLUG}/home`
       }
     },
     async evaluate<T>(script: string): Promise<T> {
+      // My Tickets search for the claim's sub order, run against the live-shaped page
+      if (script.startsWith("/*ms:ticket-search*/")) {
+        state.searches?.push(JSON.parse(script.match(/const want = (".*?");/)?.[1] || '""'))
+        state.searchedAt?.push(state.waitedMs || 0)
+        if (state.route !== TICKETS_URL) return { applied: false, rows: [] } as unknown as T
+        let shown = state.tickets
+        if (state.formSubmitted && (state.ticketListedAfterSearches || 0) > 0) {
+          state.ticketListedAfterSearches = (state.ticketListedAfterSearches || 0) - 1
+          shown = shown.filter((t) => t.ticketId !== state.ticketAfterSubmit)
+        }
+        return (await myTicketsPage(shown, state.formSubmitted && state.searchBreaksAfterSubmit ? "no-chip" : state.ticketsPage)(script)) as T
+      }
+
       // Login check
       if (script.includes("isPortalLoggedIn")) {
         const logged = state.authenticated && !state.route.includes("/login")
@@ -74,27 +227,12 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
       // waitForContent
       if (script.includes("text.length > 40")) return state.authenticated as unknown as T
 
-      // Issue open check
-      if (script.includes("Raise a Ticket") && script.includes("/support/1/")) {
-        return state.route.includes("/support/1/wrong-return") as unknown as T
-      }
+      // Issue page check: "Raise a Ticket" shows only on an issue page
+      if (script.includes("=== 'Raise a Ticket'")) return /\/support\/1\/\d+$/.test(state.route) as unknown as T
 
       // Form open check
       if (script.includes("Sub Order") && script.includes("Boolean(")) {
-        return (state.route.includes("/raise-ticket") && !state.formSubmitted) as unknown as T
-      }
-
-      // Support table rows (for duplicate ticket pre-check)
-      if (script.includes('document.querySelectorAll("tr")')) {
-        return state.ticketsBefore.map((id) => [id, "SYN-OTHER", "Open"]) as unknown as T
-      }
-
-      // Support table IDs (readRecentTicketIds)
-      if (script.includes('document.querySelectorAll(\'tr td\')')) {
-        const list = state.formSubmitted
-          ? [state.ticketAfterSubmit, ...state.ticketsBefore]
-          : state.ticketsBefore
-        return list as unknown as T
+        return (state.route.endsWith("/create") && !state.formSubmitted) as unknown as T
       }
 
       // Packet / AWB / Flyer field checks
@@ -109,26 +247,32 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
         return Boolean(m?.[1]) as unknown as T
       }
 
+      // Meesho's messages on a form whose Submit stays disabled
+      if (script.includes("is required/i")) return (state.fieldErrors || []) as unknown as T
+
       // Early blockers & ineligible checks
       if (script.includes("not eligible") || script.includes("document.querySelectorAll('body *')")) {
         return (script.includes("body *") ? [] : "") as unknown as T
       }
 
+      // The create form's Issue box names the issue its /support/1/<id> page belongs to
+      if (script.includes("issue\\b")) {
+        if (state.issueShown !== undefined) return state.issueShown as unknown as T
+        const id = Number(state.route.match(/\/support\/1\/(\d+)\/create$/)?.[1])
+        return (LIVE_ISSUES.find(([, n]) => n === id)?.[0] || "") as unknown as T
+      }
+
       // State of the packet dropdown
       if (script.includes("state of the packet")) {
         const m = script.match(/wanted\s*=\s*"([^"]+)"/)
-        if (m?.[1]) state.packetState = m[1]
-        return true as unknown as T
+        if (m?.[1] && !state.packetRefused) state.packetState = m[1]
+        return !state.packetRefused as unknown as T
       }
 
-      // Evidence upload inputs
+      // Evidence upload inputs: the RTO form (/support/1/139) has no Barcode Image box
       if (script.includes('input[type="file"]') && script.includes(".map((el) => el.id)")) {
-        return [
-          "barcode_image_link_6",
-          "product_image_link_7",
-          "product_reverse_way_bill_link_8",
-          "product_openingvideo_link_9",
-        ] as unknown as T
+        if (state.noUploadBoxes) return [] as unknown as T
+        return (state.route.includes("/support/1/139/") ? RTO_FORM_INPUTS : CUSTOMER_FORM_INPUTS) as unknown as T
       }
 
       // Upload ack check
@@ -136,17 +280,23 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
         const m = script.match(/#([a-z0-9_]+)/i)
         const id = m?.[1] || ""
         const count = state.uploadedByInputId[id]?.length || 0
-        return { files: count, ack: count > 0, error: "" } as unknown as T
+        return { files: count, ack: count > 0 && !state.noAck?.includes(id) && !state.ackError, error: state.ackError || "" } as unknown as T
       }
 
       // Description textarea marker
       if (script.includes("return-claim-description")) return true as unknown as T
 
-      // Submit disabled check
-      if (script.includes(".trim() === 'Submit' && b.disabled")) return false as unknown as T
+      // Submit disabled check (submitDisabledJs)
+      if (script.includes("return text === 'Submit';")) return Boolean(state.submitDisabled) as unknown as T
 
-      // Confirmation poll ({ href, text })
+      // Confirmation poll ({ href, text, cells })
       if (script.includes("href: window.location.href")) {
+        if (state.formSubmitted && state.listAfterSubmit) {
+          // The ticket list: other sub orders' tickets, each named in its Last Update cell as live rows can be.
+          const others = state.tickets.filter((t) => t.subOrderId !== state.subOrderId)
+          const rows = others.map((t) => `4 Dec'26 | 07:20 PM\t${t.ticketId}\t${t.issue}\tSYN claim ${t.ticketId} escalated View More\tIssue Raised\tReply`)
+          return { href: state.route, text: ["My Tickets", "Created On\tTicket ID\tIssue\tLast Update\tStatus\tActions", ...rows].join("\n"), cells: state.listAsCards ? 0 : others.length * 6 } as unknown as T
+        }
         if (state.formSubmitted && state.showTicketInline) {
           return {
             href: `https://supplier.meesho.com/panel/v3/new/experience/${SLUG}/support/ticket/${state.ticketAfterSubmit}`,
@@ -166,6 +316,10 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
     async humanClick(selector: string) {
       if (selector.includes("submit")) {
         state.formSubmitted = true
+        // Meesho lists the new ticket (and any raised beside it) first on My Tickets, under the create page's issue.
+        const issue = LIVE_ISSUES.find(([, id]) => state.route.endsWith(`/support/1/${id}/create`))?.[0] || ""
+        state.tickets = [...(state.extraTicketsAfterSubmit || []), { ticketId: state.ticketAfterSubmit, subOrderId: state.subOrderId, issue }, ...state.tickets]
+        if (state.listAfterSubmit) go(TICKETS_URL)
       }
       return true
     },
@@ -174,26 +328,17 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
       else if (selector.includes("AWB")) state.awb = text
       else if (selector.includes("Packet")) state.packetId = text
       else if (selector.includes("flyer")) state.flyerId = text
-      else if (selector.includes("description")) state.description = text
-      return true
-    },
-    async clickVisibleLabel(text: string) {
-      if (text === "I have received wrong return") {
-        state.route = `https://supplier.meesho.com/panel/v3/new/experience/${SLUG}/support/1/wrong-return`
-      } else if (text === "Raise a Ticket") {
-        state.route = `https://supplier.meesho.com/panel/v3/new/experience/${SLUG}/support/1/wrong-return/raise-ticket`
-      } else if (text === "Submit") {
-        state.formSubmitted = true
-        if (!state.showTicketInline) {
-          state.route = `https://supplier.meesho.com/panel/v3/new/experience/${SLUG}/support`
-        }
+      else if (selector.includes("description")) {
+        if (state.descriptionRefused) return false
+        state.description = text
       }
       return true
     },
-    async clickByTextIncludes() { return true },
-    async clickByExactText() { return true },
+    async clickVisibleLabel(text: string) { return click(text, false) },
+    async clickByTextIncludes(text: string) { return click(text, false) },
+    async clickByExactText(text: string) { return click(text, true) },
     async clickLabelInDom(text: string) {
-      return { clicked: true, href: text }
+      return { clicked: click(text, false), href: "" }
     },
     async uploadViaChooser() { return false },
     async setFileInputFiles(selector: string, files: string[]) {
@@ -209,7 +354,9 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
       fs.writeFileSync(outputPath, Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
       return outputPath
     },
-    async delay() {},
+    async delay(ms = 0) {
+      state.waitedMs = (state.waitedMs || 0) + ms
+    },
     async showForManualStep() {},
     async close() {},
   }
@@ -229,6 +376,31 @@ function makeTempEvidence(): { dir: string; filesMap: Map<string, string[]> } {
     ["unboxing_video", [mk("SYN-video.mp4")]],
   ])
   return { dir, filesMap }
+}
+
+/** A signed-in seller on the live page structure, before the claim runs. */
+function liveState(ticketAfterSubmit: string, extra: Partial<SimulatedFormState> = {}): SimulatedFormState {
+  return {
+    authenticated: true,
+    route: `https://supplier.meesho.com/panel/v3/new/growth/${SLUG}/home`,
+    subOrderId: "",
+    awb: "",
+    packetId: "",
+    packetState: "",
+    callbackNumber: "",
+    flyerId: "",
+    description: "",
+    uploadedByInputId: {},
+    tickets: [OTHER_TICKET],
+    ticketAfterSubmit,
+    showTicketInline: true,
+    formSubmitted: false,
+    routes: [],
+    searches: [],
+    searchedAt: [],
+    promoClicked: false,
+    ...extra,
+  }
 }
 
 function makeBundle(overrides: Partial<JobExecutionBundle> = {}): JobExecutionBundle {
@@ -284,7 +456,7 @@ describe("Meesho end-to-end claim automation flow", () => {
     for (const d of tempDirs) fs.rmSync(d, { recursive: true, force: true })
   })
 
-  it("login persists across restart -> full-auto claim fills all fields, uploads evidence, submits and reads Ticket ID (both confirmation & 0-prior fallback)", async () => {
+  it("login persists across restart -> full-auto claim fills all fields, uploads evidence, submits and reads Ticket ID (both confirmation & post-submit My Tickets search)", async () => {
     const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-meesho-appdata-"))
     tempDirs.push(userDataDir)
     const sessionDir = supplierSessionDir(userDataDir, "Meesho", resolveBrowserAdapterKind())
@@ -302,7 +474,7 @@ describe("Meesho end-to-end claim automation flow", () => {
       flyerId: "",
       description: "",
       uploadedByInputId: {},
-      ticketsBefore: ["91111111101"],
+      tickets: [OTHER_TICKET],
       ticketAfterSubmit: "98765432109",
       showTicketInline: true,
       formSubmitted: false,
@@ -343,14 +515,14 @@ describe("Meesho end-to-end claim automation flow", () => {
     assert.equal(simState.packetId, "SYN-PKT-55")
     assert.equal(simState.packetState, "Tampered")
     assert.equal(simState.flyerId, "SYN-PKT-55")
-    assert.match(simState.description, /wrong item/i)
+    assert.equal(simState.description, meeshoFilingDescription(makeBundle().claim, "Tampered"))
     assert.equal(Object.keys(simState.uploadedByInputId).length, 4, "all 4 evidence boxes uploaded")
 
-    // 4. Verify 0-prior-ticket Support table fallback when Meesho closes form silently
+    // 4. Meesho closes the form silently: the post-submit My Tickets search for the sub order finds the new ticket
     const zeroPriorState: SimulatedFormState = {
       ...simState,
       route: "https://supplier.meesho.com/panel/v3/new/root/login",
-      ticketsBefore: [],
+      tickets: [OTHER_TICKET],
       ticketAfterSubmit: "98765432110",
       showTicketInline: false,
       formSubmitted: false,
@@ -363,9 +535,319 @@ describe("Meesho end-to-end claim automation flow", () => {
       ev.filesMap,
       ev.dir,
     ).execute("prepare")
-    assert.equal(fallbackRes.success, true)
+    assert.equal(fallbackRes.success, true, fallbackRes.manualActionReason)
     assert.equal(fallbackRes.stage, "completed")
-    assert.equal(fallbackRes.marketplaceClaimId, "98765432110", "captures ticket ID even when account had 0 prior tickets")
+    assert.equal(fallbackRes.marketplaceClaimId, "98765432110", "captures the ticket ID when the confirmation shows none")
+  })
+
+  it("files an RTO wrong-barcode claim through /support/1/139 by its exact label, never the Reduce RTO promo link, with an Unknown packet filed as Tampered", async () => {
+    const ev = makeTempEvidence()
+    tempDirs.push(ev.dir)
+    ev.filesMap.delete("barcode_image")
+    const state = liveState("98765432139")
+    const bundle = makeBundle({ jobId: 103, claimId: 503 })
+    // No return type: the issue code alone decides the page.
+    bundle.claim = { ...bundle.claim, marketplaceIssueCode: "wrong_barcode_rto", returnType: "", packetState: "Unknown", sku: "" }
+    const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), bundle, ev.filesMap, ev.dir).execute("prepare")
+    assert.equal(result.stage, "completed", result.manualActionReason)
+    assert.equal(result.marketplaceClaimId, "98765432139")
+    assert.equal(state.promoClicked, false, "the Reduce RTO and returns side link must never be clicked")
+    assert.ok(state.routes?.includes(`${RETURNS_HOME}/139/create`), state.routes?.join(" > "))
+    assert.deepEqual(Object.keys(state.uploadedByInputId).sort(), ["product_image_link_6", "product_openingvideo_link_8", "product_reverse_way_bill_link_7"])
+    assert.equal(state.packetState, "Tampered")
+    // Tampered was the filing default, not an observation, so the description does not state it.
+    assert.equal(state.description, meeshoFilingDescription(bundle.claim, ""))
+    assert.doesNotMatch(state.description, /State of the packet|customer/i)
+    assert.ok(state.description.length > 0 && state.description.length <= 1000)
+  })
+
+  it("opens customer wrong-return and missing-items claims at /support/1/1 and /support/1/2 and fills the customer upload boxes", async () => {
+    for (const [code, id] of [["wrong_return", 1], ["missing_items", 2]] as const) {
+      const ev = makeTempEvidence()
+      tempDirs.push(ev.dir)
+      const state = liveState(`9876543210${id}`)
+      const bundle = makeBundle({ jobId: 110 + id, claimId: 510 + id })
+      bundle.claim = { ...bundle.claim, marketplaceIssueCode: code, returnType: "", missingComponents: code === "missing_items" ? ["SYN-Dupatta"] : undefined }
+      const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), bundle, ev.filesMap, ev.dir).execute("prepare")
+      assert.equal(result.stage, "completed", `${code}: ${result.manualActionReason}`)
+      assert.equal(result.marketplaceClaimId, `9876543210${id}`)
+      assert.equal(state.promoClicked, false)
+      assert.ok(state.routes?.includes(`${RETURNS_HOME}/${id}/create`), `${code}: ${state.routes?.join(" > ")}`)
+      assert.deepEqual(Object.keys(state.uploadedByInputId).sort(), ["barcode_image_link_6", "product_image_link_7", "product_openingvideo_link_9", "product_reverse_way_bill_link_8"])
+      assert.equal(state.description, meeshoFilingDescription(bundle.claim, "Tampered"))
+    }
+  })
+
+  it("opens each owner-named issue at its direct /support/1/<id> address when the exact-label click does not react", async () => {
+    for (const [code, label, id] of [
+      ["wrong_return", "I have received wrong return", 1],
+      ["missing_items", "Item/s are missing in my return", 2],
+      ["wrong_barcode_rto", "I have received a wrong barcoded package in RTO", 139],
+    ] as const) {
+      const ev = makeTempEvidence()
+      tempDirs.push(ev.dir)
+      const state = liveState("98765432140", { deadClicks: [label] })
+      const bundle = makeBundle({ jobId: 104, claimId: 504 })
+      bundle.claim = { ...bundle.claim, marketplaceIssueCode: code }
+      const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), bundle, ev.filesMap, ev.dir).execute("prepare")
+      assert.equal(result.stage, "completed", `${code}: ${result.manualActionReason}`)
+      assert.equal(state.promoClicked, false)
+      assert.ok(state.routes?.includes(`${RETURNS_HOME}/${id}`) && state.routes?.includes(`${RETURNS_HOME}/${id}/create`), `${code}: ${state.routes?.join(" > ")}`)
+    }
+  })
+
+  it("never files under another issue: a create form whose Issue box names a different issue stops for a person before anything is typed", async () => {
+    const ev = makeTempEvidence()
+    tempDirs.push(ev.dir)
+    // Meesho renumbered its pages: the wrong-return click does not react and /support/1/1 now holds missing items.
+    const state = liveState("98765432143", { deadClicks: ["I have received wrong return"], issueShown: "Item/s are missing in my return" })
+    const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 122 }), ev.filesMap, ev.dir).execute("prepare")
+    assert.equal(result.stage, "manual_intervention_required")
+    assert.equal(result.checkpoint, "issue_mismatch")
+    assert.match(result.manualActionReason || "", /"Item\/s are missing in my return", not "I have received wrong return"/)
+    assert.equal(state.subOrderId, "", "nothing is typed into the form")
+    assert.deepEqual(state.uploadedByInputId, {})
+    assert.equal(state.formSubmitted, false)
+  })
+
+  it("retries pre-Submit hiccups: a prepare run returns failed so the server queues it again, an approved submit run stops for a person, a bad evidence file always does", async () => {
+    const hiccups: Array<[string, Partial<SimulatedFormState>, Partial<JobExecutionBundle["claim"]>?]> = [
+      // Job 794's checkpoint: an issue with no direct page id whose exact-label click does not react.
+      ["category_open_failed", { deadClicks: ["I have received damaged return"] }, { marketplaceIssueCode: "damaged_return" }],
+      ["raise_ticket_form_missing", { deadClicks: ["Raise a Ticket"] }],
+      ["issue_unconfirmed", { issueShown: "" }],
+      ["packet_state_unselected", { packetRefused: true }],
+      ["upload_boxes_missing", { noUploadBoxes: true }],
+      ["evidence_upload_unverified", { noAck: ["product_reverse_way_bill_link_8"] }],
+      // Meesho's own upload message is retried: the files already passed the local size and format checks.
+      ["evidence_upload_unverified", { ackError: "SYN upload failed, please try again" }],
+      ["description_not_taken", { descriptionRefused: true }],
+    ]
+    for (const [checkpoint, extra, claim] of hiccups) {
+      for (const action of ["prepare", "submit"] as const) {
+        const ev = makeTempEvidence()
+        tempDirs.push(ev.dir)
+        const state = liveState("98765432141", extra)
+        const bundle = makeBundle({ jobId: 120 })
+        bundle.claim = { ...bundle.claim, ...claim }
+        const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), bundle, ev.filesMap, ev.dir).execute(action)
+        assert.equal(result.success, false)
+        assert.equal(result.checkpoint, checkpoint, `${checkpoint} on ${action}: ${result.manualActionReason}`)
+        assert.equal(result.stage, action === "prepare" ? "failed" : "manual_intervention_required", `${checkpoint} on ${action}`)
+        assert.doesNotMatch(result.manualActionReason || "", /tried again shortly/, "the queued stage shows the retry; the reason must not promise one")
+        assert.equal(state.formSubmitted, false, "nothing is submitted")
+      }
+    }
+    // Retrying cannot fix a missing or unacceptable evidence file, so it goes to a person even on a prepare run.
+    const badFiles: Array<[RegExp, (filesMap: Map<string, string[]>, dir: string) => void]> = [
+      [/no evidence file mapped/, (filesMap) => { filesMap.delete("reverse_waybill") }],
+      [/must be \.mp4/, (filesMap, dir) => {
+        const mov = path.join(dir, "SYN-video.mov")
+        fs.writeFileSync(mov, Buffer.from("SYN-EVIDENCE-mov"))
+        filesMap.set("unboxing_video", [mov])
+      }],
+      [/file missing on disk/, (filesMap) => { fs.rmSync(filesMap.get("product_images")![0]) }],
+    ]
+    for (const [reason, spoil] of badFiles) {
+      const ev = makeTempEvidence()
+      tempDirs.push(ev.dir)
+      spoil(ev.filesMap, ev.dir)
+      const state = liveState("98765432142")
+      const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 121 }), ev.filesMap, ev.dir).execute("prepare")
+      assert.equal(result.stage, "manual_intervention_required", String(reason))
+      assert.match(result.manualActionReason || "", reason)
+      assert.equal(state.formSubmitted, false)
+    }
+  })
+
+  it("a claim with no Sub Order ID, AWB or Packet ID goes to a person before the portal opens, because Meesho's search and form need them", async () => {
+    // A bare order number (the server's fallback) is no sub order: Meesho's search answers "No Results" for it.
+    const bareOrder = /no Sub Order ID with its item number \(SYN-ORD-1001 has none\)/
+    for (const [claim, missing] of [[{ packetId: "" }, /no Packet ID/], [{ trackingId: "  " }, /no AWB/], [{ subOrderId: "", orderNumber: " " }, /no Sub Order ID,/], [{ subOrderId: "", orderNumber: "SYN-ORD-1001" }, bareOrder], [{ subOrderId: "SYN-ORD-1001" }, bareOrder]] as const) {
+      const ev = makeTempEvidence()
+      tempDirs.push(ev.dir)
+      const state = liveState("98765432144")
+      const bundle = makeBundle({ jobId: 123 })
+      bundle.claim = { ...bundle.claim, ...claim }
+      const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), bundle, ev.filesMap, ev.dir).execute("prepare")
+      assert.equal(result.stage, "manual_intervention_required")
+      assert.equal(result.checkpoint, "claim_ids_missing")
+      assert.match(result.manualActionReason || "", missing)
+      assert.deepEqual(state.routes, [], "the portal is never opened")
+    }
+  })
+
+  it("does not press Submit when the server did not record the submit step", async () => {
+    const ev = makeTempEvidence()
+    tempDirs.push(ev.dir)
+    const state = liveState("98765432145")
+    // Auto-submit account (no approval): the prepare run continues to Submit, so it needs the server's record first.
+    const meesho = new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 124 }), ev.filesMap, ev.dir)
+    meesho.setProgressReporter(async (checkpoint) => {
+      if (checkpoint === "submitting_clicked") throw new Error("SYN progress POST failed")
+    })
+    const result = await meesho.execute("prepare")
+    assert.equal(result.stage, "failed")
+    assert.equal(result.checkpoint, "submit_not_recorded")
+    assert.equal(state.formSubmitted, false, "Submit must not be pressed without the server's record")
+  })
+
+  it("Submit left disabled: retried when Meesho says nothing, a person or not-eligible when Meesho names the problem", async (t) => {
+    const realNow = Date.now.bind(Date)
+    let state = liveState("98765432146")
+    // The bot waits up to 20 s for Submit to enable; every fake wait moves the clock so the test does not.
+    t.mock.method(Date, "now", () => realNow() + (state.waitedMs || 0))
+    const cases: Array<[Partial<SimulatedFormState>, "prepare" | "submit", string, string | undefined]> = [
+      [{ submitDisabled: true }, "prepare", "failed", "submit_disabled"],
+      [{ submitDisabled: true }, "submit", "manual_intervention_required", "submit_disabled"],
+      [{ submitDisabled: true, fieldErrors: ["SYN Packet ID is invalid"] }, "prepare", "manual_intervention_required", undefined],
+      [{ submitDisabled: true, fieldErrors: ["SYN Ticket already exists for this sub order"] }, "prepare", "not_eligible", undefined],
+    ]
+    for (const [extra, action, stage, checkpoint] of cases) {
+      const ev = makeTempEvidence()
+      tempDirs.push(ev.dir)
+      state = liveState("98765432146", extra)
+      const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 125 }), ev.filesMap, ev.dir).execute(action)
+      assert.equal(result.stage, stage, `${JSON.stringify(extra)} on ${action}: ${result.manualActionReason}`)
+      assert.equal(result.checkpoint, checkpoint)
+      assert.ok((state.waitedMs || 0) >= 20000, "the bot waited its full 20 s for Submit")
+      assert.equal(state.formSubmitted, false)
+    }
+  })
+
+  it("searches My Tickets for the exact sub order before filing: none files the claim and the post-submit search stores the new ticket; a confirmation naming the ticket needs no second search", async (t) => {
+    const realNow = Date.now.bind(Date)
+    let state = liveState("")
+    // The confirmation is read for 16 s; every fake wait moves the clock so the test does not wait.
+    t.mock.method(Date, "now", () => realNow() + (state.waitedMs || 0))
+    const cases: Array<[Partial<SimulatedFormState>, number]> = [
+      [{ showTicketInline: false }, 2],
+      // Meesho lists the new ticket only on the third post-submit search, 5 s apart.
+      [{ showTicketInline: false, ticketListedAfterSearches: 2 }, 4],
+      [{}, 1],
+    ]
+    for (const [extra, searches] of cases) {
+      const ev = makeTempEvidence()
+      tempDirs.push(ev.dir)
+      state = liveState("900000000201", extra)
+      const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 130 }), ev.filesMap, ev.dir).execute("prepare")
+      assert.equal(result.stage, "completed", `${JSON.stringify(extra)}: ${result.manualActionReason}`)
+      assert.equal(result.checkpoint, "ticket_extracted")
+      assert.equal(result.marketplaceClaimId, "900000000201")
+      assert.deepEqual(state.searches, Array(searches).fill("SYN-SUB-1001_1"), JSON.stringify(extra))
+      assert.ok(state.routes!.indexOf(TICKETS_URL) < state.routes!.indexOf(`${RETURNS_HOME}/1/create`), "My Tickets is searched before the form opens")
+      const at = state.searchedAt!
+      for (let i = 2; i < at.length; i++) assert.ok(at[i] - at[i - 1] >= 5000, `post-Submit searches 5 s apart: ${at.join(", ")}`)
+    }
+  })
+
+  it("records this sub order's ticket under the claim's issue (the newest, any letter case) instead of filing again; an approval account's prepare run asks for approval", async () => {
+    const mine = (ticketId: string, issue: string): SynTicket => ({ ticketId, subOrderId: "SYN-SUB-1001_1", issue })
+    const tickets = [mine("900000000302", "I have received Wrong Return"), mine("900000000301", "I have received wrong return"), OTHER_TICKET]
+    for (const [requireApprovalBeforeSubmit, action] of [[false, "prepare"], [true, "submit"], [true, "prepare"]] as const) {
+      const ev = makeTempEvidence()
+      tempDirs.push(ev.dir)
+      const state = liveState("900000000309", { tickets })
+      const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 131, requireApprovalBeforeSubmit }), ev.filesMap, ev.dir).execute(action)
+      if (requireApprovalBeforeSubmit && action === "prepare") {
+        assert.equal(result.stage, "manual_intervention_required")
+        assert.equal(result.checkpoint, "duplicate_ticket_found")
+        assert.match(result.manualActionReason || "", /already shows ticket 900000000302 for sub order SYN-SUB-1001_1\. Approve this job/)
+      } else {
+        assert.equal(result.stage, "completed", `${action}: ${result.manualActionReason}`)
+        assert.equal(result.checkpoint, "ticket_recovered")
+        assert.equal(result.marketplaceClaimId, "900000000302")
+      }
+      assert.equal(state.formSubmitted, false, "nothing is filed")
+      assert.ok(!state.routes!.some((route) => route.endsWith("/create")), "the claim form never opens")
+    }
+  })
+
+  it("stops for a person when this sub order already has a ticket under another issue, naming it, and files nothing", async () => {
+    const ev = makeTempEvidence()
+    tempDirs.push(ev.dir)
+    const state = liveState("900000000409", { tickets: [{ ticketId: "900000000401", subOrderId: "SYN-SUB-1001_1", issue: "Item/s are missing in my return" }, OTHER_TICKET] })
+    const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 132 }), ev.filesMap, ev.dir).execute("prepare")
+    assert.equal(result.stage, "manual_intervention_required")
+    assert.equal(result.checkpoint, "duplicate_ticket_found")
+    assert.equal(result.manualActionReason, "Meesho already has ticket 900000000401 (issue Item/s are missing in my return) for sub order SYN-SUB-1001_1; check it before filing this claim.")
+    assert.equal(result.marketplaceClaimId, undefined)
+    assert.equal(state.formSubmitted, false)
+    assert.ok(!state.routes!.some((route) => route.endsWith("/create")), "the claim form never opens")
+  })
+
+  it("a My Tickets search that does not take effect is never read as no ticket: failed on prepare, a person on an approved run, nothing filed", async () => {
+    for (const action of ["prepare", "submit"] as const) {
+      const ev = makeTempEvidence()
+      tempDirs.push(ev.dir)
+      // The table filters as the sub order is typed, but Meesho takes no search (no chip), with the tour popup up.
+      const state = liveState("900000000509", { ticketsPage: "no-chip" })
+      const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 133 }), ev.filesMap, ev.dir).execute(action)
+      assert.equal(result.checkpoint, "ticket_search_unsettled", `${action}: ${result.manualActionReason}`)
+      assert.equal(result.stage, action === "prepare" ? "failed" : "manual_intervention_required")
+      assert.match(result.manualActionReason || "", /search for sub order SYN-SUB-1001_1 did not take effect/)
+      assert.deepEqual(state.searches, ["SYN-SUB-1001_1", "SYN-SUB-1001_1"], "searched twice")
+      assert.equal(state.routes!.filter((route) => route === TICKETS_URL).length, 2, "My Tickets is loaded afresh for each try")
+      assert.equal(state.formSubmitted, false)
+      assert.ok(!state.routes!.some((route) => route.endsWith("/create")), "the claim form never opens")
+    }
+  })
+
+  it("after Submit: two new tickets under this issue are refused, naming both; a new ticket under another issue is not this claim's", async (t) => {
+    const realNow = Date.now.bind(Date)
+    let state = liveState("")
+    t.mock.method(Date, "now", () => realNow() + (state.waitedMs || 0))
+    const cases: Array<[SynTicket, string | undefined]> = [
+      [{ ticketId: "900000000602", subOrderId: "SYN-SUB-1001_1", issue: "I have received wrong return" }, undefined],
+      [{ ticketId: "900000000603", subOrderId: "SYN-SUB-1001_1", issue: "Item/s are missing in my return" }, "900000000601"],
+    ]
+    for (const [beside, stored] of cases) {
+      const ev = makeTempEvidence()
+      tempDirs.push(ev.dir)
+      state = liveState("900000000601", { showTicketInline: false, extraTicketsAfterSubmit: [beside] })
+      const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 134 }), ev.filesMap, ev.dir).execute("prepare")
+      assert.equal(state.formSubmitted, true)
+      assert.equal(result.marketplaceClaimId, stored, beside.issue)
+      if (stored) {
+        assert.equal(result.stage, "completed")
+        continue
+      }
+      assert.equal(result.stage, "manual_intervention_required")
+      assert.equal(result.checkpoint, "ticket_id_missing")
+      assert.match(result.manualActionReason || "", /2 new tickets \(900000000602, 900000000601\) for sub order SYN-SUB-1001_1/)
+    }
+  })
+
+  it("a Reclaim files a new ticket beside this sub order's earlier one and stores only the new one", async (t) => {
+    const realNow = Date.now.bind(Date)
+    let state = liveState("")
+    t.mock.method(Date, "now", () => realNow() + (state.waitedMs || 0))
+    const ev = makeTempEvidence()
+    tempDirs.push(ev.dir)
+    const earlier: SynTicket = { ticketId: "900000001001", subOrderId: "SYN-SUB-1001_1", issue: "I have received wrong return", status: "Closed" }
+    state = liveState("900000001009", { showTicketInline: false, tickets: [earlier, OTHER_TICKET] })
+    const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 136, claimStatus: "reclaim" }), ev.filesMap, ev.dir).execute("prepare")
+    assert.equal(state.formSubmitted, true, result.manualActionReason)
+    assert.equal(result.stage, "completed", result.manualActionReason)
+    assert.equal(result.checkpoint, "ticket_extracted")
+    assert.equal(result.marketplaceClaimId, "900000001009", "the earlier ticket is never stored for the Reclaim")
+  })
+
+  it("never takes a ticket ID from a ticket list shown after Submit, which names other sub orders' tickets, as a table or as cards", async (t) => {
+    const realNow = Date.now.bind(Date)
+    let state = liveState("")
+    t.mock.method(Date, "now", () => realNow() + (state.waitedMs || 0))
+    // The search then finds the new ticket; when the search also stops working, a person checks (never "failed" after Submit).
+    // Cards have no <td>, so their text is read: a ticket listed before Submit is still never taken.
+    for (const [extra, stage] of [[{}, "completed"], [{ listAsCards: true }, "completed"], [{ searchBreaksAfterSubmit: true }, "manual_intervention_required"]] as const) {
+      const ev = makeTempEvidence()
+      tempDirs.push(ev.dir)
+      state = liveState("900000000701", { showTicketInline: false, listAfterSubmit: true, ...extra })
+      const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 135 }), ev.filesMap, ev.dir).execute("prepare")
+      assert.equal(result.stage, stage, result.manualActionReason)
+      assert.equal(result.marketplaceClaimId, stage === "completed" ? "900000000701" : undefined, `the list's ticket ${OTHER_TICKET.ticketId} is never taken`)
+      if (stage !== "completed") assert.equal(result.checkpoint, "ticket_id_missing")
+    }
   })
 
   it("expired session stops cleanly with reloginRequired, prompts user, then re-login clears hold, requeues and completes claim", async () => {
@@ -450,7 +932,7 @@ describe("Meesho end-to-end claim automation flow", () => {
         flyerId: "",
         description: "",
         uploadedByInputId: {},
-        ticketsBefore: ["91111111101"],
+        tickets: [OTHER_TICKET],
         ticketAfterSubmit: "98765432199",
         showTicketInline: true,
         formSubmitted: false,
@@ -684,5 +1166,49 @@ describe("Meesho end-to-end claim automation flow", () => {
       await stopChild(child2)
       stub.close()
     }
+  })
+})
+
+describe("Meesho My Tickets search script", () => {
+  const sub = "SYN-SUB-2001_1"
+  const mine: SynTicket = { ticketId: "900000000801", subOrderId: sub, issue: "Item/s are missing in my return", status: "Closed" }
+  const row = { ticketId: "900000000801", issue: "Item/s are missing in my return", status: "Closed" }
+  const search = async (tickets: SynTicket[], mode?: TicketsPageMode) => myTicketsPage(tickets, mode)(meeshoTicketSearchScript(sub))
+  const seen = [OTHER_TICKET.ticketId, mine.ticketId]
+
+  it("reads Ticket ID, Issue and Status by column once the chip names the sub order and the table has changed", async () => {
+    assert.deepEqual(await search([OTHER_TICKET, mine]), { applied: true, rows: [row], seen })
+  })
+
+  it("reads a ticket whose Last Update says no results as a row, never as No Results", async () => {
+    const said = { ...mine, update: "SYN courier check: no results found for this AWB. View More" }
+    assert.deepEqual(await search([OTHER_TICKET, said]), { applied: true, rows: [row], seen })
+  })
+
+  it("reads No Results as applied with no rows, on an account with tickets or with none", async () => {
+    assert.deepEqual(await search([OTHER_TICKET]), { applied: true, rows: [], seen: [OTHER_TICKET.ticketId] })
+    assert.deepEqual(await search([]), { applied: true, rows: [], seen: [] })
+  })
+
+  it("answers only once the list shrinks to this sub order: a slow search, a list revalidating under the chip, a list that loads late or after a No Results flash", async () => {
+    const modes = ["slow-filter", "revalidate", "slow-list", "initial-flash"] as const
+    const results = await Promise.all(modes.flatMap((mode) => [search([OTHER_TICKET, mine], mode), search([OTHER_TICKET], mode)]))
+    modes.forEach((mode, i) => {
+      assert.deepEqual(results[2 * i], { applied: true, rows: [row], seen }, `${mode}: this sub order's ticket`)
+      assert.deepEqual(results[2 * i + 1], { applied: true, rows: [], seen: [OTHER_TICKET.ticketId] }, `${mode}: none`)
+    })
+  })
+
+  it("never reads a search that did not take effect as no ticket", async () => {
+    for (const mode of ["no-chip", "chip-only", "late-list"] as const) {
+      assert.deepEqual(await search([OTHER_TICKET, mine], mode), { applied: false, rows: [] }, mode)
+      assert.deepEqual(await search([OTHER_TICKET], mode), { applied: false, rows: [] }, mode)
+    }
+    // The documented shortcut: when every listed ticket is this sub order's, the filtered table cannot be told apart.
+    assert.deepEqual(await search([mine]), { applied: false, rows: [] })
+  })
+
+  it("waits out a No Results flash while the filtered table loads", async () => {
+    assert.deepEqual(await search([OTHER_TICKET, mine], "no-results-flash"), { applied: true, rows: [row], seen })
   })
 })

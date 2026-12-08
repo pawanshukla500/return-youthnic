@@ -161,7 +161,7 @@ Sign out asks for confirmation first, because it stops the 24/7 bot until the ne
 
 A refused order is never claimed. When Meesho shows its red packaging-policy "not eligible" message under the AWB field, the job moves to stage `not_eligible`: the browser is closed, the cached evidence is deleted, the bot continues with the next job, and the server sets the claim to `manual_action_required` with the refusal text as a remark. It also clears any marketplace reference and completion time the job may carry from an earlier run, so a refused order never shows a ticket number. The Claims page shows these jobs under the **Not eligible (manual)** tab with a **Record Manual Claim** action.
 
-Success is strict: only a new 9-15 digit ticket number that was not in Meesho's "Recently raised tickets" list before Submit counts as filed. Text such as "Raise" in that position means the ticket was not created, and the job is not completed.
+One ticket per sub order: My Tickets rows name no order, so before filing the bot types the claim's exact sub order (`<order>_<item>`; a claim with only an order number goes to a person) into the My Tickets search. A ticket listed there under the claim's issue is recorded instead of filing again, and one under another issue stops for a person; a claim reopened as Reclaim files a new ticket beside the earlier one. Success is strict: only a 9-15 digit ticket number that My Tickets did not list before Submit counts as filed, read from the confirmation or from the same search under the claim's issue. Text such as "Raise" in that position means the ticket was not created, and the job is not completed.
 
 ### Bot log file
 

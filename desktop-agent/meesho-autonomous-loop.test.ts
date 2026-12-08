@@ -88,9 +88,17 @@ function makeBundle(overrides: {
   }
 }
 
+// Issue pages on Meesho's flat Returns/RTO & Exchange list: 1, 2 and 139 read live 2026-12-08; 91 and 93 are synthetic.
+const ISSUE_PAGE_IDS: Record<string, number> = {
+  "I have received wrong return": 1,
+  "Item/s are missing in my return": 2,
+  "I have received a wrong barcoded package in RTO": 139,
+  "I have received damaged return": 91,
+  "I have received used product as return": 93,
+}
+
 type CategorySimState = {
   route: string
-  selectedSubcategoryTab: string
   selectedIssueLabel: string
   subOrderId: string
   awb: string
@@ -115,6 +123,8 @@ function createCategoryBrowser(state: CategorySimState, workDir: string): Suppli
         : url
     },
     async evaluate<T>(script: string): Promise<T> {
+      // My Tickets search for the sub order: no ticket yet.
+      if (script.startsWith("/*ms:ticket-search*/")) return { applied: true, rows: [] } as unknown as T
       if (script.includes("label(target) !== 'Submit'")) {
         state.submitted = true
         return true as unknown as T
@@ -141,16 +151,15 @@ function createCategoryBrowser(state: CategorySimState, workDir: string): Suppli
       }
       if (script.trim() === "window.location.href") return state.route as unknown as T
       if (script.includes("text.length > 40")) return true as unknown as T
-      if (script.includes("Raise a Ticket") && script.includes("/support/1/")) {
-        return state.route.includes("/support/1/issue/") as unknown as T
-      }
+      if (script.includes("=== 'Raise a Ticket'")) return /\/support\/1\/\d+$/.test(state.route) as unknown as T
       if (script.includes("Sub Order") && script.includes("Boolean(")) {
         return (state.route.includes("/create") && !state.submitted) as unknown as T
       }
-      if (script.includes('document.querySelectorAll("tr")')) return [] as unknown as T
-      if (script.includes("tr td")) return (state.submitted ? [state.ticketId] : []) as unknown as T
       if (script.includes("not eligible") && script.includes("isErrorStyled")) return "" as unknown as T
       if (script.includes("detectMeeshoEarlyBlocker") || script.includes(".slice(0, 60)")) return [] as unknown as T
+      if (script.includes("issue\\b")) {
+        return (Object.keys(ISSUE_PAGE_IDS).find((label) => state.route.endsWith(`/support/1/${ISSUE_PAGE_IDS[label]}/create`)) || "") as unknown as T
+      }
       if (script.includes("state of the packet")) {
         state.packetState = script.includes("Intact") ? "Intact" : "Tampered"
         return true as unknown as T
@@ -197,30 +206,28 @@ function createCategoryBrowser(state: CategorySimState, workDir: string): Suppli
     async humanClick() {
       return true
     },
+    // The Meesho filer clicks only by exact text; a partial match never navigates here.
     async clickByTextIncludes() {
-      return true
+      return false
     },
-    async clickByExactText() {
-      return true
+    async clickVisibleLabel() {
+      return false
     },
-    async clickVisibleLabel(text: string): Promise<boolean> {
-      if (/^(courier return|courier return \(rto\)|rto|rto returns)$/i.test(text.trim())) {
-        state.selectedSubcategoryTab = "Courier Return"
-      } else if (/^(customer return|customer returns)$/i.test(text.trim())) {
-        state.selectedSubcategoryTab = "Customer Return"
-      } else if (/i have received|item\/s are missing/i.test(text)) {
+    async clickLabelInDom() {
+      return { clicked: false, href: "" }
+    },
+    async clickByExactText(text: string): Promise<boolean> {
+      const id = ISSUE_PAGE_IDS[text]
+      if (id && state.route.endsWith("/support/1")) {
         state.selectedIssueLabel = text
-        state.route = `https://supplier.meesho.com/panel/v3/new/experience/${SLUG}/support/1/issue/selected`
-      } else if (text === "Raise a Ticket") {
-        state.route = `https://supplier.meesho.com/panel/v3/new/experience/${SLUG}/support/1/1/create`
-      } else if (text === "Submit") {
-        state.submitted = true
+        state.route = `${state.route}/${id}`
+        return true
       }
-      return true
-    },
-    async clickLabelInDom(text: string) {
-      await this.clickVisibleLabel(text)
-      return { clicked: true, href: state.route }
+      if (text === "Raise a Ticket" && /\/support\/1\/\d+$/.test(state.route)) {
+        state.route = `${state.route}/create`
+        return true
+      }
+      return false
     },
     async uploadViaChooser() {
       return false
@@ -302,11 +309,11 @@ describe("Meesho autonomous claim loop hardening", () => {
     tempRoots.push(tmpRoot)
 
     const cases = [
-      { issueCode: "wrong_return", returnType: "Customer Return", expectedSubcat: "Customer Return", ticketId: "795277339101" },
-      { issueCode: "missing_items", returnType: "Customer Return", expectedSubcat: "Customer Return", ticketId: "795277339102" },
-      { issueCode: "wrong_barcode_rto", returnType: "RTO", expectedSubcat: "Courier Return", ticketId: "795277339103" },
-      { issueCode: "damaged_return", returnType: "Customer Return", expectedSubcat: "Customer Return", ticketId: "795277339104" },
-      { issueCode: "used_product", returnType: "Customer Return", expectedSubcat: "Customer Return", ticketId: "795277339105" },
+      { issueCode: "wrong_return", returnType: "Customer Return", label: "I have received wrong return", ticketId: "795277339101" },
+      { issueCode: "missing_items", returnType: "Customer Return", label: "Item/s are missing in my return", ticketId: "795277339102" },
+      { issueCode: "wrong_barcode_rto", returnType: "RTO", label: "I have received a wrong barcoded package in RTO", ticketId: "795277339103" },
+      { issueCode: "damaged_return", returnType: "Customer Return", label: "I have received damaged return", ticketId: "795277339104" },
+      { issueCode: "used_product", returnType: "Customer Return", label: "I have received used product as return", ticketId: "795277339105" },
     ] as const
 
     for (let i = 0; i < cases.length; i++) {
@@ -315,7 +322,6 @@ describe("Meesho autonomous claim loop hardening", () => {
       const bundle = makeBundle({ jobId: 300 + i, claimId: 800 + i, issueCode: c.issueCode, returnType: c.returnType })
       const simState: CategorySimState = {
         route: `https://supplier.meesho.com/panel/v3/new/growth/${SLUG}/home`,
-        selectedSubcategoryTab: "",
         selectedIssueLabel: "",
         subOrderId: "",
         awb: "",
@@ -339,7 +345,8 @@ describe("Meesho autonomous claim loop hardening", () => {
       assert.equal(result.success, true, `category ${c.issueCode} failed: ${result.manualActionReason}`)
       assert.equal(result.stage, "completed")
       assert.equal(result.marketplaceClaimId, c.ticketId)
-      assert.equal(simState.selectedSubcategoryTab, c.expectedSubcat)
+      assert.equal(simState.selectedIssueLabel, c.label)
+      assert.ok(simState.route.endsWith(`/support/1/${ISSUE_PAGE_IDS[c.label]}/create`), simState.route)
       assert.equal(simState.subOrderId, bundle.claim.subOrderId)
       assert.equal(simState.packetState, "Tampered")
       assert.ok(simState.description.includes(bundle.claim.subOrderId))
@@ -374,7 +381,6 @@ describe("Meesho autonomous claim loop hardening", () => {
       })
       const simState: CategorySimState = {
         route: `https://supplier.meesho.com/panel/v3/new/growth/${SLUG}/home`,
-        selectedSubcategoryTab: "",
         selectedIssueLabel: "",
         subOrderId: "",
         awb: "",
@@ -405,7 +411,7 @@ describe("Meesho autonomous claim loop hardening", () => {
     })
   })
 
-  it("handles legacy RTO claims with Customer Return issue 'wrong_return'", async () => {
+  it("files an RTO return carrying 'wrong_return' on the wrong-return issue: the issue code decides, not the return type", async () => {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-meesho-rto-legacy-"))
     tempRoots.push(tmpRoot)
 
@@ -415,7 +421,6 @@ describe("Meesho autonomous claim loop hardening", () => {
 
     const simState: CategorySimState = {
       route: `https://supplier.meesho.com/panel/v3/new/growth/${SLUG}/home`,
-      selectedSubcategoryTab: "",
       selectedIssueLabel: "",
       subOrderId: "",
       awb: "",
@@ -429,7 +434,6 @@ describe("Meesho autonomous claim loop hardening", () => {
     }
     const baseBrowser = createCategoryBrowser(simState, tmpRoot)
     const capturedAckScripts: string[] = []
-    let activeTab = "Courier Return"
     const browser: SupplierBrowserApi = {
       ...baseBrowser,
       async evaluate<T>(script: string): Promise<T> {
@@ -438,33 +442,14 @@ describe("Meesho autonomous claim loop hardening", () => {
         }
         return baseBrowser.evaluate<T>(script)
       },
-      async clickVisibleLabel(text: string): Promise<boolean> {
-        if (/^(courier return|courier return \(rto\)|rto|rto returns)$/i.test(text.trim())) {
-          activeTab = "Courier Return"
-          return baseBrowser.clickVisibleLabel(text)
-        }
-        if (/^(customer return|customer returns)$/i.test(text.trim())) {
-          activeTab = "Customer Return"
-          return baseBrowser.clickVisibleLabel(text)
-        }
-        if (text === "I have received wrong return" && activeTab !== "Customer Return") {
-          return false
-        }
-        return baseBrowser.clickVisibleLabel(text)
-      },
-      async clickLabelInDom(text: string) {
-        if (text === "I have received wrong return" && activeTab !== "Customer Return") {
-          return { clicked: false, href: "" }
-        }
-        return baseBrowser.clickLabelInDom(text)
-      },
     }
 
     const meesho = new MeeshoAutomation(browser, bundle, evidenceMap, tmpRoot)
     const res = await meesho.execute("submit")
-    assert.equal(res.success, true, `Expected legacy RTO fallback to succeed, got: ${res.manualActionReason}`)
+    assert.equal(res.success, true, `Expected the RTO return to file, got: ${res.manualActionReason}`)
     assert.equal(res.marketplaceClaimId, "795277339850")
-    assert.equal(simState.selectedSubcategoryTab, "Customer Return")
+    assert.equal(simState.selectedIssueLabel, "I have received wrong return")
+    assert.ok(simState.route.endsWith("/support/1/1/create"), simState.route)
     assert.equal(simState.subOrderId, "SYN-SUB-850_1")
 
     // Verify the REAL upload-ack script rejects files.length>0 + placeholder ".mp4" instructions

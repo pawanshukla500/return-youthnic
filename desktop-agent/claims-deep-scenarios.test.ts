@@ -3,9 +3,9 @@
 //   1. Meesho Customer Return: Wrong Product (Intact packet, 4 evidence uploads, suborder fill, exact ticket extraction)
 //   2. Meesho Customer Return: Missing Items / Empty Box (Tampered packet, 3 evidence uploads, ticket extraction)
 //   3. Meesho Customer Return: Damaged Product (Intact packet, damage photo, unboxing video, ticket extraction)
-//   4. Meesho Courier Return: Wrong-Barcoded RTO (Courier Return tab, flyer barcode fill, ticket extraction)
+//   4. Meesho RTO: Wrong-Barcoded package (RTO issue, flyer barcode fill, ticket extraction)
 //   5. Meesho Session Expired: Headless automatic claim detects expired session -> fail fast with loginRequired: true
-//   6. Meesho Duplicate Claim: Support ticket pre-check finds this order's ticket -> recorded (ticket_recovered), never refiled
+//   6. Meesho Duplicate Claim: My Tickets search finds this sub order's ticket -> recorded (ticket_recovered), never refiled
 //   7. Flipkart SPF Claim: Wrong Return (Returns search, eligibility check, multi-file evidence upload, IN... Incident ID extraction)
 //   8. Myntra SPF Claim: Missing Items goes to a person before the portal opens (the live form asks for a Disputed Amount)
 
@@ -40,11 +40,12 @@ type BrowserFormState = {
   packetState?: string
   description?: string
   uploadedFiles: Record<string, string[]>
-  ticketsBefore: string[]
-  ticketRowsBefore?: string[][]
+  /** Meesho's My Tickets search result for the claim's sub order (empty: no ticket yet). */
+  myTickets?: Array<{ ticketId: string; issue: string; status: string }>
   ticketAfterSubmit?: string
-  ticketRowsAfter?: string[][]
   formSubmitted: boolean
+  /** The Meesho create form's Issue box. */
+  issueShown?: string
 }
 
 function createSimulatedSupplierBrowser(state: BrowserFormState, workDir: string): SupplierBrowserApi {
@@ -59,6 +60,8 @@ function createSimulatedSupplierBrowser(state: BrowserFormState, workDir: string
       }
     },
     async evaluate<T>(script: string): Promise<T> {
+      if (script.startsWith("/*ms:ticket-search*/")) return { applied: true, rows: state.myTickets || [] } as unknown as T
+
       // Session status
       if (script.includes("isPortalLoggedIn")) {
         return (state.authenticated && !state.route.includes("/login")) as unknown as T
@@ -78,6 +81,8 @@ function createSimulatedSupplierBrowser(state: BrowserFormState, workDir: string
         return "" as unknown as T
       }
 
+      if (script.includes("issue\\b")) return (state.issueShown || "") as unknown as T
+
       // Raise ticket button & category navigation
       if (script.includes("Raise a Ticket")) {
         return true as unknown as T
@@ -86,18 +91,6 @@ function createSimulatedSupplierBrowser(state: BrowserFormState, workDir: string
       // Form presence check
       if (script.includes("Sub Order") || script.includes("suborder") || script.includes("subOrderInputSelector")) {
         return (!state.formSubmitted && state.route.includes("support")) as unknown as T
-      }
-
-      // Read support tickets snapshot
-      if (script.includes('document.querySelectorAll("tr")')) {
-        if (state.formSubmitted && state.ticketRowsAfter) return state.ticketRowsAfter as unknown as T
-        if (state.ticketRowsBefore) return state.ticketRowsBefore as unknown as T
-        return state.ticketsBefore.map((id) => [id, "12345678901", "Open"]) as unknown as T
-      }
-      if (script.includes('document.querySelectorAll(\'tr td\')')) {
-        return (state.formSubmitted && state.ticketAfterSubmit
-          ? [state.ticketAfterSubmit, ...state.ticketsBefore]
-          : state.ticketsBefore) as unknown as T
       }
 
       // Packet state selection
@@ -205,7 +198,7 @@ function buildTestJob(overrides: TestJobOverrides): JobExecutionBundle {
     requireApprovalBeforeSubmit: overrides.requireApprovalBeforeSubmit ?? false,
     claim: {
       orderNumber: claimOverrides.orderNumber || "12345678901",
-      subOrderId: claimOverrides.subOrderId || "12345678901",
+      subOrderId: claimOverrides.subOrderId || "12345678901_1",
       trackingId: claimOverrides.trackingId || "AWB99887766",
       packetId: claimOverrides.packetId || "PKT112233",
       packetState: claimOverrides.packetState || "Intact",
@@ -242,10 +235,8 @@ test("Scenario 1: Meesho Customer Return - Wrong Product (Intact packet, 4 evide
     authenticated: true,
     route: "https://supplier.meesho.com/panel/v3/new/experience/syn-seller-slug/home",
     uploadedFiles: {},
-    ticketsBefore: ["9900000001", "9900000002"],
-    ticketRowsBefore: [["9900000001", "OTHER_ORDER", "Open"], ["9900000002", "OTHER_ORDER_2", "Open"]],
     ticketAfterSubmit: "98765432101",
-    ticketRowsAfter: [["98765432101", "12345678901", "Open"]],
+    issueShown: "I have received wrong return",
     formSubmitted: false,
   }
 
@@ -257,7 +248,7 @@ test("Scenario 1: Meesho Customer Return - Wrong Product (Intact packet, 4 evide
     portalUrl: "https://supplier.meesho.com",
     credentials: { username: "syn_seller", password: "syn_password", authState: {} },
     claim: {
-      subOrderId: "12345678901",
+      subOrderId: "12345678901_1",
       orderNumber: "12345678901",
       trackingId: "AWB99887766",
       packetId: "PKT112233",
@@ -295,10 +286,8 @@ test("Scenario 2: Meesho Customer Return - Missing Items / Empty Box (Tampered p
     authenticated: true,
     route: "https://supplier.meesho.com/panel/v3/new/experience/syn-seller-slug/home",
     uploadedFiles: {},
-    ticketsBefore: ["9900000001"],
-    ticketRowsBefore: [["9900000001", "OTHER_ORDER", "Open"]],
     ticketAfterSubmit: "98765432102",
-    ticketRowsAfter: [["98765432102", "12345678902", "Open"]],
+    issueShown: "Item/s are missing in my return",
     formSubmitted: false,
   }
 
@@ -310,7 +299,7 @@ test("Scenario 2: Meesho Customer Return - Missing Items / Empty Box (Tampered p
     portalUrl: "https://supplier.meesho.com",
     credentials: { username: "syn_seller", password: "syn_password", authState: {} },
     claim: {
-      subOrderId: "12345678902",
+      subOrderId: "12345678902_1",
       orderNumber: "12345678902",
       trackingId: "AWB99887767",
       packetId: "PKT112234",
@@ -347,10 +336,8 @@ test("Scenario 3: Meesho Customer Return - Damaged Product (Intact packet, damag
     authenticated: true,
     route: "https://supplier.meesho.com/panel/v3/new/experience/syn-seller-slug/home",
     uploadedFiles: {},
-    ticketsBefore: [],
-    ticketRowsBefore: [],
     ticketAfterSubmit: "98765432103",
-    ticketRowsAfter: [["98765432103", "12345678903", "Open"]],
+    issueShown: "I have received damaged return",
     formSubmitted: false,
   }
 
@@ -362,7 +349,7 @@ test("Scenario 3: Meesho Customer Return - Damaged Product (Intact packet, damag
     portalUrl: "https://supplier.meesho.com",
     credentials: { username: "syn_seller", password: "syn_password", authState: {} },
     claim: {
-      subOrderId: "12345678903",
+      subOrderId: "12345678903_1",
       orderNumber: "12345678903",
       trackingId: "AWB99887768",
       packetId: "PKT112235",
@@ -383,7 +370,7 @@ test("Scenario 3: Meesho Customer Return - Damaged Product (Intact packet, damag
   fs.rmSync(workDir, { recursive: true, force: true })
 })
 
-test("Scenario 4: Meesho Courier Return - Wrong-Barcoded RTO (Courier Return tab & flyer ID)", async () => {
+test("Scenario 4: Meesho RTO - Wrong-Barcoded package (RTO issue & flyer ID)", async () => {
   const workDir = createTempDir("SYN-meesho-s4-")
   const imgFlyer = createDummyEvidenceFile(workDir, "flyer_barcode.jpg")
   const imgWaybill = createDummyEvidenceFile(workDir, "waybill.jpg")
@@ -399,10 +386,8 @@ test("Scenario 4: Meesho Courier Return - Wrong-Barcoded RTO (Courier Return tab
     authenticated: true,
     route: "https://supplier.meesho.com/panel/v3/new/experience/syn-seller-slug/home",
     uploadedFiles: {},
-    ticketsBefore: ["9900000005"],
-    ticketRowsBefore: [["9900000005", "OTHER_ORDER", "Open"]],
     ticketAfterSubmit: "98765432104",
-    ticketRowsAfter: [["98765432104", "12345678904", "Open"]],
+    issueShown: "I have received a wrong barcoded package in RTO",
     formSubmitted: false,
   }
 
@@ -414,7 +399,7 @@ test("Scenario 4: Meesho Courier Return - Wrong-Barcoded RTO (Courier Return tab
     portalUrl: "https://supplier.meesho.com",
     credentials: { username: "syn_seller", password: "syn_password", authState: {} },
     claim: {
-      subOrderId: "12345678904",
+      subOrderId: "12345678904_1",
       orderNumber: "12345678904",
       trackingId: "AWB99887769",
       packetId: "FL-998811",
@@ -441,7 +426,6 @@ test("Scenario 5: Meesho Session Expired - Headless claim detects expired sessio
     authenticated: false,
     route: "https://supplier.meesho.com/panel/v3/new/root/login",
     uploadedFiles: {},
-    ticketsBefore: [],
     formSubmitted: false,
   }
 
@@ -453,7 +437,7 @@ test("Scenario 5: Meesho Session Expired - Headless claim detects expired sessio
     portalUrl: "https://supplier.meesho.com",
     credentials: { username: "", password: "", authState: {} },
     claim: {
-      subOrderId: "12345678905",
+      subOrderId: "12345678905_1",
       orderNumber: "12345678905",
       marketplaceIssueCode: "wrong_return",
       packetState: "Intact",
@@ -479,8 +463,7 @@ test("Scenario 6: Meesho Duplicate Claim - an existing ticket for the order is r
     authenticated: true,
     route: "https://supplier.meesho.com/panel/v3/new/experience/syn-seller-slug/home",
     uploadedFiles: {},
-    ticketsBefore: ["98765432106"],
-    ticketRowsBefore: [["98765432106", "12345678906", "Open"]],
+    myTickets: [{ ticketId: "98765432106", issue: "I have received wrong return", status: "Issue Raised" }],
     formSubmitted: false,
   })
   const state = freshState()
@@ -493,7 +476,7 @@ test("Scenario 6: Meesho Duplicate Claim - an existing ticket for the order is r
     portalUrl: "https://supplier.meesho.com",
     credentials: { username: "syn_seller", password: "syn_password", authState: {} },
     claim: {
-      subOrderId: "12345678906",
+      subOrderId: "12345678906_1",
       orderNumber: "12345678906",
       trackingId: "AWB99887771",
       packetId: "PKT112238",
@@ -521,18 +504,14 @@ test("Scenario 6: Meesho Duplicate Claim - an existing ticket for the order is r
   assert.match(prepared.manualActionReason || "", /already shows ticket 98765432106/i)
   assert.equal(approvalState.formSubmitted, false)
 
-  // A sibling item's ticket (sub-order _1) shares the order's digits with this claim on _2: a person checks it, it is never recorded here.
-  const siblingState: BrowserFormState = { ...freshState(), ticketsBefore: ["123456789012"], ticketRowsBefore: [["123456789012", "SYN-900000000000000001_1", "Open"]] }
-  const sibling = await new MeeshoAutomation(
-    createSimulatedSupplierBrowser(siblingState, workDir),
-    { ...job, claim: { ...job.claim, subOrderId: "SYN-900000000000000001_2", orderNumber: "SYN-900000000000000001" } },
-    new Map(),
-    workDir,
-  ).execute("submit")
-  assert.equal(sibling.stage, "manual_intervention_required")
-  assert.equal(sibling.checkpoint, "duplicate_ticket_found")
-  assert.equal(sibling.marketplaceClaimId, undefined, "the sibling's ticket is not recorded on this claim")
-  assert.equal(siblingState.formSubmitted, false)
+  // This sub order's ticket under another issue: a person checks it, it is never recorded here and nothing is filed.
+  const otherIssueState: BrowserFormState = { ...freshState(), myTickets: [{ ticketId: "98765432107", issue: "Item/s are missing in my return", status: "Issue Raised" }] }
+  const otherIssue = await new MeeshoAutomation(createSimulatedSupplierBrowser(otherIssueState, workDir), job, new Map(), workDir).execute("submit")
+  assert.equal(otherIssue.stage, "manual_intervention_required")
+  assert.equal(otherIssue.checkpoint, "duplicate_ticket_found")
+  assert.match(otherIssue.manualActionReason || "", /ticket 98765432107 \(issue Item\/s are missing in my return\) for sub order 12345678906_1/)
+  assert.equal(otherIssue.marketplaceClaimId, undefined, "a ticket under another issue is not recorded on this claim")
+  assert.equal(otherIssueState.formSubmitted, false)
   fs.rmSync(workDir, { recursive: true, force: true })
 })
 
@@ -547,7 +526,6 @@ test("Scenario 7: Flipkart SPF Claim - one evidence photo is held for a person b
     authenticated: true,
     route: "https://seller.flipkart.com/index.html#dashboard/returnsV2",
     uploadedFiles: {},
-    ticketsBefore: [],
     formSubmitted: false,
   }
   const browser = createSimulatedSupplierBrowser(state, workDir)
@@ -589,7 +567,6 @@ test("Scenario 8: Myntra SPF Claim - a missing-items claim is held for a person 
     authenticated: true,
     route: "https://partners.myntrainfo.com/SPF",
     uploadedFiles: {},
-    ticketsBefore: [],
     formSubmitted: false,
   }
   const browser = createSimulatedSupplierBrowser(state, workDir)
