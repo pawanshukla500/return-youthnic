@@ -72,7 +72,7 @@ const BUCKET_INDEX: Record<string, number> = { SELLER_PENDING: 0, PROCESSING: 1,
 
 function fakeSellerHub(
   tmpDir: string,
-  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean; slowSafety?: boolean; lateKeystroke?: boolean; firstFindEmpty?: boolean } = {},
+  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean; slowSafety?: boolean; lateKeystroke?: boolean; firstFindEmpty?: boolean; spfMissing?: boolean; sessionEnds?: boolean } = {},
 ) {
   const page = {
     searched: "",
@@ -96,6 +96,7 @@ function fakeSellerHub(
     safetyReads: 0,
     elapsedMs: 0,
     formOpenedAtMs: 0,
+    loginChecks: 0,
   }
   const eligibleQty = opts.eligible === false ? 0 : opts.eligibleQty ?? 1
   const existing: ExistingClaim | null = opts.existingClaim ? { status: "PROCESSING", itemId: ITEM_ID, ...(opts.existingClaim === true ? {} : opts.existingClaim) } : null
@@ -136,7 +137,8 @@ function fakeSellerHub(
       // Like the live Seller Hub: a page change leaves an open claim panel (and its form) open.
     },
     async evaluate(script: string) {
-      if (script.includes("isPortalLoggedIn")) return true
+      // sessionEnds: signed in for the first check only, as when the session ends during a claim.
+      if (script.includes("isPortalLoggedIn")) return !opts.sessionEnds || page.loginChecks++ === 0
       if (script.includes('input[type="password"]')) return false
       if (script.includes("fk:search-applied")) return Boolean(page.searched) && !opts.searchNeverApplies
       if (script.includes("fk:close-panel")) {
@@ -209,7 +211,7 @@ function fakeSellerHub(
       }
       if (script.includes("Boolean(document.querySelector")) {
         // The SPF search box stays in the page behind an open panel, as on the live page.
-        if (script.includes("Search by Tracking ID")) return true
+        if (script.includes("Search by Tracking ID")) return !opts.spfMissing
         if (script.includes("Eg. FM")) return page.drawer
         if (script.includes("Describe the specific issue")) return page.form
         return true
@@ -320,13 +322,33 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     }
   })
 
-  it("never decides 'no claim yet' from an SPF search that did not settle on the tracking ID", async () => {
+  it("never decides 'no claim yet' from an SPF search that did not settle on the tracking ID, and tries again later", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-unsettled-"))
     const { browser, page } = fakeSellerHub(tmpDir, { searchNeverApplies: true })
-    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    // An auto-submit account's run is leased as a prepare run, which files through to Submit.
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
     assert.equal(result.checkpoint, "spf_search_unsettled")
+    assert.equal(result.stage, "failed", "the server queues it again with backoff")
     assert.equal(page.raiseClicks, 0, "no claim is started")
     assert.equal(page.submitted, false)
+
+    // An approved run holds the submitting lease, where the server reads a failure as "after Submit": it stops for a person.
+    const approved = await new FlipkartAutomation(fakeSellerHub(tmpDir, { searchNeverApplies: true }).browser, makeBundle({}, true), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(approved.checkpoint, "spf_search_unsettled")
+    assert.equal(approved.stage, "manual_intervention_required")
+    assert.match(String(approved.manualActionReason), /Retry this claim\.$/)
+  })
+
+  it("re-checks the login when the SPF page is unreadable: signed out waits for a login, signed in tries again later", async () => {
+    for (const sessionEnds of [true, false]) {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-unreadable-"))
+      const { browser, page } = fakeSellerHub(tmpDir, { spfMissing: true, sessionEnds })
+      const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
+      assert.equal(result.checkpoint, sessionEnds ? "login_required" : "spf_page_unreadable")
+      assert.equal(result.stage, sessionEnds ? "manual_intervention_required" : "failed")
+      assert.equal(result.loginRequired, sessionEnds ? true : undefined)
+      assert.equal(page.raiseClicks, 0, "no claim is started")
+    }
   })
 
   it("a late keystroke in the SPF search never hides a claim Flipkart already holds", async () => {
@@ -365,12 +387,13 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     assert.equal(page.submitted, false)
   })
 
-  it("stops for a person when an earlier claim panel will not close, and types nothing", async () => {
+  it("tries again later when an earlier claim panel will not close, and types nothing", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-stuck-"))
     const { browser, page } = fakeSellerHub(tmpDir, { stuckPanel: true })
     Object.assign(page, { drawer: true, packetFound: true, picked: true, form: true, description: "SYN-earlier claim" })
-    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
     assert.equal(result.checkpoint, "claim_panel_stuck")
+    assert.equal(result.stage, "failed")
     assert.equal(page.submitted, false)
     assert.equal(page.description, "SYN-earlier claim")
   })

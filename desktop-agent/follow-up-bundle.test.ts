@@ -31,6 +31,13 @@ describe("follow-up execution bundle", () => {
     assert.equal(withTracking.claim.trackingId, "SYN-FMPR0000000001")
   })
 
+  it("carries the saved login it is given, so an ended session can sign in again; none by default", () => {
+    assert.deepEqual(bundle.credentials, { username: "", password: "", authState: {} })
+    const withLogin = followUpExecutionBundle({ claimId: 42, marketplace: "Flipkart", accountName: "SYN", portalUrl: "", credentials: { username: "SYN-user", password: "SYN-pass" } })
+    assert.equal(withLogin.credentials.username, "SYN-user")
+    assert.equal(withLogin.credentials.password, "SYN-pass")
+  })
+
   it("carries no evidence, because a status check uploads nothing", () => {
     assert.deepEqual(bundle.evidenceFiles, [])
   })

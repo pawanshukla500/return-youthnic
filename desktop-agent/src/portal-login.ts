@@ -1,10 +1,14 @@
 import "./load-env.js"
+import crypto from "node:crypto"
+import fs from "node:fs"
+import path from "node:path"
 import { loadAgentConfig } from "./config.js"
 import { operatorAuthorization } from "./operator-session.js"
-import { openSupplierBrowser, resolveBrowserAdapterKind, type SupplierBrowserApi } from "./browser-adapter.js"
+import { CHALLENGE_STRUCTURE_SCRIPT, openSupplierBrowser, resolveBrowserAdapterKind, type SupplierBrowserApi } from "./browser-adapter.js"
 import { clearPanelHold, panelKeyForMarketplace } from "./panel-queue.js"
 import { clearSessionMarker, profileDirFor, readSessionSavedAt, supplierSessionDir, writeSessionMarker } from "./supplier-session.js"
 import { logger } from "./logger.js"
+import { writeSecretFile } from "./paths.js"
 
 export const PORTAL_CHANNELS = [
   { name: "Meesho" },
@@ -225,6 +229,112 @@ export async function ensureMeeshoAutoSubmit(): Promise<boolean> {
   }
 }
 
+/** How many times per panel the bot presses Log in on its own (a claim or a ticket check) in AUTO_LOGIN_WINDOW_MS. */
+const AUTO_LOGIN_MAX = 2
+export const AUTO_LOGIN_WINDOW_MS = 30 * 60_000
+// Time the portal gets to answer the bot's Log in click, even near the caller's own deadline.
+const LOGIN_SETTLE_MS = 20_000
+
+type AutoLoginLog = { attempts: number[]; refusedAt?: string; refusedKey?: string }
+
+// A fingerprint of the refused login, never the login itself: a password corrected since is still tried.
+function loginKey(login: { username: string; password: string }): string {
+  return crypto.createHash("sha256").update(`${login.username}\0${login.password}`).digest("hex")
+}
+
+/** Kept beside the panel's session marker (under AGENT_DATA_DIR), so a restart does not reset the limit. */
+function autoLoginLogPath(sessionDir: string): string {
+  return path.join(sessionDir, "return-app-auto-login.json")
+}
+
+function readAutoLoginLog(sessionDir: string): AutoLoginLog {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(autoLoginLogPath(sessionDir), "utf8")) as AutoLoginLog
+    return {
+      attempts: Array.isArray(parsed.attempts) ? parsed.attempts.filter((at) => typeof at === "number") : [],
+      ...(parsed.refusedAt ? { refusedAt: String(parsed.refusedAt) } : {}),
+      ...(parsed.refusedKey ? { refusedKey: String(parsed.refusedKey) } : {}),
+    }
+  } catch {
+    return { attempts: [] }
+  }
+}
+
+/**
+ * Null when the bot may press Log in on its own now (the attempt is recorded), otherwise why a person must log in:
+ * the portal refused this same login before, or the bot already tried AUTO_LOGIN_MAX times in the window.
+ */
+export function takeAutoLoginAttempt(
+  sessionDir: string,
+  marketplace: string,
+  login: { username: string; password: string },
+  now = Date.now(),
+): string | null {
+  const log = readAutoLoginLog(sessionDir)
+  if (log.refusedAt && log.refusedKey === loginKey(login)) {
+    return `${marketplace} refused the saved login at ${log.refusedAt}, so the bot does not try it again on its own. Correct it under Marketplace Logins and log in in the Browsers tab; the claim continues automatically.`
+  }
+  const recent = log.attempts.filter((at) => now - at < AUTO_LOGIN_WINDOW_MS)
+  if (recent.length >= AUTO_LOGIN_MAX) {
+    return `${marketplace} still asks for a login after the bot pressed Log in ${recent.length} times in 30 minutes. Log in in the Browsers tab; the claim continues automatically.`
+  }
+  writeSecretFile(autoLoginLogPath(sessionDir), JSON.stringify({ ...log, attempts: [...recent, now] }))
+  return null
+}
+
+function noteAutoLoginRefused(sessionDir: string, login: { username: string; password: string }): void {
+  writeSecretFile(autoLoginLogPath(sessionDir), JSON.stringify({ ...readAutoLoginLog(sessionDir), refusedAt: new Date().toISOString(), refusedKey: loginKey(login) }))
+}
+
+const LOGIN_USER_SELECTOR = 'input[name="emailOrPhone"], input[type="email"], input[name="username"], input[type="text"]'
+
+/** Marks the login form's Log in / Next / Continue button for the click and returns its label ("" when there is none). */
+export const MARK_LOGIN_BUTTON_SCRIPT = `/*ra:login-button*/(() => {
+  const labels = ['log in', 'login', 'sign in', 'signin', 'next', 'continue', 'submit', 'proceed'];
+  const label = (el) => String(el.innerText || el.value || el.textContent || '').trim().toLowerCase();
+  const usable = (el) => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0 && !el.disabled && el.getAttribute('aria-disabled') !== 'true'; };
+  const find = (root) => {
+    const buttons = Array.from(root.querySelectorAll('button, input[type="submit"], [role="button"]')).filter(usable);
+    return buttons.find((el) => labels.includes(label(el))) || buttons.find((el) => el.matches('button[type="submit"], input[type="submit"]')) || null;
+  };
+  // The nearest container of the visible login field that holds a login button: a Continue elsewhere on the page is not it.
+  let node = Array.from(document.querySelectorAll(${JSON.stringify(`input[type="password"], ${LOGIN_USER_SELECTOR}`)})).find(usable) || null;
+  let button = node ? null : find(document);
+  while (node && !button) { node = node.parentElement; button = node ? find(node) : null; }
+  if (!button) return '';
+  document.querySelectorAll('[data-return-app-login]').forEach((el) => el.removeAttribute('data-return-app-login'));
+  button.setAttribute('data-return-app-login', '1');
+  return label(button) || 'submit';
+})()`
+
+/** The portal's own refusal of the typed ID or password, word for word ("" when none is on screen). */
+export const REFUSED_LOGIN_SCRIPT = `/*ra:login-refused*/(() => {
+  const refused = /\\b(incorrect|invalid|wrong)\\b.{0,40}\\b(password|credentials|user ?name|e-?mail|phone)\\b|\\b(password|credentials)\\b.{0,30}\\b(incorrect|invalid|wrong|do(es)? not match)\\b|user does not exist|account (is |has been )?(locked|blocked)|please enter the correct/i;
+  for (const el of Array.from(document.querySelectorAll('body *'))) {
+    if (el.childElementCount > 2) continue;
+    const text = String(el.innerText || '').trim();
+    if (text.length < 5 || text.length > 200 || !refused.test(text)) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return text;
+  }
+  return '';
+})()`
+
+/** A captcha or one-time-code step by page structure, else by its words once the password form has gone ("" when none). */
+export const LOGIN_CHALLENGE_SCRIPT = `/*ra:login-challenge*/(() => {
+  const structure = ${CHALLENGE_STRUCTURE_SCRIPT};
+  if (structure) return structure;
+  // A login form still on screen is not a challenge, whatever its "Login with OTP" link says.
+  if (Array.from(document.querySelectorAll('input[type="password"]')).some((el) => el.getBoundingClientRect().width > 0)) return '';
+  const text = (document.body ? document.body.innerText : '').toLowerCase();
+  return ['verify you are human', 'enter the characters', 'enter otp', 'enter the otp', 'verification code', 'one-time pass', 'enter the code'].find((needle) => text.includes(needle)) || '';
+})()`
+
+async function evaluateText(browser: SupplierBrowserApi, script: string): Promise<string> {
+  const value = await browser.evaluate<unknown>(script).catch(() => "")
+  return typeof value === "string" ? value.trim() : ""
+}
+
 export async function completePortalLogin(
   browser: SupplierBrowserApi,
   input: {
@@ -252,18 +362,51 @@ export async function completePortalLogin(
 
   let typedUser = false
   let typedPassword = false
+  let clicked = false
   let announcedOtp = false
   let shownManualPrompt = false
   const startedAt = Date.now()
-  const deadline = startedAt + (input.waitMs ?? 180000)
+  let deadline = startedAt + (input.waitMs ?? 180000)
   const meesho = input.marketplace.toLowerCase().includes("meesho")
+  // A claim or ticket check runs with nobody watching, so its Log in clicks are limited; Test Login and Connect are not.
+  const unattended = Boolean(input.failFastOnManualPrompt)
+
+  const show = async (): Promise<void> => {
+    if (shownManualPrompt) return
+    shownManualPrompt = true
+    await browser.showForManualStep?.()
+  }
+  const hold = async (message: string): Promise<{ ok: boolean; loginRequired: boolean; message: string }> => {
+    clearSessionMarker(resolvedSessionDir)
+    await show()
+    return { ok: false, loginRequired: true, message }
+  }
+  // A captcha or code on screen: an unattended run holds for a person; Test Login shows the browser and waits ("wait").
+  const meetChallenge = async (): Promise<{ ok: boolean; loginRequired: boolean; message: string } | "wait" | null> => {
+    const challenge = await evaluateText(browser, LOGIN_CHALLENGE_SCRIPT)
+    if (!challenge) return null
+    if (!announcedOtp) {
+      announcedOtp = true
+      logger.info(`${input.marketplace} is asking for a ${challenge}. Type it in the supplier browser window. This app will save the cookies when the supplier panel opens.`)
+    }
+    if (unattended) {
+      return hold(`${input.marketplace} asks for verification (${challenge}). Finish the login in the Browsers tab and the claim will continue automatically.`)
+    }
+    await show()
+    await browser.delay(2500)
+    return "wait"
+  }
+  const signedIn = (): { ok: boolean; message: string } => {
+    writeSessionMarker(resolvedSessionDir, input.marketplace)
+    // A login that opened the panel ends an earlier refusal: the next expiry may try the saved login again.
+    const log = readAutoLoginLog(resolvedSessionDir)
+    if (log.refusedAt) writeSecretFile(autoLoginLogPath(resolvedSessionDir), JSON.stringify({ attempts: log.attempts }))
+    logger.info(`${input.marketplace} login saved in the browser profile on this PC.`)
+    return { ok: true, message: `${input.marketplace} is signed in and the cookies are saved on this PC.` }
+  }
 
   while (Date.now() < deadline) {
-    if (await loggedIn(browser, input.marketplace)) {
-      writeSessionMarker(resolvedSessionDir, input.marketplace)
-      logger.info(`${input.marketplace} login saved in the browser profile on this PC.`)
-      return { ok: true, message: `${input.marketplace} is signed in and the cookies are saved on this PC.` }
-    }
+    if (await loggedIn(browser, input.marketplace)) return signedIn()
 
     if (meesho) {
       const landing = await browser.evaluate<boolean>(`Boolean(document.querySelector('#loginbutton, a[href*="/login"]'))`)
@@ -278,19 +421,20 @@ export async function completePortalLogin(
       }
     }
 
-    if (await loggedIn(browser, input.marketplace)) {
-      writeSessionMarker(resolvedSessionDir, input.marketplace)
-      logger.info(`${input.marketplace} login saved in the browser profile on this PC.`)
-      return { ok: true, message: `${input.marketplace} is signed in and the cookies are saved on this PC.` }
+    if (await loggedIn(browser, input.marketplace)) return signedIn()
+
+    if (clicked) {
+      const refused = await evaluateText(browser, REFUSED_LOGIN_SCRIPT)
+      if (refused) {
+        noteAutoLoginRefused(resolvedSessionDir, { username, password })
+        logger.warn(`${input.marketplace} refused the saved login: ${refused}`)
+        return hold(`${input.marketplace} refused the saved ID or password ("${refused.slice(0, 120)}"). Correct it under Marketplace Logins and log in in the Browsers tab; the bot does not try this login again on its own.`)
+      }
     }
 
-    // Fill-only login: the bot types the saved ID and password, and a person clicks Log in (and enters any code).
-    // An automated login click is what supplier portals answer with captcha and bot checks, so it is never made.
-    // Two-step logins (ID, then Next, then password) get the ID first and the password once the person clicks Next.
+    // Two-step logins (ID, Next, then the password) get the ID, the Next click, then the password and Log in.
     const hasPasswordBox = await browser.evaluate<boolean>(`Boolean(document.querySelector('input[type="password"], input[name="password"]'))`)
-    const userSelector = meesho
-      ? 'input[name="emailOrPhone"]'
-      : 'input[name="emailOrPhone"], input[type="email"], input[name="username"], input[type="text"]'
+    const userSelector = meesho ? 'input[name="emailOrPhone"]' : LOGIN_USER_SELECTOR
     const hasUserBox = !typedUser && username && password
       ? await browser.evaluate<boolean>(`Boolean(document.querySelector(${JSON.stringify(userSelector)}))`).catch(() => false)
       : false
@@ -304,55 +448,42 @@ export async function completePortalLogin(
       typedPassword = await browser.humanType('input[type="password"], input[name="password"]', password)
       filledNow = typedPassword
     } else if (!typedUser && !hasPasswordBox && hasUserBox) {
-      logger.info(`Filling the saved ${input.marketplace} bot ID; the password is filled after Next is clicked.`)
+      logger.info(`Filling the saved ${input.marketplace} bot ID; the password follows once Next is clicked.`)
       typedUser = await browser.humanType(userSelector, username)
       filledNow = typedUser
     }
     if (filledNow) {
-      if (!shownManualPrompt) {
-        shownManualPrompt = true
-        await browser.showForManualStep?.()
+      await browser.delay(600)
+      // Checked after the fill, so a captcha beside the form never stops the saved login being typed for the person.
+      const challengeStep = await meetChallenge()
+      if (challengeStep === "wait") continue
+      if (challengeStep) return challengeStep
+      const button = await evaluateText(browser, MARK_LOGIN_BUTTON_SCRIPT)
+      const refusal = button && unattended && !clicked ? takeAutoLoginAttempt(resolvedSessionDir, input.marketplace, { username, password }) : null
+      if (!button || refusal) {
+        const fallback = typedPassword
+          ? `${input.marketplace} needs a login: the saved ID and password are filled in. Click Log in in the Browsers tab (and enter any code); the claim continues automatically.`
+          : `${input.marketplace} needs a login: the saved ID is filled in. In the Browsers tab click Next, type the password and click Log in; the claim continues automatically.`
+        if (unattended) return hold(refusal || fallback)
+        logger.info(`${input.marketplace}: the saved login is filled in. Click ${typedPassword ? "Log in" : "Next"} in the supplier window; the cookies are saved once the panel opens.`)
+        await show()
+        await browser.delay(2500)
+        continue
       }
-      if (input.failFastOnManualPrompt) {
-        clearSessionMarker(resolvedSessionDir)
-        return {
-          ok: false,
-          loginRequired: true,
-          message: typedPassword
-            ? `${input.marketplace} needs a login: the saved ID and password are filled in. Click Log in in the Browsers tab (and enter any code); the claim continues automatically.`
-            : `${input.marketplace} needs a login: the saved ID is filled in. In the Browsers tab click Next, type the password and click Log in; the claim continues automatically.`,
-        }
-      }
-      logger.info(`${input.marketplace}: the saved login is filled in. Click ${typedPassword ? "Log in" : "Next"} in the supplier window; the cookies are saved once the panel opens.`)
+      await browser.humanClick('[data-return-app-login="1"]')
+      clicked = true
+      logger.info(`${input.marketplace}: pressed "${button}" with the saved login.`)
+      deadline = Math.max(deadline, Date.now() + LOGIN_SETTLE_MS)
       await browser.delay(2500)
       continue
     }
 
-    const challenge = await browser.detectCaptchaOrOtp()
-    if (challenge.challengeDetected) {
-      if (!announcedOtp) {
-        announcedOtp = true
-        logger.info(`${input.marketplace} is asking for a code. Type it in the supplier browser window. This app will save the cookies when the supplier panel opens.`)
-      }
-      if (!shownManualPrompt) {
-        shownManualPrompt = true
-        await browser.showForManualStep?.()
-      }
-      if (input.failFastOnManualPrompt) {
-        clearSessionMarker(resolvedSessionDir)
-        return {
-          ok: false,
-          loginRequired: true,
-          message: `${input.marketplace} session expired and asks for verification. Log in inside the Browsers tab and the claim will continue automatically.`,
-        }
-      }
-    }
+    const challengeStep = await meetChallenge()
+    if (challengeStep === "wait") continue
+    if (challengeStep) return challengeStep
 
     if (!username || !password) {
-      if (!shownManualPrompt) {
-        shownManualPrompt = true
-        await browser.showForManualStep?.()
-      }
+      await show()
       if (input.failFastOnManualPrompt && Date.now() - startedAt >= 3500) {
         clearSessionMarker(resolvedSessionDir)
         return {
@@ -384,9 +515,11 @@ export async function completePortalLogin(
   return {
     ok: false,
     loginRequired: true,
-    message: typedPassword || typedUser
-      ? `${input.marketplace} did not finish signing in. The saved login was filled in; click Log in in the supplier browser window so the cookies can be saved.`
-      : `${input.marketplace} did not finish signing in. Open the login page in the supplier browser window and sign in so the cookies can be saved.`,
+    message: clicked
+      ? `${input.marketplace} did not open its panel after the bot pressed Log in with the saved login. Finish the login in the Browsers tab; the claim continues automatically.`
+      : typedPassword || typedUser
+        ? `${input.marketplace} did not finish signing in. The saved login was filled in; click Log in in the supplier browser window so the cookies can be saved.`
+        : `${input.marketplace} did not finish signing in. Open the login page in the supplier browser window and sign in so the cookies can be saved.`,
   }
 }
 

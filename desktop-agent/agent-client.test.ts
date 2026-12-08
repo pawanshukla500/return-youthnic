@@ -1,0 +1,171 @@
+import { afterEach, beforeEach, describe, it } from "node:test"
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
+
+// Registration saves the issued key under AGENT_DATA_DIR: keep it in a temp folder, never the real profile.
+process.env.AGENT_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-agent-client-"))
+
+const { AgentBackendClient, scrubLocalPaths, setHeartbeatJob } = await import("./src/agent-client.ts")
+const { markPanelResult, resetPanelRuntime } = await import("./src/panel-queue.ts")
+
+type Call = { url: string; method: string; headers: Record<string, string>; body: any }
+const realFetch = globalThis.fetch
+let calls: Call[] = []
+
+/** Answers each request with the first matching route; a thrown Error stands for a network failure. */
+function serve(routes: Array<[RegExp, (call: Call) => Response | Error]>): void {
+  globalThis.fetch = (async (input: string | URL, init: RequestInit = {}) => {
+    const call: Call = {
+      url: String(input),
+      method: String(init.method || "GET"),
+      headers: Object.fromEntries(new Headers(init.headers).entries()),
+      body: typeof init.body === "string" ? JSON.parse(init.body) : null,
+    }
+    calls.push(call)
+    const route = routes.find(([pattern]) => pattern.test(call.url))
+    const answer = route ? route[1](call) : new Response("SYN-not-found", { status: 404 })
+    if (answer instanceof Error) throw answer
+    return answer
+  }) as typeof fetch
+}
+
+const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-agent-client-work-"))
+const client = () =>
+  new AgentBackendClient({
+    agentUuid: "SYN-agent",
+    agentName: "SYN-agent",
+    backendUrl: "http://127.0.0.1:1",
+    apiKey: "SYN-key",
+    pollIntervalMs: 1000,
+    heartbeatIntervalMs: 1000,
+    followUpCheckIntervalMs: 1000,
+    browserMode: "headless",
+    browserPath: "",
+    userDataDir: path.join(workDir, "browser-profiles"),
+    workDir,
+    logLevel: "error",
+  })
+const registered = (): [RegExp, () => Response] => [/\/agent\/register$/, () => Response.json({ agentId: 1, apiKey: "SYN-key", authorized: true })]
+
+beforeEach(() => {
+  calls = []
+  resetPanelRuntime()
+  setHeartbeatJob(null)
+})
+afterEach(() => {
+  globalThis.fetch = realFetch
+})
+
+describe("heartbeat (contract C1)", () => {
+  it("sends the job being filed, every panel without its folder, and the build", async () => {
+    serve([registered(), [/\/agent\/heartbeat$/, () => Response.json({ ok: true })]])
+    markPanelResult("flipkart", "failed", "ENOENT: open 'C:\\Users\\SYN\\evidence-cache\\claim-9\\photo.jpg'")
+    const agent = client()
+    setHeartbeatJob({ activeJobId: 7, marketplace: "Flipkart" })
+    await agent.sendHeartbeat("busy")
+    const busy = calls.find((call) => call.url.endsWith("/heartbeat"))!.body.currentTaskInfo
+    assert.equal(busy.status, "busy")
+    assert.equal(busy.activeJobId, 7)
+    assert.equal(busy.marketplace, "Flipkart")
+    assert.equal(typeof busy.version, "string")
+    assert.equal(busy.panels.length, 6)
+    assert.deepEqual(Object.keys(busy.panels[0]).sort(), ["automated", "consecutiveErrors", "key", "lastResult", "lastResultAt", "name", "reloginRequired", "sessionSavedAt", "state"])
+    const flipkart = busy.panels.find((panel: { key: string }) => panel.key === "flipkart")
+    assert.equal(flipkart.lastResult, "ENOENT: open '[local path]'")
+    assert.equal(flipkart.consecutiveErrors, 1)
+    assert.equal(JSON.stringify(busy).includes(workDir), false, "no local folder leaves this PC")
+
+    calls = []
+    setHeartbeatJob(null)
+    await agent.sendHeartbeat("online", { uptime: 5 })
+    const idle = calls.find((call) => call.url.endsWith("/heartbeat"))!.body.currentTaskInfo
+    assert.equal(idle.status, "idle")
+    assert.equal(idle.uptime, 5)
+    assert.equal("activeJobId" in idle, false)
+    assert.equal("marketplace" in idle, false)
+  })
+
+  it("reports a failed job poll as lastError until a poll gets through", async () => {
+    let pollStatus = 503
+    serve([
+      registered(),
+      [/\/agent\/heartbeat$/, () => Response.json({ ok: true })],
+      [/\/agent\/poll\?/, () => (pollStatus === 200 ? Response.json({ hasJob: false }) : new Response("SYN-down", { status: pollStatus }))],
+    ])
+    const agent = client()
+    await agent.pollJob()
+    await agent.sendHeartbeat("online")
+    const failed = calls.filter((call) => call.url.endsWith("/heartbeat")).at(-1)!.body.currentTaskInfo
+    assert.match(failed.lastError.message, /HTTP 503/)
+    assert.ok(!Number.isNaN(Date.parse(failed.lastError.at)))
+
+    pollStatus = 200
+    await agent.pollJob()
+    await agent.sendHeartbeat("online")
+    assert.equal("lastError" in calls.filter((call) => call.url.endsWith("/heartbeat")).at(-1)!.body.currentTaskInfo, false)
+  })
+
+  it("replaces local paths only where a path starts, never inside a web address", () => {
+    assert.equal(scrubLocalPaths("Saved /home/syn/.taskflow-claim-agent/x.png and \\\\pc\\share\\y"), "Saved [local path] and [local path]")
+    assert.equal(scrubLocalPaths("Filed · ref SYN-123 at https://seller.flipkart.com/tmp/spf"), "Filed · ref SYN-123 at https://seller.flipkart.com/tmp/spf")
+  })
+
+  it("replaces a path with a space in the Windows profile folder whole, quoted or in the home folder", () => {
+    const spaced = "C:\\Users\\SYN User\\.taskflow-claim-agent\\work\\claim-9\\photo.jpg"
+    assert.equal(scrubLocalPaths(`ENOENT: no such file or directory, open '${spaced}'`), "ENOENT: no such file or directory, open '[local path]'")
+    const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE }
+    process.env.HOME = process.env.USERPROFILE = "C:\\Users\\SYN User"
+    try {
+      assert.equal(scrubLocalPaths(`stat ${spaced} failed`), "stat [local path] failed")
+    } finally {
+      for (const [key, value] of Object.entries(saved)) value === undefined ? delete process.env[key] : (process.env[key] = value)
+    }
+  })
+})
+
+describe("evidence download (contract C4)", () => {
+  const file = { id: 11, fieldKey: "photo", fieldType: "image", originalFilename: "SYN-photo.jpg", mimeType: "image/jpeg", sizeBytes: 9, contentHash: "", storageObjectPath: "SYN" }
+
+  it("uses the agent's route for the leased job", async () => {
+    serve([[/\/api\/automation\/jobs\/5\/media\/11$/, () => new Response("SYN-bytes")]])
+    const saved = await client().downloadEvidenceFiles(91, [file], 5)
+    assert.equal(fs.readFileSync(saved.get("photo")![0], "utf8"), "SYN-bytes")
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].headers["x-agent-key"], "SYN-key")
+  })
+
+  it("falls back to the operator route when the server has no agent route", async () => {
+    serve([
+      [/\/api\/automation\/jobs\/5\/media\/11$/, () => new Response("SYN-none", { status: 404 })],
+      [/\/api\/claims\/92\/media\/11$/, () => new Response("SYN-bytes")],
+    ])
+    const saved = await client().downloadEvidenceFiles(92, [file], 5)
+    assert.equal(fs.readFileSync(saved.get("photo")![0], "utf8"), "SYN-bytes")
+    assert.deepEqual(calls.map((call) => new URL(call.url).pathname), ["/api/automation/jobs/5/media/11", "/api/claims/92/media/11"])
+  })
+})
+
+describe("completeJob", () => {
+  const ticket = { marketplaceClaimId: "SYN-TICKET-1" }
+
+  it("tries again after a network error or a 5xx, sending the same ticket", async () => {
+    const answers: Array<Response | Error> = [new Error("SYN network down"), new Response("SYN", { status: 502 }), Response.json({ ok: true })]
+    serve([[/\/complete$/, () => answers.shift()!]])
+    await client().completeJob(5, ticket, [0, 0, 0])
+    assert.equal(calls.length, 3)
+    assert.ok(calls.every((call) => call.body.marketplaceClaimId === "SYN-TICKET-1"))
+  })
+
+  it("gives up after three retries, and at once on a 4xx", async () => {
+    serve([[/\/complete$/, () => new Response("SYN", { status: 503 })]])
+    await assert.rejects(client().completeJob(5, ticket, [0, 0, 0]), /HTTP 503/)
+    assert.equal(calls.length, 4)
+
+    calls = []
+    serve([[/\/complete$/, () => new Response("SYN", { status: 409 })]])
+    await assert.rejects(client().completeJob(5, ticket, [0, 0, 0]), /HTTP 409/)
+    assert.equal(calls.length, 1)
+  })
+})

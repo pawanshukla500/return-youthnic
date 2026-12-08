@@ -7,10 +7,59 @@ import { pipeline } from "node:stream/promises"
 import { loadAgentConfig, saveAgentConfig, type AgentConfig } from "./config.js"
 import { operatorAuthorization } from "./operator-session.js"
 import { logger } from "./logger.js"
+import { getPanelStatuses } from "./panel-queue.js"
 import type { DecisionPost, PendingBatch } from "./claim-agent/worker.js"
 
 
 const appVersion = (): string => process.env.RETURN_APP_VERSION || process.env.npm_package_version || "1.1.0"
+
+// Heartbeat state kept between heartbeats (contract C1): the job being filed now, and the last agent-level failure.
+let heartbeatJob: { activeJobId: number; marketplace: string } | null = null
+let lastAgentError: { message: string; at: string } | null = null
+
+/** The job the worker is filing now (null when it settles); every heartbeat reports it until then. */
+export function setHeartbeatJob(job: { activeJobId: number; marketplace: string } | null): void {
+  heartbeatJob = job
+}
+
+/** Records an agent-level failure (registration, job poll, waiting for sign-in) for the dashboard; a good poll clears it. */
+export function noteAgentError(message: string): void {
+  lastAgentError = { message: scrubLocalPaths(message), at: new Date().toISOString() }
+}
+
+/** Heartbeats leave this PC: a local file path in a panel's last result is replaced, never sent. */
+export function scrubLocalPaths(text: string): string {
+  const home = os.homedir()
+  // A Windows profile folder may hold a space ("SYN User"), so the home folder and quoted paths are replaced whole first.
+  if (home.length > 3) text = text.replace(new RegExp(`${home.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^\\s'"<>)]*`, "g"), "[local path]")
+  text = text.replace(/(['"])(?:[A-Za-z]:[\\/]|\\\\|\/(?:home|Users|tmp|var|root|opt|mnt|private)\/)[^'"]*\1/g, "$1[local path]$1")
+  // Only where a path starts (line start, space, quote, bracket), so a URL such as https://host/tmp/x is left alone.
+  return text.replace(/(?<=^|[\s'"(])(?:[A-Za-z]:[\\/]|\\\\|\/(?:home|Users|tmp|var|root|opt|mnt|private)\/)[^\s'"<>)]*/g, "[local path]")
+}
+
+/** The heartbeat's currentTaskInfo (contract C1): no profile folder, local path or secret ever goes in it. */
+function heartbeatTaskInfo(userDataDir: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return {
+    ...extra,
+    status: heartbeatJob ? "busy" : "idle",
+    version: appVersion(),
+    ...(heartbeatJob || {}),
+    panels: getPanelStatuses(userDataDir).map((panel) => ({
+      key: panel.key,
+      name: panel.name,
+      automated: panel.automated,
+      state: panel.state,
+      reloginRequired: panel.reloginRequired,
+      sessionSavedAt: panel.sessionSavedAt,
+      lastResult: panel.lastResult === null ? null : scrubLocalPaths(panel.lastResult),
+      lastResultAt: panel.lastResultAt,
+      consecutiveErrors: panel.consecutiveErrors,
+    })),
+    ...(lastAgentError ? { lastError: lastAgentError } : {}),
+  }
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 export type JobPollResult = {
   hasJob: boolean
@@ -160,6 +209,7 @@ export class AgentBackendClient {
 
       if (!res.ok) {
         logger.error(`Agent registration failed with status ${res.status}: ${await res.text()}`)
+        noteAgentError(`Agent registration failed (HTTP ${res.status}).`)
         this.isRegistered = false
         return false
       }
@@ -174,6 +224,7 @@ export class AgentBackendClient {
       return true
     } catch (err) {
       this.isRegistered = false
+      noteAgentError("Agent registration failed: the Return App server could not be reached.")
       logger.error("Failed to connect to backend during registration:", err)
       return false
     }
@@ -197,7 +248,7 @@ export class AgentBackendClient {
           agentUuid: this.config.agentUuid,
           status,
           // The agent row keeps the version it registered with; this shows which build is running now.
-          currentTaskInfo: { ...taskInfo, version: appVersion() },
+          currentTaskInfo: heartbeatTaskInfo(this.config.userDataDir, taskInfo),
         }),
       }, 10_000)
       if (res.status === 401 || res.status === 404) {
@@ -227,8 +278,10 @@ export class AgentBackendClient {
         if (res.status === 401 || res.status === 404) {
           this.isRegistered = false
         }
+        noteAgentError(`The job poll answered HTTP ${res.status}.`)
         return { hasJob: false }
       }
+      lastAgentError = null
       return (await res.json()) as JobPollResult
     } catch (err) {
       logger.debug("Poll job check failed:", err)
@@ -425,7 +478,7 @@ export class AgentBackendClient {
     }
   }
 
-  async downloadEvidenceFiles(claimId: number, files: JobExecutionBundle["evidenceFiles"]): Promise<Map<string, string[]>> {
+  async downloadEvidenceFiles(claimId: number, files: JobExecutionBundle["evidenceFiles"], jobId?: number): Promise<Map<string, string[]>> {
     const downloadedMap = new Map<string, string[]>()
     const claimDir = path.join(this.config.workDir, `claim-${claimId}`)
     await fs.promises.mkdir(claimDir, { recursive: true })
@@ -447,12 +500,21 @@ export class AgentBackendClient {
         await fs.promises.rm(partialPath, { force: true }).catch(() => undefined)
 
         try {
-          const mediaUrl = `${this.config.backendUrl}/api/claims/${claimId}/media/${f.id}`
           logger.info(`Downloading evidence file in parallel: ${f.fieldKey} (${f.originalFilename})...`)
-          const headers: Record<string, string> = { "X-Agent-UUID": this.config.agentUuid }
-          const authorization = operatorAuthorization()
-          if (authorization) headers.Authorization = authorization
-          const res = await this.fetchWithTimeout(mediaUrl, { headers }, 90_000)
+          // The agent's own route for the job it leased; a server without it (404/405) gets the operator route.
+          let res = jobId
+            ? await this.fetchWithTimeout(
+                `${this.config.backendUrl}/api/automation/jobs/${jobId}/media/${f.id}`,
+                { headers: { "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey } },
+                90_000,
+              )
+            : null
+          if (!res || res.status === 404 || res.status === 405) {
+            const headers: Record<string, string> = { "X-Agent-UUID": this.config.agentUuid }
+            const authorization = operatorAuthorization()
+            if (authorization) headers.Authorization = authorization
+            res = await this.fetchWithTimeout(`${this.config.backendUrl}/api/claims/${claimId}/media/${f.id}`, { headers }, 90_000)
+          }
 
           if (res.ok && res.body) {
             await pipeline(Readable.fromWeb(res.body as any), fs.createWriteStream(partialPath))
@@ -567,19 +629,41 @@ export class AgentBackendClient {
     }
   }
 
-  async completeJob(jobId: number, data: { marketplaceClaimId: string; screenshotPath?: string; notes?: string }): Promise<void> {
-    try {
-      const url = `${this.config.backendUrl}/api/automation/jobs/${jobId}/complete`
-      const res = await this.fetchWithTimeout(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey },
-        body: JSON.stringify(data),
-      })
-      if (!res.ok) throw new Error(`Completion update failed with HTTP ${res.status}.`)
-      logger.info(`Job #${jobId} reported as COMPLETED (Marketplace Ref: ${data.marketplaceClaimId}).`)
-    } catch (err) {
-      logger.error("Failed to report job completion:", err)
-      throw err
+  /**
+   * Records the filed ticket. A network error or a 5xx is tried again with backoff (the server ignores a replay of the
+   * same ticket); a 4xx is final. Throws when it never got through, so the caller hands the ticket to a person.
+   */
+  async completeJob(
+    jobId: number,
+    data: { marketplaceClaimId: string; screenshotPath?: string; notes?: string },
+    retryDelaysMs: readonly number[] = [2000, 5000, 10000],
+  ): Promise<void> {
+    const url = `${this.config.backendUrl}/api/automation/jobs/${jobId}/complete`
+    for (let attempt = 0; ; attempt++) {
+      let failure: Error
+      let status = 0
+      try {
+        const res = await this.fetchWithTimeout(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey },
+          body: JSON.stringify(data),
+        })
+        if (res.ok) {
+          logger.info(`Job #${jobId} reported as COMPLETED (Marketplace Ref: ${data.marketplaceClaimId}).`)
+          return
+        }
+        status = res.status
+        failure = new Error(`Completion update failed with HTTP ${res.status}.`)
+      } catch (err) {
+        failure = err instanceof Error ? err : new Error(String(err))
+      }
+      // A 4xx is the server's answer, not a lost request: sending it again would not change it.
+      if ((status > 0 && status < 500) || attempt >= retryDelaysMs.length) {
+        logger.error(`Failed to report job completion after ${attempt + 1} tries:`, failure)
+        throw failure
+      }
+      logger.warn(`Job #${jobId} completion did not reach the server (${failure.message}); trying again.`)
+      await sleep(retryDelaysMs[attempt])
     }
   }
 

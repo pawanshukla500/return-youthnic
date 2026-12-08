@@ -5,7 +5,7 @@
 //   3. Meesho Customer Return: Damaged Product (Intact packet, damage photo, unboxing video, ticket extraction)
 //   4. Meesho Courier Return: Wrong-Barcoded RTO (Courier Return tab, flyer barcode fill, ticket extraction)
 //   5. Meesho Session Expired: Headless automatic claim detects expired session -> fail fast with loginRequired: true
-//   6. Meesho Duplicate Claim: Support ticket pre-check detects existing order ticket -> duplicate_ticket_found abort
+//   6. Meesho Duplicate Claim: Support ticket pre-check finds this order's ticket -> recorded (ticket_recovered), never refiled
 //   7. Flipkart SPF Claim: Wrong Return (Returns search, eligibility check, multi-file evidence upload, IN... Incident ID extraction)
 //   8. Myntra SPF Claim: Missing Items / Tag Loop (Isolated account session, services navigation, MYN-SPF-... extraction)
 
@@ -473,16 +473,17 @@ test("Scenario 5: Meesho Session Expired - Headless claim detects expired sessio
   fs.rmSync(workDir, { recursive: true, force: true })
 })
 
-test("Scenario 6: Meesho Duplicate Claim - Support ticket pre-check detects existing order ticket", async () => {
+test("Scenario 6: Meesho Duplicate Claim - an existing ticket for the order is recorded, never filed again", async () => {
   const workDir = createTempDir("SYN-meesho-s6-")
-  const state: BrowserFormState = {
+  const freshState = (): BrowserFormState => ({
     authenticated: true,
     route: "https://supplier.meesho.com/panel/v3/new/experience/syn-seller-slug/home",
     uploadedFiles: {},
     ticketsBefore: ["98765432106"],
     ticketRowsBefore: [["98765432106", "12345678906", "Open"]],
     formSubmitted: false,
-  }
+  })
+  const state = freshState()
 
   const browser = createSimulatedSupplierBrowser(state, workDir)
   const job = buildTestJob({
@@ -506,10 +507,32 @@ test("Scenario 6: Meesho Duplicate Claim - Support ticket pre-check detects exis
   const automation = new MeeshoAutomation(browser, job, new Map(), workDir)
   const result = await automation.execute("submit")
 
-  assert.equal(result.success, false)
-  assert.equal(result.stage, "manual_intervention_required")
-  assert.equal(result.checkpoint, "duplicate_ticket_found")
-  assert.match(result.manualActionReason || "", /already shows ticket 98765432106/i)
+  assert.equal(result.success, true)
+  assert.equal(result.stage, "completed")
+  assert.equal(result.checkpoint, "ticket_recovered")
+  assert.equal(result.marketplaceClaimId, "98765432106")
+  assert.equal(state.formSubmitted, false, "no second ticket is filed")
+
+  // An account that needs approval records the ticket only from an approved run: its prepare run hands it to a person.
+  const approvalState = freshState()
+  const prepared = await new MeeshoAutomation(createSimulatedSupplierBrowser(approvalState, workDir), { ...job, requireApprovalBeforeSubmit: true }, new Map(), workDir).execute("prepare")
+  assert.equal(prepared.stage, "manual_intervention_required")
+  assert.equal(prepared.checkpoint, "duplicate_ticket_found")
+  assert.match(prepared.manualActionReason || "", /already shows ticket 98765432106/i)
+  assert.equal(approvalState.formSubmitted, false)
+
+  // A sibling item's ticket (sub-order _1) shares the order's digits with this claim on _2: a person checks it, it is never recorded here.
+  const siblingState: BrowserFormState = { ...freshState(), ticketsBefore: ["123456789012"], ticketRowsBefore: [["123456789012", "SYN-900000000000000001_1", "Open"]] }
+  const sibling = await new MeeshoAutomation(
+    createSimulatedSupplierBrowser(siblingState, workDir),
+    { ...job, claim: { ...job.claim, subOrderId: "SYN-900000000000000001_2", orderNumber: "SYN-900000000000000001" } },
+    new Map(),
+    workDir,
+  ).execute("submit")
+  assert.equal(sibling.stage, "manual_intervention_required")
+  assert.equal(sibling.checkpoint, "duplicate_ticket_found")
+  assert.equal(sibling.marketplaceClaimId, undefined, "the sibling's ticket is not recorded on this claim")
+  assert.equal(siblingState.formSubmitted, false)
   fs.rmSync(workDir, { recursive: true, force: true })
 })
 

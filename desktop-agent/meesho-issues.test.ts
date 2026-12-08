@@ -18,6 +18,7 @@ import {
   resolveMeeshoIssueLabel,
   resolveMeeshoPacketLabel,
   resolveMeeshoUploadField,
+  ticketRowNamesSubOrder,
   summarizeMeeshoUploadFailures,
   validateMeeshoVideoForUpload,
 } from "./src/marketplaces/meesho.js"
@@ -175,6 +176,14 @@ describe("Meesho already-filed check", () => {
     const rows = [["Ticket 900000000201", "Sub Order 123490000001567890_1", "Resolved"]]
     assert.equal(findExistingTicketForOrder(rows, ["SYN-SUB-NEW", "90000001"]), null)
     assert.equal(findExistingTicketForOrder(rows, ["123490000001567890_1"]), "900000000201")
+  })
+
+  it("counts a ticket row as this claim's only when it names the exact sub-order, suffix included", () => {
+    const rows = [["Ticket 900000000101", "Sub Order 900000000000000001_10", "Open"]]
+    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", "900000000000000001_10"), true)
+    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", "900000000000000001_1"), false, "_1 is not _10")
+    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", "900000000000000001_2"), false, "a sibling item")
+    assert.equal(ticketRowNamesSubOrder(rows, "900000000101", ""), false)
   })
 })
 

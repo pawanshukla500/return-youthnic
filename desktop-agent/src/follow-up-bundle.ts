@@ -20,6 +20,8 @@ export function followUpExecutionBundle(input: {
   portalUrl: string
   /** The claim's tracking ID: Flipkart reads a ticket recorded as an Incident ID by it. Servers before 1.3.51 send none. */
   trackingId?: string
+  /** The saved login from the latest filing for this panel (held in memory only), so an ended session can sign in again. */
+  credentials?: { username: string; password: string }
 }): JobExecutionBundle {
   return {
     jobId: 0,
@@ -29,7 +31,7 @@ export function followUpExecutionBundle(input: {
     marketplace: input.marketplace,
     accountName: input.accountName,
     portalUrl: input.portalUrl,
-    credentials: { username: "", password: "", authState: {} },
+    credentials: { username: input.credentials?.username || "", password: input.credentials?.password || "", authState: {} },
     automationMode: "follow_up",
     requireApprovalBeforeSubmit: false,
     claim: {

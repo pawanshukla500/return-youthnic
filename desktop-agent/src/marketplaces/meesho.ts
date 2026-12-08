@@ -66,6 +66,20 @@ export function findExistingTicketForOrder(rows: string[][], orderRefs: Array<st
 }
 
 /**
+ * True when a support row holding ticketId also names this claim's exact sub-order, suffix included as a whole token.
+ * Meesho sub-orders are "<orderId>_<n>", so a sibling item's row (_1 for a claim on _2, or _10 for _1) never counts.
+ */
+export function ticketRowNamesSubOrder(rows: string[][], ticketId: string, subOrderId: string | undefined | null): boolean {
+  const sub = String(subOrderId || "").trim()
+  if (!sub || !ticketId || !Array.isArray(rows)) return false
+  const token = (value: string) => new RegExp(`(^|\\D)${value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\D|$)`)
+  return rows.some((cells) => {
+    const text = Array.isArray(cells) ? cells.join(" | ") : ""
+    return token(ticketId).test(text) && token(sub).test(text)
+  })
+}
+
+/**
  * Matches one row of the Meesho Support ticket table against a ticket reference.
  * Pure: takes table rows as cell arrays so fixtures can test it without a browser.
  * Returns the row's non-reference cells as the portal status text, plus a
@@ -533,12 +547,24 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     ])
     if (alreadyFiled) {
       logger.warn(`Meesho already shows ticket ${alreadyFiled} for this order; not filing again.`)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        checkpoint: "duplicate_ticket_found",
-        manualActionReason: `Meesho already shows ticket ${alreadyFiled} for this order. Verify on the portal instead of filing again.`,
+      // Recorded on its own only when the row names this exact sub-order: a sibling item's ticket must not land on this claim.
+      const exactSubOrder = ticketRowNamesSubOrder(ticketRows, alreadyFiled, this.job.claim.subOrderId)
+      // An account that needs approval records a ticket only from an approved (submitting) run, as on Flipkart.
+      if (!exactSubOrder || (action === "prepare" && this.job.requireApprovalBeforeSubmit)) {
+        return {
+          success: false,
+          stage: "manual_intervention_required",
+          checkpoint: "duplicate_ticket_found",
+          manualActionReason: exactSubOrder
+            ? `Meesho already shows ticket ${alreadyFiled} for this order. Approve this job to record it, or record the ticket by hand; it will not be filed again.`
+            : `Meesho already shows ticket ${alreadyFiled} for this order. Verify on the portal instead of filing again.`,
+        }
       }
+      // An earlier run that filed it but could not report back, or a ticket raised by hand: record it, never refile.
+      const shot = path.join(this.workDir, `recovered-meesho-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      await this.reportCheckpoint("ticket_extracted", `Ticket ${alreadyFiled} was already on Meesho's Support list for this order; recorded without filing again.`)
+      return { success: true, stage: "completed", marketplaceClaimId: alreadyFiled, screenshotPath: shot, checkpoint: "ticket_recovered" }
     }
 
     logger.info(`Selecting issue category: ${issueLabel}...`)

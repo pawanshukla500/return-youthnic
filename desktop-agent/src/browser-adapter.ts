@@ -27,6 +27,23 @@ import { logger } from "./logger.js"
 
 export type BrowserAdapterKind = "external" | "native"
 
+/**
+ * In-page check for a captcha or one-time-code box by page structure: "captcha", "one-time code", or "" when none.
+ * The reCAPTCHA v3 badge, an invisible-reCAPTCHA Log in button and Google's hidden off-screen challenge frame sit on
+ * ordinary login pages and ask nothing, so none of them is a challenge.
+ */
+export const CHALLENGE_STRUCTURE_SCRIPT = `(() => {
+  const shown = (sel) => Array.from(document.querySelectorAll(sel)).some((el) => {
+    if (el.closest('.grecaptcha-badge, [data-size="invisible"]') || el.tagName === 'BUTTON') return false;
+    if (getComputedStyle(el).visibility === 'hidden') return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > 0 && r.right > 0;
+  });
+  if (shown('iframe[src*="captcha" i], iframe[title*="captcha" i], .g-recaptcha, .h-captcha, #captcha, .captcha, img[src*="captcha" i], input[name*="captcha" i]')) return 'captcha';
+  if (shown('input[name*="otp" i], input[id*="otp" i], input[autocomplete="one-time-code"]')) return 'one-time code';
+  return '';
+})()`
+
 /** Minimal navigation/session options shared by both adapters. */
 export type SupplierBrowserOptions = {
   /** Supplier panel key, e.g. `meesho`, `flipkart`. Isolates the session/profile. */

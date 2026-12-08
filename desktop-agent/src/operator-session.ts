@@ -65,14 +65,17 @@ async function fetchProfile(token: string): Promise<OperatorProfile | null> {
   const res = await fetch(`${backendOrigin()}/api/auth/me`, {
     headers: { Authorization: `Bearer ${token}` },
   })
-  if (!res.ok) return null
+  // Only a refused token ends the saved sign-in; a deploy's 5xx, 404 or 429 must not stop the claim worker.
+  if (res.status === 401 || res.status === 403) return null
+  if (!res.ok) throw new Error(`The sign-in check answered HTTP ${res.status}.`)
   const data = (await res.json()) as { user?: { name?: string; email?: string; role?: string } }
   if (!data.user) return null
   return profileOf(data.user)
 }
 
 // A saved sign-in lets the claim bot keep working across restarts of this desktop app.
-// An expired token is cleared. A network drop keeps the saved sign-in so a short outage does not stop the bot.
+// A refused token (401/403) is cleared. A network drop or a server error keeps the saved sign-in so a short outage
+// or a deploy does not stop the bot.
 export async function currentOperator(): Promise<OperatorProfile | null> {
   const stored = readStored()
   if (!stored) return null
