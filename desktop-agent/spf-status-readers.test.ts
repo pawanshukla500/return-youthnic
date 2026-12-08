@@ -10,7 +10,7 @@ import type { JobExecutionBundle } from "./src/agent-client.js"
 import type { SupplierBrowserApi } from "./src/browser-adapter.js"
 import {
   FlipkartAutomation,
-  extractFlipkartIncidentId,
+  findFlipkartIncidentIds,
   fixFlipkartPortalUrl,
   flipkartSpfClaimUrl,
   readFlipkartSpfDetails,
@@ -56,7 +56,7 @@ const APPROVED_DETAILS = [
   "Conversations",
   "Dear Sir/Ma'am,",
   "",
-  "Incident ID: IN26990101000000000001",
+  "Incident ID: IN99010100000000000001",
   "We Are Happy To Inform You That Your Claim Request Has Been Approved.",
 ].join("\n")
 
@@ -69,7 +69,7 @@ const REJECTED_DETAILS = [
   "Conversations",
   "Dear Seller,",
   "",
-  "We Regret To Inform You That Your Incident ID IN26990101000000000002 Claim Has Not Been Approved.",
+  "We Regret To Inform You That Your Incident ID IN99010100000000000002 Claim Has Not Been Approved.",
   "",
   "SYN wrong product shipped from your end.",
 ].join("\n")
@@ -98,10 +98,9 @@ describe("Flipkart SPF page readers", () => {
     assert.match(rejected.latestMessage, /^We Regret To Inform You .* Has Not Been Approved\. SYN wrong product shipped from your end\.$/)
   })
 
-  it("keeps the SPF Claim ID over the Incident ID and reads real-length Incident IDs", () => {
-    assert.equal(extractFlipkartIncidentId("", `Claim ID\n${CLAIM}\nIncident ID: IN26990101000000000001`, "OD000000000000000000"), CLAIM)
-    assert.equal(extractFlipkartIncidentId("", "Incident ID: IN26990101000000000001", ""), "IN26990101000000000001")
-    assert.equal(extractFlipkartIncidentId("", "Incident: IN1234567890", ""), "IN1234567890")
+  it("reads the Incident ID from a claim's conversation, never the Claim ID", () => {
+    assert.deepEqual(findFlipkartIncidentIds(APPROVED_DETAILS), ["IN99010100000000000001"])
+    assert.deepEqual(findFlipkartIncidentIds(REJECTED_DETAILS), ["IN99010100000000000002"])
   })
 
   it("replaces the 404 returns address saved on older logins and builds the claim URL", () => {
@@ -191,6 +190,8 @@ describe("Flipkart checkClaimStatus", () => {
     if (!res.supported) return
     assert.equal(res.statusText, "Approved")
     assert.match(String(res.note), /Final Approved Amount: ₹1,256\.42/)
+    assert.equal(res.incidentId, "IN99010100000000000001", "the ticket ID is read from the claim's own panel")
+    assert.equal(res.incidentChecked, true)
     assert.equal(browser.visited.length, 2, "search, then the details panel")
   })
 
@@ -222,11 +223,24 @@ describe("Flipkart checkClaimStatus", () => {
     assert.match(String(res.note), /did not show claim/)
   })
 
-  it("reports a processing claim from the search alone", async () => {
-    const browser = fakeBrowser(() => `${spfSearchPage([0, 1, 0, 0, 0])}\n${CLAIM}`)
+  it("reports a processing claim from the search, and reads its Incident ID from its details panel", async () => {
+    const PROCESSING_DETAILS = `Claim Details\nIn Processing\nClaim ID\n${CLAIM}\nConversations\nDear Seller,\nIncident ID: IN99010100000000000004`
+    const browser = fakeBrowser((url) => (url.includes("claim_id%22%3A%22" + CLAIM) ? PROCESSING_DETAILS : `${spfSearchPage([0, 1, 0, 0, 0])}\n${CLAIM}`))
     const res = await new FlipkartAutomation(browser, job("Flipkart")).checkClaimStatus(CLAIM)
     assert.ok(res.supported && res.statusText === "Processing")
-    assert.equal(browser.visited.length, 1)
+    assert.equal(res.incidentId, "IN99010100000000000004")
+    assert.equal(browser.visited.length, 2, "search, then the details panel")
+  })
+
+  it("never takes the Incident ID from another claim's details panel, and still reads the status", async () => {
+    const other = APPROVED_DETAILS.replace(CLAIM, "20990101000000000000099")
+    const browser = fakeBrowser((url) => (url.includes("claim_id%22%3A%22" + CLAIM) ? other : `${spfSearchPage([0, 0, 1, 0, 0])}\n${CLAIM}`))
+    const res = await new FlipkartAutomation(browser, job("Flipkart")).checkClaimStatus(CLAIM)
+    assert.ok(res.supported)
+    if (!res.supported) return
+    assert.equal(res.statusText, "Approved")
+    assert.equal(res.incidentId, undefined)
+    assert.equal(res.incidentChecked, undefined, "another claim's panel is not a reading of this claim")
   })
 
   it("reports an unknown claim as not found, without a sign-in attempt", async () => {
@@ -242,7 +256,7 @@ describe("Flipkart checkClaimStatus", () => {
   it("reads a ticket recorded as an Incident ID by its claim's tracking ID", async () => {
     // Live 2026-12-07: searching an "IN…" Incident ID finds nothing; the claim's tracking ID finds it (approved).
     const TRACKING = "SYN-FMPR1009439164"
-    const INCIDENT = "IN26990101000000000003"
+    const INCIDENT = "IN99010100000000000003"
     let searched = ""
     let url = ""
     const typed: string[] = []
@@ -274,6 +288,7 @@ describe("Flipkart checkClaimStatus", () => {
     assert.equal(res.statusText, "Approved")
     assert.match(String(res.note), /Final Approved Amount: ₹1,256\.42/)
     assert.deepEqual(typed, [TRACKING], "searched by the tracking ID, never the Incident ID")
+    assert.equal(res.incidentId, "IN99010100000000000001", "the claim's own Incident ID, which corrects a wrong ticket")
 
     // A search that never reaches the URL leaves the previous claim's counts on the page: they are not this ticket's.
     let applied = true
@@ -296,6 +311,45 @@ describe("Flipkart checkClaimStatus", () => {
     const byId = fakeBrowser(() => `${spfSearchPage([0, 1, 0, 0, 0])}\n${CLAIM}`)
     const processing = await new FlipkartAutomation(byId, withTracking).checkClaimStatus(CLAIM)
     assert.ok(processing.supported && processing.statusText === "Processing")
+  })
+
+  it("reads the Incident ID by tracking ID from this item's panel only", async () => {
+    // A ticket that is not a Claim ID is read by the claim's tracking ID; the follow-up carries the claim's item.
+    const TRACKING = "SYN-FMPR1009439165"
+    const ITEM = "339900000000000007"
+    const run = async (panelItem: string) => {
+      let searched = ""
+      let url = ""
+      const page = () => {
+        if (url.includes("claim_id%22%3A%22" + CLAIM)) {
+          return `${spfSearchPage([0, 1, 0, 0, 0])}\nClaim Details\nIn Processing\nClaim ID\n${CLAIM}\nOrder Item ID\n${panelItem}\nConversations\nIncident ID: IN99010100000000000005`
+        }
+        if (searched === TRACKING) return `${spfSearchPage([0, 1, 0, 0, 0])}\nClaim ID:\n${CLAIM}\nItem ID:\n${ITEM}`
+        return searched ? spfSearchPage([0, 0, 0, 0, 0], 0) : spfSearchPage([3, 20, 1860, 61, 791], 2729)
+      }
+      const browser = {
+        async navigate(next: string) {
+          url = next
+          searched = JSON.parse(decodeURIComponent(next.split("?query=")[1] || "%7B%7D")).filter?.search || ""
+        },
+        async evaluate(script: string) {
+          if (script.includes("fk:search-applied")) return Boolean(searched)
+          if (script.includes("document.body")) return page()
+          return true
+        },
+        async humanType(_selector: string, value: string) { searched = value; return true },
+        async captureScreenshot(p: string) { return p },
+        async delay() {},
+      } as unknown as SupplierBrowserApi
+      const followUp = { ...job("Flipkart"), claim: { trackingId: TRACKING, subOrderId: ITEM } } as unknown as JobExecutionBundle
+      return new FlipkartAutomation(browser, followUp).checkClaimStatus("IN99010100000000000009")
+    }
+    const mine = await run(ITEM)
+    assert.ok(mine.supported && mine.statusText === "Processing")
+    assert.equal(mine.supported && mine.incidentId, "IN99010100000000000005")
+    const other = await run("339900000000000008")
+    assert.ok(other.supported && other.statusText === "Processing", "the status is still read")
+    assert.equal(other.supported && other.incidentId, undefined, "another item's panel is never trusted")
   })
 
   it("asks for a sign-in when the session is gone", async () => {
