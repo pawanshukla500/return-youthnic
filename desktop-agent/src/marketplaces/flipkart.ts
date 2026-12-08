@@ -11,12 +11,13 @@ import { logger } from "../logger.js"
 /**
  * Flipkart SPF (Seller Protection Fund) issue reason mapping: the exact "Issue Type" wording of the live
  * "Raise New SPF Claim" form under Issue Area "Main Product" (read 2026-12-05).
- * Never invent an issue label: unmapped codes pause for manual review. `wrong_barcode_rto` has no type on the
- * received-packet form, so those claims go to a person. `missing_items` here is the whole product missing; a set
- * missing some parts files as FLIPKART_COMPONENT_MISSING_LABEL (see resolveFlipkartIssueLabel).
+ * Never invent an issue label: unmapped codes pause for manual review. The received-packet form has no wrong-barcode
+ * type, so `wrong_barcode_rto` files as a wrong product (owner decision 2026-12-08). `missing_items` here is the whole
+ * product missing; a set missing some parts files as FLIPKART_COMPONENT_MISSING_LABEL (see resolveFlipkartIssueLabel).
  */
 export const FLIPKART_SPF_ISSUE_LABELS: Record<string, string> = {
   wrong_return: "I received a wrong product",
+  wrong_barcode_rto: "I received a wrong product",
   missing_items: "Product was missing from the received return",
   damaged_return: "I received a damaged product",
   used_product: "I received a used product",
@@ -453,26 +454,27 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     // Fill-only login through the shared flow: the saved ID and password are typed, a person clicks Log in, and the
     // held claim continues once the panel opens (same as Meesho).
     const hasSavedCreds = Boolean(this.job.credentials.username && this.job.credentials.password)
-    const login = await completePortalLogin(this.browser, {
+    const loginInput = {
       marketplace: this.marketplaceName,
       portalUrl,
       username: this.job.credentials.username,
       password: this.job.credentials.password,
       failFastOnManualPrompt: true,
-      waitMs: hasSavedCreds ? 25000 : 8000,
-    })
-    if (!login.ok) {
+    }
+    const loginStop = async (message: string): Promise<MarketplaceAutomationResult> => {
       const shot = path.join(this.workDir, `login-needed-flipkart-${this.job.jobId}.png`)
       await this.browser.captureScreenshot(shot)
       return {
         success: false,
         stage: "manual_intervention_required",
         screenshotPath: shot,
-        loginRequired: login.loginRequired !== false,
+        loginRequired: true,
         checkpoint: "login_required",
-        manualActionReason: login.message,
+        manualActionReason: message,
       }
     }
+    const login = await completePortalLogin(this.browser, { ...loginInput, waitMs: hasSavedCreds ? 25000 : 8000 })
+    if (!login.ok) return loginStop(login.message)
 
     await this.reportCheckpoint("portal_authenticated", "Signed in to Flipkart Seller Hub.")
     const stop = async (checkpoint: string, reason: string, stage: "manual_intervention_required" | "not_eligible" = "manual_intervention_required"): Promise<MarketplaceAutomationResult> => {
@@ -481,18 +483,28 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       logger.warn(`Flipkart Job #${this.job.jobId}: ${reason}`)
       return { success: false, stage, screenshotPath: shot, checkpoint, manualActionReason: reason }
     }
+    // A portal hiccup before Submit: "failed" makes the server queue the job again with backoff until its attempts run
+    // out (never once submitting_clicked is recorded, which the server checks too). An approved run holds the
+    // submitting lease, where the server reads any failure as "after Submit", so it stops for a person instead.
+    const retryLater = async (checkpoint: string, reason: string): Promise<MarketplaceAutomationResult> =>
+      action === "submit"
+        ? stop(checkpoint, reason.replace("The claim is tried again shortly.", "Retry this claim."))
+        : { ...(await stop(checkpoint, reason)), stage: "failed" }
     if (!(await this.closeClaimPanel())) {
-      return stop("claim_panel_stuck", "A Raise New SPF Claim panel from an earlier claim would not close. Close it in the open browser, then retry this claim.")
+      return retryLater("claim_panel_stuck", "A Raise New SPF Claim panel from an earlier claim would not close. The claim is tried again shortly.")
     }
 
     // Step 1: one SPF claim per return. A claim Flipkart already holds for this tracking ID is never raised again.
     const existingText = await this.searchSpfClaims(trackingId)
     if (existingText === null) {
-      return stop("spf_search_unsettled", `Flipkart's SPF Claims search for tracking ID ${trackingId} did not settle, so it is not known whether a claim exists. Retry this claim.`)
+      return retryLater("spf_search_unsettled", `Flipkart's SPF Claims search for tracking ID ${trackingId} did not settle, so it is not known whether a claim exists. The claim is tried again shortly.`)
     }
     const existing = readFlipkartSpfSearch(existingText)
     if (existing.found === "unreadable") {
-      return stop("spf_page_unreadable", "The Flipkart SPF Claims page did not load its status counts. Retry this claim.")
+      // An unreadable SPF page is most often a session that ended: sign in again (or hold for a person) before retrying.
+      const relogin = await completePortalLogin(this.browser, { ...loginInput, waitMs: 8000 })
+      if (!relogin.ok) return loginStop(relogin.message)
+      return retryLater("spf_page_unreadable", "The Flipkart SPF Claims page did not load its status counts. The claim is tried again shortly.")
     }
     if (existing.found !== "none") {
       // A claim for this very item (an earlier run that filed it but could not report back, or one raised by hand) is
@@ -545,7 +557,7 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     if (packets === 0 || blocker) {
       return stop("not_eligible", `Not eligible on Flipkart SPF: ${blocker || `Flipkart found no return packet for tracking ID ${trackingId}.`}`, "not_eligible")
     }
-    if (packets === null) return stop("return_search_unanswered", `Flipkart did not answer the return search for tracking ID ${trackingId}. Retry this claim.`)
+    if (packets === null) return retryLater("return_search_unanswered", `Flipkart did not answer the return search for tracking ID ${trackingId}. The claim is tried again shortly.`)
 
     const cards = await this.browser.evaluate<Array<{ text: string; disabled: boolean }>>(`/*fk:return-cards*/Array.from(document.querySelectorAll(${JSON.stringify(RETURN_RADIO)})).map((r) => ({ text: ((r.closest('label') || (r.parentElement && r.parentElement.parentElement) || r).innerText || '').slice(0, 300), disabled: Boolean(r.disabled) }))`).catch(() => [])
     const item = pickFlipkartReturnItem(cards, claim.subOrderId)
@@ -597,7 +609,7 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     const typed = await this.browser.evaluate<string>(exactValueScript(DESCRIPTION_INPUT, description)).catch(() => "")
     if (typed.replace(/\r\n/g, "\n") !== description) return stop("description_not_taken", "Flipkart's Issue Description box did not take the claim text.")
     if (!(await this.attach("Upload Shipping Label", "label", [evidence.label])) || !(await this.attach("Evidence of Issue", "evidence", evidence.photos))) {
-      return stop("evidence_upload_failed", `${this.marketplaceName} did not take the evidence files. Attach them in the open browser, or retry this claim.`)
+      return retryLater("evidence_upload_failed", `${this.marketplaceName} did not take the evidence files. The claim is tried again shortly.`)
     }
     const ready = await this.browser.evaluate<boolean>(`/*fk:submit-ready*/(() => { const b = Array.from(document.querySelectorAll('button')).find((x) => (x.innerText || '').trim() === 'Submit Claim'); return Boolean(b && !b.disabled) })()`).catch(() => false)
     if (!ready) return stop("submit_disabled", "Flipkart's Submit Claim button stayed disabled after the form was filled. Check the form in the open browser.")

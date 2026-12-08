@@ -66,6 +66,43 @@ export function findExistingTicketForOrder(rows: string[][], orderRefs: Array<st
 }
 
 /**
+ * True when a support row holding ticketId also names this claim's exact sub-order, suffix included as a whole token.
+ * Meesho sub-orders are "<orderId>_<n>", so a sibling item's row (_1 for a claim on _2, or _10 for _1) never counts.
+ */
+export function ticketRowNamesSubOrder(rows: string[][], ticketId: string, subOrderId: string | undefined | null): boolean {
+  const sub = String(subOrderId || "").trim()
+  if (!sub || !ticketId || !Array.isArray(rows)) return false
+  const token = (value: string) => new RegExp(`(^|\\D)${value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(\\D|$)`)
+  return rows.some((cells) => {
+    const text = Array.isArray(cells) ? cells.join(" | ") : ""
+    return token(ticketId).test(text) && token(sub).test(text)
+  })
+}
+
+/**
+ * The ticket a Submit just raised, read from the Support list afterwards, or null when it is not certain which.
+ * Tickets listed before Submit are not this claim's, and a row naming this exact sub-order beats a sibling item's
+ * row (one order, items _1 and _2). Two candidates and no exact row is ambiguous: a person checks it.
+ */
+export function ticketForSubmittedClaim(
+  afterRows: string[][],
+  ticketsBefore: string[],
+  orderRefs: Array<string | undefined | null>,
+  subOrderId: string | undefined | null,
+): string | null {
+  const before = new Set(ticketsBefore)
+  const found = (Array.isArray(afterRows) ? afterRows : []).flatMap((row) => {
+    const ticket = findExistingTicketForOrder([row], orderRefs)
+    return ticket && !before.has(ticket) ? [{ ticket, exact: ticketRowNamesSubOrder([row], ticket, subOrderId) }] : []
+  })
+  const distinct = (list: typeof found) => [...new Set(list.map((entry) => entry.ticket))]
+  const exact = distinct(found.filter((entry) => entry.exact))
+  if (exact.length) return exact.length === 1 ? exact[0] : null
+  const any = distinct(found)
+  return any.length === 1 ? any[0] : null
+}
+
+/**
  * Matches one row of the Meesho Support ticket table against a ticket reference.
  * Pure: takes table rows as cell arrays so fixtures can test it without a browser.
  * Returns the row's non-reference cells as the portal status text, plus a
@@ -533,12 +570,24 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     ])
     if (alreadyFiled) {
       logger.warn(`Meesho already shows ticket ${alreadyFiled} for this order; not filing again.`)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        checkpoint: "duplicate_ticket_found",
-        manualActionReason: `Meesho already shows ticket ${alreadyFiled} for this order. Verify on the portal instead of filing again.`,
+      // Recorded on its own only when the row names this exact sub-order: a sibling item's ticket must not land on this claim.
+      const exactSubOrder = ticketRowNamesSubOrder(ticketRows, alreadyFiled, this.job.claim.subOrderId)
+      // An account that needs approval records a ticket only from an approved (submitting) run, as on Flipkart.
+      if (!exactSubOrder || (action === "prepare" && this.job.requireApprovalBeforeSubmit)) {
+        return {
+          success: false,
+          stage: "manual_intervention_required",
+          checkpoint: "duplicate_ticket_found",
+          manualActionReason: exactSubOrder
+            ? `Meesho already shows ticket ${alreadyFiled} for this order. Approve this job to record it, or record the ticket by hand; it will not be filed again.`
+            : `Meesho already shows ticket ${alreadyFiled} for this order. Verify on the portal instead of filing again.`,
+        }
       }
+      // An earlier run that filed it but could not report back, or a ticket raised by hand: record it, never refile.
+      const shot = path.join(this.workDir, `recovered-meesho-${this.job.jobId}.png`)
+      await this.browser.captureScreenshot(shot)
+      await this.reportCheckpoint("ticket_extracted", `Ticket ${alreadyFiled} was already on Meesho's Support list for this order; recorded without filing again.`)
+      return { success: true, stage: "completed", marketplaceClaimId: alreadyFiled, screenshotPath: shot, checkpoint: "ticket_recovered" }
     }
 
     logger.info(`Selecting issue category: ${issueLabel}...`)
@@ -1180,12 +1229,12 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       await this.waitForContent()
       const { ids: after, rows: afterRows } = await this.readSupportTicketsSnapshot(6000)
       // Exact ticket ID matching: confirm the ticket row actually corresponds to this order/AWB
-      const matchedByOrder = findExistingTicketForOrder(afterRows, [
+      const matchedByOrder = ticketForSubmittedClaim(afterRows, ticketsBefore, [
         this.job.claim.subOrderId,
         this.job.claim.orderNumber,
         this.job.claim.trackingId,
         this.job.claim.packetId,
-      ])
+      ], this.job.claim.subOrderId)
       if (matchedByOrder) {
         extractedTicketId = matchedByOrder
       } else if (ticketsBefore.length === 0 && after.length === 1 && !known.has(after[0])) {

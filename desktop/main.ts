@@ -5,7 +5,7 @@ import os from "node:os"
 import { spawn } from "node:child_process"
 import { Readable, Transform } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { app, BrowserWindow, Menu, Tray, nativeImage, Notification, ipcMain, protocol, screen, session, type NativeImage } from "electron"
+import { app, BrowserWindow, Menu, Tray, nativeImage, Notification, ipcMain, powerSaveBlocker, protocol, screen, session, type NativeImage } from "electron"
 import {
   enginePause,
   engineRunOnceNow,
@@ -1405,6 +1405,8 @@ app.whenReady().then(async () => {
   createMainWindow(engineTarget ?? fallbackTarget)
   createTray()
   startBotStatusPush()
+  // The 24/7 claim bot must keep filing when Windows would sleep; the screen may still turn off.
+  sleepBlockerId = powerSaveBlocker.start("prevent-app-suspension")
 
   if (startupError) {
     scheduleLocalEngineRetry()
@@ -1419,8 +1421,11 @@ app.whenReady().then(async () => {
 })
 
 let cookiesFlushedBeforeQuit = false
+let sleepBlockerId: number | null = null
 
 app.on("before-quit", (event) => {
+  if (sleepBlockerId !== null && powerSaveBlocker.isStarted(sleepBlockerId)) powerSaveBlocker.stop(sleepBlockerId)
+  sleepBlockerId = null
   if (!cookiesFlushedBeforeQuit) {
     event.preventDefault()
     isQuitting = true

@@ -87,13 +87,8 @@ class ClaimCaptureActivity : AppCompatActivity() {
 
     private var selectedIssueCode = ClaimMarketplaceConfig.MEESHO_ISSUES[0].code
     private var selectedIssueLabel = ClaimMarketplaceConfig.MEESHO_ISSUES[0].label
-    // Parcel condition options: operator-observed shipment state, never assumed.
-    // Unknown blocks automatic submission and routes the claim to operator review.
-    private val packetStates = listOf(
-        Pair("Intact", "Intact"),
-        Pair("Tampered", "Tampered"),
-        Pair("Unknown", "Unknown (requires review)")
-    )
+    // Parcel condition options: operator-observed shipment state, never assumed. "Unknown" is the Select… placeholder.
+    private val packetStates = ClaimMarketplaceConfig.PACKET_STATES
     private var selectedPacketState = "Unknown"
 
     // Captured evidence files keyed by fieldKey
@@ -392,11 +387,14 @@ class ClaimCaptureActivity : AppCompatActivity() {
             android.R.layout.simple_spinner_dropdown_item,
             packetStates.map { it.second }
         )
-        binding.spinnerStateOfPacket.setSelection(2)
+        binding.spinnerStateOfPacket.setSelection(0)
         binding.spinnerStateOfPacket.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
                 selectedPacketState = packetStates.getOrNull(position)?.first ?: "Unknown"
-                updateDescriptionAndTitle(selectedIssueCode)
+                // Change only the state line, so a description the operator already edited is kept.
+                ClaimMarketplaceConfig.withPacketState(binding.etClaimContent.text?.toString().orEmpty(), selectedPacketState)
+                    ?.let { binding.etClaimContent.setText(it) }
+                    ?: updateDescriptionAndTitle(selectedIssueCode)
             }
             override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
@@ -942,12 +940,13 @@ class ClaimCaptureActivity : AppCompatActivity() {
         binding.etAwbNumber.setText(resolvedAwb)
         binding.etPacketId.setText(resolvedPacketId)
 
-        if (!sameReturn && existing != null) {
-            val savedPacketIdx = packetStates.indexOfFirst { it.first.equals(existing.packetState, ignoreCase = true) }
-            if (savedPacketIdx >= 0) {
-                selectedPacketState = packetStates[savedPacketIdx].first
-                binding.spinnerStateOfPacket.setSelection(savedPacketIdx, false)
-            }
+        // The same parcel restored after Android killed the app keeps the pick the operator already made.
+        val restoredPick = keepEvidence && selectedPacketState != "Unknown"
+        if (!sameReturn && !restoredPick) {
+            // A different parcel is judged afresh: its saved claim's state, else Select…, never the previous return's.
+            val savedPacketIdx = packetStates.indexOfFirst { it.first.equals(existing?.packetState, ignoreCase = true) }.coerceAtLeast(0)
+            selectedPacketState = packetStates[savedPacketIdx].first
+            binding.spinnerStateOfPacket.setSelection(savedPacketIdx, false)
         }
 
         // Pre-select existing claim issue (or detected scan issue) when loading a new return/marketplace
@@ -1678,6 +1677,10 @@ class ClaimCaptureActivity : AppCompatActivity() {
             showMessage("Select at least one missing component for the Flipkart claim.")
             return false
         }
+        ClaimMarketplaceConfig.packetStateBlockMessage(selectedMarketplace, selectedPacketState, lookupData?.existingClaim?.status)?.let {
+            showMessage(it)
+            return false
+        }
         // The claim carries the looked-up return's details, so the form must show a return the server found. When it
         // does not (the lookup failed, or the sub order was changed), look it up now and let the operator check it.
         if (ClaimPayload.confirmedLookup(lookupData, subOrder, awb) == null) {
@@ -1768,6 +1771,11 @@ class ClaimCaptureActivity : AppCompatActivity() {
         if (isFlipkart && selectedIssueCode == "missing_items" && selectedMissingComponents().isEmpty()) {
             showStep(1)
             showMessage("Select at least one missing component for the Flipkart missing-items claim.")
+            return
+        }
+        ClaimMarketplaceConfig.packetStateBlockMessage(selectedMarketplace, form.packetState, lookupData?.existingClaim?.status)?.let {
+            showStep(1)
+            showMessage(it)
             return
         }
         if (form.content.length > 2000) {

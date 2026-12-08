@@ -151,6 +151,36 @@ object ClaimMarketplaceConfig {
     fun isMyntraSection(spec: MarketplaceSpec): Boolean =
         spec.key == Key.MYNTRA_VB || spec.key == Key.MYNTRA_EJ
 
+    /**
+     * State of the Packet options (value to label). The first is the "Select…" placeholder: nothing chosen yet, sent as
+     * Unknown, which the server also reads as not chosen. Intact and Tampered are what the operator saw at the bench.
+     */
+    val PACKET_STATES: List<Pair<String, String>> = listOf(
+        "Unknown" to "Select…",
+        "Intact" to "Intact",
+        "Tampered" to "Tampered"
+    )
+
+    /**
+     * Why the claim cannot be saved yet, or null when it can. A Meesho claim needs the parcel condition the operator saw,
+     * Intact or Tampered, never a default (owner decision 2026-12-08). Other marketplaces send their hidden default.
+     * A claim already filed on the portal is exempt: its parcel state no longer matters, and Unknown keeps the filed one.
+     */
+    fun packetStateBlockMessage(spec: MarketplaceSpec, packetState: String, existingClaimStatus: String? = null): String? =
+        if (spec.key == Key.MEESHO && packetState != "Intact" && packetState != "Tampered" &&
+            !isPostSubmissionStatus(existingClaimStatus)
+        ) {
+            "Select the State of the packet: Intact or Tampered. A Meesho claim cannot be saved until one is chosen."
+        } else {
+            null
+        }
+
+    /** [description] with only its "State of the packet:" line set to [packetState], or null when it has no such line. */
+    fun withPacketState(description: String, packetState: String): String? {
+        val line = Regex("State of the packet: \\S*")
+        return if (line.containsMatchIn(description)) description.replace(line, "State of the packet: $packetState") else null
+    }
+
     val AMAZON_ISSUES: List<IssueOption> = listOf(
         IssueOption("wrong_return", "Wrong / Different Item Returned"),
         IssueOption("missing_items", "Missing Item / Empty Package"),
@@ -819,7 +849,7 @@ object ClaimMarketplaceConfig {
     fun guidelinesBody(spec: MarketplaceSpec): String = when (spec.key) {
         Key.MEESHO ->
             "For Meesho Support tickets:\n" +
-                "• Observe and select the actual State of the packet. Unknown blocks automatic submission and needs operator review.\n" +
+                "• Select the State of the packet you saw: Intact or Tampered. The claim cannot be saved until one is chosen.\n" +
                 "• Turnaround time (TAT) is 7 calendar days inclusive.\n" +
                 "• Unpacking video must be recorded in 480p SD MP4 and under 25 MB.\n" +
                 "• Images of received product and reverse waybill are mandatory."

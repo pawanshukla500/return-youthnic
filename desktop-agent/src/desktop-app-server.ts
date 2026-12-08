@@ -10,7 +10,7 @@ import { engineBusy as engineBusyWith, shouldRunDecideCycle, shouldRunPollCycle,
 import { CYCLE_TIMEOUT, FOLLOW_UP_CYCLE_TIMEOUT_MS, POLL_CYCLE_TIMEOUT_MS, withCycleTimeout } from "./cycle-watchdog.js"
 import { agentDataDir } from "./paths.js"
 import { logger } from "./logger.js"
-import { AgentBackendClient } from "./agent-client.js"
+import { AgentBackendClient, noteAgentError, setHeartbeatJob } from "./agent-client.js"
 import { BrowserRunner, findSystemBrowser } from "./browser-runner.js"
 import { getAutomationEngine, isMarketplaceSupported } from "./marketplaces/registry.js"
 import { currentOperator, loginOperator, logoutOperator } from "./operator-session.js"
@@ -50,6 +50,7 @@ import { localEncryptionAvailable } from "./local-secrets.js"
 import { checkForUpdates } from "./update-check.js"
 import { followUpExecutionBundle } from "./follow-up-bundle.js"
 import { isSafeToSubmitBundle } from "./submit-guard.js"
+import { crashedJobProgress, settledJobProgress } from "./job-progress.js"
 import { describeBrowserAdapter, openSupplierBrowser, resolveBrowserAdapterKind, type SupplierBrowserHandle } from "./browser-adapter.js"
 import { clearSessionMarker, profileDirFor, readSessionSavedAt, supplierSessionDir, writeSessionMarker } from "./supplier-session.js"
 import { aiUsageSnapshot, ASSIST_SYSTEM_PROMPT, buildDiagnosticPrompt, decideFollowUpAssist, loadAiAssistConfig, providerFromConfig, requestAiProposal, validateAiProposal, type AssistanceContext } from "./ai-assistant.js"
@@ -58,7 +59,7 @@ import type { CachedProcedure } from "./ai-memory-cache.js"
 import type { OperatorTaskKind } from "./agent-client.js"
 import { normalizeErrorSignature } from "../../server/ai-memory.js"
 import { buildAiMemoryPayload, disableLocalProcedure } from "./ai-memory-panel.js"
-import { nightlyFollowUpOnly, nightlyWindowStatus, shouldSkipFollowUpCycle } from "./follow-up-window.js"
+import { nextFollowUpDelayMs, nightlyFollowUpOnly, nightlyWindowStatus, shouldSkipFollowUpCycle } from "./follow-up-window.js"
 import { needsTicketStatusAi, proposeTicketStatus, runRoutedAssist } from "./ai-center-assist.js"
 import { classifyMeeshoTicketPageText, TICKET_PAGE_TEXT_MAX_CHARS } from "./marketplaces/meesho.js"
 import { handleAiCenterRoute } from "./ai-center-routes.js"
@@ -363,7 +364,8 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
   pollInFlight = true
   lastPollTime = new Date().toLocaleTimeString("en-IN")
   const generation = ++cycleGeneration
-  let submissionOutcomeUnknown = false
+  // The ticket a portal returned while the server has not acknowledged it yet: never lost if completeJob fails.
+  let unackedTicketId = ""
   let cycleTimedOut = false
   // Panel marked busy this cycle; the watchdog force-resets it on timeout.
   let watchdogPanelKey: string | null = null
@@ -397,7 +399,8 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
     activeJobInfo = jobHeader
 
     logger.info(`=== Received Claim Job #${jobHeader.jobId} (${jobHeader.marketplace} · AWB/Order: ${jobHeader.trackingId || jobHeader.orderNumber} · Stage: ${jobHeader.stage}) ===`)
-    await client.sendHeartbeat("busy", { activeJobId: jobHeader.jobId, marketplace: jobHeader.marketplace })
+    setHeartbeatJob({ activeJobId: jobHeader.jobId, marketplace: jobHeader.marketplace })
+    await client.sendHeartbeat("busy")
     // Stale check before any tab/panel state write: a newer cycle owns those.
     if (generation !== cycleGeneration) return false
     markPanelBusy(panelKey, jobHeader.jobId, String(jobHeader.stage || ""))
@@ -428,6 +431,9 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
     const bundle = await client.getExecutionBundle(jobHeader.jobId)
     // Stale check before progress writes and evidence downloads.
     if (generation !== cycleGeneration) return false
+    if (bundle?.credentials?.username && bundle.credentials.password) {
+      filingCredentials.set(panelKey, { username: bundle.credentials.username, password: bundle.credentials.password })
+    }
     if (!bundle) {
       logger.error(`Could not retrieve bundle for job #${jobHeader.jobId}. Skipping.`)
       // This return sits outside the inner try/finally that clears worker
@@ -451,7 +457,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
       })
     }
 
-    const evidenceFilesMap = await client.downloadEvidenceFiles(bundle.claimId, bundle.evidenceFiles)
+    const evidenceFilesMap = await client.downloadEvidenceFiles(bundle.claimId, bundle.evidenceFiles, jobHeader.jobId)
     logger.info(`Downloaded ${evidenceFilesMap.size} evidence files for Claim #${bundle.claimId}.`)
 
     // Stale check before opening the supplier browser: a newer cycle owns the
@@ -538,12 +544,12 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
           screenshotPath: result.screenshotPath,
         })
       } else if (result.stage === "completed" && result.marketplaceClaimId) {
-        submissionOutcomeUnknown = true
+        unackedTicketId = result.marketplaceClaimId
         await client.completeJob(jobHeader.jobId, {
           marketplaceClaimId: result.marketplaceClaimId,
           screenshotPath: result.screenshotPath,
         })
-        submissionOutcomeUnknown = false
+        unackedTicketId = ""
         markPanelResult(panelKey, "completed", `Filed · ref ${result.marketplaceClaimId}`)
         // Clean up local downloaded evidence files so they don't occupy disk space, keeping the
         // submission screenshot the job references for operator inspection.
@@ -611,16 +617,16 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
           })
           await client.cleanClaimEvidenceFiles(bundle.claimId, result.screenshotPath ? [result.screenshotPath] : [])
         }
+      } else if (result.stage === "failed") {
+        // A portal hiccup before Submit: the server queues the job again with backoff until its attempts run out.
+        const progress = settledJobProgress(result)!
+        logger.warn(`Job #${jobHeader.jobId} stopped at ${progress.checkpoint}; it is queued again.`)
+        markPanelResult(panelKey, "failed", progress.logMessage)
+        await client.updateProgress(jobHeader.jobId, progress)
       } else if (result.stage === "not_eligible") {
         logger.warn(`Job #${jobHeader.jobId} is not eligible for a claim. Kept for manual review; moving to the next job.`)
         markPanelResult(panelKey, "not_eligible", result.manualActionReason || "Marketplace says this order is not eligible.")
-        await client.updateProgress(jobHeader.jobId, {
-          stage: "not_eligible",
-          checkpoint: "not_eligible",
-          logMessage: result.manualActionReason || "The marketplace says this order is not eligible for a claim.",
-          screenshotPath: result.screenshotPath,
-          manualActionReason: result.manualActionReason,
-        })
+        await client.updateProgress(jobHeader.jobId, settledJobProgress(result)!)
         await client.cleanClaimEvidenceFiles(bundle.claimId, result.screenshotPath ? [result.screenshotPath] : [])
       }
     } finally {
@@ -642,7 +648,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
       pollInFlight = false
       isCurrentlyProcessing = false
       activeJobInfo = null
-      submissionOutcomeUnknown = false
+      unackedTicketId = ""
       if (watchdogPanelKey) {
         // Release the tab like the normal teardown (workerOwned: false also
         // clears activeClaim), so the abandoned tab's close guard stops
@@ -677,25 +683,21 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
       // on the backend while the remaining queued claims keep moving.
       markPanelResult(failedPanel, "claim_manual", reason)
       setSupplierTabWorkerState(failedPanel, { workerOwned: false })
-      await client.updateProgress(activeJobInfo.jobId, {
-        stage: submissionOutcomeUnknown ? "manual_intervention_required" : "failed",
-        checkpoint: submissionOutcomeUnknown ? "submit_ack_uncertain" : "error_retry_scheduled",
-        logMessage: reason,
-        manualActionReason: submissionOutcomeUnknown
-          ? "Meesho returned a ticket, but the server acknowledgement was lost. Verify the ticket before retrying."
-          : reason,
-      }).catch(() => undefined)
+      const progress = crashedJobProgress(String(activeJobInfo.marketplace || ""), unackedTicketId, reason)
+      if (unackedTicketId) logger.error(`Job #${activeJobInfo.jobId}: ${progress.logMessage}`)
+      await client.updateProgress(activeJobInfo.jobId, progress).catch(() => undefined)
     }
   } finally {
     isCurrentlyProcessing = false
     activeJobInfo = null
+    setHeartbeatJob(null)
     pollInFlight = false
     // After a watchdog reset the method must return promptly — a still-hung
     // backend must not wedge the scheduling chain again — so the heartbeat is
     // fire-and-forget on the timeout path only. Normal and error paths keep
     // the awaited heartbeat so the dashboard sees idle before the next cycle.
-    if (cycleTimedOut) void Promise.resolve(client.sendHeartbeat("online", { status: "idle" })).catch(() => undefined)
-    else await client.sendHeartbeat("online", { status: "idle" })
+    if (cycleTimedOut) void Promise.resolve(client.sendHeartbeat("online")).catch(() => undefined)
+    else await client.sendHeartbeat("online")
   }
   return true
 }
@@ -718,6 +720,9 @@ let idlePolls = 0
 
 let followUpTimer: NodeJS.Timeout | null = null
 let lastFollowUpCheckTime = ""
+// The saved login of the latest filing bundle per panel, in memory only (never written to disk): a ticket check whose
+// session ended signs in again with it once before the panel is held for a person.
+const filingCredentials = new Map<string, { username: string; password: string }>()
 let followUpChecksRun = 0
 let lastFollowUpResult = ""
 
@@ -894,7 +899,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
     )
 
     const sessionDir = supplierSessionDir(config.userDataDir, followUp.marketplace, resolveBrowserAdapterKind())
-    if (!readSessionSavedAt(sessionDir)) {
+    if (!readSessionSavedAt(sessionDir) && !filingCredentials.has(panelKey)) {
       const note = `No saved ${followUp.marketplace} sign-in on this PC. Connect the panel from the dashboard.`
       logger.warn(`Follow-up #${followUp.followUpId}: ${note}`)
       await client.reportFollowUp(followUp.followUpId, { outcome: "login_required", note })
@@ -951,6 +956,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
           accountName: followUp.accountName,
           portalUrl: followUp.portalUrl,
           trackingId: followUp.trackingId,
+          credentials: filingCredentials.get(panelKey),
         }),
         new Map(),
         path.join(config.workDir, `follow-up-${followUp.followUpId}`),
@@ -998,8 +1004,10 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
         if (!statusText) {
           const isLoginExpired = result.loginRequired === true || String(result.note || "").toLowerCase().includes("session expired")
           if (isLoginExpired) {
+            // The reader already signed in once with the cached login (if any) and read again; a person takes it now.
             clearSessionMarker(supplierSessionDir(config.userDataDir, followUp.marketplace, resolveBrowserAdapterKind()))
             markPanelResult(panelKey, "manual_action", result.note || "Session expired — log in again to continue.", { loginRequired: true })
+            scheduleReloginWatch(panelKey)
           }
           const outcome = isLoginExpired ? "login_required" : "not_found"
           await client.reportFollowUp(followUp.followUpId, {
@@ -1069,12 +1077,13 @@ function scheduleNextFollowUp(delayMs: number): void {
   if (followUpTimer) clearTimeout(followUpTimer)
   followUpTimer = setTimeout(() => {
     void (async () => {
+      let checked = false
       try {
-        await pollAndProcessFollowUp()
+        checked = await pollAndProcessFollowUp()
       } catch (err) {
         logger.error("Follow-up cycle failed.", err)
       }
-      if (isWorkerRunning) scheduleNextFollowUp(config.followUpCheckIntervalMs)
+      if (isWorkerRunning) scheduleNextFollowUp(nextFollowUpDelayMs(checked, config.followUpCheckIntervalMs))
       else followUpTimer = null
     })()
   }, delayMs)
@@ -1272,7 +1281,7 @@ function startScheduler(): void {
     setInterval(async () => {
       lastHeartbeatTime = new Date().toLocaleTimeString("en-IN")
       const status = isWorkerRunning ? "online" : "offline"
-      await client.sendHeartbeat(status, { status: isCurrentlyProcessing ? "busy" : "idle", uptime: process.uptime() })
+      await client.sendHeartbeat(status, { uptime: process.uptime() })
     }, config.heartbeatIntervalMs)
   }
 
@@ -3695,6 +3704,7 @@ export async function resumeClaimBotIfSignedIn(): Promise<boolean> {
   const user = await currentOperator()
   if (!user) {
     operatorSignedIn = false
+    noteAgentError("Waiting for operator sign-in on this PC.")
     logger.info("Claim bot is waiting for sign-in. Return scanning is not opened in this window.")
     return false
   }
@@ -3928,6 +3938,8 @@ export function startDesktopAppServer(bind: EngineBind = resolveEngineBind()): P
       if (url.pathname === "/api/operator/logout" && req.method === "POST") {
         operatorSignedIn = false
         isWorkerRunning = false
+        filingCredentials.clear()
+        noteAgentError("Waiting for operator sign-in on this PC.")
         await logoutOperator()
         logger.info("Operator signed out. Claim bot is paused until the next sign-in.")
         sendJson(res, 200, { ok: true })

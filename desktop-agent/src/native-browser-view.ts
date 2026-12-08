@@ -1,4 +1,4 @@
-import type { SupplierBrowserApi, SupplierBrowserHandle, SupplierBrowserOptions } from "./browser-adapter.js"
+import { CHALLENGE_STRUCTURE_SCRIPT, type SupplierBrowserApi, type SupplierBrowserHandle, type SupplierBrowserOptions } from "./browser-adapter.js"
 import { announceFilesIfSilentScript, watchNativeFileChangeScript } from "./file-input-events.js"
 import { logger } from "./logger.js"
 
@@ -1486,7 +1486,8 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
 
   async detectCaptchaOrOtp(): Promise<{ challengeDetected: boolean; reason?: string }> {
     const hit = await this.evaluate<string | null>(
-      `(() => { const text = (document.body ? document.body.innerText : "").toLowerCase(); ` +
+      `(() => { const structure = ${CHALLENGE_STRUCTURE_SCRIPT}; if (structure) return structure; ` +
+        `const text = (document.body ? document.body.innerText : "").toLowerCase(); ` +
         `for (const needle of ["captcha", "otp", "one-time pass", "verify you are human", "enter the code"]) { ` +
         `if (text.includes(needle)) return needle; } return null; })()`,
     ).catch(() => null)

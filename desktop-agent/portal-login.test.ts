@@ -2,9 +2,33 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import test from "node:test"
+import test, { after, describe, it } from "node:test"
+import { Window } from "happy-dom"
 import { clearSessionMarker, profileDirFor, readSessionSavedAt, sessionMarkerPath, supplierSessionDir, writeSessionMarker } from "./src/supplier-session.ts"
-import { completePortalLogin, isPortalLoggedIn, portalLoginSavePayload, requireApprovalBeforeSubmitForMarketplace, secretFromEnvironment, type PortalLoginRow } from "./src/portal-login.ts"
+import {
+  AUTO_LOGIN_WINDOW_MS,
+  completePortalLogin,
+  isPortalLoggedIn,
+  LOGIN_CHALLENGE_SCRIPT,
+  MARK_LOGIN_BUTTON_SCRIPT,
+  portalLoginSavePayload,
+  REFUSED_LOGIN_SCRIPT,
+  requireApprovalBeforeSubmitForMarketplace,
+  secretFromEnvironment,
+  takeAutoLoginAttempt,
+  type PortalLoginRow,
+} from "./src/portal-login.ts"
+
+// Every temp folder a test makes is removed once the file's tests end.
+const tempDirs: string[] = []
+const tempDir = (prefix: string): string => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+after(() => {
+  for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true })
+})
 
 test("marketplace profile folders stay stable for saved cookies", () => {
   const root = path.join(os.tmpdir(), "return-app-profiles")
@@ -13,7 +37,7 @@ test("marketplace profile folders stay stable for saved cookies", () => {
 })
 
 test("a saved supplier session is read back from the profile folder", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "return-app-session-"))
+  const dir = tempDir("return-app-session-")
   assert.equal(readSessionSavedAt(dir), null)
   fs.writeFileSync(sessionMarkerPath(dir), JSON.stringify({ accountName: "Meesho", savedAt: "2026-10-16T12:00:00.000Z" }))
   assert.equal(readSessionSavedAt(dir), "2026-10-16T12:00:00.000Z")
@@ -213,7 +237,7 @@ test("secretFromEnvironment respects alias fallback precedence for Meesho creden
 })
 
 test("clearSessionMarker clears expired session markers cleanly and tolerates missing markers", () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-session-clear-"))
+  const dir = tempDir("SYN-session-clear-")
   assert.equal(clearSessionMarker(dir), false)
   writeSessionMarker(dir, "Meesho")
   assert.ok(readSessionSavedAt(dir))
@@ -246,7 +270,7 @@ test("portalLoginSavePayload omits empty secrets when upgrading Meesho to autono
 })
 
 test("completePortalLogin fails fast on expired session when failFastOnManualPrompt is true and clears stale marker", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-failfast-"))
+  const dir = tempDir("SYN-failfast-")
   writeSessionMarker(dir, "Meesho")
   let shownManual = false
   const stubBrowser: any = {
@@ -290,15 +314,25 @@ test("completePortalLogin fails fast on expired session when failFastOnManualPro
   }
 })
 
-// Fill-only login: the saved ID and password are typed, a person clicks Log in. An automated login click is what
-// supplier portals answer with captcha and bot checks.
-function loginStub(state: { loggedIn: () => boolean; passwordBox: () => boolean; userBox?: () => boolean }) {
-  const calls = { typed: [] as string[], clicks: 0, scripts: [] as string[], shown: 0 }
+// Owner decision 2026-12-08: the bot fills the saved login and presses Log in itself; a captcha, a code or a refused
+// password stops it and a person finishes the login.
+type StubState = {
+  loggedIn: () => boolean
+  passwordBox: () => boolean
+  userBox?: () => boolean
+  button?: () => string
+  refused?: () => string
+  challenge?: () => string
+}
+function loginStub(state: StubState) {
+  const calls = { typed: [] as string[], clicks: [] as string[], shown: 0 }
   const browser: any = {
     profileDirectory: "persist:supplier-syn",
     async navigate() {},
     async evaluate(script: string) {
-      calls.scripts.push(script)
+      if (script.includes("/*ra:login-button*/")) return state.button ? state.button() : "log in"
+      if (script.includes("/*ra:login-refused*/")) return state.refused ? state.refused() : ""
+      if (script.includes("/*ra:login-challenge*/")) return state.challenge ? state.challenge() : ""
       if (script.includes("isPortalLoggedIn")) return state.loggedIn()
       if (script.includes("#loginbutton")) return false
       if (script.includes('input[type="password"], input[name="password"]')) return state.passwordBox()
@@ -309,8 +343,8 @@ function loginStub(state: { loggedIn: () => boolean; passwordBox: () => boolean;
       calls.typed.push(selector)
       return true
     },
-    async humanClick() {
-      calls.clicks += 1
+    async humanClick(selector: string) {
+      calls.clicks.push(selector)
       return true
     },
     async detectCaptchaOrOtp() { return { challengeDetected: false } },
@@ -321,52 +355,182 @@ function loginStub(state: { loggedIn: () => boolean; passwordBox: () => boolean;
   return { browser, calls }
 }
 
-test("completePortalLogin fills the saved login during a claim, never clicks Log in, and pauses for the person", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fill-only-"))
-  const { browser, calls } = loginStub({ loggedIn: () => false, passwordBox: () => true })
-  const res = await completePortalLogin(browser, {
-    marketplace: "Myntra EJ",
-    portalUrl: "https://partners.myntrainfo.com/returns",
-    username: "SYN-user",
-    password: "SYN-pass",
-    failFastOnManualPrompt: true,
-    waitMs: 25000,
-    sessionDir: dir,
-  })
-  assert.equal(res.ok, false)
-  assert.equal(res.loginRequired, true)
-  assert.match(res.message, /Click Log in/)
+// The login loop polls until its deadline; a fake clock that moves a second per read keeps a never-ending login fast.
+async function onFakeClock<T>(run: () => Promise<T>): Promise<T> {
+  const realNow = Date.now
+  let now = realNow()
+  Date.now = () => (now += 1000)
+  try {
+    return await run()
+  } finally {
+    Date.now = realNow
+  }
+}
+
+const SYN_LOGIN = { username: "SYN-user", password: "SYN-pass" }
+const claimLogin = (marketplace: string, sessionDir: string) => ({
+  marketplace,
+  portalUrl: "https://partners.myntrainfo.com/returns",
+  ...SYN_LOGIN,
+  failFastOnManualPrompt: true,
+  waitMs: 25000,
+  sessionDir,
+})
+
+test("completePortalLogin fills the saved login during a claim, presses Log in itself and saves the session", async () => {
+  const dir = tempDir("SYN-auto-login-")
+  let clicked = false
+  const { browser, calls } = loginStub({ loggedIn: () => clicked, passwordBox: () => !clicked })
+  const click = browser.humanClick
+  browser.humanClick = async (selector: string) => { clicked = true; return click(selector) }
+  const res = await completePortalLogin(browser, claimLogin("Myntra EJ", dir))
+  assert.equal(res.ok, true)
   assert.equal(calls.typed.length, 2, "ID then password")
   assert.ok(calls.typed[1].includes('type="password"'))
-  assert.equal(calls.clicks, 0, "no click by the bot")
-  assert.equal(calls.scripts.some((s) => /\.click\(\)/.test(s)), false, "no script clicks a login button")
-  assert.equal(calls.shown, 1, "the browser is shown to the person")
+  assert.deepEqual(calls.clicks, ['[data-return-app-login="1"]'], "the marked login button is pressed once")
+  assert.ok(readSessionSavedAt(dir), "the session marker is written")
+  assert.equal(calls.shown, 0, "nobody is called to the browser")
 })
 
-test("completePortalLogin fills only the ID on the first page of a two-step login", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-two-step-"))
-  const { browser, calls } = loginStub({ loggedIn: () => false, passwordBox: () => false, userBox: () => true })
-  const res = await completePortalLogin(browser, {
-    marketplace: "Flipkart",
-    portalUrl: "https://seller.flipkart.com/index.html#dashboard/returns-v2",
-    username: "SYN-user",
-    password: "SYN-pass",
-    failFastOnManualPrompt: true,
-    waitMs: 25000,
-    sessionDir: dir,
+test("completePortalLogin holds for a person when the Log in button is gone before the click, instead of waiting it out", async () => {
+  const dir = tempDir("SYN-click-missed-")
+  try {
+    const { browser, calls } = loginStub({ loggedIn: () => false, passwordBox: () => true })
+    browser.humanClick = async (selector: string) => { calls.clicks.push(selector); return false }
+    const res = await onFakeClock(() => completePortalLogin(browser, claimLogin("Flipkart", dir)))
+    assert.equal(res.ok, false)
+    assert.equal(res.loginRequired, true)
+    assert.match(res.message, /saved ID and password are filled in\. Click Log in/)
+    assert.equal(calls.clicks.length, 1, "one press tried, never repeated")
+    assert.equal(calls.shown, 1, "the browser is shown to the person")
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test("completePortalLogin carries a two-step login through Next to the password during a claim", async () => {
+  const dir = tempDir("SYN-two-step-")
+  const { browser, calls } = loginStub({
+    loggedIn: () => calls.clicks.length >= 2,
+    passwordBox: () => calls.clicks.length >= 1,
+    userBox: () => calls.clicks.length === 0,
+    button: () => (calls.clicks.length === 0 ? "next" : "log in"),
   })
-  assert.equal(res.loginRequired, true)
-  assert.match(res.message, /click Next, type the password/)
-  assert.equal(calls.typed.length, 1)
+  const res = await completePortalLogin(browser, { ...claimLogin("Flipkart", dir), portalUrl: "https://seller.flipkart.com/index.html#dashboard/returns-v2" })
+  assert.equal(res.ok, true)
+  assert.equal(calls.typed.length, 2, "the ID on the first page, the password once Next opened it")
   assert.equal(calls.typed[0].includes('type="password"'), false)
-  assert.equal(calls.clicks, 0)
+  assert.ok(calls.typed[1].includes('type="password"'))
+  assert.equal(calls.clicks.length, 2, "Next, then Log in")
+  assert.match(fs.readFileSync(path.join(dir, "return-app-auto-login.json"), "utf8"), /"attempts":\[\d+\]/, "one login attempt, not two")
 })
 
-test("Test Login waits for the person's click and saves the session once the panel opens", async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-test-login-"))
+test("completePortalLogin stops for a person when the portal asks for a code after Log in", async () => {
+  const dir = tempDir("SYN-otp-")
+  writeSessionMarker(dir, "Flipkart")
+  const { browser, calls } = loginStub({ loggedIn: () => false, passwordBox: () => calls.clicks.length === 0, challenge: () => (calls.clicks.length ? "one-time code" : "") })
+  const res = await completePortalLogin(browser, claimLogin("Flipkart", dir))
+  assert.equal(res.ok, false)
+  assert.equal(res.loginRequired, true)
+  assert.match(res.message, /asks for verification \(one-time code\)/)
+  assert.equal(calls.clicks.length, 1)
+  assert.equal(calls.shown, 1, "the browser is shown to the person")
+  assert.equal(readSessionSavedAt(dir), null, "the stale marker is removed")
+})
+
+test("completePortalLogin never retries a refused password on its own, but Test Login may", async () => {
+  const dir = tempDir("SYN-refused-")
+  const first = loginStub({ loggedIn: () => false, passwordBox: () => true, refused: () => "Incorrect password. Try again." })
+  const res = await completePortalLogin(first.browser, claimLogin("Myntra VB", dir))
+  assert.equal(res.loginRequired, true)
+  assert.match(res.message, /refused the saved ID or password \("Incorrect password\. Try again\."\)/)
+  assert.equal(first.calls.clicks.length, 1)
+
+  const next = loginStub({ loggedIn: () => false, passwordBox: () => true })
+  const held = await completePortalLogin(next.browser, claimLogin("Myntra VB", dir))
+  assert.equal(held.loginRequired, true)
+  assert.match(held.message, /does not try it again/)
+  assert.equal(next.calls.clicks.length, 0, "the next claim does not press Log in with the refused login")
+
+  // Test Login has a person watching: it presses Log in, and a login that opens the panel ends the refusal.
+  const attended = loginStub({ loggedIn: () => attended.calls.clicks.length > 0, passwordBox: () => attended.calls.clicks.length === 0 })
+  assert.equal((await completePortalLogin(attended.browser, { ...claimLogin("Myntra VB", dir), failFastOnManualPrompt: false })).ok, true)
+  assert.equal(attended.calls.clicks.length, 1)
+  assert.equal(takeAutoLoginAttempt(dir, "Myntra VB", SYN_LOGIN), null, "after a good login the bot may try again")
+})
+
+test("a password corrected after a refusal is tried; only the refused login is held", async () => {
+  const dir = tempDir("SYN-refused-changed-")
+  const old = loginStub({ loggedIn: () => false, passwordBox: () => true, refused: () => "Incorrect password. Try again." })
+  await completePortalLogin(old.browser, { ...claimLogin("Flipkart", dir), password: "SYN-old" })
+  assert.equal(old.calls.clicks.length, 1)
+  const corrected = loginStub({ loggedIn: () => corrected.calls.clicks.length > 0, passwordBox: () => corrected.calls.clicks.length === 0 })
+  const res = await completePortalLogin(corrected.browser, { ...claimLogin("Flipkart", dir), password: "SYN-new" })
+  assert.equal(res.ok, true)
+  assert.equal(corrected.calls.clicks.length, 1, "the corrected password presses Log in")
+})
+
+test("a captcha beside the login form: the saved login is still filled, and nothing presses Log in", async () => {
+  const dir = tempDir("SYN-captcha-form-")
+  const claim = loginStub({ loggedIn: () => false, passwordBox: () => true, challenge: () => "captcha" })
+  const held = await completePortalLogin(claim.browser, claimLogin("Flipkart", dir))
+  assert.match(held.message, /asks for verification \(captcha\)/)
+  assert.equal(claim.calls.typed.length, 2, "the ID and password are typed for the person")
+  assert.equal(claim.calls.clicks.length, 0)
+  assert.equal(fs.existsSync(path.join(dir, "return-app-auto-login.json")), false, "no attempt is spent without a click")
+
+  // Test Login has a person watching: it fills the form, shows the browser and waits for them to finish.
+  let polls = 0
+  const attended = loginStub({ loggedIn: () => attended.calls.shown > 0 && ++polls > 3, passwordBox: () => true, challenge: () => "captcha" })
+  const res = await onFakeClock(() => completePortalLogin(attended.browser, { ...claimLogin("Flipkart", dir), failFastOnManualPrompt: false }))
+  assert.equal(res.ok, true)
+  assert.equal(attended.calls.typed.length, 2)
+  assert.equal(attended.calls.clicks.length, 0)
+})
+
+test("the bot presses Log in at most twice per panel in 30 minutes, then holds for a person", async () => {
+  const dir = tempDir("SYN-throttle-")
+  const start = 1_800_000_000_000
+  assert.equal(takeAutoLoginAttempt(dir, "Flipkart", SYN_LOGIN, start), null)
+  assert.equal(takeAutoLoginAttempt(dir, "Flipkart", SYN_LOGIN, start + 60_000), null)
+  assert.match(String(takeAutoLoginAttempt(dir, "Flipkart", SYN_LOGIN, start + 120_000)), /pressed Log in 2 times in 30 minutes/)
+  assert.equal(takeAutoLoginAttempt(dir, "Flipkart", SYN_LOGIN, start + AUTO_LOGIN_WINDOW_MS + 1), null, "the first attempt has left the window")
+
+  const busy = tempDir("SYN-throttle-claim-")
+  takeAutoLoginAttempt(busy, "Flipkart", SYN_LOGIN)
+  takeAutoLoginAttempt(busy, "Flipkart", SYN_LOGIN)
+  const { browser, calls } = loginStub({ loggedIn: () => false, passwordBox: () => true })
+  const res = await onFakeClock(() => completePortalLogin(browser, claimLogin("Flipkart", busy)))
+  assert.equal(res.loginRequired, true)
+  assert.match(res.message, /pressed Log in 2 times/)
+  assert.equal(calls.clicks.length, 0)
+  assert.equal(calls.shown, 1)
+})
+
+test("completePortalLogin holds a claim for a person when the login page has no button it knows", async () => {
+  const dir = tempDir("SYN-no-button-")
+  const { browser, calls } = loginStub({ loggedIn: () => false, passwordBox: () => true, button: () => "" })
+  const res = await completePortalLogin(browser, claimLogin("Myntra EJ", dir))
+  assert.equal(res.loginRequired, true)
+  assert.match(res.message, /Click Log in/)
+  assert.equal(calls.clicks.length, 0)
+  assert.equal(fs.existsSync(path.join(dir, "return-app-auto-login.json")), false, "no attempt is spent without a click")
+})
+
+test("a login the portal never answers ends with the panel still signed out, not a second click", async () => {
+  const dir = tempDir("SYN-no-answer-")
+  const { browser, calls } = loginStub({ loggedIn: () => false, passwordBox: () => true })
+  const res = await onFakeClock(() => completePortalLogin(browser, claimLogin("Myntra EJ", dir)))
+  assert.equal(res.loginRequired, true)
+  assert.match(res.message, /did not open its panel after the bot pressed Log in/)
+  assert.equal(calls.clicks.length, 1)
+})
+
+test("Test Login presses Log in and saves the session once the panel opens", async () => {
+  const dir = tempDir("SYN-test-login-")
   let checks = 0
-  // Logged out until the person has clicked Log in (a few polls after the fields were filled).
-  const { browser, calls } = loginStub({ loggedIn: () => ++checks > 6, passwordBox: () => checks <= 6 })
+  // Logged out for a few polls after the click, as a portal takes a moment to open its panel.
+  const { browser, calls } = loginStub({ loggedIn: () => calls.clicks.length > 0 && ++checks > 4, passwordBox: () => calls.clicks.length === 0 })
   const res = await completePortalLogin(browser, {
     marketplace: "Myntra VB",
     portalUrl: "https://partners.myntrainfo.com/returns",
@@ -377,6 +541,57 @@ test("Test Login waits for the person's click and saves the session once the pan
   })
   assert.equal(res.ok, true)
   assert.equal(calls.typed.length, 2, "filled once, not again on later polls")
-  assert.equal(calls.clicks, 0)
+  assert.equal(calls.clicks.length, 1)
   assert.ok(readSessionSavedAt(dir), "the session marker is written for this account")
+})
+
+describe("login page scripts", () => {
+  function page(html: string) {
+    const window = new Window()
+    // happy-dom lays nothing out; elements count as visible unless an ancestor is marked hidden.
+    ;(window.HTMLElement.prototype as any).getBoundingClientRect = function () {
+      const shown = !this.closest("[data-syn-hidden]")
+      // data-syn-offscreen stands for a box placed above the page (top: -10000px), which happy-dom does not lay out.
+      const top = this.closest("[data-syn-offscreen]") ? -10000 : 0
+      return { width: shown ? 100 : 0, height: shown ? 20 : 0, top, left: 0, bottom: top + (shown ? 20 : 0), right: shown ? 100 : 0 }
+    }
+    window.document.body.innerHTML = html
+    return { run: (script: string): unknown => (window as unknown as { eval(code: string): unknown }).eval(script), document: window.document }
+  }
+
+  it("marks the login form's own button, not a Continue elsewhere on the page", () => {
+    const login = page('<div><button>Continue</button></div><form><input name="username"><input type="password"><button type="button">Show</button><button>Log in</button></form>')
+    assert.equal(login.run(MARK_LOGIN_BUTTON_SCRIPT), "log in")
+    assert.equal(login.document.querySelector('[data-return-app-login="1"]')?.textContent, "Log in")
+    const twoStep = page('<div><input type="email"><div><button>Next</button></div></div>')
+    assert.equal(twoStep.run(MARK_LOGIN_BUTTON_SCRIPT), "next")
+    assert.equal(page('<input type="password"><button disabled>Log in</button>').run(MARK_LOGIN_BUTTON_SCRIPT), "")
+  })
+
+  it("reads a refused password word for word and ignores ordinary login text", () => {
+    assert.equal(page('<form><input type="password"><span class="error">Incorrect password. Try again.</span></form>').run(REFUSED_LOGIN_SCRIPT), "Incorrect password. Try again.")
+    assert.equal(page("<p>Invalid credentials</p>").run(REFUSED_LOGIN_SCRIPT), "Invalid credentials")
+    assert.equal(page('<p>Enter a valid email</p><a>Forgot password?</a><a>Login with OTP</a>').run(REFUSED_LOGIN_SCRIPT), "")
+    assert.equal(page('<p data-syn-hidden>Incorrect password</p>').run(REFUSED_LOGIN_SCRIPT), "", "hidden text is not a refusal")
+    assert.equal(page("<p>Something went wrong. Please try to login again.</p>").run(REFUSED_LOGIN_SCRIPT), "", "a passing portal error is not a refused password")
+  })
+
+  it("finds a code or captcha by structure, and never on a login form's 'Login with OTP' link", () => {
+    assert.equal(page('<input type="password"><a>Login with OTP</a>').run(LOGIN_CHALLENGE_SCRIPT), "")
+    assert.equal(page('<input type="password"><div class="grecaptcha-badge"><iframe src="https://www.google.com/recaptcha/api2/anchor"></iframe></div>').run(LOGIN_CHALLENGE_SCRIPT), "", "the reCAPTCHA badge asks nothing")
+    assert.equal(page('<input type="password"><div class="g-recaptcha"><iframe src="https://www.google.com/recaptcha/api2/anchor"></iframe></div>').run(LOGIN_CHALLENGE_SCRIPT), "captcha")
+    assert.equal(page('<input name="loginOtp" maxlength="6">').run(LOGIN_CHALLENGE_SCRIPT), "one-time code")
+    assert.equal(page('<input autocomplete="one-time-code">').run(LOGIN_CHALLENGE_SCRIPT), "one-time code")
+    assert.equal(page("<p>Enter OTP sent to your phone</p><input>").run(LOGIN_CHALLENGE_SCRIPT), "enter otp")
+  })
+
+  it("does not read invisible reCAPTCHA on an ordinary login form as a challenge", () => {
+    const bound = page('<form><input name="username"><input type="password"><button class="g-recaptcha" data-sitekey="SYN-key">Log in</button></form>')
+    assert.equal(bound.run(LOGIN_CHALLENGE_SCRIPT), "", "a Log in button bound to reCAPTCHA asks nothing")
+    assert.equal(bound.run(MARK_LOGIN_BUTTON_SCRIPT), "log in")
+    const frame = '<iframe src="https://www.google.com/recaptcha/api2/bframe"></iframe>'
+    assert.equal(page(`<input type="password"><div style="visibility: hidden; position: absolute; top: -10000px;"><div>${frame}</div></div>`).run(LOGIN_CHALLENGE_SCRIPT), "", "Google's hidden challenge frame")
+    assert.equal(page(`<input type="password"><div data-syn-offscreen>${frame}</div>`).run(LOGIN_CHALLENGE_SCRIPT), "", "a frame above the page")
+    assert.equal(page(`<input type="password"><div class="g-recaptcha" data-size="invisible">${frame}</div>`).run(LOGIN_CHALLENGE_SCRIPT), "", "the invisible widget")
+  })
 })
