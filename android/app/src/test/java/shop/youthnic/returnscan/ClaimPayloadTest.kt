@@ -316,7 +316,7 @@ class ClaimPayloadTest {
     @Test
     fun theOperatorsParcelStatePickStaysOnlyOnTheReturnItWasPickedFor() {
         val other = lookup.copy(subOrderId = "SYN-SUB-2", awb = "SYN-AWB-0002", trackingNumber = "SYN-AWB-0002")
-        val key = ClaimPayload.returnKey(lookup)
+        val key = ClaimPayload.packetPickKey(lookup)
         // Picked for this return: kept when it loads again, also on a recreated screen where nothing is loaded yet.
         assertTrue(ClaimPayload.packetPickIsFor(key, lookup, lookup))
         assertTrue(ClaimPayload.packetPickIsFor(key, null, lookup))
@@ -327,6 +327,11 @@ class ClaimPayloadTest {
         // Picked before any return was loaded: it is for the first return that loads, never for one loaded later.
         assertTrue(ClaimPayload.packetPickIsFor("", null, lookup))
         assertFalse(ClaimPayload.packetPickIsFor("", other, lookup))
+        // Two returns sharing one AWB with no sub order are told apart by their expected return id.
+        val awbOnly = lookup.copy(subOrderId = "", orderId = "", expectedReturnId = 101)
+        val sibling = awbOnly.copy(expectedReturnId = 102)
+        assertTrue(ClaimPayload.packetPickIsFor(ClaimPayload.packetPickKey(awbOnly), null, awbOnly))
+        assertFalse(ClaimPayload.packetPickIsFor(ClaimPayload.packetPickKey(awbOnly), null, sibling))
     }
 
     @Test

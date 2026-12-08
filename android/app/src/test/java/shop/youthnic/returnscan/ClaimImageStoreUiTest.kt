@@ -297,7 +297,7 @@ class ClaimImageStoreUiTest {
         assertTrue(
             "Only a state the code did not just set is recorded as the operator's pick, for the return on screen",
             listener.contains("if (picked != selectedPacketState) {") &&
-                listener.contains("packetPickReturn = lookupData?.let { ClaimPayload.returnKey(it) }.orEmpty()")
+                listener.contains("packetPickReturn = lookupData?.let { ClaimPayload.packetPickKey(it) }.orEmpty()")
         )
         val beforeReplace = capture.substringAfter("private fun populateReturnDetails(").substringBefore("lookupData = data")
         assertTrue(
@@ -309,7 +309,7 @@ class ClaimImageStoreUiTest {
             "The operator's pick for this return wins; a different return takes its saved claim's state, else the default",
             populate.contains("if (pick != null || !sameReturn) {") &&
                 populate.contains("selectedPacketState = ClaimMarketplaceConfig.packetStateFor(selectedMarketplace, pick ?: existing?.packetState)") &&
-                populate.contains("packetPick = pick") && populate.contains("packetPickReturn = ClaimPayload.returnKey(data)")
+                populate.contains("packetPick = pick") && populate.contains("packetPickReturn = ClaimPayload.packetPickKey(data)")
         )
         val submit = capture.substringAfter("private fun submitCompleteClaim(").substringBefore("api.unifiedCreateClaim(body)")
         assertTrue(

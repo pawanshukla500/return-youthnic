@@ -405,7 +405,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
                 // The code moves the spinner only to the state it has just set, so any other state is the operator's pick.
                 if (picked != selectedPacketState) {
                     packetPick = picked
-                    packetPickReturn = lookupData?.let { ClaimPayload.returnKey(it) }.orEmpty()
+                    packetPickReturn = lookupData?.let { ClaimPayload.packetPickKey(it) }.orEmpty()
                 }
                 selectedPacketState = picked
                 // Change only the state line, so a description the operator already edited is kept.
@@ -978,7 +978,7 @@ class ClaimCaptureActivity : AppCompatActivity() {
             if (savedPacketIdx >= 0) binding.spinnerStateOfPacket.setSelection(savedPacketIdx, false)
         }
         packetPick = pick
-        packetPickReturn = ClaimPayload.returnKey(data)
+        packetPickReturn = ClaimPayload.packetPickKey(data)
 
         // Pre-select existing claim issue (or detected scan issue) when loading a new return/marketplace
         if (!sameReturn || marketplaceChanged) {
