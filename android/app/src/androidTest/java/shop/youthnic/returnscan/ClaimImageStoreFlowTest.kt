@@ -189,6 +189,7 @@ class ClaimImageStoreFlowTest {
                 waitUntil("Flipkart File a Claim auto-opens") { guided.isShown }
             } else {
                 assertFalse("${account.name} Click Images must stay hidden until Proceed", onMain { guided.isShown })
+                chooseParcelState(capture, account)
                 onMain { capture.findViewById<View>(R.id.btnProceedToUpload).performClick() }
             }
             waitUntil("${account.name} Click Images step") { guided.isShown }
@@ -321,7 +322,10 @@ class ClaimImageStoreFlowTest {
                 val subOrderField = onMain { capture.findViewById<EditText>(R.id.etSubOrderNumber) }
                 waitUntil("${account.name} return lookup") { subOrderField.text.toString() == searchedFor }
                 val guided = onMain { capture.findViewById<View>(R.id.btnStartGuidedCapture) }
-                if (account.name != "SYN-Flipkart") onMain { capture.findViewById<View>(R.id.btnProceedToUpload).performClick() }
+                if (account.name != "SYN-Flipkart") {
+                    chooseParcelState(capture, account)
+                    onMain { capture.findViewById<View>(R.id.btnProceedToUpload).performClick() }
+                }
                 waitUntil("${account.name} Click Images step") { guided.isShown }
 
                 val camera = startAndWait<ClaimPhotoCaptureActivity> { onMain { guided.performClick() } }
@@ -362,6 +366,25 @@ class ClaimImageStoreFlowTest {
             clearSavedEvidence()
             kept.zip(evidence).forEach { (aside, live) -> if (aside.exists()) aside.renameTo(live) }
         }
+    }
+
+    /**
+     * Meesho stays on step 1 until the operator picks what the parcel looked like (owner decision 2026-12-08): checks that
+     * Proceed refuses on the Select… placeholder, then picks Intact. Other marketplaces send a hidden default.
+     */
+    private fun chooseParcelState(capture: ClaimCaptureActivity, account: SynAccount) {
+        if (account.spec.key != ClaimMarketplaceConfig.Key.MEESHO) return
+        val spinner = onMain { capture.findViewById<Spinner>(R.id.spinnerStateOfPacket) }
+        assertEquals("${account.name} parcel state starts on the placeholder", "Select…", onMain { spinner.selectedItem as String })
+        onMain { capture.findViewById<View>(R.id.btnProceedToUpload).performClick() }
+        assertTrue(
+            "${account.name} Proceed must ask for the State of the packet",
+            onMain { capture.findViewById<TextView>(R.id.tvClaimMessage).text.contains("State of the packet") }
+        )
+        assertFalse("${account.name} must stay on step 1", onMain { capture.findViewById<View>(R.id.btnStartGuidedCapture).isShown })
+        onMain { spinner.setSelection(ClaimMarketplaceConfig.PACKET_STATES.indexOfFirst { it.first == "Intact" }) }
+        val description = onMain { capture.findViewById<EditText>(R.id.etClaimContent) }
+        waitUntil("${account.name} parcel state Intact") { description.text.contains("State of the packet: Intact") }
     }
 
     private fun clearSavedEvidence() {
