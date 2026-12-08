@@ -5,9 +5,11 @@ import os from "node:os"
 import path from "node:path"
 import type { JobExecutionBundle } from "./src/agent-client.js"
 import type { SupplierBrowserApi } from "./src/browser-adapter.js"
-import { FlipkartAutomation } from "./src/marketplaces/flipkart.js"
+import { Window } from "happy-dom"
+import { FlipkartAutomation, flipkartSpfClaimUrl, pressEnterScript, selectScript, spfSearchAppliedScript } from "./src/marketplaces/flipkart.js"
 
 const ITEM_ID = "338582940046707100"
+const TRACKING = "SYN-FMPR0965034498"
 const NEW_CLAIM_ID = "20261205101500123456789"
 const MAIN_PRODUCT_TYPES = [
   "One of the components was missing from product",
@@ -70,10 +72,12 @@ const BUCKET_INDEX: Record<string, number> = { SELLER_PENDING: 0, PROCESSING: 1,
 
 function fakeSellerHub(
   tmpDir: string,
-  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean } = {},
+  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean; slowSafety?: boolean; lateKeystroke?: boolean; firstFindEmpty?: boolean } = {},
 ) {
   const page = {
     searched: "",
+    findValue: "",
+    finds: 0,
     drawer: false,
     packetFound: false,
     picked: false,
@@ -89,6 +93,9 @@ function fakeSellerHub(
     listStatus: "PROCESSING",
     quantity: 1,
     safetyRead: false,
+    safetyReads: 0,
+    elapsedMs: 0,
+    formOpenedAtMs: 0,
   }
   const eligibleQty = opts.eligible === false ? 0 : opts.eligibleQty ?? 1
   const existing: ExistingClaim | null = opts.existingClaim ? { status: "PROCESSING", itemId: ITEM_ID, ...(opts.existingClaim === true ? {} : opts.existingClaim) } : null
@@ -101,13 +108,15 @@ function fakeSellerHub(
   const chrome = "Orders\nPayments\nSetu AI\nWhich orders are in transit?\n"
   const text = (): string => {
     if (page.drawer && page.success) return `${chrome}Raise New SPF Claim\nClaim Submitted Successfully\nRaise a New Claim`
+    if (page.drawer && page.findValue && !page.packetFound && !page.form) return `${chrome}Raise New SPF Claim\nNo Return Packets Found`
     if (page.drawer && page.packetFound && !page.form) {
       return `${chrome}Raise New SPF Claim\n1 Return Packet Found\nTracking ID:\nSYN-FMPR0965034498\nSelect an affected product\nSYN Kurta Set\nItem ID: ${ITEM_ID}\n${eligibleQty}/${Math.max(eligibleQty, 1)} Eligible\nProceed to Raise Claim`
     }
     if (page.drawer) return `${chrome}Raise New SPF Claim\nFind Return with Tracking ID / Order ID / Item ID`
     const unsearched = "SPF Claims\n3\nAwaiting your Response\n20\nProcessing\n0\nApproved\n0\nClosed for No Response\n0\nNot Approved\n"
     if (!page.searched || page.readsSinceSearch++ < (opts.slowCounts || 0)) return unsearched
-    const held = claimOnFlipkart()
+    // Flipkart answers for exactly the searched text: a mistyped tracking ID has no claims.
+    const held = page.searched === TRACKING ? claimOnFlipkart() : null
     // The list under the cards shows only the selected status bucket's rows.
     const row = held && held.status === page.listStatus
       ? `Product Details:\nSYN Set\nClaim ID:\n${NEW_CLAIM_ID}\nStatus:\nIn Processing\nItem ID:\n${held.itemId}`
@@ -137,7 +146,14 @@ function fakeSellerHub(
         return false
       }
       if (script.includes("fk:press-enter")) {
-        if (page.drawer) page.packetFound = true
+        // The script sets the box to exactly what it was asked to search before pressing Enter.
+        const want = JSON.parse(script.match(/const want = ("[^"]*")/)?.[1] || '""')
+        if (!page.drawer) page.searched = want
+        else {
+          page.findValue = want
+          page.finds++
+          page.packetFound = want === TRACKING && !(opts.firstFindEmpty && page.finds === 1)
+        }
         return true
       }
       if (script.includes("fk:return-cards")) {
@@ -156,6 +172,9 @@ function fakeSellerHub(
       if (script.includes("fk:description")) return page.description
       if (script.includes("fk:safety")) {
         page.safetyRead = true
+        // The live section is missing until about 3 s after the form opens (first reads on the warehouse PC were empty).
+        page.safetyReads++
+        if (opts.slowSafety && page.elapsedMs - page.formOpenedAtMs < 3000) return []
         return opts.safety === false ? [] : [
           { name: "Open Box Delivery", status: "Verification Failed", reason: "Item is different from what is shown in product images." },
           { name: "Flyer ID", status: "Verification Successful", reason: "" },
@@ -200,11 +219,14 @@ function fakeSellerHub(
       return outputPath
     },
     async detectCaptchaOrOtp() { return { challengeDetected: false } },
-    async delay() {},
+    async delay(ms = 0) { page.elapsedMs += ms },
     async humanType(selector: string, value: string) {
+      // A late real keystroke from the desktop browser can leave one extra character in a typed box (2026-12-08).
+      const typed = opts.lateKeystroke ? value + value.slice(-1) : value
       // An open claim panel keeps the focus, so text meant for the SPF search lands in its description.
       if (selector.includes("Search by Tracking ID") && page.form) page.description += value
-      else if (selector.includes("Search by Tracking ID")) page.searched = value
+      else if (selector.includes("Search by Tracking ID")) page.searched = typed
+      if (selector.includes("Eg. FM")) page.findValue = typed
       if (selector.includes("Describe the specific issue")) page.description = value
       return true
     },
@@ -212,7 +234,10 @@ function fakeSellerHub(
     async clickByExactText(label: string) {
       if (label === "Raise New Claim") return Boolean(++page.raiseClicks)
       if (label === "Issue(s) with a received return packet") return (page.drawer = page.raiseClicks > 0)
-      if (label === "Proceed to Raise Claim") return (page.form = page.picked)
+      if (label === "Proceed to Raise Claim") {
+        page.formOpenedAtMs = page.elapsedMs
+        return (page.form = page.picked)
+      }
       return false
     },
     // Like the live form under the desktop browser's upload: three copies per file, the label box holds 1, evidence 5.
@@ -297,6 +322,42 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.checkpoint, "spf_search_unsettled")
     assert.equal(page.raiseClicks, 0, "no claim is started")
+    assert.equal(page.submitted, false)
+  })
+
+  it("a late keystroke in the SPF search never hides a claim Flipkart already holds", async () => {
+    // Without the exact search value the search finds no claim, and the item would be filed a second time.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-late-spf-"))
+    const { browser, page } = fakeSellerHub(tmpDir, { existingClaim: true, lateKeystroke: true })
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.checkpoint, "ticket_recovered")
+    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(page.raiseClicks, 0, "no second claim is started")
+  })
+
+  it("a late keystroke in the return search never rules an eligible return out", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-late-find-"))
+    const { browser, page } = fakeSellerHub(tmpDir, { lateKeystroke: true })
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.stage, "completed")
+    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(page.findValue, TRACKING)
+  })
+
+  it("asks again when the return search first answers 'no return packet', and files the return", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-find-again-"))
+    const { browser, page } = fakeSellerHub(tmpDir, { firstFindEmpty: true })
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.stage, "completed")
+    assert.equal(page.finds, 2)
+  })
+
+  it("still rules a return Flipkart cannot find not eligible, after asking three times", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-no-packet-"))
+    const { browser, page } = fakeSellerHub(tmpDir)
+    const result = await new FlipkartAutomation(browser, makeBundle({ trackingId: "SYN-FMPR0000000000" }, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.stage, "not_eligible")
+    assert.equal(page.finds, 3)
     assert.equal(page.submitted, false)
   })
 
@@ -463,6 +524,17 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     assert.ok(messages.some((m) => m.startsWith("category_opened") && m.includes("Open Box Delivery: Verification Failed (Item is different")))
   })
 
+  it("records the safety checks when that section loads after the form opens", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-safety-slow-"))
+    const { browser, page } = fakeSellerHub(tmpDir, { slowSafety: true })
+    const messages: string[] = []
+    const fk = new FlipkartAutomation(browser, makeBundle({}, true), makeEvidenceSet(tmpDir), tmpDir)
+    fk.setProgressReporter(async (chk, message) => { messages.push(`${chk}: ${message}`) })
+    assert.equal((await fk.execute("prepare")).stage, "prepared")
+    assert.equal(page.safetyReads, 3, "read at 0, 1.5 and 3 s after the form opened")
+    assert.ok(messages.some((m) => m.startsWith("category_opened") && m.includes("Open Box Delivery: Verification Failed")))
+  })
+
   it("sets Quantity Affected to the scan's quantity when Flipkart allows it", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-qty-"))
     const { browser, page } = fakeSellerHub(tmpDir, { eligibleQty: 2 })
@@ -519,4 +591,81 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     assert.equal(scripts.some((s) => /\.click\(\)/.test(s)), false, "no script clicks a button on the login page")
   })
 
+})
+
+describe("Flipkart form dropdowns when the page has no focus", () => {
+  // A react-select list as on the live form: it opens on its input's focus event, and an option is chosen on mousedown.
+  function dropdown(pageHasFocus: boolean) {
+    const window = new Window()
+    const document = window.document
+    document.body.innerHTML = '<div><div>Issue Area of Affected Item</div><div class="Select"><input type="hidden" name="SYN-area"><div class="Select-control"><div class="Select-input"><input></div></div></div></div>'
+    const select = document.querySelector(".Select")!
+    const control = document.querySelector(".Select-control")!
+    const input = document.querySelector(".Select-input input") as unknown as { focus: () => void; addEventListener: (type: string, fn: () => void) => void }
+    let menus = 0
+    // The desktop's background view (seen on the warehouse PC 2026-12-08): focus() moves the focus there, but the page
+    // has none, so the browser fires no focus event.
+    let silent = false
+    if (!pageHasFocus) {
+      const nativeFocus = input.focus.bind(input)
+      input.focus = () => { silent = true; nativeFocus(); silent = false }
+      ;(document as unknown as { hasFocus: () => boolean }).hasFocus = () => false
+    }
+    input.addEventListener("focus", () => {
+      if (silent) return
+      menus++
+      const menu = document.createElement("div")
+      menu.className = "Select-menu-outer"
+      menu.innerHTML = ["Main Product", "Packaging"].map((name) => `<div class="Select-option">${name}</div>`).join("")
+      for (const option of Array.from(menu.querySelectorAll(".Select-option"))) {
+        option.addEventListener("mousedown", () => {
+          control.insertAdjacentHTML("afterbegin", `<div class="Select-value"><span class="Select-value-label">${option.textContent}</span></div>`)
+          menu.remove()
+        })
+      }
+      select.appendChild(menu)
+    })
+    control.addEventListener("mousedown", () => input.focus())
+    const run = (script: string): unknown => (window as unknown as { eval(code: string): unknown }).eval(script)
+    return { run, menus: () => menus, focusedInput: () => document.activeElement === (input as unknown) }
+  }
+
+  it("opens the list, picks the option and reads it back when the page has no focus", () => {
+    const page = dropdown(false)
+    assert.equal(page.run(selectScript("Issue Area of Affected Item", "open")), true)
+    assert.equal(page.focusedInput(), true, "focus moved, as live, yet the list opens only because the event was sent")
+    assert.equal(page.run(selectScript("Issue Area of Affected Item", "pick", "Main Product")), true)
+    assert.equal(page.run(selectScript("Issue Area of Affected Item", "value")), "Main Product")
+  })
+
+  it("opens the list once when the page has focus", () => {
+    const page = dropdown(true)
+    page.run(selectScript("Issue Area of Affected Item", "open"))
+    assert.equal(page.menus(), 1, "no second focus event once the mousedown opened the list")
+    assert.equal(page.run(selectScript("Issue Area of Affected Item", "pick", "Main Product")), true)
+  })
+})
+
+describe("Flipkart search boxes after a late keystroke", () => {
+  it("sets the box to exactly the tracking ID before pressing Enter", () => {
+    const window = new Window()
+    window.document.body.innerHTML = '<input placeholder="Eg. FM87657658765678">'
+    const input = window.document.querySelector("input") as unknown as { value: string; addEventListener: (type: string, fn: (e: { key: string }) => void) => void }
+    input.value = "SYN-FMPR09650344988" // one extra character from a late keystroke
+    const searchedWith: string[] = []
+    input.addEventListener("keydown", (event) => { if (event.key === "Enter") searchedWith.push(input.value) })
+    const ok = (window as unknown as { eval(code: string): unknown }).eval(pressEnterScript('input[placeholder^="Eg. FM"]', "SYN-FMPR0965034498"))
+    assert.equal(ok, true)
+    assert.deepEqual(searchedWith, ["SYN-FMPR0965034498"])
+  })
+
+  it("counts the SPF search as applied only for exactly the tracking ID", () => {
+    const applied = (searched: string) => {
+      const window = new Window({ url: flipkartSpfClaimUrl(searched) })
+      return (window as unknown as { eval(code: string): unknown }).eval(spfSearchAppliedScript("SYN-FMPR0965034498"))
+    }
+    assert.equal(applied("SYN-FMPR0965034498"), true)
+    assert.equal(applied("SYN-FMPR09650344988"), false, "a mistyped, longer search contains the tracking ID but is not it")
+    assert.equal(applied(""), false)
+  })
 })
