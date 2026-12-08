@@ -7,10 +7,11 @@ import {
 } from "./base-automation.js"
 import { completePortalLogin, resolvePortalLoginUrl } from "../portal-login.js"
 import { logger } from "../logger.js"
+import { exactValueScript } from "./flipkart.js"
 
 /**
- * Myntra SPF (Seller Protection Fund) issue reason mapping.
- * Verified categories for PPMP (VB Export) and Ethnic Junction.
+ * Myntra SPF (Seller Protection Fund) issue reason mapping: the exact "Issue Category" options of the live New SPF
+ * Claim form, the same 10 for a customer return and an RTO (read 2026-12-08, docs/notes/myntra-spf-claim-flow.md).
  */
 export const MYNTRA_SPF_ISSUE_LABELS: Record<string, string> = {
   wrong_return_other_seller: "Wrong Returns-Received other seller's product",
@@ -33,137 +34,238 @@ export function resolveMyntraIssueLabel(issueCode: string): string | null {
   return MYNTRA_SPF_ISSUE_LABELS[(issueCode || "").trim()] ?? null
 }
 
-export type MyntraUploadField = "label_image" | "outer_package" | "tag_loop" | "product_image" | "unboxing_video" | "attachment"
-
-export function resolveMyntraUploadField(inputIdOrLabel: string): MyntraUploadField | null {
-  const norm = (inputIdOrLabel || "").toLowerCase()
-  if (!norm) return null
-  // New SPF evidence identifiers.
-  if (norm.includes("damaged_product_outer_packaging_video") || norm.includes("damaged") && norm.includes("video")) {
-    return "unboxing_video"
-  }
-  if (norm.includes("shipping_label") || norm.includes("shipping label")) return "label_image"
-  if (norm.includes("product_outer_packing") || norm.includes("outer packing")) return "outer_package"
-  if (norm.includes("video") || norm.includes("unboxing") || norm.includes("opening")) {
-    return "unboxing_video"
-  }
-  if (norm.includes("tag") || norm.includes("loop") || norm.includes("vms") || norm.includes("brand_tag")) {
-    return "tag_loop"
-  }
-  if (norm.includes("label") || norm.includes("awb") || norm.includes("waybill") || norm.includes("shipping")) {
-    return "label_image"
-  }
-  if (norm.includes("outer") || norm.includes("bag") || norm.includes("package") || norm.includes("packaging")) {
-    return "outer_package"
-  }
-  if (norm.includes("product") || norm.includes("item") || norm.includes("sku")) {
-    return "product_image"
-  }
-  if (norm.includes("attach") || norm.includes("proof") || norm.includes("document") || norm.includes("file")) {
-    return "attachment"
-  }
-  return null
+/**
+ * Categories whose form asks for a value the job does not carry (live 2026-12-08): "Wrong Returns-Received own
+ * product" adds "Physical Recieved Sku *" and "Partial Return" adds "Disputed Amount *". A person files these.
+ */
+export const MYNTRA_LABELS_NEEDING_DETAILS: Record<string, string> = {
+  "Wrong Returns-Received own product": "the SKU that was physically received (Physical Received Sku)",
+  "Partial Return": "the disputed amount",
 }
 
+/** Phrases in the Create New SPF Claim search's answer that rule a return out ("No valid orders found" seen live). */
 const MYNTRA_EARLY_BLOCKERS = [
+  "no valid orders found",
   "spf claim already filed",
   "claim already raised",
   "already filed a claim",
   "return not delivered to seller",
-  "in transit",
   "tat window expired",
   "claim window closed",
   "not eligible for spf",
 ]
 
+/** The line of `text` (the claim search box's own text, never the whole page) that rules the return out, or null. */
 export function detectMyntraEarlyBlocker(text: string): string | null {
-  const raw = (text || "").trim()
-  if (!raw) return null
-  const lower = raw.toLowerCase()
-  for (const phrase of MYNTRA_EARLY_BLOCKERS) {
-    if (lower.includes(phrase)) {
-      return raw.replace(/\s+/g, " ").slice(0, 400)
+  const line = (text || "").split("\n").find((l) => MYNTRA_EARLY_BLOCKERS.some((phrase) => l.toLowerCase().includes(phrase)))
+  return line ? line.replace(/\s+/g, " ").trim().slice(0, 300) : null
+}
+
+/**
+ * A 7-8 digit SPF Ticket Number named on a page ("Ticket Number: 10708346", as on the ticket page) that was not
+ * already on the page before Submit (`before`), so an older ticket is never taken for the new one.
+ */
+export function extractMyntraTicketId(text: string, before = ""): string | null {
+  for (const match of (text || "").matchAll(/ticket\s*(?:id|number|no\.?)?\s*[:#-]?\s*(\d{7,8})(?!\d)/gi)) {
+    if (!before.includes(match[1])) return match[1]
+  }
+  return null
+}
+
+export const MYNTRA_SPF_URL = "https://partners.myntrainfo.com/SPF"
+/** The form asks for at least 5 images: 1 shipping label plus at least 4 product photos (it keeps at most 10). */
+export const MYNTRA_MIN_PHOTOS = 4
+export const MYNTRA_MAX_PHOTOS = 10
+/** The form's upload boxes: no id or name, so each is found by its heading; `mb` is the portal's size limit per file. */
+export const MYNTRA_UPLOADS = {
+  label: { title: "Upload photo proof of shipping label", mb: 5 },
+  photos: { title: "Upload photo proof of product & outer packing", mb: 3 },
+  video: { title: "Upload video proof of damaged product or outer packaging", mb: 200 },
+} as const
+
+// The SPF list's search box; the Create New SPF Claim box has the same placeholder inside `.aui-modal-modal`.
+const LIST_SEARCH_INPUT = 'input[placeholder="Type"]'
+const MODAL_SEARCH_INPUT = '.aui-modal-modal input[placeholder="Type"]'
+const DESCRIPTION_INPUT = 'textarea[placeholder="type here"]'
+const MODAL_TEXT_SCRIPT = `/*my:modal-text*/(() => { const m = document.querySelector('.aui-modal-modal'); return m ? m.innerText : '' })()`
+
+export type MyntraEvidence = { label: string | null; photos: string[]; video: string | null }
+
+/** The shipping label (from the label slot), up to 10 product photos (every other image slot) and the first video. */
+export function pickMyntraEvidence(files: Map<string, string[]>): MyntraEvidence {
+  const isImage = (file: string) => /\.(jpe?g|png|webp)$/i.test(file)
+  const labelKeys = ["shipping_label", "reverse_waybill"]
+  const label = labelKeys.flatMap((key) => files.get(key) || []).find(isImage) || null
+  const photos = Array.from(files.entries())
+    .filter(([key]) => !labelKeys.includes(key))
+    .flatMap(([, list]) => list.filter(isImage))
+    .slice(0, MYNTRA_MAX_PHOTOS)
+  const video = Array.from(files.values()).flat().find((file) => /\.(mp4|webm|mov|3gp|mkv)$/i.test(file)) || null
+  return { label, photos, video }
+}
+
+/** A file over its box's size limit (label 5 MB, photos 3 MB, video 200 MB), said for a person; null when all fit. */
+export function myntraOversizeFile(
+  evidence: MyntraEvidence,
+  sizeOf = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0,
+): string | null {
+  const files: Array<[string | null, number]> = [
+    [evidence.label, MYNTRA_UPLOADS.label.mb],
+    ...evidence.photos.map((photo): [string, number] => [photo, MYNTRA_UPLOADS.photos.mb]),
+    [evidence.video, MYNTRA_UPLOADS.video.mb],
+  ]
+  for (const [file, mb] of files) {
+    const size = file ? sizeOf(file) : 0
+    if (file && size > mb * 1024 * 1024) {
+      return `${path.basename(file)} is ${(size / 1024 / 1024).toFixed(1)} MB, and Myntra takes at most ${mb} MB in that box. Attach a smaller copy by hand.`
     }
   }
   return null
 }
 
+/** The claim's stored description (verbatim from the app), else a plain one. The live box has no length limit. */
+export function buildMyntraDescription(
+  claim: { claimDescription: string; claimContent: string; orderNumber: string; subOrderId: string; trackingId: string },
+  issueLabel: string,
+): string {
+  return (claim.claimDescription || claim.claimContent || "").replace(/\r\n?/g, "\n").trim() ||
+    `Order ID: ${claim.orderNumber}\nOrder Line ID: ${claim.subOrderId}\nReturn Tracking ID: ${claim.trackingId || "NA"}\nIssue: ${issueLabel}\n\nPlease review the attached shipping label, photos and video and approve the SPF claim.`
+}
+
+export type MyntraClaimRow = { ticket: string | null; orderId: string; lineId: string; canApply: boolean }
+
 /**
- * Pure helper to extract Myntra Ticket / SPF Claim ID from confirmation text or URL.
- * Excludes known order number and AWB digits to prevent false matches.
+ * Claim rows in the page text of the SPF list or of the Create New SPF Claim search: Ticket Number (`---` when none),
+ * the 12-digit Order ID and the 11-digit Order Line ID, tab-separated as the live tables read (2026-12-08).
  */
-export function extractMyntraTicketId(url: string, text: string, orderNumber: string): string | null {
-  const known = new Set<string>()
-  for (const digits of String(orderNumber || "").match(/\d{8,16}/g) || []) {
-    known.add(digits)
-  }
+export function readMyntraClaimRows(text: string): MyntraClaimRow[] {
+  return Array.from((text || "").matchAll(/(?:^|\t)(\d{7,8}|---)\t(\d{12})\t(\d{11})\t([^\n]*)/gm)).map((match) => ({
+    ticket: match[1] === "---" ? null : match[1],
+    orderId: match[2],
+    lineId: match[3],
+    canApply: /\tApply Claim\s*$/.test(match[4]),
+  }))
+}
 
-  // Common Myntra patterns: MYN-SPF-123456, SPF-123456, TKT-12345678, or INC1234567
-  const codeMatch =
-    text.match(/\b(MYN[-_]?SPF[-_]?\d{6,14}|SPF[-_]?\d{6,14}|TKT[-_]?\d{6,14}|INC\d{6,14})\b/i) ||
-    url.match(/\b(MYN[-_]?SPF[-_]?\d{6,14}|SPF[-_]?\d{6,14}|TKT[-_]?\d{6,14}|INC\d{6,14})\b/i)
-  if (codeMatch && codeMatch[1]) {
-    return codeMatch[1].toUpperCase()
-  }
+export type MyntraSearch = { found: "none" } | { found: "rows"; rows: MyntraClaimRow[] }
 
-  // Explicit label: Ticket ID: 12345678 or Claim Number: 12345678
-  const labelledMatch =
-    text.match(/(?:ticket|claim|incident)\s*(?:id|number|#)?\s*[:\-#]\s*([A-Z0-9_\-]{6,25})/i) ||
-    text.match(/(?:ticket|claim)\s+(?:id|number|#)\s+([A-Z0-9_\-]{6,25})/i)
-  if (labelledMatch && labelledMatch[1]) {
-    const candidate = labelledMatch[1].trim()
-    if (/\d/.test(candidate) && !known.has(candidate)) return candidate
-  }
+/**
+ * What a search by `orderId` shows: "none" (the list's NO DATA FOUND, the claim search's "No valid orders found"),
+ * this order's rows, or null while the page still shows other orders (the search has not answered yet).
+ */
+export function readMyntraSearch(text: string, orderId: string): MyntraSearch | null {
+  if (/NO DATA FOUND|No valid orders found/i.test(text || "")) return { found: "none" }
+  const rows = readMyntraClaimRows(text)
+  return rows.length && rows.every((row) => row.orderId === orderId) ? { found: "rows", rows } : null
+}
 
-  return null
+/** The return an open New SPF Claim form is for: its "Order Release Id:" and "Order Line ID:" lines. */
+export function readMyntraFormReturn(text: string): { orderId: string; lineId: string } {
+  return {
+    orderId: (text || "").match(/Order Release Id:\s*(\d+)/i)?.[1] || "",
+    lineId: (text || "").match(/Order Line ID:\s*(\d+)/i)?.[1] || "",
+  }
 }
 
 /**
- * Pure parser for Myntra support/ticket table rows.
+ * Picks FBM/PPMP/MDirect on the "Select Relationship Type" box a fresh sign-in shows, then DONE (live 2026-12-08:
+ * with OR/SOR/JIT the SPF page has no claims). True when the box is not there or the choice was made.
  */
-export function parseMyntraTicketRow(
-  rows: string[][],
-  ticketId: string,
-): { statusText: string; normalizedStatus?: string } | null {
-  const wanted = (ticketId || "").trim().toLowerCase()
-  if (!wanted || !Array.isArray(rows)) return null
-  for (const cells of rows) {
-    if (!Array.isArray(cells) || !cells.some((cell) => cell.toLowerCase().includes(wanted))) continue
-    const statusText = cells.filter((cell) => !cell.toLowerCase().includes(wanted)).join(" | ")
-    if (!statusText) return { statusText: ticketId }
-    const lower = statusText.toLowerCase()
-    let normalizedStatus: string | undefined
-    if (/approved|accept|settled|refunded|paid|credit/.test(lower)) normalizedStatus = "approved"
-    else if (/reject|denied|declined|cancelled|canceled/.test(lower)) normalizedStatus = "rejected"
-    else if (/under review|investigat|in progress|open|pending/.test(lower)) normalizedStatus = "under_review"
-    return normalizedStatus ? { statusText, normalizedStatus } : { statusText }
-  }
-  return null
+export const RELATIONSHIP_SCRIPT = `/*my:relationship*/(() => {
+    if (!/Select Relationship Type/.test(document.body ? document.body.innerText : '')) return true;
+    const own = (radio) => { let box = radio; while (box.parentElement && box.parentElement.querySelectorAll('input[type="radio"]').length === 1) box = box.parentElement; return box };
+    const radio = Array.from(document.querySelectorAll('input[type="radio"]')).find((r) => (own(r).textContent || '').includes('FBM/PPMP/MDirect'));
+    if (!radio) return false;
+    if (!radio.checked) radio.click();
+    const done = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === 'DONE');
+    if (!radio.checked || !done || done.disabled) return false;
+    done.click();
+    return true;
+  })()`
+
+/** Presses the Search button of the SPF list (`inModal` false) or of the Create New SPF Claim box. */
+export function myntraSearchClickScript(inModal: boolean): string {
+  return `/*my:search-${inModal ? "modal" : "list"}*/(() => {
+    const button = Array.from(document.querySelectorAll('button')).find((el) => (el.textContent || '').trim() === 'Search' && Boolean(el.closest('.aui-modal-modal')) === ${inModal});
+    if (!button || button.disabled) return false;
+    button.click();
+    return true;
+  })()`
+}
+
+/** The Apply Claim link of the claim search's row for this Order Line ID ('' when there is none). */
+export function applyClaimHrefScript(lineId: string): string {
+  return `/*my:apply-href*/(() => {
+    const link = Array.from(document.querySelectorAll('.aui-modal-modal a')).find((a) => (a.textContent || '').trim() === 'Apply Claim' && ((a.closest('tr') || a.parentElement || a).textContent || '').includes(${JSON.stringify(lineId)}));
+    return link ? link.getAttribute('href') || '' : '';
+  })()`
 }
 
 /**
- * JavaScript click script for enabled Myntra Submit/Confirm button.
+ * One step of the form's Issue Category list (Myntra's own select, not react-select): "open" it, "pick" an exact
+ * option, or read its "value". It opens on a mousedown; a page without focus (the desktop's background view) also
+ * gets the combobox's focus event, the same fix as Flipkart's selectScript.
  */
-export function myntraSubmitClickScript(): string {
-  return `(() => {
-    const candidates = Array.from(document.querySelectorAll('button, [role="button"], input[type="submit"]'));
-    const match = candidates.find((el) => {
-      const isInput = el instanceof HTMLInputElement;
-      const text = (isInput ? el.value : (el.textContent || '')).trim().toLowerCase();
-      const rect = el.getBoundingClientRect();
-      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-      if (style && (style.visibility === 'hidden' || style.display === 'none')) return false;
-      const visible = rect.width > 0 && rect.height > 0 && (el.offsetParent !== null || (style && style.position === 'fixed'));
-      const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
-      const isSubmitText = text === 'submit' || text === 'submit claim' || text === 'raise claim' || text === 'confirm' || text === 'file spf';
-      return visible && !disabled && isSubmitText;
-    });
-    if (match) {
-      match.scrollIntoView({ block: 'center' });
-      match.click();
-      return true;
+export function myntraSelectScript(step: "open" | "pick" | "value", option = ""): string {
+  const action = {
+    value: `return shown.value || '';`,
+    open: `fire(control, ['mousedown', 'mouseup', 'click']);
+    if (!list() || !list().querySelector('[role="option"]')) {
+      combo.focus();
+      combo.dispatchEvent(new FocusEvent('focus'));
+      combo.dispatchEvent(new FocusEvent('focusin', { bubbles: true }));
     }
-    return false;
+    return true;`,
+    pick: `const item = list() && Array.from(list().querySelectorAll('[role="option"]')).find((o) => (o.textContent || '').trim() === ${JSON.stringify(option)});
+    if (!item) return false; fire(item, ['mousedown', 'mouseup', 'click']); return true;`,
+  }[step]
+  return `/*my:select-${step}*/(() => {
+    const shown = document.querySelector('input[placeholder="Issue Category"]');
+    const control = shown && shown.closest('.aui-input-select-control');
+    const combo = control && control.querySelector('input[role="combobox"]');
+    if (!combo) return ${step === "value" ? "''" : "false"};
+    const list = () => document.getElementById(combo.getAttribute('aria-controls') || '');
+    const fire = (el, types) => types.forEach((type) => el.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, view: window, button: 0 })));
+    ${action}
+  })()`
+}
+
+/**
+ * Tags the file box under the form heading `title` as `key` and returns how many uploads that section shows (-1: no
+ * such section). Each upload goes straight to Myntra's storage and shows with an `spf-claims` src, and its box is
+ * replaced by a new one (the first box in the section; none once full), so this runs before every file.
+ */
+export function myntraUploadSectionScript(title: string, key: string): string {
+  return `/*my:upload-section*/(() => {
+    const head = Array.from(document.querySelectorAll('span')).filter((e) => (e.textContent || '').replace(/\\s+/g, ' ').trim().startsWith(${JSON.stringify(title)})).sort((a, b) => a.textContent.length - b.textContent.length)[0];
+    let section = head;
+    while (section && !section.querySelector('[class*="uploadBox"]')) section = section.parentElement;
+    if (!section) return -1;
+    const box = section.querySelector('input[type="file"]');
+    if (box) box.setAttribute('data-return-app-upload', ${JSON.stringify(key)});
+    return section.querySelectorAll('[src*="spf-claims"]').length;
+  })()`
+}
+
+/** The declaration under the form ("I confirm that the information & evidences ... is true"): ticks it when asked, returns whether it is ticked. */
+export function declarationScript(tick: boolean): string {
+  return `/*my:declaration*/(() => {
+    const box = Array.from(document.querySelectorAll('[class*="checkBox"]')).find((e) => (e.textContent || '').includes('I confirm that the information'));
+    const all = document.querySelectorAll('input[type="checkbox"]');
+    const input = (box && box.querySelector('input[type="checkbox"]')) || (all.length === 1 ? all[0] : null);
+    if (!input) return false;
+    if (${tick} && !input.checked) input.click();
+    return Boolean(input.checked);
+  })()`
+}
+
+/** The form's own Submit (button#btn, text exactly "Submit", enabled): "ready" checks it, "press" also clicks it. */
+export function myntraSubmitScript(press: boolean): string {
+  return `/*my:submit-${press ? "press" : "ready"}*/(() => {
+    const button = document.getElementById('btn');
+    if (!button || (button.textContent || '').trim() !== 'Submit' || button.disabled || button.getAttribute('aria-disabled') === 'true') return false;
+    ${press ? "button.scrollIntoView({ block: 'center' }); button.click();" : ""}
+    return true;
   })()`
 }
 
@@ -182,18 +284,28 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
   }
 
   async execute(action: "prepare" | "submit"): Promise<MarketplaceAutomationResult> {
-    const issueLabel = resolveMyntraIssueLabel(this.job.claim.marketplaceIssueCode)
+    const claim = this.job.claim
+    const manual = (checkpoint: string, reason: string): MarketplaceAutomationResult => ({ success: false, stage: "manual_intervention_required", checkpoint, manualActionReason: reason })
+    const issueLabel = resolveMyntraIssueLabel(claim.marketplaceIssueCode)
     if (!issueLabel) {
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        manualActionReason: `Claim issue "${this.job.claim.marketplaceIssueCode || "missing"}" has no verified Myntra portal category. An operator must review this claim manually.`,
-      }
+      return manual("issue_type_unmapped", `Claim issue "${claim.marketplaceIssueCode || "missing"}" has no verified Myntra portal category. An operator must review this claim manually.`)
     }
+    const needs = MYNTRA_LABELS_NEEDING_DETAILS[issueLabel]
+    if (needs) return manual("issue_needs_details", `Myntra's "${issueLabel}" claim asks for ${needs}, which this claim does not carry. File it by hand.`)
+    const orderId = (claim.orderNumber || "").trim()
+    const lineId = (claim.subOrderId || "").trim()
+    if (!/^\d{12}$/.test(orderId) || !/^\d{11}$/.test(lineId)) {
+      return manual("order_ids_unclear", `Myntra finds a return by its 12-digit Order ID and 11-digit Order Line ID; this claim has "${orderId}" and "${lineId}". File it by hand.`)
+    }
+    const evidence = pickMyntraEvidence(this.evidenceFilesMap)
+    if (!evidence.label || evidence.photos.length < MYNTRA_MIN_PHOTOS) {
+      return manual("evidence_missing", `Myntra needs a Shipping Label photo and at least ${MYNTRA_MIN_PHOTOS} product photos (5 images in all); this claim has ${evidence.label ? 1 : 0} label and ${evidence.photos.length} product photos.`)
+    }
+    const oversize = myntraOversizeFile(evidence)
+    if (oversize) return manual("evidence_too_large", oversize)
 
-    const defaultPortal = "https://partners.myntrainfo.com/returns"
-    const portalUrl = resolvePortalLoginUrl(this.marketplaceName, this.job.portalUrl || defaultPortal)
-    logger.info(`Starting ${this.marketplaceName} SPF automation for Job #${this.job.jobId} (Order: ${this.job.claim.orderNumber}, Action: ${action})...`)
+    const portalUrl = resolvePortalLoginUrl(this.marketplaceName, this.job.portalUrl || "https://partners.myntrainfo.com/")
+    logger.info(`Starting ${this.marketplaceName} SPF automation for Job #${this.job.jobId} (Order: ${orderId}, item ${lineId}, Action: ${action})...`)
 
     // Fill-only login through the shared flow: the saved ID and password are typed, a person clicks Log in, and the
     // held claim continues once the panel opens (same as Meesho).
@@ -218,139 +330,97 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
         manualActionReason: login.message,
       }
     }
-
     await this.reportCheckpoint("portal_authenticated", `Signed in to ${this.marketplaceName} Partner Portal.`)
 
-    // Step 2: Search for Return / Order
-    logger.info(`Searching for Myntra return order ${this.job.claim.orderNumber}...`)
-    const searchSelector = 'input[placeholder*="Order" i], input[placeholder*="Return" i], input[placeholder*="Tracking" i], input[type="search"]'
-    const hasSearch = await this.waitForSelector(searchSelector, 10000)
-    if (hasSearch) {
-      await this.humanType(searchSelector, this.job.claim.orderNumber)
+    // Step 1: one SPF claim per order line. A ticket Myntra already holds for this item is recorded, never raised again.
+    const listed = await this.searchSpfList(orderId)
+    if (listed === "no_page") {
+      return this.stop("spf_page_unreadable", "The Myntra SPF list did not open. If the portal asks for a Relationship Type, pick FBM/PPMP/MDirect; then retry this claim.")
+    }
+    if (!listed) return this.stop("spf_search_unsettled", `Myntra's SPF search for order ${orderId} did not settle, so it is not known whether a claim exists. Retry this claim.`)
+    const held = listed.found === "rows" ? listed.rows.find((row) => row.lineId === lineId)?.ticket : null
+    if (held) return this.recordExisting(held, action, "the SPF list")
+
+    // Step 2: Create New Claim, search the order, and open the Apply Claim form of this item.
+    if (!(await this.browser.clickByExactText("Create New Claim")) || !(await this.waitForSelector(MODAL_SEARCH_INPUT, 8000))) {
+      return this.stop("create_claim_missing", "Myntra's Create New SPF Claim box did not open. Check the SPF page in the open browser.")
+    }
+    await this.browser.evaluate(exactValueScript(MODAL_SEARCH_INPUT, orderId)).catch(() => "")
+    await this.delay(300)
+    await this.browser.evaluate(myntraSearchClickScript(true)).catch(() => false)
+    let modalText = ""
+    let found: MyntraSearch | null = null
+    for (let i = 0; i < 15 && !found; i++) {
       await this.delay(1000)
-      await this.browser.evaluate(`
-        (() => {
-          const inp = document.querySelector(${JSON.stringify(searchSelector)});
-          if (inp) {
-            inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-            inp.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
-          }
-          const btn = Array.from(document.querySelectorAll('button')).find(b => /search|find/i.test(b.textContent || ''));
-          if (btn) btn.click();
-        })()
-      `)
-      await this.delay(2500)
+      modalText = await this.browser.evaluate<string>(MODAL_TEXT_SCRIPT).catch(() => "")
+      found = readMyntraSearch(modalText, orderId)
+    }
+    if (!found) return this.stop("return_search_unanswered", `Myntra did not answer the claim search for order ${orderId}. Retry this claim.`)
+    const row = found.found === "rows" ? found.rows.find((r) => r.lineId === lineId) : undefined
+    if (row?.ticket) return this.recordExisting(row.ticket, action, "the Create New SPF Claim search")
+    const blocker = detectMyntraEarlyBlocker(modalText)
+    if (found.found === "none" || blocker || (row && !row.canApply)) {
+      return this.stop("not_eligible", `Not eligible on Myntra SPF: ${blocker || `Myntra lists no claimable return for order ${orderId}, item ${lineId}.`}`, "not_eligible")
+    }
+    if (!row) {
+      return this.stop("return_item_unclear", `Myntra's claim search for order ${orderId} lists ${found.rows.length} items and none is item ${lineId}. Pick it by hand.`)
+    }
+    const href = await this.browser.evaluate<string>(applyClaimHrefScript(lineId)).catch(() => "")
+    if (!/^\/SPF\?type=new&id=\d+$/.test(href)) {
+      return this.stop("apply_claim_missing", `Myntra's Apply Claim link for item ${lineId} was not found. Check the Create New SPF Claim box in the open browser.`)
+    }
+    await this.browser.navigate(new URL(href, MYNTRA_SPF_URL).toString())
+    let formText = ""
+    for (let i = 0; i < 15 && !readMyntraFormReturn(formText).lineId; i++) {
+      await this.delay(1000)
+      formText = await this.pageText()
+    }
+    const form = readMyntraFormReturn(formText)
+    if (form.orderId !== orderId || form.lineId !== lineId) {
+      return this.stop("claim_form_missing", form.lineId
+        ? `Myntra opened the claim form for order ${form.orderId}, item ${form.lineId}, not ${orderId}, ${lineId}. Nothing was filled.`
+        : "Myntra's New SPF Claim form did not open.")
+    }
+    await this.reportCheckpoint("category_opened", `Opened the ${this.marketplaceName} SPF claim form for order ${orderId}, item ${lineId}. Issue: ${issueLabel}.`)
+
+    // Step 3: Issue Category in the portal's exact wording, read back.
+    await this.browser.evaluate(myntraSelectScript("open")).catch(() => false)
+    await this.delay(500)
+    await this.browser.evaluate(myntraSelectScript("pick", issueLabel)).catch(() => false)
+    await this.delay(500)
+    if ((await this.browser.evaluate<string>(myntraSelectScript("value")).catch(() => "")) !== issueLabel) {
+      return this.stop("issue_type_missing", `Myntra's Issue Category list did not take "${issueLabel}". Choose it by hand.`)
     }
 
-    // Step 3: Check eligibility / early blockers
-    const pageText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-    const blocker = detectMyntraEarlyBlocker(pageText)
-    if (blocker) {
-      const shot = path.join(this.workDir, `not-eligible-myntra-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      logger.warn(`Myntra says return is not eligible: ${blocker}`)
-      return {
-        success: false,
-        stage: "not_eligible",
-        screenshotPath: shot,
-        manualActionReason: `Not eligible on Myntra SPF: ${blocker}`,
-      }
+    // Step 4: the description (set exactly and read back), the label, the photos one at a time, the video, the declaration.
+    const description = buildMyntraDescription(claim, issueLabel)
+    const typed = await this.browser.evaluate<string>(exactValueScript(DESCRIPTION_INPUT, description)).catch(() => "")
+    if (typed.replace(/\r\n/g, "\n") !== description) return this.stop("description_not_taken", "Myntra's Additional Info box did not take the claim text.")
+    const uploaded = (await this.attach(MYNTRA_UPLOADS.label.title, "label", [evidence.label])) &&
+      (await this.attach(MYNTRA_UPLOADS.photos.title, "photos", evidence.photos)) &&
+      // A video can take a while to reach Myntra's storage: up to 2 minutes.
+      (!evidence.video || (await this.attach(MYNTRA_UPLOADS.video.title, "video", [evidence.video], 240)))
+    if (!uploaded) return this.stop("evidence_upload_failed", `${this.marketplaceName} did not take the evidence files. Attach them in the open browser, or retry this claim.`)
+    await this.browser.evaluate(declarationScript(true)).catch(() => false)
+    await this.delay(300)
+    if (!(await this.browser.evaluate<boolean>(declarationScript(false)).catch(() => false))) {
+      return this.stop("declaration_not_ticked", "Myntra's declaration (\"I confirm that the information & evidences ... is true\") could not be ticked. Check the form in the open browser.")
     }
-
-    // Step 4: Open SPF / Claim Form
-    logger.info("Looking for 'Raise SPF Claim' / 'File Claim' button...")
-    await this.browser.evaluate(`
-      (() => {
-        const triggers = Array.from(document.querySelectorAll('button, a, [role="button"]'))
-          .filter(el => {
-            const t = (el.textContent || '').trim().toLowerCase();
-            return t.includes('raise spf') || t.includes('file claim') || t.includes('claim spf') || t.includes('apply spf');
-          });
-        const visible = triggers.find(el => el.getBoundingClientRect().width > 0);
-        if (visible) visible.click();
-      })()
-    `).catch(() => false)
-    await this.delay(2000)
-
-    await this.reportCheckpoint("category_opened", `Opened Myntra SPF section. Reason: ${issueLabel}`)
-
-    // Step 5: Fill description & details (include Tag Loop / VMS info)
-    const tagInfo = this.job.claim.packetState ? `Tag Loop / Packet Condition: ${this.job.claim.packetState}` : "Tag Loop: Verified"
-    const description = this.job.claim.claimDescription ||
-      `Team,\n\nOrder ID: ${this.job.claim.orderNumber}\nReturn Tracking / AWB: ${this.job.claim.trackingId || "NA"}\n` +
-      `Category: ${issueLabel}\n${tagInfo}\nReceived package has mismatched contents / condition. ` +
-      `Please verify attached unboxing video and photos and approve SPF claim.\n\nRegards,\nReturn Team (${this.marketplaceName})`
-
-    const descSelector = 'textarea, input[name*="description" i], input[placeholder*="remarks" i]'
-    const hasDesc = await this.waitForSelector(descSelector, 5000)
-    if (hasDesc) {
-      await this.humanType(descSelector, description)
-      await this.delay(500)
+    if (!(await this.browser.evaluate<boolean>(myntraSubmitScript(false)).catch(() => false))) {
+      return this.stop("submit_disabled", "Myntra's Submit button stayed disabled after the form was filled. Check the form in the open browser.")
     }
+    await this.reportCheckpoint("details_filled", `Filled the ${this.marketplaceName} SPF claim: ${issueLabel}, 1 label, ${evidence.photos.length} photos${evidence.video ? " and the video" : ""}.`)
 
-    // Step 6: Evidence upload
-    const allFiles = Array.from(this.evidenceFilesMap.values()).flat()
-    const imageFiles = allFiles.filter((f) => /\.(jpe?g|png|webp)$/i.test(f))
-    const videoFiles = allFiles.filter((f) => /\.(mp4|webm|mov)$/i.test(f))
-
-    // Each file box gets its own marker, so a box known only by name (or not at all) is still addressed exactly.
-    const fileInputs = await this.browser.evaluate<Array<{ key: string; selector: string }>>(`
-      Array.from(document.querySelectorAll('input[type="file"]')).map((el, index) => {
-        el.setAttribute('data-return-app-upload', String(index))
-        return { key: el.id || el.name || 'file-input', selector: 'input[type="file"][data-return-app-upload="' + index + '"]' }
-      })
-    `).catch(() => [])
-
-    if (fileInputs.length > 0 && allFiles.length > 0) {
-      logger.info(`Attaching evidence to ${fileInputs.length} Myntra upload boxes...`)
-      for (const input of fileInputs) {
-        const field = resolveMyntraUploadField(input.key)
-        const chosen = field === "unboxing_video"
-          ? (this.evidenceFilesMap.get("damaged_product_outer_packaging_video") || this.evidenceFilesMap.get("unboxing_video") || videoFiles)
-          : field === "tag_loop"
-            ? (this.evidenceFilesMap.get("product_outer_packing") || this.evidenceFilesMap.get("product_images") || imageFiles)
-            : field === "label_image"
-              ? (this.evidenceFilesMap.get("shipping_label") || this.evidenceFilesMap.get("reverse_waybill") || imageFiles)
-              : (this.evidenceFilesMap.get("product_outer_packing") || this.evidenceFilesMap.get("product_images") || imageFiles)
-
-        if (chosen.length > 0) {
-          if (!(await this.uploadFiles(input.selector, chosen))) {
-            const uploadShot = path.join(this.workDir, `upload-failed-myntra-${this.job.jobId}.png`)
-            await this.browser.captureScreenshot(uploadShot)
-            return {
-              success: false,
-              stage: "manual_intervention_required",
-              screenshotPath: uploadShot,
-              checkpoint: "evidence_upload_failed",
-              manualActionReason: `${this.marketplaceName} did not take the evidence files. Attach them in the open browser, or retry this claim.`,
-            }
-          }
-          await this.delay(1000)
-        }
-      }
-    }
-
-    await this.reportCheckpoint("details_filled", `Filled ${this.marketplaceName} SPF details and evidence.`)
-
-    // Step 7: Capture Prepared Screenshot
     const prepScreenshot = path.join(this.workDir, `prepared-myntra-${this.job.jobId}.png`)
     await this.browser.captureScreenshot(prepScreenshot)
-
     if (action === "prepare" && this.job.requireApprovalBeforeSubmit) {
       logger.info(`${this.marketplaceName} SPF claim prepared for Job #${this.job.jobId}. Awaiting operator review.`)
-      return {
-        success: true,
-        stage: "prepared",
-        screenshotPath: prepScreenshot,
-        checkpoint: "details_filled",
-      }
+      return { success: true, stage: "prepared", screenshotPath: prepScreenshot, checkpoint: "details_filled" }
     }
 
-    // Step 8: Submission. The server records "submitting_clicked" before Submit is pressed: if this run stops
+    // Step 5: Submission. The server records "submitting_clicked" before Submit is pressed: if this run stops
     // after the click, the claim goes to a person instead of being filed a second time. No record, no click.
-    const preUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
-    const preText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-    const shownBefore = extractMyntraTicketId(preUrl, preText, this.job.claim.orderNumber)
+    const before = await this.pageText()
     // An approved claim already holds the server's "submitting" lease, which the server sends to a person if the run
     // stops, so only an auto-submit run (no approval) must have this record before it may press Submit.
     const submitRecorded = await this.reportCheckpoint("submitting_clicked", `Pressing Submit on the ${this.marketplaceName} SPF form; a retry must not file it again.`)
@@ -364,8 +434,7 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
       }
     }
     logger.info(`Submitting ${this.marketplaceName} SPF claim (Job #${this.job.jobId})...`)
-    const submitted = await this.browser.evaluate<boolean>(myntraSubmitClickScript()).catch(() => false)
-    if (!submitted) {
+    if (!(await this.browser.evaluate<boolean>(myntraSubmitScript(true)).catch(() => false))) {
       return {
         success: false,
         stage: "manual_intervention_required",
@@ -374,36 +443,123 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
         manualActionReason: `${this.marketplaceName} showed no Submit button to press. Check the form in the open browser.`,
       }
     }
-    await this.delay(3000)
-
+    await this.delay(4000)
     const confScreenshot = path.join(this.workDir, `submitted-myntra-${this.job.jobId}.png`)
     await this.browser.captureScreenshot(confScreenshot)
+    const postText = await this.pageText()
+    // Not seen live yet: the first trial records Myntra's own answer to Submit in the job log.
+    const said = postText.split("\n").find((line) => /ticket|success|submitted|raised|error/i.test(line))?.trim().slice(0, 200) || ""
 
-    const postUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
-    const postText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-    const found = extractMyntraTicketId(postUrl, postText, this.job.claim.orderNumber)
-    // An ID that was already on the page before Submit belongs to an earlier claim.
-    const ticketId = found && found !== shownBefore ? found : null
-
-    if (ticketId) {
-      logger.info(`${this.marketplaceName} SPF claim successfully submitted! Ticket ID: ${ticketId}`)
-      await this.reportCheckpoint("ticket_extracted", `Ticket raised: ${ticketId}`)
-      return {
-        success: true,
-        stage: "completed",
-        marketplaceClaimId: ticketId,
-        screenshotPath: confScreenshot,
-        checkpoint: "ticket_extracted",
-      }
+    // The SPF list had no row for this item before Submit, so the row it shows now is the new claim. A new claim can
+    // take a few seconds to reach the list: up to three reads, 10 s apart. The page's own message is the fallback.
+    let ticket: string | null = null
+    for (let attempt = 0; attempt < 3 && !ticket; attempt++) {
+      if (attempt) await this.delay(10000)
+      const after = await this.searchSpfList(orderId)
+      ticket = after && after !== "no_page" && after.found === "rows" ? after.rows.find((r) => r.lineId === lineId)?.ticket || null : null
     }
-
+    ticket = ticket || extractMyntraTicketId(postText, before)
+    if (ticket) {
+      logger.info(`${this.marketplaceName} SPF claim submitted. Ticket Number: ${ticket}`)
+      await this.reportCheckpoint("ticket_extracted", `Ticket raised: ${ticket}${said ? ` (Myntra showed: "${said}")` : ""}`)
+      return { success: true, stage: "completed", marketplaceClaimId: ticket, screenshotPath: confScreenshot, checkpoint: "ticket_extracted" }
+    }
     return {
       success: false,
       stage: "manual_intervention_required",
       screenshotPath: confScreenshot,
       checkpoint: "ticket_id_missing",
-      manualActionReason: `${this.marketplaceName} SPF claim submitted or prepared, but Ticket ID could not be automatically confirmed. Please check the open browser to verify or complete.`,
+      manualActionReason: `Submit was pressed for order ${orderId}, item ${lineId}, but its Ticket Number was not found on the SPF list${said ? ` (Myntra showed: "${said}")` : ""}. Search the order on the SPF page and record the ticket before filing it again.`,
     }
+  }
+
+  private async pageText(): Promise<string> {
+    return this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
+  }
+
+  private async stop(
+    checkpoint: string,
+    reason: string,
+    stage: "manual_intervention_required" | "not_eligible" = "manual_intervention_required",
+  ): Promise<MarketplaceAutomationResult> {
+    const shot = path.join(this.workDir, `${checkpoint}-myntra-${this.job.jobId}.png`)
+    await this.browser.captureScreenshot(shot)
+    logger.warn(`${this.marketplaceName} Job #${this.job.jobId}: ${reason}`)
+    return { success: false, stage, screenshotPath: shot, checkpoint, manualActionReason: reason }
+  }
+
+  /** A ticket Myntra already holds for this item (an earlier run that could not report back, or one raised by hand). */
+  private async recordExisting(ticket: string, action: "prepare" | "submit", where: string): Promise<MarketplaceAutomationResult> {
+    const item = `order ${this.job.claim.orderNumber}, item ${this.job.claim.subOrderId}`
+    // An account that needs approval records a ticket only from an approved (submitting) run.
+    if (action === "prepare" && this.job.requireApprovalBeforeSubmit) {
+      return this.stop("spf_claim_exists", `Myntra already holds SPF ticket ${ticket} for ${item}. Approve this job to record it, or record the ticket by hand; it will not be raised again.`)
+    }
+    const shot = path.join(this.workDir, `recovered-myntra-${this.job.jobId}.png`)
+    await this.browser.captureScreenshot(shot)
+    logger.info(`${this.marketplaceName} Job #${this.job.jobId}: ${item} already has SPF ticket ${ticket}; recorded, not raised again.`)
+    await this.reportCheckpoint("ticket_extracted", `Ticket ${ticket} was already on ${where}; recorded without raising a second claim.`)
+    return { success: true, stage: "completed", marketplaceClaimId: ticket, screenshotPath: shot, checkpoint: "ticket_recovered" }
+  }
+
+  /**
+   * Opens the SPF list, choosing FBM/PPMP/MDirect when a fresh sign-in asks; true once its table (or NO DATA FOUND)
+   * shows.
+   */
+  private async openSpfList(): Promise<boolean> {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await this.browser.navigate(MYNTRA_SPF_URL)
+      for (let i = 0; i < 15; i++) {
+        await this.delay(1000)
+        const text = await this.pageText()
+        if (/Select Relationship Type/.test(text)) {
+          if (attempt || !(await this.browser.evaluate<boolean>(RELATIONSHIP_SCRIPT).catch(() => false))) return false
+          await this.delay(3000)
+          break
+        }
+        if (text.includes("Create New Claim") && /Ticket Number\tOrder ID|NO DATA FOUND/.test(text)) return true
+      }
+    }
+    return false
+  }
+
+  /**
+   * The SPF list searched by Order ID once the search has answered for it (two equal reads): "no_page" when the list
+   * is not there, null when the search never answered, so no caller reads the whole account's list as this order's.
+   */
+  private async searchSpfList(orderId: string): Promise<MyntraSearch | "no_page" | null> {
+    if (!(await this.openSpfList())) return "no_page"
+    await this.browser.evaluate(exactValueScript(LIST_SEARCH_INPUT, orderId)).catch(() => "")
+    await this.delay(300)
+    if (!(await this.browser.evaluate<boolean>(myntraSearchClickScript(false)).catch(() => false))) return null
+    let last = ""
+    for (let i = 0; i < 15; i++) {
+      await this.delay(1000)
+      const text = await this.pageText()
+      const search = readMyntraSearch(text, orderId)
+      if (search && text === last) return search
+      last = text
+    }
+    return null
+  }
+
+  /** Attaches files one at a time to a form section; each must end as exactly one more upload in that section. */
+  private async attach(title: string, key: string, files: string[], waitTries = 30): Promise<boolean> {
+    const count = () => this.browser.evaluate<number>(myntraUploadSectionScript(title, key)).catch(() => -1)
+    for (const file of files) {
+      const before = await count()
+      if (before < 0 || !(await this.uploadFiles(`input[type="file"][data-return-app-upload="${key}"]`, [file]))) return false
+      // The picture shows once Myntra's storage has the file: wait for one more, the same on two reads.
+      let now = before
+      let last = -2
+      for (let i = 0; i < waitTries && !(now === before + 1 && now === last); i++) {
+        await this.delay(500)
+        last = now
+        now = await count()
+      }
+      if (now !== before + 1) return false
+    }
+    return true
   }
 
   /** Reads one SPF ticket from its own page on the Partner Portal: the status sits right under "Ticket Number". */

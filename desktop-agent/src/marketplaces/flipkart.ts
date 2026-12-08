@@ -276,6 +276,24 @@ export function pressEnterScript(selector: string, want: string): string {
 }
 
 /**
+ * Sets a text box (input or textarea) to exactly `want` and returns what it then holds. A late real keystroke from the
+ * desktop browser can add a character after typing (claim 817's description, 2026-12-08).
+ */
+export function exactValueScript(selector: string, want: string): string {
+  return `/*fk:exact-value*/(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return '';
+    const want = ${JSON.stringify(want)};
+    if (el.value !== want) {
+      const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, want);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+    return el.value;
+  })()`
+}
+
+/**
  * One step of a form dropdown (react-select): "open" its menu, "pick" an exact option, or read its "value". The list
  * opens on its input's focus event, which a page without focus (the desktop's background view) never fires, so "open"
  * sends it when the mousedown left the list closed (seen on the warehouse PC and reproduced 2026-12-08).
@@ -574,7 +592,9 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     // Step 4: description (verbatim from the app, cut to 1000), the label, then the evidence photos one at a time.
     const description = buildFlipkartDescription(claim, issueLabel)
     await this.humanType(DESCRIPTION_INPUT, description)
-    const typed = await this.browser.evaluate<string>(`/*fk:description*/(document.querySelector(${JSON.stringify(DESCRIPTION_INPUT)}) || {}).value || ''`).catch(() => "")
+    // Let a late keystroke land, then set the exact text and read it back.
+    await this.delay(300)
+    const typed = await this.browser.evaluate<string>(exactValueScript(DESCRIPTION_INPUT, description)).catch(() => "")
     if (typed.replace(/\r\n/g, "\n") !== description) return stop("description_not_taken", "Flipkart's Issue Description box did not take the claim text.")
     if (!(await this.attach("Upload Shipping Label", "label", [evidence.label])) || !(await this.attach("Evidence of Issue", "evidence", evidence.photos))) {
       return stop("evidence_upload_failed", `${this.marketplaceName} did not take the evidence files. Attach them in the open browser, or retry this claim.`)
