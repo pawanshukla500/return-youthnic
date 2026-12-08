@@ -1,4 +1,4 @@
-import { afterEach, describe, it } from "node:test"
+import { after, afterEach, describe, it } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
@@ -12,6 +12,9 @@ const { currentOperator, loginOperator, operatorAuthorization } = await import("
 const realFetch = globalThis.fetch
 afterEach(() => {
   globalThis.fetch = realFetch
+})
+after(() => {
+  fs.rmSync(String(process.env.AGENT_DATA_DIR), { recursive: true, force: true })
 })
 
 /** Signs in on a stub server, then answers /api/auth/me with `me`. */

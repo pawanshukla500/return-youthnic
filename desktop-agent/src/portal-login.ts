@@ -461,7 +461,9 @@ export async function completePortalLogin(
       if (challengeStep) return challengeStep
       const button = await evaluateText(browser, MARK_LOGIN_BUTTON_SCRIPT)
       const refusal = button && unattended && !clicked ? takeAutoLoginAttempt(resolvedSessionDir, input.marketplace, { username, password }) : null
-      if (!button || refusal) {
+      // A button gone before the click (the adapter answers false) is no press: the run holds instead of waiting it out.
+      const pressed = Boolean(button) && !refusal && (await browser.humanClick('[data-return-app-login="1"]'))
+      if (!pressed) {
         const fallback = typedPassword
           ? `${input.marketplace} needs a login: the saved ID and password are filled in. Click Log in in the Browsers tab (and enter any code); the claim continues automatically.`
           : `${input.marketplace} needs a login: the saved ID is filled in. In the Browsers tab click Next, type the password and click Log in; the claim continues automatically.`
@@ -471,7 +473,6 @@ export async function completePortalLogin(
         await browser.delay(2500)
         continue
       }
-      await browser.humanClick('[data-return-app-login="1"]')
       clicked = true
       logger.info(`${input.marketplace}: pressed "${button}" with the saved login.`)
       deadline = Math.max(deadline, Date.now() + LOGIN_SETTLE_MS)

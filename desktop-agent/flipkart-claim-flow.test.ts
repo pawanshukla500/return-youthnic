@@ -1,4 +1,4 @@
-import { describe, it } from "node:test"
+import { after, describe, it } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
@@ -7,6 +7,17 @@ import type { JobExecutionBundle } from "./src/agent-client.js"
 import type { SupplierBrowserApi } from "./src/browser-adapter.js"
 import { Window } from "happy-dom"
 import { exactValueScript, FlipkartAutomation, flipkartSpfClaimUrl, pressEnterScript, selectScript, spfSearchAppliedScript } from "./src/marketplaces/flipkart.js"
+
+// Every temp folder a case makes is removed once the file's tests end.
+const tempDirs: string[] = []
+const tempDir = (prefix: string): string => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  tempDirs.push(dir)
+  return dir
+}
+after(() => {
+  for (const dir of tempDirs) fs.rmSync(dir, { recursive: true, force: true })
+})
 
 const ITEM_ID = "338582940046707100"
 const TRACKING = "SYN-FMPR0965034498"
@@ -261,7 +272,7 @@ function fakeSellerHub(
 
 describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", () => {
   it("fills the live form and stops at prepared when the account needs approval", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-test-"))
+    const tmpDir = tempDir("SYN-fk-test-")
     const { browser, page } = fakeSellerHub(tmpDir)
     const checkpoints: string[] = []
     const fk = new FlipkartAutomation(browser, makeBundle({}, true), makeEvidenceSet(tmpDir), tmpDir)
@@ -284,7 +295,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("submits and stores the new 23-digit Claim ID read back from the SPF Claims list", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-submit-"))
+    const tmpDir = tempDir("SYN-fk-submit-")
     const { browser, page } = fakeSellerHub(tmpDir)
     const checkpoints: string[] = []
     const fk = new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir)
@@ -299,7 +310,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
 
   it("closes the claim panel an earlier run left open before searching, then files a clean claim", async () => {
     // Seen live 2026-12-07: a prepare run's open panel survived the next run's page change and took its search text.
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-stale-"))
+    const tmpDir = tempDir("SYN-fk-stale-")
     const { browser, page } = fakeSellerHub(tmpDir)
     const evidence = makeEvidenceSet(tmpDir)
     assert.equal((await new FlipkartAutomation(browser, makeBundle({}, true), evidence, tmpDir).execute("prepare")).stage, "prepared")
@@ -313,7 +324,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
 
   it("tells a confirmed Submit from an unconfirmed one when the new claim never reaches the list", async () => {
     for (const confirmed of [true, false]) {
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-unlisted-"))
+      const tmpDir = tempDir("SYN-fk-unlisted-")
       const { browser, page } = fakeSellerHub(tmpDir, { unlisted: true, noConfirmation: !confirmed })
       const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
       assert.equal(page.submitted, true)
@@ -323,7 +334,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("never decides 'no claim yet' from an SPF search that did not settle on the tracking ID, and tries again later", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-unsettled-"))
+    const tmpDir = tempDir("SYN-fk-unsettled-")
     const { browser, page } = fakeSellerHub(tmpDir, { searchNeverApplies: true })
     // An auto-submit account's run is leased as a prepare run, which files through to Submit.
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
@@ -341,7 +352,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
 
   it("re-checks the login when the SPF page is unreadable: signed out waits for a login, signed in tries again later", async () => {
     for (const sessionEnds of [true, false]) {
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-unreadable-"))
+      const tmpDir = tempDir("SYN-fk-unreadable-")
       const { browser, page } = fakeSellerHub(tmpDir, { spfMissing: true, sessionEnds })
       const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
       assert.equal(result.checkpoint, sessionEnds ? "login_required" : "spf_page_unreadable")
@@ -353,7 +364,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
 
   it("a late keystroke in the SPF search never hides a claim Flipkart already holds", async () => {
     // Without the exact search value the search finds no claim, and the item would be filed a second time.
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-late-spf-"))
+    const tmpDir = tempDir("SYN-fk-late-spf-")
     const { browser, page } = fakeSellerHub(tmpDir, { existingClaim: true, lateKeystroke: true })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.checkpoint, "ticket_recovered")
@@ -362,7 +373,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("a late keystroke in the return search never rules an eligible return out", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-late-find-"))
+    const tmpDir = tempDir("SYN-fk-late-find-")
     const { browser, page } = fakeSellerHub(tmpDir, { lateKeystroke: true })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.stage, "completed")
@@ -371,7 +382,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("asks again when the return search first answers 'no return packet', and files the return", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-find-again-"))
+    const tmpDir = tempDir("SYN-fk-find-again-")
     const { browser, page } = fakeSellerHub(tmpDir, { firstFindEmpty: true })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.stage, "completed")
@@ -379,7 +390,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("still rules a return Flipkart cannot find not eligible, after asking three times", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-no-packet-"))
+    const tmpDir = tempDir("SYN-fk-no-packet-")
     const { browser, page } = fakeSellerHub(tmpDir)
     const result = await new FlipkartAutomation(browser, makeBundle({ trackingId: "SYN-FMPR0000000000" }, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.stage, "not_eligible")
@@ -388,7 +399,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("tries again later when an earlier claim panel will not close, and types nothing", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-stuck-"))
+    const tmpDir = tempDir("SYN-fk-stuck-")
     const { browser, page } = fakeSellerHub(tmpDir, { stuckPanel: true })
     Object.assign(page, { drawer: true, packetFound: true, picked: true, form: true, description: "SYN-earlier claim" })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
@@ -399,7 +410,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("does not press Submit when the server did not record the submit step", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-norecord-"))
+    const tmpDir = tempDir("SYN-fk-norecord-")
     const { browser, page } = fakeSellerHub(tmpDir)
     // Auto-submit account (no approval): the prepare run continues to Submit, so it needs the server's record first.
     const fk = new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir)
@@ -413,7 +424,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
 
   it("an approved claim (submitting lease) is still submitted when the server refuses the checkpoint", async () => {
     // The real server answers 409 to any progress report with stage "submitting"; the lease itself protects the claim.
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-approved-"))
+    const tmpDir = tempDir("SYN-fk-approved-")
     const { browser, page } = fakeSellerHub(tmpDir)
     const fk = new FlipkartAutomation(browser, makeBundle({}, true), makeEvidenceSet(tmpDir), tmpDir)
     fk.setProgressReporter(async () => {
@@ -427,7 +438,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
 
   it("records the Claim ID Flipkart already holds for this item instead of raising a second claim", async () => {
     // An earlier run filed it and lost contact before reporting, or a person raised it by hand.
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-dup-"))
+    const tmpDir = tempDir("SYN-fk-dup-")
     const { browser, page } = fakeSellerHub(tmpDir, { existingClaim: true })
     const checkpoints: string[] = []
     const fk = new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir)
@@ -442,7 +453,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("reads an existing claim's ID from its own status list (an approved claim is not on Processing)", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-dup-appr-"))
+    const tmpDir = tempDir("SYN-fk-dup-appr-")
     const { browser, page } = fakeSellerHub(tmpDir, { existingClaim: { status: "APPROVED" } })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
@@ -451,7 +462,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("stops for a person when the tracking ID's existing claim is for another item", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-dup-other-"))
+    const tmpDir = tempDir("SYN-fk-dup-other-")
     const { browser, page } = fakeSellerHub(tmpDir, { existingClaim: { itemId: "SYN-439999999999999999" } })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.stage, "manual_intervention_required")
@@ -461,7 +472,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("an approval account's prepare run hands an existing Claim ID to a person (the server records tickets only from approved runs)", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-dup-prep-"))
+    const tmpDir = tempDir("SYN-fk-dup-prep-")
     const { browser } = fakeSellerHub(tmpDir, { existingClaim: true })
     const result = await new FlipkartAutomation(browser, makeBundle({}, true), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
     assert.equal(result.stage, "manual_intervention_required")
@@ -470,7 +481,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("marks a product Flipkart shows as not eligible (0/1) not_eligible and moves on", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-inelig-"))
+    const tmpDir = tempDir("SYN-fk-inelig-")
     const { browser, page } = fakeSellerHub(tmpDir, { eligible: false })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.stage, "not_eligible")
@@ -478,7 +489,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("sends the claim to a person when the form's Issue Type list lacks the mapped wording", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-type-"))
+    const tmpDir = tempDir("SYN-fk-type-")
     const { browser, page } = fakeSellerHub(tmpDir, { types: ["I received a damaged product"] })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.checkpoint, "issue_type_missing")
@@ -486,14 +497,14 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("waits for the counts to change when Flipkart answers the tracking search slowly", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-slow-"))
+    const tmpDir = tempDir("SYN-fk-slow-")
     const { browser } = fakeSellerHub(tmpDir, { slowCounts: 4 })
     const result = await new FlipkartAutomation(browser, makeBundle({}, true), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
     assert.equal(result.stage, "prepared", "the whole account's counts are never read as an existing claim")
   })
 
   it("stops before opening the portal when the claim has fewer than 4 evidence photos", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-few-"))
+    const tmpDir = tempDir("SYN-fk-few-")
     const { browser } = fakeSellerHub(tmpDir)
     let navigated = false
     browser.navigate = async () => { navigated = true }
@@ -508,7 +519,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
       [["Top", "Dupatta"], "One of the components was missing from product"],
       [["Complete Product"], "Product was missing from the received return"],
     ] as const) {
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-missing-"))
+      const tmpDir = tempDir("SYN-fk-missing-")
       const { browser, page } = fakeSellerHub(tmpDir)
       const bundle = makeBundle({ marketplaceIssueCode: "missing_items", missingComponents: [...components] }, true)
       const result = await new FlipkartAutomation(browser, bundle, makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
@@ -518,7 +529,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("sends a missing-items claim that names no parts to a person before opening the portal", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-missing-none-"))
+    const tmpDir = tempDir("SYN-fk-missing-none-")
     const { browser } = fakeSellerHub(tmpDir)
     let navigated = false
     browser.navigate = async () => { navigated = true }
@@ -529,7 +540,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("routes a claim with blank OBD Remarks to review before opening the portal", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-obd-"))
+    const tmpDir = tempDir("SYN-fk-obd-")
     const { browser } = fakeSellerHub(tmpDir)
     let navigated = false
     browser.navigate = async () => { navigated = true }
@@ -540,7 +551,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("files a claim whose OBD Remarks say NoIssues (the existing rule) and records Flipkart's safety checks", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-obd-ok-"))
+    const tmpDir = tempDir("SYN-fk-obd-ok-")
     const { browser, page } = fakeSellerHub(tmpDir)
     const messages: string[] = []
     const fk = new FlipkartAutomation(browser, makeBundle({ obdCheck: "not_recorded", obdRemarks: "NoIssues" }, true), makeEvidenceSet(tmpDir), tmpDir)
@@ -552,7 +563,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("records the safety checks when that section loads after the form opens", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-safety-slow-"))
+    const tmpDir = tempDir("SYN-fk-safety-slow-")
     const { browser, page } = fakeSellerHub(tmpDir, { slowSafety: true })
     const messages: string[] = []
     const fk = new FlipkartAutomation(browser, makeBundle({}, true), makeEvidenceSet(tmpDir), tmpDir)
@@ -563,7 +574,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("sets Quantity Affected to the scan's quantity when Flipkart allows it", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-qty-"))
+    const tmpDir = tempDir("SYN-fk-qty-")
     const { browser, page } = fakeSellerHub(tmpDir, { eligibleQty: 2 })
     const result = await new FlipkartAutomation(browser, makeBundle({ affectedQuantity: 2 }, true), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
     assert.equal(result.stage, "prepared")
@@ -571,7 +582,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("never claims more units than Flipkart lists as eligible", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-qty-over-"))
+    const tmpDir = tempDir("SYN-fk-qty-over-")
     const { browser, page } = fakeSellerHub(tmpDir)
     const result = await new FlipkartAutomation(browser, makeBundle({ affectedQuantity: 2 }, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.checkpoint, "quantity_not_eligible")
@@ -580,7 +591,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   })
 
   it("fills the saved login and leaves the Log in click to a person", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-fk-login-"))
+    const tmpDir = tempDir("SYN-fk-login-")
     const typed: string[] = []
     const scripts: string[] = []
     let shown = false

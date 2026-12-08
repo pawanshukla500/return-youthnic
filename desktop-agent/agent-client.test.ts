@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, it } from "node:test"
+import { after, afterEach, beforeEach, describe, it } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
@@ -32,6 +32,10 @@ function serve(routes: Array<[RegExp, (call: Call) => Response | Error]>): void 
 }
 
 const workDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-agent-client-work-"))
+after(() => {
+  for (const dir of [workDir, String(process.env.AGENT_DATA_DIR)]) fs.rmSync(dir, { recursive: true, force: true })
+})
+
 const client = () =>
   new AgentBackendClient({
     agentUuid: "SYN-agent",
