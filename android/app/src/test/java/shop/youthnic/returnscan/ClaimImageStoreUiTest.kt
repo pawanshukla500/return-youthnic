@@ -267,4 +267,28 @@ class ClaimImageStoreUiTest {
         for (entry in entries) assertEquals(entry.spec.accentHex, entry.accentHex)
         assertNotEquals(entries[0].accentHex, entries[1].accentHex)
     }
+
+    @Test
+    fun meeshoParcelStateStartsOnSelectAndBothProceedAndSubmitRefuseWithoutIt() {
+        // The rule is ClaimMarketplaceConfig.packetStateBlockMessage (ClaimMarketplaceConfigTest); this pins its wiring.
+        val capture = read("src/main/java/shop/youthnic/returnscan/ui/ClaimCaptureActivity.kt")
+        assertTrue(capture.contains("private val packetStates = ClaimMarketplaceConfig.PACKET_STATES"))
+        assertTrue("The spinner must start on the Select… placeholder", capture.contains("binding.spinnerStateOfPacket.setSelection(0)"))
+        val populate = capture.substringAfter("private fun populateReturnDetails(").substringBefore("// Pre-select existing claim issue")
+        assertTrue(
+            "A different return must not keep the previous return's parcel state",
+            populate.contains("if (!sameReturn && !restoredPick) {") && populate.contains("existing?.packetState, ignoreCase = true) }.coerceAtLeast(0)")
+        )
+        assertTrue(
+            "The same parcel restored after a kill must keep the operator's pick",
+            populate.contains("val restoredPick = keepEvidence && selectedPacketState != \"Unknown\"")
+        )
+        // Both refusals pass the existing claim's status so an already-filed claim can still take photos.
+        val proceed = capture.substringAfter("private fun validateStep1(").substringBefore("private fun benchScanBlockMessage(")
+        assertTrue("Proceed must refuse a Meesho claim with no parcel state", proceed.contains("packetStateBlockMessage(selectedMarketplace, selectedPacketState, lookupData?.existingClaim?.status)"))
+        val submit = capture.substringAfter("private fun submitCompleteClaim(").substringBefore("api.unifiedCreateClaim(body)")
+        assertTrue("Submit must refuse a Meesho claim with no parcel state", submit.contains("packetStateBlockMessage(selectedMarketplace, form.packetState, lookupData?.existingClaim?.status)"))
+        val spinner = capture.substringAfter("binding.spinnerStateOfPacket.onItemSelectedListener").substringBefore("onNothingSelected")
+        assertTrue("Picking a state must not regenerate an edited description", spinner.contains("ClaimMarketplaceConfig.withPacketState(binding.etClaimContent.text"))
+    }
 }

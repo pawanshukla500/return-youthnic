@@ -529,4 +529,41 @@ class ClaimMarketplaceConfigTest {
             assertNotNull(ClaimMarketplaceConfig.guidelinesBody(spec).takeIf { it.contains(spec.displayName) })
         }
     }
+
+    @Test
+    fun meeshoStartsOnSelectAndCannotBeSavedUntilIntactOrTamperedIsChosen() {
+        // Owner decision 2026-12-08: the spinner starts on a placeholder, never on a state the operator did not pick.
+        val (placeholder, placeholderLabel) = ClaimMarketplaceConfig.PACKET_STATES.first()
+        assertEquals("Select…", placeholderLabel)
+        assertEquals(listOf("Unknown", "Intact", "Tampered"), ClaimMarketplaceConfig.PACKET_STATES.map { it.first })
+
+        val meesho = ClaimMarketplaceConfig.fromName("Meesho")
+        assertNotNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, placeholder))
+        assertNotNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, ""))
+        assertNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, "Intact"))
+        assertNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, "Tampered"))
+
+        // The other five keep their hidden default (Unknown) and are never blocked by it.
+        for (spec in ClaimMarketplaceConfig.ALL.filter { it.key != Key.MEESHO }) {
+            assertNull(spec.displayName, ClaimMarketplaceConfig.packetStateBlockMessage(spec, "Unknown"))
+        }
+
+        // Adding photos to a claim already filed (often filed by hand as Unknown) is not blocked; an open claim still is.
+        assertNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, placeholder, "submitted"))
+        assertNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, placeholder, "Approved"))
+        assertNotNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, placeholder, "pending_evidence"))
+        assertNotNull(ClaimMarketplaceConfig.packetStateBlockMessage(meesho, placeholder, null))
+    }
+
+    @Test
+    fun pickingTheParcelStateChangesOnlyTheStateLineOfAnEditedDescription() {
+        val edited = "SYN-edited opening by the operator\nState of the packet: Unknown\nPacket ID: SYN-PKT-1\nSYN-own closing"
+        assertEquals(
+            "SYN-edited opening by the operator\nState of the packet: Intact\nPacket ID: SYN-PKT-1\nSYN-own closing",
+            ClaimMarketplaceConfig.withPacketState(edited, "Intact")
+        )
+        // No state line (empty field, or the operator deleted it): the caller rebuilds from the template instead.
+        assertNull(ClaimMarketplaceConfig.withPacketState("", "Intact"))
+        assertNull(ClaimMarketplaceConfig.withPacketState("SYN-text without the line", "Tampered"))
+    }
 }
