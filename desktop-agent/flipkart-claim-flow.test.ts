@@ -22,6 +22,8 @@ after(() => {
 const ITEM_ID = "338582940046707100"
 const TRACKING = "SYN-FMPR0965034498"
 const NEW_CLAIM_ID = "20261205101500123456789"
+// The ticket ID: Flipkart's first message on the claim says "Incident ID: IN" + 20 digits (live 2026-12-08).
+const INCIDENT_ID = "IN26120510150012345678"
 const MAIN_PRODUCT_TYPES = [
   "One of the components was missing from product",
   "I received a damaged product",
@@ -83,7 +85,7 @@ const BUCKET_INDEX: Record<string, number> = { SELLER_PENDING: 0, PROCESSING: 1,
 
 function fakeSellerHub(
   tmpDir: string,
-  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean; slowSafety?: boolean; lateKeystroke?: boolean; firstFindEmpty?: boolean; spfMissing?: boolean; sessionEnds?: boolean } = {},
+  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean; slowSafety?: boolean; lateKeystroke?: boolean; firstFindEmpty?: boolean; spfMissing?: boolean; sessionEnds?: boolean; noIncident?: boolean; panelClaimId?: string; panelItemId?: string } = {},
 ) {
   const page = {
     searched: "",
@@ -102,6 +104,8 @@ function fakeSellerHub(
     raiseClicks: 0,
     readsSinceSearch: 0,
     listStatus: "PROCESSING",
+    detailsId: "",
+    detailsOpened: 0,
     quantity: 1,
     safetyRead: false,
     safetyReads: 0,
@@ -127,13 +131,17 @@ function fakeSellerHub(
     if (page.drawer) return `${chrome}Raise New SPF Claim\nFind Return with Tracking ID / Order ID / Item ID`
     const unsearched = "SPF Claims\n3\nAwaiting your Response\n20\nProcessing\n0\nApproved\n0\nClosed for No Response\n0\nNot Approved\n"
     if (!page.searched || page.readsSinceSearch++ < (opts.slowCounts || 0)) return unsearched
-    // Flipkart answers for exactly the searched text: a mistyped tracking ID has no claims.
-    const held = page.searched === TRACKING ? claimOnFlipkart() : null
+    // Flipkart answers for exactly the searched text (the tracking ID or the Claim ID): a mistyped one has no claims.
+    const held = page.searched === TRACKING || page.searched === NEW_CLAIM_ID ? claimOnFlipkart() : null
     // The list under the cards shows only the selected status bucket's rows.
     const row = held && held.status === page.listStatus
       ? `Product Details:\nSYN Set\nClaim ID:\n${NEW_CLAIM_ID}\nStatus:\nIn Processing\nItem ID:\n${held.itemId}`
       : "No requests available"
-    return `SPF Claims\n${counts(held)}${row}`
+    // The Claim Details panel (opened by the URL's claim_id) ends with the conversation, Flipkart's message first.
+    const panel = held && page.detailsId === NEW_CLAIM_ID
+      ? `\nClaim Details\nIn Processing\nSYN Set\nClaim ID\n${opts.panelClaimId || NEW_CLAIM_ID}\nOrder Item ID\n${opts.panelItemId || held.itemId}\nConversations\nDear Seller,\n${opts.noIncident ? "" : `Incident ID: ${INCIDENT_ID}\n`}We have received your claim.`
+      : ""
+    return `SPF Claims\n${counts(held)}${row}${panel}`
   }
   const browser = {
     profileDirectory: tmpDir,
@@ -144,6 +152,8 @@ function fakeSellerHub(
       const query = JSON.parse(decodeURIComponent(String(url).split("?query=")[1] || "%7B%7D"))
       page.searched = query.filter?.search || ""
       page.listStatus = query.filter?.status || "PROCESSING"
+      page.detailsId = query.claim?.claim_id || ""
+      if (page.detailsId) page.detailsOpened++
       page.readsSinceSearch = 0
       // Like the live Seller Hub: a page change leaves an open claim panel (and its form) open.
     },
@@ -294,18 +304,65 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     assert.deepEqual(checkpoints, ["portal_authenticated", "category_opened", "details_filled"])
   })
 
-  it("submits and stores the new 23-digit Claim ID read back from the SPF Claims list", async () => {
+  it("submits and stores the new claim's Incident ID from its details panel, never its Claim ID", async () => {
     const tmpDir = tempDir("SYN-fk-submit-")
     const { browser, page } = fakeSellerHub(tmpDir)
     const checkpoints: string[] = []
+    const messages: string[] = []
     const fk = new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir)
-    fk.setProgressReporter(async (chk) => { checkpoints.push(chk) })
+    fk.setProgressReporter(async (chk, message) => { checkpoints.push(chk); messages.push(`${chk}: ${message}`) })
 
     const result = await fk.execute("submit")
     assert.equal(page.submitted, true)
     assert.equal(result.stage, "completed")
-    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(result.marketplaceClaimId, INCIDENT_ID)
+    assert.equal(result.notes, `Flipkart Claim ID ${NEW_CLAIM_ID}`, "the Claim ID is kept as information only")
+    assert.equal(page.listStatus, "PROCESSING", "a new claim's panel is opened in the Processing bucket")
+    assert.ok(messages.includes(`ticket_extracted: Flipkart Claim ID ${NEW_CLAIM_ID}, Incident ID ${INCIDENT_ID}.`))
     assert.ok(checkpoints.indexOf("submitting_clicked") < checkpoints.indexOf("ticket_extracted"))
+  })
+
+  it("stops for a person, naming the filed Claim ID, when the new claim's Incident ID cannot be read", async () => {
+    const tmpDir = tempDir("SYN-fk-noincident-")
+    const { browser, page } = fakeSellerHub(tmpDir, { noIncident: true })
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(page.submitted, true, "the claim is on Flipkart")
+    assert.equal(result.stage, "manual_intervention_required")
+    assert.equal(result.checkpoint, "incident_id_missing")
+    assert.equal(result.marketplaceClaimId, undefined, "the Claim ID is never stored as the ticket")
+    assert.ok(result.manualActionReason?.includes(NEW_CLAIM_ID))
+    assert.ok(result.manualActionReason?.includes(TRACKING))
+    assert.match(String(result.manualActionReason), /is filed.*will not file it again/)
+    assert.equal(page.detailsOpened, 3, "the panel is read three times before giving up")
+
+    // A retry finds the filed claim by its tracking ID and records its Incident ID once Flipkart shows it.
+    const retry = await new FlipkartAutomation(fakeSellerHub(tmpDir, { existingClaim: true }).browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(retry.checkpoint, "ticket_recovered")
+    assert.equal(retry.marketplaceClaimId, INCIDENT_ID)
+  })
+
+  it("never takes the Incident ID from a details panel of another Claim ID or another Order Item ID", async () => {
+    for (const opts of [{ panelClaimId: "20261205101500123456700" }, { panelItemId: "338582940046707199" }]) {
+      for (const existingClaim of [false, true]) {
+        const tmpDir = tempDir("SYN-fk-otherpanel-")
+        const { browser, page } = fakeSellerHub(tmpDir, { ...opts, existingClaim })
+        const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+        const label = `${JSON.stringify(opts)} existing=${existingClaim}`
+        assert.equal(result.checkpoint, "incident_id_missing", label)
+        assert.equal(result.marketplaceClaimId, undefined, label)
+        assert.equal(page.submitted, !existingClaim, label)
+      }
+    }
+  })
+
+  it("records the Incident ID when the job's item ID is the order number (the server's fallback when the scan has no item)", async () => {
+    const tmpDir = tempDir("SYN-fk-orderitem-")
+    const { browser, page } = fakeSellerHub(tmpDir)
+    const result = await new FlipkartAutomation(browser, makeBundle({ subOrderId: "OD438500000000000001" }, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(page.submitted, true)
+    assert.equal(result.stage, "completed")
+    assert.equal(result.checkpoint, "ticket_extracted")
+    assert.equal(result.marketplaceClaimId, INCIDENT_ID)
   })
 
   it("closes the claim panel an earlier run left open before searching, then files a clean claim", async () => {
@@ -318,7 +375,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
 
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), evidence, tmpDir).execute("submit")
     assert.equal(result.stage, "completed")
-    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(result.marketplaceClaimId, INCIDENT_ID)
     assert.equal(page.submittedDescription, "SYN-Team, we received an incorrect product against this return.", "the tracking ID never lands in the description")
   })
 
@@ -368,7 +425,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     const { browser, page } = fakeSellerHub(tmpDir, { existingClaim: true, lateKeystroke: true })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.checkpoint, "ticket_recovered")
-    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(result.marketplaceClaimId, INCIDENT_ID)
     assert.equal(page.raiseClicks, 0, "no second claim is started")
   })
 
@@ -377,7 +434,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     const { browser, page } = fakeSellerHub(tmpDir, { lateKeystroke: true })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(result.stage, "completed")
-    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(result.marketplaceClaimId, INCIDENT_ID)
     assert.equal(page.findValue, TRACKING)
   })
 
@@ -433,10 +490,10 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     const result = await fk.execute("submit")
     assert.equal(page.submitted, true)
     assert.equal(result.stage, "completed")
-    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(result.marketplaceClaimId, INCIDENT_ID)
   })
 
-  it("records the Claim ID Flipkart already holds for this item instead of raising a second claim", async () => {
+  it("records the Incident ID of the claim Flipkart already holds for this item instead of raising a second claim", async () => {
     // An earlier run filed it and lost contact before reporting, or a person raised it by hand.
     const tmpDir = tempDir("SYN-fk-dup-")
     const { browser, page } = fakeSellerHub(tmpDir, { existingClaim: true })
@@ -446,17 +503,17 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     const result = await fk.execute("submit")
     assert.equal(result.stage, "completed")
     assert.equal(result.checkpoint, "ticket_recovered")
-    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(result.marketplaceClaimId, INCIDENT_ID)
     assert.equal(page.raiseClicks, 0, "the claim panel is never opened")
     assert.equal(page.submitted, false)
     assert.ok(!checkpoints.includes("submitting_clicked"))
   })
 
-  it("reads an existing claim's ID from its own status list (an approved claim is not on Processing)", async () => {
+  it("reads an existing claim's ID from its own status list and its Incident ID from that bucket (an approved claim is not on Processing)", async () => {
     const tmpDir = tempDir("SYN-fk-dup-appr-")
     const { browser, page } = fakeSellerHub(tmpDir, { existingClaim: { status: "APPROVED" } })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
-    assert.equal(result.marketplaceClaimId, NEW_CLAIM_ID)
+    assert.equal(result.marketplaceClaimId, INCIDENT_ID)
     assert.equal(page.listStatus, "APPROVED")
     assert.equal(page.submitted, false)
   })

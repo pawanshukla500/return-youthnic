@@ -548,6 +548,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
         await client.completeJob(jobHeader.jobId, {
           marketplaceClaimId: result.marketplaceClaimId,
           screenshotPath: result.screenshotPath,
+          notes: result.notes,
         })
         unackedTicketId = ""
         markPanelResult(panelKey, "completed", `Filed · ref ${result.marketplaceClaimId}`)
@@ -956,6 +957,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
           accountName: followUp.accountName,
           portalUrl: followUp.portalUrl,
           trackingId: followUp.trackingId,
+          subOrderId: followUp.subOrderId,
           credentials: filingCredentials.get(panelKey),
         }),
         new Map(),
@@ -1026,6 +1028,9 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
             normalizedStatus,
             note,
             screenshotPath: result.screenshotPath,
+            // Undefined is left out of the JSON body, so the field is sent only when the reader found one.
+            incidentId: result.incidentId,
+            incidentChecked: result.incidentChecked,
           })
           lastFollowUpResult = `${followUp.marketplace}: ${statusText}`
           await runFollowUpAssist({ followUpId: followUp.followUpId, claimId: followUp.claimId, marketplace: followUp.marketplace, marketplaceClaimId: followUp.marketplaceClaimId, ...assistClientHooks(client, followUp.claimId, followUp.marketplace), outcome: "status_read", note: note || "", statusText, normalizedStatus: normalizedStatus || "", statusChanged: followUpReport.statusChanged })
