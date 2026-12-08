@@ -1,5 +1,8 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import fs from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
 import { followUpExecutionBundle } from "./src/follow-up-bundle.js"
 import { getAutomationEngine } from "./src/marketplaces/registry.js"
 
@@ -29,6 +32,21 @@ describe("follow-up execution bundle", () => {
     assert.equal(bundle.claim.trackingId, "")
     const withTracking = followUpExecutionBundle({ claimId: 42, marketplace: "Flipkart", accountName: "SYN", portalUrl: "", trackingId: "SYN-FMPR0000000001" })
     assert.equal(withTracking.claim.trackingId, "SYN-FMPR0000000001")
+  })
+
+  it("carries the claim's item when the server sends it (Flipkart trusts only that item's claim panel)", () => {
+    assert.equal(bundle.claim.subOrderId, "")
+    const withItem = followUpExecutionBundle({ claimId: 42, marketplace: "Flipkart", accountName: "SYN", portalUrl: "", subOrderId: "SYN-339900000000000001" })
+    assert.equal(withItem.claim.subOrderId, "SYN-339900000000000001")
+  })
+
+  it("is fed and reported by the engine with the item, the Incident ID and the Claim ID notes", () => {
+    // The engine's job and follow-up loops need a server, a browser and a signed-in panel, so their hand-off to the client is
+    // pinned by the source (as ai-center-ui.test.ts does): drop one of these lines and the server never sees the field.
+    const engine = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "src", "desktop-app-server.ts"), "utf8")
+    for (const line of ["subOrderId: followUp.subOrderId,", "incidentId: result.incidentId,", "incidentChecked: result.incidentChecked,", "notes: result.notes,"]) {
+      assert.ok(engine.includes(line), `desktop-app-server.ts passes ${line}`)
+    }
   })
 
   it("carries the saved login it is given, so an ended session can sign in again; none by default", () => {

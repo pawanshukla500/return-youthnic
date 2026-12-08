@@ -87,6 +87,8 @@ export type FollowUpPollResult = {
     portalUrl: string
     /** Sent by servers from 1.3.51; Flipkart reads an Incident ID ticket by it. */
     trackingId?: string
+    /** The claim's item (Flipkart Order Item ID), when the server sends it: Flipkart trusts only that item's claim panel. */
+    subOrderId?: string
   }
 }
 
@@ -108,6 +110,10 @@ export type FollowUpReport = {
   normalizedStatus?: string
   note?: string
   screenshotPath?: string
+  /** Flipkart: the claim's Incident ID ("IN" + 20 digits) read on its own details panel; sent only when found. */
+  incidentId?: string
+  /** True when the claim's own panel was read; servers flag a stored Claim ID with no Incident ID only then. */
+  incidentChecked?: boolean
 }
 
 /**
