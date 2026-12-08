@@ -3,7 +3,10 @@ import assert from "node:assert/strict"
 import {
   FLIPKART_SPF_ISSUE_LABELS,
   detectFlipkartEarlyBlocker,
-  extractFlipkartIncidentId,
+  findFlipkartIncidentIds,
+  flipkartIncidentMatchesClaimId,
+  flipkartOrderItemId,
+  readFlipkartPanelIncidentId,
   flipkartSubmitClickScript,
   parseFlipkartTicketRow,
   resolveFlipkartIssueLabel,
@@ -72,27 +75,79 @@ describe("Flipkart early blocker detection", () => {
   })
 })
 
-describe("Flipkart Incident ID extraction", () => {
-  const orderNumber = "OD1234567890123"
+describe("Flipkart Incident ID (the claim's ticket ID)", () => {
+  // The shape of the live "Claim Details" panel (2026-12-08); every value is synthetic.
+  const CLAIM_ID = "20991208000000000000001"
+  const ITEM_ID = "339900000000000001"
+  const panel = (claimId = CLAIM_ID, itemId = ITEM_ID, incident = "Incident ID: IN99120800000000000001") =>
+    `SPF Claims\nClaim ID:\n20991208000000000000099\nClaim Details\nIn Processing\nSYN Kurta\nClaim ID\n${claimId}\nOrder Item ID\n${itemId}\nConversations\nDear Seller,\n${incident}\nWe have received your claim.`
 
-  it("extracts explicit IN-prefixed incident numbers", () => {
-    const text = "Your SPF claim has been submitted. Incident ID: IN202611221234. We will investigate."
-    assert.equal(extractFlipkartIncidentId("https://seller.flipkart.com", text, orderNumber), "IN202611221234")
+  it("reads every IN + 20 digits after \"Incident ID\", never the Claim ID", () => {
+    assert.deepEqual(findFlipkartIncidentIds(panel()), ["IN99120800000000000001"])
+    assert.deepEqual(findFlipkartIncidentIds("Your Incident ID IN99120800000000000002 Claim Has Not Been Approved."), ["IN99120800000000000002"])
+    assert.deepEqual(findFlipkartIncidentIds("SYN note: incident id - in99120800000000000003"), ["IN99120800000000000003"], "any case, colon or dash")
+    assert.deepEqual(findFlipkartIncidentIds("Incident ID: IN99120800000000000001\nSYN: see Incident ID IN99120800000000000002"), ["IN99120800000000000001", "IN99120800000000000002"])
+    assert.deepEqual(findFlipkartIncidentIds("Incident ID: IN991208000000000000011"), [], "21 digits is not an Incident ID")
+    assert.deepEqual(findFlipkartIncidentIds("Incident ID: IN9912080000000000000"), [], "19 digits is not an Incident ID")
+    assert.deepEqual(findFlipkartIncidentIds(`Claim ID\n${CLAIM_ID}`), [])
+    assert.deepEqual(findFlipkartIncidentIds("SYN IN99120800000000000001 without its label"), [])
+    assert.deepEqual(findFlipkartIncidentIds(""), [])
   })
 
-  it("extracts SPF-prefixed claim numbers", () => {
-    const text = "Claim created with SPF_99887766. Status: Under Review."
-    assert.equal(extractFlipkartIncidentId("https://seller.flipkart.com", text, orderNumber), "SPF_99887766")
+  it("matches an Incident ID to a Claim ID only by the claim's minute or the next one", () => {
+    const claimId = "20261208125325484788908"
+    assert.equal(flipkartIncidentMatchesClaimId("IN26120812532588356078", claimId), true, "the live pair")
+    assert.equal(flipkartIncidentMatchesClaimId("in26120812540000000001", claimId), true, "the next minute, any case")
+    for (const other of ["IN26120812520000000001", "IN26120812550000000001", "IN26120512530000000001", "IN26120511150012345678"]) {
+      assert.equal(flipkartIncidentMatchesClaimId(other, claimId), false, other)
+    }
+    assert.equal(flipkartIncidentMatchesClaimId("IN27010100000000000001", "20261231235959000000001"), true, "across the year")
   })
 
-  it("ignores the order number itself when looking for digit runs", () => {
-    const text = `Order ${orderNumber} SPF claim created. Ticket: 98765432101.`
-    assert.equal(extractFlipkartIncidentId("https://seller.flipkart.com", text, orderNumber), "98765432101")
+  it("takes this claim's own Incident ID when the conversation names others", () => {
+    // Live claim 20261208125325484788908 -> IN26120812532588356078; the conversation can name other incidents.
+    const claimId = "20261208125325484788908"
+    const item = "339900000000000002"
+    const live = (conversation: string) =>
+      `Claim Details\nNot Approved\nSYN Kurta\nClaim ID\n${claimId}\nOrder Item ID\n${item}\nConversations\n${conversation}`
+    assert.equal(
+      readFlipkartPanelIncidentId(live("SYN reply: please see Incident ID: IN26120511150012345678\nDear Seller,\nIncident ID: IN26120812532588356078"), claimId, item),
+      "IN26120812532588356078",
+      "the newest message names a second incident first",
+    )
+    assert.equal(
+      readFlipkartPanelIncidentId(live("Dear Seller,\nIncident ID: IN26120511150012345678\nWe have received your claim."), claimId, item),
+      null,
+      "the header shows this claim but the conversation is still the previous claim's",
+    )
+    assert.equal(readFlipkartPanelIncidentId(live("Incident ID: IN26120812540000000001"), claimId, item), "IN26120812540000000001", "a claim made at hh:mm:59")
+    assert.equal(
+      readFlipkartPanelIncidentId(live("Incident ID: IN26120812532588356078\nIncident ID: IN26120812530000000009"), claimId, item),
+      null,
+      "two incidents of this minute: neither is trusted",
+    )
+    assert.equal(
+      readFlipkartPanelIncidentId(live("Your Incident ID IN26120812532588356078 Claim Has Not Been Approved\nDear Seller,\nIncident ID: IN26120812532588356078"), claimId, item),
+      "IN26120812532588356078",
+      "one incident named twice",
+    )
   })
 
-  it("returns null when no distinct incident reference is present", () => {
-    const text = `Order ${orderNumber} return processed. No incident created.`
-    assert.equal(extractFlipkartIncidentId("https://seller.flipkart.com", text, orderNumber), null)
+  it("compares a panel's Order Item ID only with an item ID, never with the order number", () => {
+    assert.equal(flipkartOrderItemId({ subOrderId: "339900000000000002", orderNumber: "OD438500000000000001" }), "339900000000000002")
+    assert.equal(flipkartOrderItemId({ subOrderId: "OD438500000000000001", orderNumber: "OD438500000000000001" }), "", "the server's order-number fallback")
+    assert.equal(flipkartOrderItemId({ subOrderId: "od438500000000000001", orderNumber: "" }), "", "an order number in any case")
+    assert.equal(flipkartOrderItemId({ subOrderId: "SYN-4385000000000001", orderNumber: "SYN-4385000000000001" }), "", "equal to the order number")
+    assert.equal(flipkartOrderItemId(undefined), "")
+  })
+
+  it("trusts only the panel of this Claim ID and this item", () => {
+    assert.equal(readFlipkartPanelIncidentId(panel(), CLAIM_ID, ITEM_ID), "IN99120800000000000001")
+    assert.equal(readFlipkartPanelIncidentId(panel(), CLAIM_ID), "IN99120800000000000001", "no item known: the Claim ID alone decides")
+    assert.equal(readFlipkartPanelIncidentId(panel("20991208000000000000002"), CLAIM_ID, ITEM_ID), null, "another claim's panel")
+    assert.equal(readFlipkartPanelIncidentId(panel(CLAIM_ID, "339900000000000002"), CLAIM_ID, ITEM_ID), null, "another item's panel")
+    assert.equal(readFlipkartPanelIncidentId(panel(CLAIM_ID, ITEM_ID, "We have received your claim."), CLAIM_ID, ITEM_ID), null, "no Incident ID yet")
+    assert.equal(readFlipkartPanelIncidentId(`Claim ID:\n${CLAIM_ID}\nIncident ID: IN99120800000000000001`, CLAIM_ID), null, "no details panel open")
   })
 })
 

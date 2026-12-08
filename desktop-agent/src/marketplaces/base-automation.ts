@@ -9,6 +9,8 @@ export type MarketplaceAutomationResult = {
   // not claim it, keeps it for manual review, and moves on to the next job.
   stage: "prepared" | "completed" | "manual_intervention_required" | "not_eligible" | "failed"
   marketplaceClaimId?: string
+  /** Extra facts for the filed ticket's record (sent as the completion notes), e.g. Flipkart's Claim ID next to its Incident ID. */
+  notes?: string
   screenshotPath?: string
   errorMessage?: string
   manualActionReason?: string
@@ -36,6 +38,10 @@ export type ClaimStatusCheckResult =
       note?: string
       /** The ticket page's own text (capped), kept on the PC for the AI check of an unclear reading; never reported. */
       pageText?: string
+      /** Flipkart: the Incident ID read on this claim's own details panel ("IN" + 20 digits), reported so the ticket ID can be corrected. */
+      incidentId?: string
+      /** Flipkart: this claim's own details panel was read, so a missing incidentId means none was shown (a review flag). */
+      incidentChecked?: boolean
     }
 
 export abstract class BaseMarketplaceAutomation {

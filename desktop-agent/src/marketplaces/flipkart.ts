@@ -75,36 +75,55 @@ export function detectFlipkartEarlyBlocker(text: string): string | null {
 }
 
 /**
- * Pure helper to extract Flipkart Incident ID / SPF Claim ID from confirmation text or URL.
- * Excludes known order number and AWB digits to prevent false matches.
+ * The Incident IDs named in a claim's conversation: Flipkart's first message, posted the minute the claim is made, says
+ * "Incident ID: IN26120816571815658955" ("IN" + exactly 20 digits, read live 2026-12-08); a later message may be all the
+ * panel shows ("...Your Incident ID IN26120812532588356078 Claim Has Not Been Approved"). This, not the 20-25 digit
+ * Claim ID, is the claim's ticket ID (owner decision 2026-12-08).
  */
-export function extractFlipkartIncidentId(url: string, text: string, orderNumber: string): string | null {
-  const known = new Set<string>()
-  for (const digits of String(orderNumber || "").match(/\d{9,16}/g) || []) {
-    known.add(digits)
-  }
+export function findFlipkartIncidentIds(detailsText: string): string[] {
+  return Array.from((detailsText || "").matchAll(/\bIncident\s+ID\s*[:\-]?\s*(IN\d{20})(?![0-9A-Za-z])/gi), (m) => m[1].toUpperCase())
+}
 
-  // The SPF Claim ID (a 23-digit number, e.g. "Claim ID 20261203200447640461157") is what the SPF Claims page
-  // searches by, so the ticket follow-up can read it; it wins over the Incident ID in Flipkart's message.
-  const claimIdMatch = text.match(/claim\s*id\s*[:\-#]?\s*(\d{20,25})(?!\d)/i)
-  if (claimIdMatch && claimIdMatch[1] && !known.has(claimIdMatch[1])) return claimIdMatch[1]
+/**
+ * Whether an Incident ID belongs to a Claim ID by time: Flipkart posts the incident under a second after the claim, so its
+ * YYMMDDHHMM (digits 1-10) is the Claim ID's digits 3-12 or the next minute. A guard only; it never builds an ID.
+ * Same rule as the server's flipkartIncidentMatchesClaimId (server/claim-follow-up-service.ts).
+ */
+export function flipkartIncidentMatchesClaimId(incidentId: string, claimId: string): boolean {
+  const claimMinute = claimId.trim().slice(2, 12)
+  const incidentMinute = incidentId.trim().toUpperCase().slice(2, 12)
+  const [yy, mo, dd, hh, mi] = (claimMinute.match(/\d\d/g) ?? []).map(Number)
+  const next = new Date(Date.UTC(2000 + yy, mo - 1, dd, hh, mi + 1))
+  const nextMinute = [next.getUTCFullYear() % 100, next.getUTCMonth() + 1, next.getUTCDate(), next.getUTCHours(), next.getUTCMinutes()]
+    .map((n) => String(n).padStart(2, "0"))
+    .join("")
+  return incidentMinute === claimMinute || incidentMinute === nextMinute
+}
 
-  // Incident IDs: "IN" + 19-20 digits on the live portal (IN26120320044849411718); older short forms still match.
-  const incidentMatch = text.match(/\b(IN\d{8,22}|SPF[-_]?\d{6,14})\b/i) || url.match(/\b(IN\d{8,22}|SPF[-_]?\d{6,14})\b/i)
-  if (incidentMatch && incidentMatch[1]) {
-    return incidentMatch[1].toUpperCase()
-  }
+/**
+ * The claim's Order Item ID, or "" when the job carries the order number in its place (the server sends the order number
+ * when the scan has no item), so a claim panel's Order Item ID is never compared with an order number.
+ */
+export function flipkartOrderItemId(claim?: { subOrderId?: string; orderNumber?: string }): string {
+  const id = (claim?.subOrderId || "").trim()
+  return /^OD/i.test(id) || id === (claim?.orderNumber || "").trim() ? "" : id
+}
 
-  // Labelled incident / claim / ticket numbers e.g. "Ticket: 98765432101", "Incident ID: 123456789", "Ticket # 456789"
-  const labelledMatch =
-    text.match(/(?:incident|claim|ticket)\s*(?:id|number|#)?\s*[:\-#]\s*([A-Z0-9_\-]{6,25})/i) ||
-    text.match(/(?:incident|ticket)\s+(?:id|number|#)\s+([A-Z0-9_\-]{6,25})/i)
-  if (labelledMatch && labelledMatch[1]) {
-    const candidate = labelledMatch[1].trim()
-    if (/\d/.test(candidate) && !known.has(candidate)) return candidate
-  }
-
-  return null
+/**
+ * The Incident ID on the open "Claim Details" panel, only when the panel is this claim's: its Claim ID is `claimId`,
+ * when the item is known its Order Item ID is `itemId`, and exactly one Incident ID in it was posted in this claim's
+ * minute. A newer message naming another incident, or the previous claim's conversation still on screen, never gives
+ * its ID to this claim.
+ */
+export function readFlipkartPanelIncidentId(pageText: string, claimId: string, itemId = ""): string | null {
+  const at = (pageText || "").lastIndexOf("Claim Details")
+  if (at < 0 || !claimId) return null
+  const panel = pageText.slice(at)
+  if (panel.match(/Claim ID\s*:?\s*(\d{20,25})(?!\d)/i)?.[1] !== claimId) return null
+  const want = (itemId || "").replace(/\D/g, "")
+  if (want.length >= 9 && panel.match(/Order Item ID\s*:?\s*(\d+)/i)?.[1] !== want) return null
+  const ids = Array.from(new Set(findFlipkartIncidentIds(panel).filter((id) => flipkartIncidentMatchesClaimId(id, claimId))))
+  return ids.length === 1 ? ids[0] : null
 }
 
 /**
@@ -493,6 +512,21 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     if (!(await this.closeClaimPanel())) {
       return retryLater("claim_panel_stuck", "A Raise New SPF Claim panel from an earlier claim would not close. The claim is tried again shortly.")
     }
+    // A claim that is on Flipkart is recorded by its Incident ID, never its Claim ID; without one it goes to a person.
+    const recordFiled = async (claimId: string, status: string, checkpoint: string, screenshotPath?: string): Promise<MarketplaceAutomationResult> => {
+      const incidentId = await this.readIncidentId(claimId, status)
+      if (!incidentId) {
+        return stop(
+          "incident_id_missing",
+          `Flipkart SPF claim ${claimId} (Claim ID) for tracking ID ${trackingId} is filed, but its Incident ID (IN + 20 digits, in the claim's conversation) could not be read. Retry this claim (a retry will not file it again: the claim is found by its tracking ID first), or record the Incident ID by hand.`,
+        )
+      }
+      logger.info(`Flipkart Job #${this.job.jobId}: Flipkart Claim ID ${claimId}, Incident ID ${incidentId}.`)
+      await this.reportCheckpoint("ticket_extracted", `Flipkart Claim ID ${claimId}, Incident ID ${incidentId}.`)
+      const shot = screenshotPath || path.join(this.workDir, `recovered-flipkart-${this.job.jobId}.png`)
+      if (!screenshotPath) await this.browser.captureScreenshot(shot)
+      return { success: true, stage: "completed", marketplaceClaimId: incidentId, notes: `Flipkart Claim ID ${claimId}`, screenshotPath: shot, checkpoint }
+    }
 
     // Step 1: one SPF claim per return. A claim Flipkart already holds for this tracking ID is never raised again.
     const existingText = await this.searchSpfClaims(trackingId)
@@ -517,19 +551,16 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       // An account that needs approval records a ticket only from an approved (submitting) run, so a prepare run
       // hands the found Claim ID to a person instead.
       if (recovered && action === "prepare" && this.job.requireApprovalBeforeSubmit) {
-        return stop("spf_claim_exists", `Flipkart already holds SPF claim ${recovered} for item ${claim.subOrderId} (tracking ID ${trackingId}). Approve this job to record it, or record the Claim ID by hand; it will not be raised again.`)
+        return stop("spf_claim_exists", `Flipkart already holds SPF claim ${recovered} for item ${claim.subOrderId} (tracking ID ${trackingId}). Approve this job to record it, or record its Incident ID (in the claim's conversation) by hand; it will not be raised again.`)
       }
       if (recovered) {
-        const shot = path.join(this.workDir, `recovered-flipkart-${this.job.jobId}.png`)
-        await this.browser.captureScreenshot(shot)
         logger.info(`Flipkart Job #${this.job.jobId}: tracking ID ${trackingId} already has SPF claim ${recovered} for item ${claim.subOrderId}; recorded, not raised again.`)
-        await this.reportCheckpoint("ticket_extracted", `Claim ID ${recovered} was already on Flipkart's SPF list (${existing.found === "one" ? existing.bucket.label : ""}); recorded without raising a second claim.`)
-        return { success: true, stage: "completed", marketplaceClaimId: recovered, screenshotPath: shot, checkpoint: "ticket_recovered" }
+        return recordFiled(recovered, existing.found === "one" ? existing.bucket.status : "PROCESSING", "ticket_recovered")
       }
       const known = findFlipkartClaimIdInList(listText, claim.subOrderId)
       return stop(
         "spf_claim_exists",
-        `Flipkart already holds an SPF claim for tracking ID ${trackingId}${known ? ` (Claim ID ${known})` : ""} that could not be matched to item ${claim.subOrderId || "(none)"}. Check it on the SPF Claims page and record its Claim ID here; it was not raised again.`,
+        `Flipkart already holds an SPF claim for tracking ID ${trackingId}${known ? ` (Claim ID ${known})` : ""} that could not be matched to item ${claim.subOrderId || "(none)"}. Check it on the SPF Claims page and record its Incident ID (in the claim's conversation) here; it was not raised again.`,
       )
     }
 
@@ -631,8 +662,6 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
 
     // Step 6: Submission. The server records "submitting_clicked" before Submit is pressed: if this run stops
     // after the click, the claim goes to a person instead of being filed a second time. No record, no click.
-    const preUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
-    const shownBefore = extractFlipkartIncidentId(preUrl, await this.pageText(), claim.orderNumber)
     // An approved claim already holds the server's "submitting" lease, which the server sends to a person if the run
     // stops, so only an auto-submit run (no approval) must have this record before it may press Submit.
     const submitRecorded = await this.reportCheckpoint("submitting_clicked", `Pressing Submit on the ${this.marketplaceName} SPF form; a retry must not file it again.`)
@@ -660,35 +689,18 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
 
     const confScreenshot = path.join(this.workDir, `submitted-flipkart-${this.job.jobId}.png`)
     await this.browser.captureScreenshot(confScreenshot)
-    const postUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
-    const postText = await this.pageText()
     // The live panel answers a filed claim with "Claim Submitted Successfully" and no ID (seen 2026-12-07).
-    const confirmed = /claim submitted successfully/i.test(postText)
-    const found = extractFlipkartIncidentId(postUrl, postText, claim.orderNumber)
-    // An ID that was already on the page before Submit belongs to an earlier claim.
-    const fromPage = found && found !== shownBefore ? found : null
-    // The SPF Claims list searched by this tracking ID (empty before Submit) names the new claim's Claim ID, which is
-    // what the ticket follow-up searches by; the page's own message is the fallback.
-    // A new claim can take a few seconds to reach the list, so it is read up to three times.
+    const confirmed = /claim submitted successfully/i.test(await this.pageText())
+    // The SPF Claims list searched by this tracking ID (empty before Submit) names the new claim's Claim ID; its details
+    // panel then gives the Incident ID. A new claim can take a few seconds to reach the list, so it is read up to three times.
     let fromList: string | null = null
     for (let attempt = 0; attempt < 3 && !fromList; attempt++) {
       if (attempt) await this.delay(10000)
       const listText = await this.searchSpfClaims(trackingId)
       fromList = listText && readFlipkartSpfSearch(listText).found === "one" ? findFlipkartClaimIdInList(listText, claim.subOrderId) : null
     }
-    const incidentId = fromList || fromPage
-
-    if (incidentId) {
-      logger.info(`Flipkart SPF claim successfully submitted! Claim ID: ${incidentId}`)
-      await this.reportCheckpoint("ticket_extracted", `Claim raised: ${incidentId}`)
-      return {
-        success: true,
-        stage: "completed",
-        marketplaceClaimId: incidentId,
-        screenshotPath: confScreenshot,
-        checkpoint: "ticket_extracted",
-      }
-    }
+    // The searched list shows the Processing bucket's rows only, where a new claim lands.
+    if (fromList) return recordFiled(fromList, "PROCESSING", "ticket_extracted", confScreenshot)
 
     // If no verified ticket ID was extracted, require operator review to confirm
     return {
@@ -697,8 +709,8 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       screenshotPath: confScreenshot,
       checkpoint: "ticket_id_missing",
       manualActionReason: confirmed
-        ? `Flipkart confirmed the SPF claim for ${trackingId} ("Claim Submitted Successfully"), but its Claim ID could not be read. Search the tracking ID on the SPF Claims page and record the Claim ID.`
-        : `Submit was pressed for ${trackingId}, but Flipkart showed no confirmation and its Claim ID was not found on the SPF Claims list. Check the SPF Claims page before filing it again.`,
+        ? `Flipkart confirmed the SPF claim for ${trackingId} ("Claim Submitted Successfully"), but it was not found on the SPF Claims list. Search the tracking ID there and record the Incident ID from the claim's conversation.`
+        : `Submit was pressed for ${trackingId}, but Flipkart showed no confirmation and the claim was not found on the SPF Claims list. Check the SPF Claims page before filing it again.`,
     }
   }
 
@@ -778,9 +790,10 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
 
   /**
    * Reads one SPF claim on the SPF Claims page. A search by claim ID puts it in exactly one status bucket (the
-   * bucket's own words are the status); an approved or not-approved claim's details panel adds the amount or
-   * Flipkart's reason. The search finds a Claim ID or a tracking ID but never an "IN…" Incident ID (checked live
-   * 2026-12-07), so a ticket recorded as an Incident ID is read by its claim's tracking ID when the server sent one.
+   * bucket's own words are the status); the claim's details panel gives its Incident ID (returned as `incidentId`, so a
+   * ticket recorded as the Claim ID is corrected) and, when approved or not approved, the amount or Flipkart's reason.
+   * The search finds a Claim ID or a tracking ID but never an "IN…" Incident ID (checked live 2026-12-07), so a ticket
+   * recorded as an Incident ID is read by its claim's tracking ID when the server sent one.
    */
   async checkClaimStatus(marketplaceClaimId: string): Promise<ClaimStatusCheckResult> {
     const claimId = (marketplaceClaimId || "").trim()
@@ -837,9 +850,11 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       }
       if (search.found !== "one") return { supported: true, statusText: "", note: `Claim ${claimId} could not be read on the SPF Claims page.` }
       const bucket = search.bucket
-      // The details panel opens by Claim ID: the ticket itself, or the one listed for the tracking ID.
+      const itemId = flipkartOrderItemId(this.job.claim)
+      // The details panel opens by Claim ID: the ticket itself, or the one listed for this item under the tracking ID.
       const detailsId = !byTracking ? claimId : findFlipkartClaimIdInList(
         bucket.status === "PROCESSING" ? text : await this.openSpfPage(flipkartSpfClaimUrl(trackingId, bucket.status), (t) => /\d{20,25}/.test(t)),
+        itemId,
       )
       let statusText = bucket.label
       let note = byTracking
@@ -849,24 +864,45 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
         // Flipkart closed it because nobody answered; the reason wording is what the server's rules read as final.
         statusText = `${bucket.label} | Reason: closed without a seller response`
       }
-      if ((bucket.status === "APPROVED" || bucket.status === "REJECTED") && detailsId) {
-        const details = readFlipkartSpfDetails(
-          await this.openSpfPage(flipkartSpfClaimUrl(detailsId, bucket.status, true), (t) => t.includes("Claim Details") && t.includes(detailsId)),
-        )
+      // Every bucket's details panel is opened for the claim's Incident ID (its ticket ID); approved and not-approved
+      // panels also give the amount or Flipkart's reason.
+      let incidentId: string | undefined
+      // True once this claim's own panel was open: only then does a missing Incident ID mean Flipkart shows none.
+      let incidentChecked = false
+      if (detailsId) {
+        const panelText = await this.openSpfPage(flipkartSpfClaimUrl(detailsId, bucket.status, true), (t) => readFlipkartPanelIncidentId(t, detailsId, itemId) !== null)
+        incidentId = readFlipkartPanelIncidentId(panelText, detailsId, itemId) || undefined
+        incidentChecked = (panelText.split("Claim Details")[1] || "").includes(detailsId)
+        const details = readFlipkartSpfDetails(panelText)
         if (bucket.status === "APPROVED") {
           note = [details.approvedAmount && `Final Approved Amount: ${details.approvedAmount}`, details.approvalReason && `Approval Reason: ${details.approvalReason}`]
             .filter(Boolean)
             .join(" · ") || note
-        } else if (details.latestMessage) {
+        } else if (bucket.status === "REJECTED" && details.latestMessage) {
           statusText = `${bucket.label} | Reason: ${details.latestMessage}`
           note = `Rejected: ${details.latestMessage}`
         }
       }
       await this.browser.captureScreenshot(shot)
-      return { supported: true, statusText, screenshotPath: shot, note }
+      return { supported: true, statusText, screenshotPath: shot, note, ...(incidentId ? { incidentId } : {}), ...(incidentChecked ? { incidentChecked } : {}) }
     } catch (err) {
       return { supported: true, statusText: "", note: `Flipkart claim status check failed: ${err instanceof Error ? err.message : String(err)}` }
     }
+  }
+
+  /**
+   * Opens one claim's details panel (by its Claim ID, in its status bucket) and reads the Incident ID from this claim's
+   * panel only (see readFlipkartPanelIncidentId). Read up to three times a few seconds apart; null when never shown.
+   */
+  private async readIncidentId(claimId: string, status: string): Promise<string | null> {
+    const itemId = flipkartOrderItemId(this.job.claim)
+    const read = (text: string) => readFlipkartPanelIncidentId(text, claimId, itemId)
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await this.delay(5000)
+      const incidentId = read(await this.openSpfPage(flipkartSpfClaimUrl(claimId, status, true), (t) => read(t) !== null))
+      if (incidentId) return incidentId
+    }
+    return null
   }
 
   /** Opens a Seller Hub page and waits (up to about 15 s) until its text satisfies `ready`; returns the text. */

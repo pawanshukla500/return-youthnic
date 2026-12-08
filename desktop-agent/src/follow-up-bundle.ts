@@ -20,6 +20,8 @@ export function followUpExecutionBundle(input: {
   portalUrl: string
   /** The claim's tracking ID: Flipkart reads a ticket recorded as an Incident ID by it. Servers before 1.3.51 send none. */
   trackingId?: string
+  /** The claim's item (Flipkart Order Item ID); Flipkart reads the Incident ID only from that item's claim panel. */
+  subOrderId?: string
   /** The saved login from the latest filing for this panel (held in memory only), so an ended session can sign in again. */
   credentials?: { username: string; password: string }
 }): JobExecutionBundle {
@@ -36,7 +38,7 @@ export function followUpExecutionBundle(input: {
     requireApprovalBeforeSubmit: false,
     claim: {
       orderNumber: "",
-      subOrderId: "",
+      subOrderId: input.subOrderId || "",
       trackingId: input.trackingId || "",
       packetState: "",
       marketplaceIssueCode: "",
