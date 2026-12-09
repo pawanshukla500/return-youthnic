@@ -12,7 +12,7 @@ const { markPanelResult, resetPanelRuntime } = await import("./src/panel-queue.t
 const { recordSessionCheck, supplierSessionDir, writeSessionMarker } = await import("./src/supplier-session.ts")
 const { resolveBrowserAdapterKind } = await import("./src/browser-adapter.ts")
 
-type Call = { url: string; method: string; headers: Record<string, string>; body: any }
+type Call = { url: string; method: string; headers: Record<string, string>; body: any; signal?: AbortSignal | null }
 const realFetch = globalThis.fetch
 let calls: Call[] = []
 
@@ -24,6 +24,7 @@ function serve(routes: Array<[RegExp, (call: Call) => Response | Error]>): void 
       method: String(init.method || "GET"),
       headers: Object.fromEntries(new Headers(init.headers).entries()),
       body: typeof init.body === "string" ? JSON.parse(init.body) : null,
+      signal: init.signal ?? null,
     }
     calls.push(call)
     const route = routes.find(([pattern]) => pattern.test(call.url))
@@ -166,6 +167,17 @@ describe("evidence download (contract C4)", () => {
     const saved = await client().downloadEvidenceFiles(92, [file], 5)
     assert.equal(fs.readFileSync(saved.get("photo")![0], "utf8"), "SYN-bytes")
     assert.deepEqual(calls.map((call) => new URL(call.url).pathname), ["/api/automation/jobs/5/media/11", "/api/claims/92/media/11"])
+  })
+
+  it("gives both routes one deadline, so a slow 404 cannot double the time a file may take", async () => {
+    serve([
+      [/\/api\/automation\/jobs\/5\/media\/11$/, () => new Response("SYN-none", { status: 404 })],
+      [/\/api\/claims\/93\/media\/11$/, () => new Response("SYN-bytes")],
+    ])
+    await client().downloadEvidenceFiles(93, [file], 5)
+    assert.equal(calls.length, 2)
+    assert.ok(calls[0].signal, "the download has a time limit")
+    assert.equal(calls[1].signal, calls[0].signal, "the fallback shares the first route's deadline")
   })
 })
 
