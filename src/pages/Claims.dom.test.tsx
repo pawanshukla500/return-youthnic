@@ -119,10 +119,18 @@ const AGENTS: AutomationAgent[] = [
       activeJobId: 31,
       marketplace: "Meesho",
       panels: [
-        panel("meesho", "Meesho", { sessionSavedAt: ago(3_600_000) }),
+        panel("meesho", "Meesho", { sessionSavedAt: ago(3_600_000), sessionCheckedAt: ago(3_600_000), sessionValid: true }),
         panel("flipkart", "Flipkart", { sessionSavedAt: ago(3_600_000), reloginRequired: true }),
         panel("myntra_vb", "Myntra VB", { sessionSavedAt: ago(3_600_000), consecutiveErrors: 2, lastResult: "SYN-Login button not found" }),
-        panel("amazon", "Amazon"),
+        // An older desktop sends a session marker and neither check field: never green.
+        panel("amazon", "Amazon", { automated: false, sessionSavedAt: ago(3_600_000) }),
+        panel("myntra_ej", "Myntra EJ", { sessionSavedAt: ago(3_600_000), sessionCheckedAt: ago(60_000), sessionValid: false }),
+        panel("ajio", "Ajio", { automated: false, sessionSavedAt: ago(3_600_000), sessionCheckedAt: ago(60_000), sessionValid: false }),
+        // Signed in at its last check, but that check is 30 h old.
+        panel("shopify", "Shopify", { sessionSavedAt: ago(40 * 3_600_000), sessionCheckedAt: ago(30 * 3_600_000), sessionValid: true }),
+        // A check stamped 2 h ahead (the PC clock runs fast) is not fresh, so not green.
+        panel("syn_future", "SYN Future", { sessionSavedAt: ago(3_600_000), sessionCheckedAt: ago(-2 * 3_600_000), sessionValid: true }),
+        panel("syn_panel", "SYN Panel"),
       ],
       lastError: { message: "SYN-Timeout on submit", at: ago(120_000) },
     },
@@ -391,10 +399,15 @@ describe("desktop automation tab", () => {
     assert.ok(card.textContent?.includes("Busy"), "a PC working a job reads Busy")
     assert.ok(card.textContent?.includes("v1.3.54"), "the heartbeat version wins over the registered one")
     assert.ok(screen.getByText(/SYN-Timeout on submit/))
-    assert.ok(screen.getByText("Meesho: Signed in").classList.contains("success"))
+    assert.equal(screen.getByText("Meesho: Signed in · checked 1h ago").className, "badge success")
     assert.ok(screen.getByText("Flipkart: Needs sign-in").classList.contains("warning"))
     assert.ok(screen.getByText("Myntra VB: SYN-Login button not found").classList.contains("danger"))
-    assert.equal(screen.getByText("Amazon: Not set up").className, "badge neutral")
+    assert.equal(screen.getByText("Amazon: Not checked · saved 1h ago").className, "badge neutral")
+    assert.equal(screen.getByText("Myntra EJ: Signed out · bot signs in when it next files a claim").className, "badge warning")
+    assert.equal(screen.getByText("Ajio: Signed out · sign in again").className, "badge warning")
+    assert.equal(screen.getByText("Shopify: Not checked · last checked 30h ago").className, "badge neutral")
+    assert.equal(screen.getByText("SYN Future: Not checked · last checked in 2h").className, "badge neutral")
+    assert.equal(screen.getByText("SYN Panel: Not set up").className, "badge neutral")
     assert.ok(screen.getByText("SYN-PC-3").closest("details"), "a PC offline for 10 days is folded away")
     assert.ok(screen.getByText("Tracking 4 tickets, 1 due. 2 ticket checks with errors, stopped ones included.", { exact: false }))
   })

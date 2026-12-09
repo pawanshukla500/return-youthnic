@@ -63,7 +63,8 @@ The pass opens no browser. It never runs alongside a filing cycle or a ticket ch
 while it runs (`shouldRunDecideCycle` and `shouldRunPollCycle` in `desktop-agent/src/poll-guard.ts`). A pass starts
 no new reading after 2 minutes, every server call times out after 20 seconds and every model call after 45, and a
 6-minute watchdog resets a pass that still hangs. Like the filing and follow-up chains, it stops when the worker is
-paused. Each decision is logged as a `[claim-agent]` line in the desktop log.
+paused. Each decision is logged as a `[claim-agent]` line in the desktop log. Only the active desktop (one PC at a time,
+see [API.md](API.md)) gets readings: any other desktop receives an empty `tickets` list.
 
 A person reviews every draft. In the web console, **Claims → View details → Ticket tracking** shows the latest
 agent suggestion, the reason, anything to add, and a **Copy draft** button to paste into the marketplace ticket.

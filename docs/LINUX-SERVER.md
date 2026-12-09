@@ -111,6 +111,7 @@ engine is bound to a non-loopback host.
 | `/api/scheduler/poll-now` | POST | Check for claims immediately. |
 | `/api/portal-logins` | GET/POST | Supplier ID/password status and saving (server-encrypted). |
 | `/api/portal-logins/test` | POST | Open the portal and save that panel's session cookies. |
+| `/api/portal-logins/secret` | GET | The saved supplier ID and password for one marketplace (`?marketplace=`), Admin operator only, `Cache-Control: no-store` (desktop 1.3.64). |
 | `/api/logs/stream` | GET | Server-Sent Events stream of engine logs. |
 | `/api/security` | GET | Whether OS credential-store encryption is active. |
 | `/api/updates/check` | GET | Newest desktop release vs the running version. |
