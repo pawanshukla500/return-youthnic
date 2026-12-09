@@ -90,9 +90,14 @@ export function recordSessionCheck(sessionDir: string, valid: boolean): void {
   try {
     fs.writeFileSync(file, JSON.stringify({ ...marker, checkedAt: new Date().toISOString(), valid }), "utf8")
   } catch (error) {
-    // Not thrown: the sign-in expiry paths call this and must carry on. The status keeps the previous check, which
-    // ages out of "Signed in" on its own.
-    logger.warn(`Could not record the session check (${valid ? "signed in" : "signed out"}) in ${file}: ${error instanceof Error ? error.message : String(error)}`)
+    // Not thrown: the sign-in expiry paths call this and must carry on. A signed-out answer that cannot be written
+    // removes the marker instead (unlinking needs no free space), so an older "signed in" cannot stay on show; a
+    // signed-in one keeps the previous check, which is the cautious side.
+    const removed = !valid && clearSessionMarker(sessionDir)
+    logger.warn(
+      `Could not record the session check (${valid ? "signed in" : "signed out"}) in ${file}: ${error instanceof Error ? error.message : String(error)}` +
+        (removed ? "; removed the session marker so the status cannot stay signed in" : ""),
+    )
   }
 }
 

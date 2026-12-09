@@ -61,20 +61,27 @@ test("a sign-in is a check; a signed-out check keeps savedAt but no longer count
   assert.equal(readSessionSavedAt(dir), signedIn.savedAt, "a later signed-in check restores the saved session")
 })
 
-test("a check that cannot be written says so in the log instead of passing silently", { skip: process.getuid?.() === 0 && "root ignores file permissions" }, () => {
+test("a check that cannot be written is logged, and a signed-out one never leaves an older signed-in showing", { skip: process.getuid?.() === 0 && "root ignores file permissions" }, () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-supplier-readonly-"))
   writeSessionMarker(dir, "SYN-Account")
   const before = fs.readFileSync(sessionMarkerPath(dir), "utf8")
   fs.chmodSync(sessionMarkerPath(dir), 0o444)
   const warn = mock.method(logger, "warn", () => undefined)
   try {
+    // Signed in but unwritable: the previous check stays, the cautious side.
+    assert.doesNotThrow(() => recordSessionCheck(dir, true))
+    assert.equal(fs.readFileSync(sessionMarkerPath(dir), "utf8"), before)
+    assert.match(String(warn.mock.calls[0].arguments[0]), /^Could not record the session check \(signed in\)/)
+
+    // Signed out but unwritable: the marker goes, so the earlier "signed in" cannot stay on show.
     assert.doesNotThrow(() => recordSessionCheck(dir, false), "the sign-in expiry paths must carry on")
-    assert.equal(warn.mock.callCount(), 1)
-    assert.match(String(warn.mock.calls[0].arguments[0]), /^Could not record the session check \(signed out\)/)
-    assert.equal(fs.readFileSync(sessionMarkerPath(dir), "utf8"), before, "the old marker stays as it was")
+    assert.equal(warn.mock.callCount(), 2)
+    assert.match(String(warn.mock.calls[1].arguments[0]), /\(signed out\).*removed the session marker/)
+    assert.equal(readSessionMarker(dir), null)
+    assert.equal(readSessionSavedAt(dir), null, "the bot treats the panel as signed out")
   } finally {
     warn.mock.restore()
-    fs.chmodSync(sessionMarkerPath(dir), 0o644)
+    if (fs.existsSync(sessionMarkerPath(dir))) fs.chmodSync(sessionMarkerPath(dir), 0o644)
   }
 })
 
