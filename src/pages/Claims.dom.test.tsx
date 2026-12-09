@@ -363,8 +363,9 @@ describe("claims overview", () => {
     await waitFor(() => assert.ok(screen.getByText("Claims raised")))
     fireEvent.click(screen.getByRole("button", { name: "Custom" }))
     calls = []
-    fireEvent.change(screen.getByLabelText("From date"), { target: { value: "2026-12-09" } })
-    fireEvent.change(screen.getByLabelText("To date"), { target: { value: "2026-12-01" } })
+    // Custom starts on the current period, which ends today: a From after any "today" keeps the range backwards on every run day.
+    fireEvent.change(screen.getByLabelText("From date"), { target: { value: "2099-12-09" } })
+    fireEvent.change(screen.getByLabelText("To date"), { target: { value: "2099-12-01" } })
     await waitFor(() => assert.ok(screen.getByRole("alert").textContent?.includes("on or before")))
     assert.equal(calls.filter((c) => c.path === "/api/claims/analytics").length, 0, "a backwards range is never sent")
     const download = screen.getByRole("button", { name: /Download summary/ }) as HTMLButtonElement
