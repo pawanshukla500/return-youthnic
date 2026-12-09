@@ -81,7 +81,7 @@ function panelChip(panel: AutomationPanelStatus, now: number): { tone: string; t
     return { tone: "warning", text: `Signed out · ${panel.automated ? "bot signs in when it next files a claim" : "sign in again"}` }
   }
   const age = now - (panel.sessionCheckedAt ? new Date(panel.sessionCheckedAt).getTime() : Number.NaN)
-  if (panel.sessionValid === true && age > -SESSION_CHECK_CLOCK_SKEW_MS && age < SESSION_CHECK_FRESH_MS) {
+  if (panel.sessionValid === true && age >= -SESSION_CHECK_CLOCK_SKEW_MS && age < SESSION_CHECK_FRESH_MS) {
     return { tone: "success", text: `Signed in · checked ${ago(panel.sessionCheckedAt, now)}` }
   }
   if (panel.sessionSavedAt) {
