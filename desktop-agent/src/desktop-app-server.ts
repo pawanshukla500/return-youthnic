@@ -4,9 +4,9 @@ import fs from "node:fs"
 import path from "node:path"
 import child_process from "node:child_process"
 import { loadAgentConfig, publicEngineConfig, saveAgentConfig, type AgentConfig } from "./config.js"
-import { bearerTokenFromHeader, engineTokenMatches, localEngineUrl, resolveEngineBind, type EngineBind } from "./engine-config.js"
+import { bearerTokenFromHeader, engineTokenMatches, isLoopbackHost, localEngineUrl, resolveEngineBind, type EngineBind } from "./engine-config.js"
 import { installCrashGuards } from "./crash-guard.js"
-import { engineBusy as engineBusyWith, shouldRunDecideCycle, shouldRunPollCycle, supplierProfileInUse as supplierProfileInUseWith } from "./poll-guard.js"
+import { engineBusy as engineBusyWith, shouldRunDecideCycle, shouldRunPollCycle, shouldRunSessionCheck, supplierProfileInUse as supplierProfileInUseWith } from "./poll-guard.js"
 import { CYCLE_TIMEOUT, FOLLOW_UP_CYCLE_TIMEOUT_MS, POLL_CYCLE_TIMEOUT_MS, withCycleTimeout } from "./cycle-watchdog.js"
 import { agentDataDir } from "./paths.js"
 import { logger } from "./logger.js"
@@ -14,7 +14,7 @@ import { AgentBackendClient, noteAgentError, setHeartbeatJob } from "./agent-cli
 import { BrowserRunner, findSystemBrowser } from "./browser-runner.js"
 import { getAutomationEngine, isMarketplaceSupported } from "./marketplaces/registry.js"
 import { currentOperator, loginOperator, logoutOperator } from "./operator-session.js"
-import { clearPortalLoginHold, closePortalLoginBrowser, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, requeueMarketplaceJobs, savePortalLogin, testPortalLogin } from "./portal-login.js"
+import { clearPortalLoginHold, closePortalLoginBrowser, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, requeueMarketplaceJobs, resolvePortalLoginUrl, savedPortalLoginForOperator, savePortalLogin, testPortalLogin } from "./portal-login.js"
 import {
   activeSupplierTabPanelKey,
   attachSupplierViewForBackground,
@@ -52,7 +52,8 @@ import { followUpExecutionBundle } from "./follow-up-bundle.js"
 import { isSafeToSubmitBundle } from "./submit-guard.js"
 import { crashedJobProgress, settledJobProgress } from "./job-progress.js"
 import { describeBrowserAdapter, openSupplierBrowser, resolveBrowserAdapterKind, type SupplierBrowserHandle } from "./browser-adapter.js"
-import { clearSessionMarker, profileDirFor, readSessionSavedAt, supplierSessionDir, writeSessionMarker } from "./supplier-session.js"
+import { profileDirFor, readSessionMarker, readSessionSavedAt, recordSessionCheck, supplierSessionDir, writeSessionMarker } from "./supplier-session.js"
+import { pickSessionCheckPanel, readPortalSession, runSessionCheck } from "./session-check.js"
 import { aiUsageSnapshot, ASSIST_SYSTEM_PROMPT, buildDiagnosticPrompt, decideFollowUpAssist, loadAiAssistConfig, providerFromConfig, requestAiProposal, validateAiProposal, type AssistanceContext } from "./ai-assistant.js"
 import { findApprovedProcedure, isCacheStale, loadLocalMemory, markSynced, pruneLocalEvents, recordLocalEvent, saveLocalMemory, upsertCachedProcedure } from "./ai-memory-cache.js"
 import type { CachedProcedure } from "./ai-memory-cache.js"
@@ -236,6 +237,8 @@ export async function checkPanelLoginAndResume(panelKey: string): Promise<{ ok: 
     const sessionDir = supplierSessionDir(config.userDataDir, panelName, adapterKind)
     const wasMissingOrRelogin = isPanelWaitingRelogin(key) || !readSessionSavedAt(sessionDir) || holdPortalBrowser()
     if (!wasMissingOrRelogin) {
+      // A signed-in view is a confirmed reading of the saved session.
+      recordSessionCheck(sessionDir, true)
       return { ok: true, loggedIn: true, resumed: false }
     }
 
@@ -571,7 +574,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
           keepBrowserOpen = true
           showSupplierView(panelKey)
           await browserRunner.showForManualStep?.()
-          clearSessionMarker(supplierSessionDir(config.userDataDir, bundle.marketplace, resolveBrowserAdapterKind()))
+          recordSessionCheck(supplierSessionDir(config.userDataDir, bundle.marketplace, resolveBrowserAdapterKind()), false)
           heldReloginBrowserByPanel.set(panelKey, supplierBrowser)
           await client.createOperatorTask({
             claimId: bundle.claimId,
@@ -1007,7 +1010,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
           const isLoginExpired = result.loginRequired === true || String(result.note || "").toLowerCase().includes("session expired")
           if (isLoginExpired) {
             // The reader already signed in once with the cached login (if any) and read again; a person takes it now.
-            clearSessionMarker(supplierSessionDir(config.userDataDir, followUp.marketplace, resolveBrowserAdapterKind()))
+            recordSessionCheck(supplierSessionDir(config.userDataDir, followUp.marketplace, resolveBrowserAdapterKind()), false)
             markPanelResult(panelKey, "manual_action", result.note || "Session expired — log in again to continue.", { loginRequired: true })
             scheduleReloginWatch(panelKey)
           }
@@ -1074,6 +1077,73 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
   }
 }
 
+/** Last session check try per panel (memory only), so a portal that never loads is not reopened every cycle. */
+const sessionCheckAttempts = new Map<string, number>()
+
+/**
+ * One idle-time check of a saved panel session (session-check.ts), in a follow-up slot that checked no ticket. It
+ * owns the supplier profile like a ticket check (followUpInFlight, so filing waits through poll-guard), opens the
+ * panel's portal in the background (the operator's tab stays as it is), reads whether it is signed in and records the
+ * answer beside the session marker. It only reads: no password is typed and no button is pressed.
+ */
+async function runIdleSessionCheck(ticketChecked: boolean): Promise<void> {
+  const may = shouldRunSessionCheck({
+    workerRunning: isWorkerRunning,
+    operatorSignedIn,
+    ticketChecked,
+    outsideTrackingWindow: shouldSkipFollowUpCycle(new Date(), nightlyFollowUpOnly()),
+    isCurrentlyProcessing,
+    pollInFlight,
+    portalTestInFlight,
+    followUpInFlight,
+    agentDecideInFlight,
+    portalBrowserHeld: holdPortalBrowser(),
+    loginCheckInFlight: checkingLoginPanels.size > 0,
+  })
+  if (!may) return
+  const kind = resolveBrowserAdapterKind()
+  const key = pickSessionCheckPanel(
+    CLAIM_PANELS.map((panel) => ({
+      key: panel.key,
+      marker: readSessionMarker(supplierSessionDir(config.userDataDir, panel.name, kind)),
+      attemptedAt: sessionCheckAttempts.get(panel.key),
+      busy: heldReloginBrowserByPanel.has(panel.key) || isPanelHeld(panel.key) || isSupplierTabDetached(panel.key),
+      liveView: hasSupplierView(panel.key),
+    })),
+  )
+  const panel = CLAIM_PANELS.find((candidate) => candidate.key === key)
+  if (!panel) return
+  sessionCheckAttempts.set(panel.key, Date.now())
+  // A timed-out cycle still running behind the watchdog sees a newer one and stops before its next browser step.
+  ++cycleGeneration
+  try {
+    await runSessionCheck({
+      setInFlight: (inFlight) => {
+        followUpInFlight = inFlight
+      },
+      open: () =>
+        openSupplierBrowser({
+          panelKey: panel.key,
+          profileDir: profileDirFor(config.userDataDir, panel.name),
+          headless: config.browserMode === "headless",
+          background: true,
+        }),
+      read: (browser) => readPortalSession(browser, panel.name, resolvePortalLoginUrl(panel.name, panel.portalUrl)),
+      record: async (signedIn) => {
+        recordSessionCheck(supplierSessionDir(config.userDataDir, panel.name, kind), signedIn)
+        if (signedIn) await flushSupplierSessionCookies(panel.key)
+        logger.info(
+          signedIn
+            ? `${panel.name} session check: still signed in.`
+            : `${panel.name} session check: signed out. ${panel.automated ? "The bot signs in again on its next claim." : `Sign in to ${panel.name} again from the Browsers tab.`}`,
+        )
+      },
+    })
+  } catch (err) {
+    logger.warn(`${panel.name} session check could not read the portal: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
 /**
  * Schedule the next follow-up look-up. Like the filing chain, the timer is cleared when the worker pauses and
  * restarted by engineStart(), so a pause cannot leave a follow-up check running behind it.
@@ -1085,6 +1155,8 @@ function scheduleNextFollowUp(delayMs: number): void {
       let checked = false
       try {
         checked = await pollAndProcessFollowUp()
+        // A slot that checked no ticket may check one saved panel session (no timer of its own, rule 14).
+        await runIdleSessionCheck(checked)
       } catch (err) {
         logger.error("Follow-up cycle failed.", err)
       }
@@ -4219,6 +4291,30 @@ export function startDesktopAppServer(bind: EngineBind = resolveEngineBind()): P
         } catch (error) {
           sendJson(res, 400, { error: error instanceof Error ? error.message : "Could not load supplier logins." })
         }
+        return
+      }
+
+      // The saved ID and password for the person to copy into a portal sign-in page. The server's Admin rule decides
+      // (the operator's own sign-in is sent); the values are never logged or cached.
+      if (url.pathname === "/api/portal-logins/secret" && req.method === "GET") {
+        if (!operatorSignedIn) {
+          sendJson(res, 401, { error: "Sign in before viewing a saved supplier login." })
+          return
+        }
+        // A loopback engine answers this only under its own host names, so a web page that points its domain at
+        // 127.0.0.1 (DNS rebinding) cannot read a password. A remote engine already passed the bearer token above.
+        if (!bind.remoteAccess && !isLoopbackHost(url.hostname.replace(/^\[|\]$/g, ""))) {
+          sendJson(res, 403, { error: "The saved login is only shown to this desktop app." })
+          return
+        }
+        let result: { status: number; body: unknown }
+        try {
+          result = await savedPortalLoginForOperator(url.searchParams.get("marketplace") || "")
+        } catch {
+          result = { status: 502, body: { error: "Could not reach the server to read the saved login." } }
+        }
+        res.writeHead(result.status, { "Content-Type": "application/json", "Cache-Control": "no-store" })
+        res.end(JSON.stringify(result.body))
         return
       }
 

@@ -6,8 +6,9 @@ import {
   formatBytes,
   jobBucket,
   normalizeEvidenceList,
+  panelSessionText,
 } from './Claims'
-import type { JobRow } from '../types/engine'
+import type { JobRow, PanelStatus } from '../types/engine'
 
 function job(partial: Partial<JobRow> = {}): JobRow {
   return {
@@ -127,4 +128,15 @@ test('formatBytes renders human sizes', () => {
   assert.equal(formatBytes(512), '512 B')
   assert.equal(formatBytes(1536), '1.5 KB')
   assert.equal(formatBytes(5 * 1024 * 1024), '5.0 MB')
+})
+
+test('panelSessionText says signed in only for a session checked in the last 24 hours', () => {
+  const now = Date.parse('2026-11-04T12:00:00Z')
+  const panel = (partial: Partial<PanelStatus>): PanelStatus =>
+    ({ key: 'amazon', name: 'Amazon', sessionSavedAt: '2026-10-05T00:00:00Z', sessionCheckedAt: null, sessionValid: null, ...partial }) as PanelStatus
+  assert.equal(panelSessionText(panel({ sessionCheckedAt: '2026-11-04T10:00:00Z', sessionValid: true }), now), 'Signed in · checked 2h ago')
+  assert.match(panelSessionText(panel({}), now), /^Not checked · saved /, 'a month-old cookie never checked is not a tick')
+  assert.match(panelSessionText(panel({ sessionCheckedAt: '2026-11-02T10:00:00Z', sessionValid: true }), now), /^Not checked · saved /)
+  assert.equal(panelSessionText(panel({ sessionCheckedAt: '2026-11-04T10:00:00Z', sessionValid: false }), now), 'Signed out')
+  assert.equal(panelSessionText(panel({ sessionSavedAt: null }), now), 'No saved session')
 })

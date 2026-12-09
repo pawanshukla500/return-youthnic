@@ -4,6 +4,9 @@ import { useSession } from '../state/SessionContext'
 import { Spinner } from '../components/ui/Spinner'
 import { ErrorState } from '../components/ui/ErrorState'
 import { MarketplaceBadge } from '../components/ui/MarketplaceBadge'
+import { SavedLoginModal } from '../components/SavedLoginModal'
+import { formatEngineTime, sessionState } from './dashboard/dashboard-logic'
+import { whenText } from './FollowUps'
 import type { DesktopAppInfo, EngineTarget } from '../types/global'
 import type {
   ConfigResponse,
@@ -44,11 +47,21 @@ export function panelKeyForMarketplaceName(name: string): string {
   return norm.replace(/[^a-z0-9]/g, '_') || 'unknown'
 }
 
-/** Onboarding row state, same thresholds as the old engine dashboard. */
-export function channelStatusLabel(channel: PortalChannelStatus): string {
-  if (channel.sessionSavedAt) return channel.autoSubmit ? 'Connected — cookies saved · claims submit automatically' : 'Connected — cookies saved'
+/** Onboarding row state: a saved session reads as signed in only after a check confirmed it in the last 24 hours. */
+export function channelStatusLabel(channel: PortalChannelStatus, now: number = Date.now()): string {
+  const auto = channel.autoSubmit ? ' · claims submit automatically' : ''
+  const session = sessionState(channel, now)
+  if (session === 'signed-out') return channel.automated ? 'Signed out — the bot signs in again on its next claim' : 'Signed out — sign in again'
+  if (session === 'signed-in') return `Signed in — checked ${whenText(channel.sessionCheckedAt, now)}${auto}`
+  if (session === 'not-checked') return `Not checked — cookies saved ${formatEngineTime(channel.sessionSavedAt)}${auto}`
   if (channel.configured) return 'ID saved'
   return 'Not connected'
+}
+
+/** Text colour for a channel's status line: green only when the session was checked signed in. */
+export function channelStatusClass(channel: PortalChannelStatus, now: number = Date.now()): string {
+  if (sessionState(channel, now) === 'signed-in') return 'text-green-dark'
+  return channel.configured ? 'text-orange' : 'text-muted'
 }
 
 /** One-line result for GET /api/test-connection. */
@@ -289,6 +302,9 @@ export default function SettingsPage() {
     openLoginForm('username')
   }, [openLoginForm])
 
+  // Marketplace whose saved login is shown for copying; null when the dialog is closed (the values go with it).
+  const [savedLoginFor, setSavedLoginFor] = useState<string | null>(null)
+
   const [saveNotice, setSaveNotice] = useState<Notice>(null)
   const [testNotice, setTestNotice] = useState<Notice>(null)
   const [browserNotice, setBrowserNotice] = useState<Notice>(null)
@@ -503,14 +519,23 @@ export default function SettingsPage() {
                     <span className="min-w-36">
                       <MarketplaceBadge marketplace={channel.name} />
                     </span>
-                    <span
-                      className={`flex-1 text-xs ${
-                        ready ? 'text-green-dark' : channel.configured ? 'text-orange' : 'text-muted'
-                      }`}
-                    >
+                    <span className={`flex-1 text-xs ${channelStatusClass(channel)}`}>
                       {channelStatusLabel(channel)}
                       {channel.usernameMasked ? ` · ${channel.usernameMasked}` : ''}
                     </span>
+                    <button
+                      type="button"
+                      onClick={() => setSavedLoginFor(channel.name)}
+                      disabled={!channel.configured}
+                      title={
+                        channel.configured
+                          ? `Show the saved ${channel.name} ID and password to copy into the sign-in page`
+                          : `No login is saved for ${channel.name} under Marketplace accounts.`
+                      }
+                      className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-medium text-ink hover:bg-surface-2"
+                    >
+                      Show saved login
+                    </button>
                     <button
                       type="button"
                       onClick={() => connectChannel(channel)}
@@ -611,20 +636,17 @@ export default function SettingsPage() {
               <p className="mt-2 text-xs text-muted">Loading supplier login status…</p>
             ) : (
               <ul className="mt-2 flex flex-col gap-1">
-                {channels.map((channel) => {
-                  const ready = Boolean(channel.sessionSavedAt)
-                  return (
-                    <li key={channel.name} className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="min-w-28">
-                        <MarketplaceBadge marketplace={channel.name} />
-                      </span>
-                      <span className={ready ? 'text-green-dark' : channel.configured ? 'text-orange' : 'text-muted'}>
-                        {channelStatusLabel(channel)}
-                        {channel.usernameMasked ? ` · ${channel.usernameMasked}` : ''}
-                      </span>
-                    </li>
-                  )
-                })}
+                {channels.map((channel) => (
+                  <li key={channel.name} className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="min-w-28">
+                      <MarketplaceBadge marketplace={channel.name} />
+                    </span>
+                    <span className={channelStatusClass(channel)}>
+                      {channelStatusLabel(channel)}
+                      {channel.usernameMasked ? ` · ${channel.usernameMasked}` : ''}
+                    </span>
+                  </li>
+                ))}
               </ul>
             )}
             <button
@@ -772,6 +794,8 @@ export default function SettingsPage() {
           <NoticeLine notice={browserNotice} />
         </div>
       </div>
+
+      {savedLoginFor ? <SavedLoginModal marketplace={savedLoginFor} onClose={() => setSavedLoginFor(null)} /> : null}
     </section>
   )
 }

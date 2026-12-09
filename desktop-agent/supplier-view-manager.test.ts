@@ -1,6 +1,7 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import {
+  activeSupplierTabPanelKey,
   ensureSupplierView,
   getBrowserWorkspaceRect,
   hasSupplierView,
@@ -8,12 +9,15 @@ import {
   layoutSupplierViews,
   NativeSupplierBrowser,
   notifyWindowGeometryChanged,
+  openSupplierTab,
   registerSupplierView,
+  resetSupplierTabsForTests,
   setBrowserWorkspaceRect,
   setFullscreenSupplierView,
   setSupplierViewHost,
   showSupplierView,
   supplierViewBounds,
+  supplierTabRegistry,
   supplierViewStatus,
   unregisterSupplierView,
   type SupplierViewHost,
@@ -201,6 +205,33 @@ function fakeElectronApi(): FakeElectron {
 }
 
 describe("native browser view ownership", () => {
+  it("a background open (idle session check) keeps the operator's tab active and on screen and leaves no tab row", async () => {
+    resetSupplierTabsForTests()
+    const { host } = fakeHost()
+    setSupplierViewHost(host)
+    setBrowserWorkspaceRect({ x: 240, y: 150, width: 980, height: 520 })
+    const operatorView = fakeView()
+    registerSupplierView("syn-operator", toView(operatorView))
+    openSupplierTab("syn-operator")
+    const operatorVisible = () => supplierViewStatus().find((view) => view.panelKey === "syn-operator")?.visible
+    assert.equal(operatorVisible(), true)
+
+    const check = new NativeSupplierBrowser(fakeElectronApi(), { panelKey: "syn-check", profileDir: "/tmp/syn-profile-4", background: true })
+    await check.open()
+    assert.equal(activeSupplierTabPanelKey(), "syn-operator", "the operator's tab stays active")
+    assert.equal(operatorVisible(), true, "and stays on screen")
+    // The Browsers page reads the registry while the check runs, which creates a row for the check's view.
+    assert.ok(supplierTabRegistry().some((tab) => tab.panelKey === "syn-check"))
+    await check.close()
+    assert.equal(supplierTabRegistry().some((tab) => tab.panelKey === "syn-check"), false, "no tab row is left behind")
+    assert.equal(activeSupplierTabPanelKey(), "syn-operator")
+
+    unregisterSupplierView("syn-operator", toView(operatorView))
+    resetSupplierTabsForTests()
+    setBrowserWorkspaceRect(null)
+    setSupplierViewHost(null)
+  })
+
   it("adopts the registered view on a second open; only the owner destroys it", async () => {
     const { host, calls } = fakeHost()
     setSupplierViewHost(host)

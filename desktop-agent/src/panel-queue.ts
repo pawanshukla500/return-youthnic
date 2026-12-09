@@ -1,5 +1,5 @@
 import { resolveBrowserAdapterKind } from "./browser-adapter.js"
-import { profileDirFor, readSessionSavedAt, supplierSessionDir } from "./supplier-session.js"
+import { profileDirFor, readSessionMarker, readSessionSavedAt, supplierSessionDir } from "./supplier-session.js"
 
 /**
  * Panel-wise continuous claim queue.
@@ -37,6 +37,10 @@ export type PanelStatus = {
   automated: boolean
   profileDir: string
   sessionSavedAt: string | null
+  /** Last real check of the session (a portal visit or a confirmed sign-in); null when never checked. */
+  sessionCheckedAt: string | null
+  /** What that check found: true signed in, false signed out, null never checked. */
+  sessionValid: boolean | null
   state: PanelRuntimeState
   reloginRequired: boolean
   activeJobId: number | null
@@ -206,6 +210,7 @@ export function getPanelStatuses(userDataDir: string): PanelStatus[] {
     } catch {
       sessionSavedAt = null
     }
+    const marker = readSessionMarker(sessionDir)
     return {
       key: p.key,
       name: p.name,
@@ -213,6 +218,8 @@ export function getPanelStatuses(userDataDir: string): PanelStatus[] {
       automated: p.automated,
       profileDir,
       sessionSavedAt,
+      sessionCheckedAt: marker?.checkedAt ?? null,
+      sessionValid: marker?.valid ?? null,
       state: r.state,
       reloginRequired: r.state === "manual_action" && r.reloginRequired,
       activeJobId: r.activeJobId,

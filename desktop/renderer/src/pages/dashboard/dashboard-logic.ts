@@ -1,4 +1,5 @@
 import type { FollowUpsSummary, JobRow, PanelStatus, StatusSnapshot } from '../../types/engine'
+import { whenText } from '../FollowUps'
 
 /**
  * Pure dashboard derivations — no DOM, no React. Kept side-effect free so the
@@ -150,17 +151,45 @@ export type PanelChip = {
   name: string
   tone: PanelChipTone
   text: string
+  /** Hover text: when the session was last checked or saved, or what to do. */
+  title?: string
 }
 
-/** Same tone/text mapping as the legacy dashboard chip renderer. */
-export function derivePanelChips(panels: PanelStatus[]): PanelChip[] {
+/** A saved session counts as signed in only when a real check confirmed it within this window. */
+export const SESSION_FRESH_MS = 24 * 60 * 60_000
+
+export type SessionState = 'signed-in' | 'signed-out' | 'not-checked' | 'not-set-up'
+
+/**
+ * The session half of a panel's status, shared with Settings and the web chip rule: a marker alone no longer means
+ * signed in. Older engines send no check fields, which reads as never checked.
+ */
+export function sessionState(
+  entry: { sessionSavedAt: string | null; sessionCheckedAt?: string | null; sessionValid?: boolean | null },
+  now: number = Date.now(),
+): SessionState {
+  if (entry.sessionValid === false) return 'signed-out'
+  const checkedAt = entry.sessionCheckedAt ? Date.parse(entry.sessionCheckedAt) : Number.NaN
+  if (entry.sessionValid === true && now - checkedAt < SESSION_FRESH_MS) return 'signed-in'
+  return entry.sessionSavedAt ? 'not-checked' : 'not-set-up'
+}
+
+/** Runtime state first (needs sign-in, needs you, cooling down, working), then the checked session. */
+export function derivePanelChips(panels: PanelStatus[], now: number = Date.now()): PanelChip[] {
   return panels.map((panel) => {
-    const ready = Boolean(panel.sessionSavedAt) && panel.state === 'idle'
-    if (!panel.sessionSavedAt) return { key: panel.key, name: panel.name, tone: 'amber', text: 'Connect' }
-    if (ready) return { key: panel.key, name: panel.name, tone: 'green', text: 'Ready' }
-    if (panel.state === 'manual_action') return { key: panel.key, name: panel.name, tone: 'amber', text: 'Needs you' }
-    if (panel.state === 'cooldown') return { key: panel.key, name: panel.name, tone: 'amber', text: 'Cooling down' }
-    return { key: panel.key, name: panel.name, tone: 'blue', text: 'Working' }
+    const chip = (tone: PanelChipTone, text: string, title?: string): PanelChip =>
+      title ? { key: panel.key, name: panel.name, tone, text, title } : { key: panel.key, name: panel.name, tone, text }
+    const session = sessionState(panel, now)
+    if (panel.reloginRequired) return chip('amber', 'Needs sign-in', `Log in to ${panel.name} in the Browsers tab.`)
+    if (session === 'signed-out') {
+      return chip('amber', 'Signed out', panel.automated ? 'The bot signs in again on its next claim.' : `Sign in to ${panel.name} again in the Browsers tab.`)
+    }
+    if (session === 'not-set-up') return chip('amber', 'Connect')
+    if (panel.state === 'manual_action') return chip('amber', 'Needs you')
+    if (panel.state === 'cooldown') return chip('amber', 'Cooling down')
+    if (panel.state !== 'idle') return chip('blue', 'Working')
+    if (session === 'signed-in') return chip('green', 'Ready', `Signed in · checked ${whenText(panel.sessionCheckedAt, now)}`)
+    return chip('amber', 'Not checked', `Session saved ${formatEngineTime(panel.sessionSavedAt)}; not checked in the last 24 hours.`)
   })
 }
 

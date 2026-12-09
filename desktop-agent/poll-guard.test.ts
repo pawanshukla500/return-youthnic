@@ -1,6 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
-import { engineBusy, shouldRunDecideCycle, shouldRunPollCycle, supplierProfileInUse } from "./src/poll-guard.js"
+import { engineBusy, shouldRunDecideCycle, shouldRunPollCycle, shouldRunSessionCheck, supplierProfileInUse } from "./src/poll-guard.js"
 
 /**
  * These two rules were CodeAnt findings on PR #35. Both are easy to undo by
@@ -155,5 +155,43 @@ describe("claim agent decide pass guard", () => {
     assert.equal(shouldRunDecideCycle({ ...idle, followUpInFlight: true }), false)
     assert.equal(shouldRunDecideCycle({ ...idle, portalTestInFlight: true }), false)
     assert.equal(shouldRunDecideCycle({ ...idle, agentDecideInFlight: true }), false)
+  })
+})
+
+describe("idle session check guard", () => {
+  const idle = {
+    workerRunning: true,
+    operatorSignedIn: true,
+    ticketChecked: false,
+    outsideTrackingWindow: false,
+    isCurrentlyProcessing: false,
+    pollInFlight: false,
+    portalTestInFlight: false,
+    followUpInFlight: false,
+    agentDecideInFlight: false,
+    portalBrowserHeld: false,
+    loginCheckInFlight: false,
+  }
+
+  it("runs only in an idle follow-up slot of a running worker with an operator signed in", () => {
+    assert.equal(shouldRunSessionCheck(idle), true)
+    assert.equal(shouldRunSessionCheck({ ...idle, workerRunning: false }), false)
+    assert.equal(shouldRunSessionCheck({ ...idle, operatorSignedIn: false }), false)
+    assert.equal(shouldRunSessionCheck({ ...idle, ticketChecked: true }), false, "a slot that checked a ticket opens no second portal")
+    assert.equal(shouldRunSessionCheck({ ...idle, outsideTrackingWindow: true }), false, "FOLLOWUP_NIGHTLY_ONLY keeps portal visits to the night window")
+  })
+
+  it("never overlaps filing, a ticket check, a login test, a held login browser, a sign-in reading or a decide pass (rule 14)", () => {
+    for (const busy of [
+      "isCurrentlyProcessing",
+      "pollInFlight",
+      "portalTestInFlight",
+      "followUpInFlight",
+      "agentDecideInFlight",
+      "portalBrowserHeld",
+      "loginCheckInFlight",
+    ] as const) {
+      assert.equal(shouldRunSessionCheck({ ...idle, [busy]: true }), false, busy)
+    }
   })
 })

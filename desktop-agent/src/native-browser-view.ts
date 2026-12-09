@@ -1125,6 +1125,8 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
    * close() — the owner's close tears the shared view down.
    */
   private ownsView = false
+  /** A background open (options.background) that found no tab row for the panel: close() removes the row again. */
+  private dropTabRowOnClose = false
 
   constructor(
     private electron: ElectronApi,
@@ -1142,7 +1144,8 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
     const partition = `${PARTITION_PREFIX}${this.options.panelKey}`
     // One isolated metadata row per panel: reopening the same panel reuses
     // its tab instead of spawning a duplicate worker or a second view.
-    openSupplierTab(this.options.panelKey)
+    if (this.options.background) this.dropTabRowOnClose = !tabMetadata.has(this.options.panelKey)
+    else openSupplierTab(this.options.panelKey)
     const shellHost = supplierViewHost && !supplierViewHost.isWindowDestroyed() ? supplierViewHost : null
     if (shellHost) {
       // Main-window embedding (packaged app): the shell owns the window, so
@@ -1815,6 +1818,7 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
           if (this.host) {
             this.host.contentView.removeChildView(this.view)
           }
+          if (this.dropTabRowOnClose && activeTabPanelKey !== this.options.panelKey) tabMetadata.delete(this.options.panelKey)
         }
       }
     } catch {
