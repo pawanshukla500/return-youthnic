@@ -2,6 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import { Window } from "happy-dom"
 import {
+  MYNTRA_SIGNED_IN_LOGIN_SCRIPT,
   MyntraAutomation,
   RELATIONSHIP_SCRIPT,
   applyClaimHrefScript,
@@ -9,7 +10,9 @@ import {
   declarationScript,
   detectMyntraEarlyBlocker,
   extractMyntraTicketId,
+  myntraAccountMismatch,
   myntraOversizeFile,
+  myntraVideoWaitTries,
   myntraSearchClickScript,
   myntraSelectScript,
   myntraSubmitScript,
@@ -114,6 +117,24 @@ describe("Myntra evidence", () => {
     assert.equal(pickMyntraEvidence(new Map([["reverse_waybill", ["/SYN/w.png"]]])).label, "/SYN/w.png", "an older waybill slot counts as the label")
   })
 
+  it("takes the video from its own slot first, and knows .m4v videos and .jfif photos", () => {
+    const picked = pickMyntraEvidence(new Map([
+      ["shipping_label", ["/SYN/label.jfif"]],
+      ["product_outer_packing", ["/SYN/p1.jfif", "/SYN/stray.mp4"]],
+      ["damaged_product_outer_packaging_video", ["/SYN/unboxing.m4v"]],
+    ]))
+    assert.equal(picked.label, "/SYN/label.jfif")
+    assert.deepEqual(picked.photos, ["/SYN/p1.jfif"])
+    assert.equal(picked.video, "/SYN/unboxing.m4v", "the video slot wins over a stray video in another slot")
+    assert.equal(pickMyntraEvidence(new Map([["product_outer_packing", ["/SYN/clip.m4v"]]])).video, "/SYN/clip.m4v")
+  })
+
+  it("waits 2 minutes for a video upload, longer for a large one", () => {
+    assert.equal(myntraVideoWaitTries(19_120_625), 240, "claim 824's 19 MB video: 2 minutes")
+    assert.equal(myntraVideoWaitTries(200 * 1024 * 1024), 839, "a 200 MB video: about 7 minutes at 4 Mbit/s")
+    assert.equal(myntraVideoWaitTries(0), 240)
+  })
+
   it("names a file over its box's limit (label 5 MB, photos 3 MB, video 200 MB)", () => {
     const evidence = { label: "/SYN/label.jpg", photos: ["/SYN/p1.jpg"], video: "/SYN/v.mp4" }
     const mb = (n: number) => n * 1024 * 1024
@@ -206,11 +227,20 @@ describe("Myntra form scripts on the live markup", () => {
     assert.equal(p.run(myntraUploadSectionScript("Upload video proof of damaged product or outer packaging", "video")), -1)
   })
 
-  it("chooses FBM/PPMP/MDirect, never OR/SOR/JIT, then DONE", () => {
+  it("counts an uploaded video once whether Myntra puts its address on the video or on a source, and not a local preview", () => {
+    const videoSection = (media: string) => page(`<div><div class="aui-layout-stack"><div class="aui-text-body"><span>Upload video proof of <b>damaged product or outer packaging.</b></span></div></div>
+      <div class="aui-grid-container"><div class="aui-grid-column"><div class="p-imageVideoProofs-module-css-uploadBox">${media}</div></div></div></div>`)
+    const title = "Upload video proof of damaged product or outer packaging"
+    assert.equal(videoSection('<video src="https://myntrascmuistaticassets.blob.core.windows.net/spf-claims/SYN_v"></video>').run(myntraUploadSectionScript(title, "video")), 1)
+    assert.equal(videoSection('<video controls><source src="https://myntrascmuistaticassets.blob.core.windows.net/spf-claims/SYN_v" type="video/mp4"></video>').run(myntraUploadSectionScript(title, "video")), 1)
+    assert.equal(videoSection('<video src="blob:https://partners.myntrainfo.com/SYN"></video><input hidden type="file" accept="video/*">').run(myntraUploadSectionScript(title, "video")), 0)
+  })
+
+  it("chooses FBM/PPMP/MDirect, never OR/SOR/JIT, then Done (its text is 'Done'; CSS shows it in capitals)", () => {
     const p = page(`<div class="aui-modal-modal"><h2>Select Relationship Type</h2>
       <div><label><input type="radio" name="rel" id="or"><span></span></label><div><h3>OR/SOR/JIT</h3><p>If you have an Outright, Sell or Return, Just in Time relationship with Myntra, select this option</p></div></div>
       <div><label><input type="radio" name="rel" id="fbm"><span></span></label><div><h3>FBM/PPMP/MDirect</h3><p>If you have marketplace relationship with Myntra, select this option</p></div></div>
-      <button id="done">DONE</button></div>`)
+      <button id="done" style="text-transform: uppercase">Done</button></div>`)
     let done = 0
     p.document.getElementById("done")!.addEventListener("click", () => done++)
     assert.equal(p.run(RELATIONSHIP_SCRIPT), true)
@@ -218,6 +248,13 @@ describe("Myntra form scripts on the live markup", () => {
     assert.equal((p.document.getElementById("or") as unknown as { checked: boolean }).checked, false)
     assert.equal(done, 1)
     assert.equal(page("<p>Seller Protection Fund</p>").run(RELATIONSHIP_SCRIPT), true, "no box, nothing to do")
+  })
+
+  it("reads the signed-in login from the Partner Portal's left menu", () => {
+    const menu = page(`<div class="p-Leftnav-module-css-profileWrapper"><div class="p-Leftnav-module-css-profile"><div class="p-Leftnav-module-css-profileDetails">
+      <div class="p-Leftnav-module-css-profileName">SYN-ej@example.test</div><div class="p-Leftnav-module-css-profileEmail"> SYN-ej@example.test </div></div></div></div>`)
+    assert.equal(menu.run(MYNTRA_SIGNED_IN_LOGIN_SCRIPT), "SYN-ej@example.test")
+    assert.equal(page("<p>Select Relationship Type</p>").run(MYNTRA_SIGNED_IN_LOGIN_SCRIPT), "", "no menu yet: nothing read")
   })
 
   it("ticks the declaration and reads it back", () => {
@@ -256,10 +293,30 @@ describe("Myntra form scripts on the live markup", () => {
 
 describe("Myntra VB and EJ account separation", () => {
   const dummyBrowser = { profileDirectory: "/tmp" } as unknown as SupplierBrowserApi
-  const job = (accountName: string) => ({ accountName, marketplace: "Myntra", claim: {}, credentials: {} }) as unknown as JobExecutionBundle
+  const job = (marketplace: string, accountName = marketplace) => ({ accountName, marketplace, claim: {}, credentials: {} }) as unknown as JobExecutionBundle
 
   it("isolates VB and EJ accounts under separate marketplace names", () => {
     assert.equal(new MyntraAutomation(dummyBrowser, job("Myntra VB")).marketplaceName, "Myntra VB")
     assert.equal(new MyntraAutomation(dummyBrowser, job("Myntra EJ")).marketplaceName, "Myntra EJ")
+  })
+
+  it("names the account from the server's marketplace, the same input that picks the panel and its browser storage", () => {
+    // An account name is free text: "Ejaz" must not turn a Myntra VB job into EJ while it runs in VB's partition.
+    assert.equal(new MyntraAutomation(dummyBrowser, job("Myntra VB", "SYN-Myntra VB - Ejaz")).marketplaceName, "Myntra VB")
+    assert.equal(new MyntraAutomation(dummyBrowser, job("Myntra EJ", "SYN-anything")).marketplaceName, "Myntra EJ")
+  })
+})
+
+describe("Myntra signed-in account check", () => {
+  it("matches the saved login without case or spaces, and names a different one masked", () => {
+    assert.equal(myntraAccountMismatch("Myntra VB", " SYN-VB@Example.test ", "syn-vb@example.test"), null)
+    const other = myntraAccountMismatch("Myntra VB", "SYN-ej@example.test", "SYN-vb@example.test") || ""
+    assert.match(other, /Myntra VB window is signed in to another Myntra account \(SY…@example\.test\), not the Myntra VB login \(SY…@example\.test\)/)
+    assert.equal(other.includes("SYN-ej@"), false, "the login is masked, never shown whole")
+  })
+
+  it("refuses when there is no saved login or the page shows none", () => {
+    assert.match(myntraAccountMismatch("Myntra EJ", "SYN-ej@example.test", "") || "", /no saved Myntra EJ login/)
+    assert.match(myntraAccountMismatch("Myntra EJ", "", "SYN-ej@example.test") || "", /Could not read which Myntra account/)
   })
 })

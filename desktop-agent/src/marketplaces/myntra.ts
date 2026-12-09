@@ -7,6 +7,7 @@ import {
 } from "./base-automation.js"
 import { completePortalLogin, resolvePortalLoginUrl } from "../portal-login.js"
 import { logger } from "../logger.js"
+import { panelKeyForMarketplace } from "../panel-queue.js"
 import { exactValueScript } from "./flipkart.js"
 
 /**
@@ -91,18 +92,26 @@ const MODAL_TEXT_SCRIPT = `/*my:modal-text*/(() => { const m = document.querySel
 
 export type MyntraEvidence = { label: string | null; photos: string[]; video: string | null }
 
-/** The shipping label (from the label slot), up to 10 product photos (every other image slot) and the first video. */
+/** The shipping label (from the label slot), up to 10 product photos (every other image slot) and the video (its own slot first). */
 export function pickMyntraEvidence(files: Map<string, string[]>): MyntraEvidence {
-  const isImage = (file: string) => /\.(jpe?g|png|webp)$/i.test(file)
+  const isImage = (file: string) => /\.(jpe?g|jfif|png|webp)$/i.test(file)
   const labelKeys = ["shipping_label", "reverse_waybill"]
   const label = labelKeys.flatMap((key) => files.get(key) || []).find(isImage) || null
   const photos = Array.from(files.entries())
     .filter(([key]) => !labelKeys.includes(key))
     .flatMap(([, list]) => list.filter(isImage))
     .slice(0, MYNTRA_MAX_PHOTOS)
-  const video = Array.from(files.values()).flat().find((file) => /\.(mp4|webm|mov|3gp|mkv)$/i.test(file)) || null
+  const video = files.get("damaged_product_outer_packaging_video")?.[0] ||
+    Array.from(files.values()).flat().find((file) => /\.(mp4|m4v|webm|mov|3gp|mkv)$/i.test(file)) || null
   return { label, photos, video }
 }
+
+/** Upload checks for the video (500 ms each): 2 minutes, or about 4 Mbit/s of upload for a larger file. */
+export function myntraVideoWaitTries(bytes: number): number {
+  return Math.max(240, Math.ceil(bytes / 250_000))
+}
+
+const fileSize = (file: string) => fs.statSync(file, { throwIfNoEntry: false })?.size ?? 0
 
 /** A file over its box's size limit (label 5 MB, photos 3 MB, video 200 MB), said for a person; null when all fit. */
 export function myntraOversizeFile(
@@ -168,8 +177,9 @@ export function readMyntraFormReturn(text: string): { orderId: string; lineId: s
 }
 
 /**
- * Picks FBM/PPMP/MDirect on the "Select Relationship Type" box a fresh sign-in shows, then DONE (live 2026-12-08:
- * with OR/SOR/JIT the SPF page has no claims). True when the box is not there or the choice was made.
+ * Picks FBM/PPMP/MDirect on the "Select Relationship Type" box a fresh sign-in shows, then Done (live 2026-12-08:
+ * with OR/SOR/JIT the SPF page has no claims). The button's text is "Done", shown in capitals by CSS (live
+ * 2026-12-09), so it is matched without case. True when the box is not there or the choice was made.
  */
 export const RELATIONSHIP_SCRIPT = `/*my:relationship*/(() => {
     if (!/Select Relationship Type/.test(document.body ? document.body.innerText : '')) return true;
@@ -177,7 +187,7 @@ export const RELATIONSHIP_SCRIPT = `/*my:relationship*/(() => {
     const radio = Array.from(document.querySelectorAll('input[type="radio"]')).find((r) => (own(r).textContent || '').includes('FBM/PPMP/MDirect'));
     if (!radio) return false;
     if (!radio.checked) radio.click();
-    const done = Array.from(document.querySelectorAll('button')).find((b) => (b.textContent || '').trim() === 'DONE');
+    const done = Array.from(document.querySelectorAll('button')).find((b) => /^done$/i.test((b.textContent || '').trim()));
     if (!radio.checked || !done || done.disabled) return false;
     done.click();
     return true;
@@ -243,7 +253,7 @@ export function myntraUploadSectionScript(title: string, key: string): string {
     if (!section) return -1;
     const box = section.querySelector('input[type="file"]');
     if (box) box.setAttribute('data-return-app-upload', ${JSON.stringify(key)});
-    return section.querySelectorAll('[src*="spf-claims"]').length;
+    return Array.from(section.querySelectorAll('img, video')).filter((media) => [media.getAttribute('src') || '', ...Array.from(media.querySelectorAll('source')).map((s) => s.getAttribute('src') || '')].some((src) => src.includes('spf-claims'))).length;
   })()`
 }
 
@@ -269,6 +279,28 @@ export function myntraSubmitScript(press: boolean): string {
   })()`
 }
 
+/**
+ * The login the Partner Portal shows in its left menu (live 2026-12-09 on the SPF list and the dashboard, once the
+ * Relationship Type is chosen); "" when the menu is not there. Myntra VB and EJ share the portal and differ only here.
+ */
+export const MYNTRA_SIGNED_IN_LOGIN_SCRIPT = `/*my:signed-in-login*/(() => { const e = document.querySelector('[class*="Leftnav-module-css-profileEmail"]'); return e ? (e.textContent || '').trim() : '' })()`
+
+const maskLogin = (login: string) => login.trim().replace(/^(.{2})[^@]*(@.*)?$/, (_all, head: string, domain?: string) => `${head}…${domain || ""}`)
+
+/**
+ * Why the portal's signed-in login is not this account's saved login, said for a person; null when they match.
+ * Compared without case or surrounding spaces. A missing saved login or an unreadable page is a reason too: a claim
+ * is never filed in an account that was not confirmed.
+ */
+export function myntraAccountMismatch(marketplace: string, pageLogin: string, savedLogin: string): string | null {
+  const shown = pageLogin.trim().toLowerCase()
+  const expected = savedLogin.trim().toLowerCase()
+  if (!expected) return `There is no saved ${marketplace} login to check the signed-in Myntra account against. Save it under Admin → Marketplace accounts.`
+  if (!shown) return `Could not read which Myntra account the ${marketplace} window is signed in to (the Partner Portal menu did not show it).`
+  if (shown === expected) return null
+  return `The ${marketplace} window is signed in to another Myntra account (${maskLogin(pageLogin)}), not the ${marketplace} login (${maskLogin(savedLogin)}). Sign out there and sign in with the ${marketplace} login (Show saved login).`
+}
+
 export class MyntraAutomation extends BaseMarketplaceAutomation {
   readonly marketplaceName: string
 
@@ -279,8 +311,8 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     workDir: string = "",
   ) {
     super(browser, job, evidenceFilesMap, workDir)
-    const isEj = (job.accountName || job.marketplace || "").toLowerCase().includes("ej")
-    this.marketplaceName = isEj ? "Myntra EJ" : "Myntra VB"
+    // The same input that picks the panel, profile and partition (the server's marketplace name), never a free-text account name.
+    this.marketplaceName = panelKeyForMarketplace(job.marketplace || job.accountName || "") === "myntra_ej" ? "Myntra EJ" : "Myntra VB"
   }
 
   async execute(action: "prepare" | "submit"): Promise<MarketplaceAutomationResult> {
@@ -336,6 +368,18 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     const listed = await this.searchSpfList(orderId)
     if (listed === "no_page") {
       return this.stop("spf_page_unreadable", "The Myntra SPF list did not open. If the portal asks for a Relationship Type, pick FBM/PPMP/MDirect; then retry this claim.")
+    }
+    // VB and EJ share the portal: nothing is recorded or filed unless the window is signed in to this account's login.
+    const savedLogin = this.job.credentials.username || ""
+    const shownLogin = await this.signedInLogin()
+    const wrongAccount = myntraAccountMismatch(this.marketplaceName, shownLogin, savedLogin)
+    if (wrongAccount) {
+      // A definite other login holds the panel like an ended session: its claims wait and go again once the right
+      // login shows. A missing or unreadable login stops only this claim, so a page change cannot loop the panel.
+      if (shownLogin && savedLogin) {
+        return { ...(await this.stop("wrong_myntra_account", `${wrongAccount} Nothing was filed; this panel's claims wait until it is.`)), loginRequired: true }
+      }
+      return this.stop("wrong_myntra_account", `${wrongAccount} Nothing was filed; retry this claim once it is fixed.`)
     }
     if (!listed) return this.stop("spf_search_unsettled", `Myntra's SPF search for order ${orderId} did not settle, so it is not known whether a claim exists. Retry this claim.`)
     const held = listed.found === "rows" ? listed.rows.find((row) => row.lineId === lineId)?.ticket : null
@@ -398,8 +442,8 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     if (typed.replace(/\r\n/g, "\n") !== description) return this.stop("description_not_taken", "Myntra's Additional Info box did not take the claim text.")
     const uploaded = (await this.attach(MYNTRA_UPLOADS.label.title, "label", [evidence.label])) &&
       (await this.attach(MYNTRA_UPLOADS.photos.title, "photos", evidence.photos)) &&
-      // A video can take a while to reach Myntra's storage: up to 2 minutes.
-      (!evidence.video || (await this.attach(MYNTRA_UPLOADS.video.title, "video", [evidence.video], 240)))
+      // A video can take a while to reach Myntra's storage: 2 minutes, or longer for a large one (about 4 Mbit/s).
+      (!evidence.video || (await this.attach(MYNTRA_UPLOADS.video.title, "video", [evidence.video], myntraVideoWaitTries(fileSize(evidence.video)))))
     if (!uploaded) return this.stop("evidence_upload_failed", `${this.marketplaceName} did not take the evidence files. Attach them in the open browser, or retry this claim.`)
     await this.browser.evaluate(declarationScript(true)).catch(() => false)
     await this.delay(300)
@@ -475,6 +519,15 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
 
   private async pageText(): Promise<string> {
     return this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
+  }
+
+  /** The portal's signed-in login, read again for up to `waitMs` while the left menu has not rendered yet. */
+  private async signedInLogin(waitMs = 5000): Promise<string> {
+    for (let waited = 0; ; waited += 1000) {
+      const login = (await this.browser.evaluate<string>(MYNTRA_SIGNED_IN_LOGIN_SCRIPT).catch(() => "")) || ""
+      if (login || waited >= waitMs) return login
+      await this.delay(1000)
+    }
   }
 
   private async stop(
@@ -586,6 +639,14 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
           return { supported: true, statusText: "", loginRequired: true, note: `${this.marketplaceName} session expired; sign in again to check ticket status.` }
         }
       }
+      // Read-only, so only a definite other-account reading stops it (an older page without the menu still reads).
+      const saved = this.job.credentials?.username || ""
+      const shownLogin = saved ? await this.signedInLogin(0) : ""
+      if (shownLogin) {
+        const wrongAccount = myntraAccountMismatch(this.marketplaceName, shownLogin, saved)
+        // Held like an ended session (not counted as a failed check), and resumed once the right login shows.
+        if (wrongAccount) return { supported: true, statusText: "", loginRequired: true, note: wrongAccount }
+      }
       const read = readMyntraSpfTicketStatus(text, ticket)
       if (!read.status) {
         return {
@@ -604,14 +665,26 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     }
   }
 
-  /** Opens the ticket's page and waits (up to about 15 s) for its "Ticket Number" heading; returns the page text. */
+  /**
+   * Opens the ticket's page and waits (up to about 15 s) for its "Ticket Number" heading; returns the page text. A
+   * fresh sign-in asks for the Relationship Type first: it is picked once and the ticket opened again.
+   */
   private async openTicketPage(ticket: string): Promise<string> {
-    await this.browser.navigate(myntraSpfTicketUrl(ticket))
     let text = ""
-    for (let i = 0; i < 15; i++) {
-      await this.delay(1000)
-      text = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-      if (readMyntraSpfTicketStatus(text, ticket).shown || /No orders found/i.test(text)) break
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await this.browser.navigate(myntraSpfTicketUrl(ticket))
+      let picked = false
+      for (let i = 0; i < 15 && !picked; i++) {
+        await this.delay(1000)
+        text = await this.pageText()
+        if (readMyntraSpfTicketStatus(text, ticket).shown || /No orders found/i.test(text)) return text
+        if (!attempt && /Select Relationship Type/.test(text)) {
+          if (!(await this.browser.evaluate<boolean>(RELATIONSHIP_SCRIPT).catch(() => false))) return text
+          await this.delay(3000)
+          picked = true
+        }
+      }
+      if (!picked) return text
     }
     return text
   }

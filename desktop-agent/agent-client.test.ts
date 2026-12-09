@@ -7,7 +7,7 @@ import path from "node:path"
 // Registration saves the issued key under AGENT_DATA_DIR: keep it in a temp folder, never the real profile.
 process.env.AGENT_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-agent-client-"))
 
-const { AgentBackendClient, scrubLocalPaths, setHeartbeatJob } = await import("./src/agent-client.ts")
+const { AgentBackendClient, evidenceDownloadTimeoutMs, scrubLocalPaths, setHeartbeatJob } = await import("./src/agent-client.ts")
 const { markPanelResult, resetPanelRuntime } = await import("./src/panel-queue.ts")
 const { recordSessionCheck, supplierSessionDir, writeSessionMarker } = await import("./src/supplier-session.ts")
 const { resolveBrowserAdapterKind } = await import("./src/browser-adapter.ts")
@@ -189,5 +189,15 @@ describe("completeJob", () => {
     serve([[/\/complete$/, () => new Response("SYN", { status: 409 })]])
     await assert.rejects(client().completeJob(5, ticket, [0, 0, 0]), /HTTP 409/)
     assert.equal(calls.length, 1)
+  })
+})
+
+describe("evidence download time limit", () => {
+  it("is 90 s for a photo, grows with a video's size and stays inside the job lease", () => {
+    assert.equal(evidenceDownloadTimeoutMs(0), 90_000)
+    assert.equal(evidenceDownloadTimeoutMs(320_788), 90_642, "a 0.3 MB photo: about 90 s")
+    assert.equal(evidenceDownloadTimeoutMs(19_120_625), 128_242, "claim 824's 19 MB video: about 2 minutes")
+    assert.equal(evidenceDownloadTimeoutMs(200 * 1024 * 1024), 509_431, "a 200 MB video: about 8.5 minutes")
+    assert.equal(evidenceDownloadTimeoutMs(2 * 1024 * 1024 * 1024), 600_000, "never past 10 minutes")
   })
 })

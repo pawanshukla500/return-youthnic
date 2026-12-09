@@ -180,7 +180,7 @@ async function secretFromJobBundle(accountName: string): Promise<PortalSecret | 
   }
 }
 
-async function secretFromAdminApi(accountName: string): Promise<PortalSecret | null> {
+export async function secretFromAdminApi(accountName: string): Promise<PortalSecret | null> {
   const headers = await authHeaders()
   const res = await fetch(
     `${backend()}/api/automation/portal-login-secret?account=${encodeURIComponent(accountName)}`,

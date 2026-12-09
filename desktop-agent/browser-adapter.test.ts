@@ -8,12 +8,14 @@ import assert from "node:assert/strict"
 import {
   describeBrowserAdapter,
   defaultAdapterKind,
+  externalDebugPort,
   nativeBrowserAvailable,
   openSupplierBrowser,
   resolveBrowserAdapterKind,
   type SupplierBrowserApi,
 } from "./src/browser-adapter.ts"
 import { BrowserRunner } from "./src/browser-runner.ts"
+import { CLAIM_PANELS } from "./src/panel-queue.ts"
 import { isMarketplaceSupported } from "./src/marketplaces/registry.ts"
 import { STANDARD_CHROME_USER_AGENT, configureSupplierSessionHeaders } from "./src/native-browser-view.ts"
 
@@ -177,3 +179,11 @@ async function withEnvAsync(name: string, value: string | undefined, work: () =>
     else process.env[name] = previous
   }
 }
+
+test("external browsers: every panel has its own DevTools port, so Myntra EJ can never attach to Myntra VB's browser", () => {
+  const ports = CLAIM_PANELS.map((panel) => externalDebugPort(panel.key))
+  assert.equal(new Set(ports).size, CLAIM_PANELS.length, "no two panels share a port")
+  assert.notEqual(externalDebugPort("myntra_vb"), externalDebugPort("myntra_ej"))
+  assert.equal(externalDebugPort("meesho"), 9222, "Meesho keeps the old port")
+  assert.equal(ports.includes(9333), false, "the sign-in flow's port stays apart")
+})

@@ -710,6 +710,16 @@ export function activeSupplierTabPanelKey(): string | null {
 }
 
 /**
+ * Whether a worker for this panel may take the main window's tab: yes unless the operator's active tab is another
+ * panel docked in the main window. Myntra VB and EJ look the same, so a job for one must never swap the view under an
+ * operator working in the other; it then runs in the background and its tab row carries the progress.
+ */
+export function workerMayShowTab(panelKey: string): boolean {
+  const onScreen = activeTabPanelKey
+  return !onScreen || onScreen === panelKey || detachedTabPanels.has(onScreen) || !tabMetadata.has(onScreen)
+}
+
+/**
  * Open (or re-activate) a tab. Creates the metadata row on first open, marks
  * every other open tab as background, attaches the tab's view inside the
  * bounded viewport, and never spawns a duplicate worker.
@@ -1127,6 +1137,8 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
   private ownsView = false
   /** A background open (options.background) that found no tab row for the panel: close() removes the row again. */
   private dropTabRowOnClose = false
+  /** This instance's will-download handler on the partition session (removed on close; the session outlives the view). */
+  private downloadListener: ((event: Electron.Event, item: Electron.DownloadItem) => void) | null = null
 
   constructor(
     private electron: ElectronApi,
@@ -1172,6 +1184,14 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
           this.attachViewHandlers()
           registerSupplierView(this.options.panelKey, this.view)
           this.ownsView = true
+          // The operator detached this tab before its view existed: the view belongs in that window.
+          if (detachedTabPanels.has(this.options.panelKey)) {
+            try {
+              detachedViewHost?.attachDetachedView(this.options.panelKey, this.view)
+            } catch {
+              // A headless/test shell has no detached window.
+            }
+          }
         }
       }
       this.ownedHost = false
@@ -1317,23 +1337,35 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
       // Authenticated popups stay in-app on the panel's own partition: they
       // are attached to the main window, never a system browser and never a
       // second app window.
-      void this.openPopupInApp(url).catch((err) => {
+      void this.openPopupInApp(url, view).catch((err) => {
         logger.warn(`Native adapter: could not open the in-app popup for ${this.options.panelKey}.`, err)
       })
       return { action: "deny" }
     })
     try {
-      this.contents.session.on("will-download", (_event, item) => {
+      this.downloadListener = (_event, item) => {
         void this.savePortalDownload(item).catch((err) => {
           logger.warn(`Native adapter: could not save the portal download for ${this.options.panelKey}.`, err)
         })
-      })
+      }
+      this.contents.session.on("will-download", this.downloadListener)
     } catch {
       // Sessions without download support (unit tests): downloads stay manual.
     }
   }
 
-  private async openPopupInApp(url: string): Promise<void> {
+  /** The partition's session outlives this view, so the listener added for it goes when the view does. */
+  private dropDownloadListener(): void {
+    if (!this.downloadListener) return
+    try {
+      this.contents.session.removeListener("will-download", this.downloadListener)
+    } catch {
+      // Sessions without download support (unit tests).
+    }
+    this.downloadListener = null
+  }
+
+  private async openPopupInApp(url: string, opener: Electron.CrossProcessExports.WebContentsView): Promise<void> {
     const { WebContentsView } = this.electron
     const popup = new WebContentsView({
       webPreferences: {
@@ -1348,7 +1380,8 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
     }
     configureSupplierSessionHeaders(popup.webContents.session)
     const entry = managedSupplierViews.get(this.options.panelKey)
-    if (entry && entry.view === this.view) entry.popups.push(popup)
+    // The opener view, not this.view: a view kept in a detached window outlives the instance that made it.
+    if (entry && entry.view === opener) entry.popups.push(popup)
     popup.webContents.once("destroyed", () => {
       try {
         supplierViewHost?.removeView(popup)
@@ -1361,8 +1394,19 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
     await popup.webContents.loadURL(url)
     const host = supplierViewHost
     if (host && !host.isWindowDestroyed()) {
+      if (detachedTabPanels.has(this.options.panelKey)) {
+        // The panel lives in its own window: its popup goes there, never over the main window's tab.
+        try {
+          detachedViewHost?.attachDetachedPopups(this.options.panelKey, [popup])
+        } catch {
+          // A headless/test shell has no detached window.
+        }
+        return
+      }
       const bounds = supplierViewBounds()
-      if (bounds !== null) {
+      // Only over this panel's own view on screen: a background worker's popup stays tracked until its tab is shown
+      // (showSupplierView attaches it, also for a manual step), so it never covers another account's tab.
+      if (bounds !== null && managedSupplierViews.get(this.options.panelKey)?.visible) {
         try {
           host.removeView(popup)
         } catch {
@@ -1794,7 +1838,12 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
     this.keepRendering(false)
     try {
       if (this.view) {
-        if (this.ownsView) {
+        // A view the operator moved into its own window (Detach) stays registered there after the job, with its
+        // handlers, like a view ensureSupplierView made: the next run adopts it and Dock or Close tab ends it.
+        // Unregistering it here left the window showing a view nothing knew of, and the next job put a second view
+        // on the same partition.
+        if (this.ownsView && !detachedTabPanels.has(this.options.panelKey)) {
+          this.dropDownloadListener()
           // Owner teardown: detach the view from the window, drop the tab
           // manager registration, and release the host window. An adopted
           // view belongs to whoever created it — the adopter only drops its
