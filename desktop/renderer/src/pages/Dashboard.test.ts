@@ -7,6 +7,7 @@ import {
   formatEngineTime,
   formatLogTime,
   normalizeLogLevel,
+  sessionState,
 } from './dashboard/dashboard-logic'
 import type { FollowUpsSummary, JobRow, PanelStatus, StatusSnapshot } from '../types/engine'
 
@@ -244,18 +245,60 @@ test('deriveOverallStatus: failed panel load is a reason', () => {
 /* derivePanelChips                                                     */
 /* ------------------------------------------------------------------ */
 
-test('derivePanelChips: tone and text mirror the legacy chip renderer', () => {
-  const chips = derivePanelChips([
-    makePanel({ key: 'a', name: 'A' }), // connected + idle → Ready
-    makePanel({ key: 'b', name: 'B', sessionSavedAt: null }), // no session → Connect
-    makePanel({ key: 'c', name: 'C', state: 'manual_action' }), // → Needs you
-    makePanel({ key: 'd', name: 'D', state: 'cooldown' }), // → Cooling down
-    makePanel({ key: 'e', name: 'E', state: 'submitting' }), // → Working
-  ])
+const NOW = Date.parse('2026-12-09T12:00:00.000Z')
+const hoursAgo = (hours: number) => new Date(NOW - hours * 3_600_000).toISOString()
+const CHECKED = { sessionCheckedAt: hoursAgo(2), sessionValid: true }
+
+test('derivePanelChips: runtime state first, then the checked session (K2)', () => {
+  const chips = derivePanelChips(
+    [
+      makePanel({ key: 'a', name: 'A', ...CHECKED }), // checked signed in + idle → Ready
+      makePanel({ key: 'b', name: 'B', sessionSavedAt: null }), // no marker → Connect
+      makePanel({ key: 'c', name: 'C', state: 'manual_action', ...CHECKED }), // → Needs you
+      makePanel({ key: 'd', name: 'D', state: 'cooldown', ...CHECKED }), // → Cooling down
+      makePanel({ key: 'e', name: 'E', state: 'submitting', ...CHECKED }), // → Working
+      makePanel({ key: 'f', name: 'F', state: 'manual_action', reloginRequired: true, ...CHECKED }), // → Needs sign-in
+      makePanel({ key: 'g', name: 'G' }), // marker, never checked (older engine) → Not checked
+      makePanel({ key: 'h', name: 'H', sessionCheckedAt: hoursAgo(25), sessionValid: true }), // stale check → Not checked
+    ],
+    NOW,
+  )
   assert.deepEqual(
     chips.map((chip) => `${chip.tone}:${chip.text}`),
-    ['green:Ready', 'amber:Connect', 'amber:Needs you', 'amber:Cooling down', 'blue:Working'],
+    [
+      'green:Ready',
+      'amber:Connect',
+      'amber:Needs you',
+      'amber:Cooling down',
+      'blue:Working',
+      'amber:Needs sign-in',
+      'amber:Not checked',
+      'amber:Not checked',
+    ],
   )
+  assert.equal(chips[0].title, 'Signed in · checked 2h ago')
+  assert.match(chips[6].title ?? '', /^Session saved .+; not checked in the last 24 hours\.$/)
+})
+
+test('derivePanelChips: a signed-out session says who signs in again', () => {
+  const [automated, assisted] = derivePanelChips(
+    [
+      makePanel({ sessionSavedAt: null, sessionCheckedAt: hoursAgo(1), sessionValid: false }),
+      makePanel({ key: 'amazon', name: 'Amazon', automated: false, sessionSavedAt: null, sessionCheckedAt: hoursAgo(1), sessionValid: false }),
+    ],
+    NOW,
+  )
+  assert.deepEqual([automated.tone, automated.text, automated.title], ['amber', 'Signed out', 'The bot signs in again on its next claim.'])
+  assert.deepEqual([assisted.text, assisted.title], ['Signed out', 'Sign in to Amazon again in the Browsers tab.'])
+})
+
+test('sessionState: a marker alone is never signed in', () => {
+  assert.equal(sessionState({ sessionSavedAt: null }, NOW), 'not-set-up')
+  assert.equal(sessionState({ sessionSavedAt: hoursAgo(1) }, NOW), 'not-checked')
+  assert.equal(sessionState({ sessionSavedAt: hoursAgo(1), sessionCheckedAt: null, sessionValid: true }, NOW), 'not-checked')
+  assert.equal(sessionState({ sessionSavedAt: hoursAgo(1), sessionCheckedAt: hoursAgo(23.9), sessionValid: true }, NOW), 'signed-in')
+  assert.equal(sessionState({ sessionSavedAt: hoursAgo(1), sessionCheckedAt: hoursAgo(24), sessionValid: true }, NOW), 'not-checked')
+  assert.equal(sessionState({ sessionSavedAt: hoursAgo(1), sessionCheckedAt: hoursAgo(1), sessionValid: false }, NOW), 'signed-out')
 })
 
 /* ------------------------------------------------------------------ */

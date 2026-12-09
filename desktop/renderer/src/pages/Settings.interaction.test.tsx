@@ -38,8 +38,14 @@ function installFetchStub(channels: PortalChannelStatus[]): void {
   globalThis.fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
     const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
     const method = (init?.method ?? 'GET').toUpperCase()
-    const { pathname } = new URL(raw, 'http://127.0.0.1:3005')
+    const { pathname, searchParams } = new URL(raw, 'http://127.0.0.1:3005')
     fetchCalls.push({ method, pathname })
+    if (method === 'GET' && pathname === '/api/portal-logins/secret') {
+      const marketplace = searchParams.get('marketplace')
+      return marketplace === 'Meesho'
+        ? new Response(JSON.stringify({ username: 'SYN-user', password: 'SYN-pass' }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+        : new Response(JSON.stringify({ error: `Only an administrator can view the saved login for ${marketplace}.` }), { status: 403, headers: { 'Content-Type': 'application/json' } })
+    }
     if (method === 'GET' && pathname === '/api/portal-logins') {
       return new Response(JSON.stringify({ channels }), { status: 200, headers: { 'Content-Type': 'application/json' } })
     }
@@ -149,5 +155,74 @@ describe('Settings supplier-login disclosure', () => {
     const username = screen.getByLabelText('Supplier ID')
     await flushFrames()
     assert.equal(document.activeElement, username, 'Connect re-focuses even when the form is already open')
+  })
+})
+
+describe('Settings saved-login popup', () => {
+  afterEach(() => {
+    Reflect.deleteProperty(navigator, 'clipboard')
+    Reflect.deleteProperty(window, 'desktopApp')
+  })
+
+  it('shows the saved ID, hides the password until Show, copies the ID itself and the password through the shell, and drops both on close', async () => {
+    installFetchStub(ALL_READY)
+    const copied: string[] = []
+    const shellCopies: string[] = []
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText: async (text: string) => void copied.push(text) },
+    })
+    Object.defineProperty(window, 'desktopApp', {
+      configurable: true,
+      value: { copySecret: async (text: string) => (shellCopies.push(text), true) },
+    })
+    renderSettings()
+
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Show saved login' }))[0])
+    await screen.findByRole('dialog', { name: 'Saved Meesho login' })
+    assert.ok(await screen.findByDisplayValue('SYN-user'), 'the saved ID is shown')
+    const password = screen.getByLabelText('Password') as HTMLInputElement
+    assert.equal(password.type, 'password', 'the password starts hidden')
+    fireEvent.click(screen.getByRole('button', { name: 'Show' }))
+    assert.equal(password.type, 'text')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Copy ID' }))
+    await screen.findByText('ID copied. Paste it into the Meesho sign-in page.')
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Copy password' }))
+    })
+    assert.ok(screen.getByText('Password copied. Paste it into the Meesho sign-in page within a minute; then it is cleared from the clipboard.'))
+    assert.deepEqual(copied, ['SYN-user'], 'the password never goes through the renderer clipboard')
+    assert.deepEqual(shellCopies, ['SYN-pass'], 'the shell copies the password and owns its timed clear')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }))
+    assert.equal(screen.queryByRole('dialog'), null)
+    assert.equal(document.body.innerHTML.includes('SYN-user'), false, 'nothing of the login stays on the page')
+    assert.equal(screen.queryByDisplayValue('SYN-pass'), null)
+  })
+
+  it('says so when the shell refuses the password copy', async () => {
+    installFetchStub(ALL_READY)
+    Object.defineProperty(window, 'desktopApp', { configurable: true, value: { copySecret: async () => false } })
+    renderSettings()
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Show saved login' }))[0])
+    await screen.findByDisplayValue('SYN-user')
+    fireEvent.click(screen.getByRole('button', { name: 'Copy password' }))
+    assert.ok(await screen.findByText('Could not copy the password. Select it and copy it by hand.'))
+  })
+
+  it("shows the route's message when the server refuses", async () => {
+    installFetchStub(ALL_READY)
+    renderSettings()
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Show saved login' }))[1])
+    assert.ok(await screen.findByText('Only an administrator can view the saved login for Flipkart.'))
+  })
+
+  it('is disabled with a reason when no login is saved for the marketplace', async () => {
+    installFetchStub(ALL_READY.map((entry) => (entry.name === 'Amazon' ? channel('Amazon', { configured: false, usernameMasked: '' }) : entry)))
+    renderSettings()
+    const amazon = (await screen.findAllByRole('button', { name: 'Show saved login' }))[2] as HTMLButtonElement
+    assert.equal(amazon.disabled, true)
+    assert.equal(amazon.title, 'No login is saved for Amazon under Marketplace accounts.')
   })
 })

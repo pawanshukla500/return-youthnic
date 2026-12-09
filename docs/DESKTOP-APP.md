@@ -87,7 +87,12 @@ running in the tray.
    is disabled). The values are read from the server each time the dialog
    opens, are never logged or cached (`Cache-Control: no-store`), and are
    dropped when it closes. While the dialog is open the supplier page is
-   hidden, so it cannot draw over the dialog.
+   hidden, so it cannot draw over the dialog. **Copy password** is done by the
+   desktop app itself (`desktopApp.copySecret`, `desktop/secret-clipboard.ts`),
+   which clears the clipboard 60 seconds later only if it still holds that
+   password, so anything copied since is kept; the clear works while you paste
+   into the supplier page. Quitting the app within that minute leaves the
+   password on the clipboard until the next copy.
 6. Settings shows `N of 6 connected`: panels with a saved session that the
    last check did not find signed out. Each row reads "Signed in — checked …",
    "Not checked — cookies saved …", "Signed out — sign in again", "ID saved"
@@ -237,6 +242,10 @@ that marker. The engine now re-checks each saved session on its own:
   marker is kept, so the chip says *Signed out*, not *Connect*); the page
   never loaded → nothing is recorded and it is tried again 6 hours later. A
   2-minute limit ends a check that hangs.
+- If a result cannot be written (full disk, read-only file), the bot log says
+  `Could not record the session check …`. A signed-out result then removes
+  the marker, so the chip reads *Not set up* rather than an older *Signed in*;
+  a signed-in result keeps the previous check.
 - An Amazon page counts as signed in only on `sellercentral.amazon.*`: a
   signed-out visit can land on the public `sell.amazon.*` site.
 - A sign-in the desktop completes (Connect, **Sign in and save cookies**, or

@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld("desktopApp", {
   getEngineTarget: () => ipcRenderer.invoke("desktop:get-engine-target"),
   getBotStatus: () => ipcRenderer.invoke("desktop:get-bot-status"),
   toggleBot: () => ipcRenderer.invoke("desktop:toggle-bot"),
+  // Copies a saved supplier password in the main process, which clears it a minute later if it is still there.
+  copySecret: (text) => ipcRenderer.invoke("desktop:copy-secret", text),
   onBotStatusChange: (callback) => {
     if (typeof callback !== "function") return () => {}
     const listener = (_event, status) => callback(status)

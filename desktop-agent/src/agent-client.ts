@@ -51,6 +51,8 @@ function heartbeatTaskInfo(userDataDir: string, extra: Record<string, unknown> =
       state: panel.state,
       reloginRequired: panel.reloginRequired,
       sessionSavedAt: panel.sessionSavedAt,
+      sessionCheckedAt: panel.sessionCheckedAt,
+      sessionValid: panel.sessionValid,
       lastResult: panel.lastResult === null ? null : scrubLocalPaths(panel.lastResult),
       lastResultAt: panel.lastResultAt,
       consecutiveErrors: panel.consecutiveErrors,
