@@ -14,7 +14,7 @@ import { AgentBackendClient, noteAgentError, setHeartbeatJob } from "./agent-cli
 import { BrowserRunner, findSystemBrowser } from "./browser-runner.js"
 import { getAutomationEngine, isMarketplaceSupported } from "./marketplaces/registry.js"
 import { currentOperator, loginOperator, logoutOperator } from "./operator-session.js"
-import { clearPortalLoginHold, closePortalLoginBrowser, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, requeueMarketplaceJobs, resolvePortalLoginUrl, savedPortalLoginForOperator, savePortalLogin, testPortalLogin } from "./portal-login.js"
+import { clearPortalLoginHold, closePortalLoginBrowser, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, requeueMarketplaceJobs, resolvePortalLoginUrl, savedPortalLoginForOperator, savePortalLogin, secretFromAdminApi, testPortalLogin } from "./portal-login.js"
 import {
   activeSupplierTabPanelKey,
   attachSupplierViewForBackground,
@@ -44,6 +44,7 @@ import {
   switchSupplierTab,
   tabIdForPanelKey,
   WORKER_ACTIVE_PAUSE_REQUIRED,
+  workerMayShowTab,
 } from "./native-browser-view.js"
 import { CLAIM_PANELS, clearPanelHold, getPanelRuntimeState, getPanelStatuses, isPanelHeld, isPanelWaitingRelogin, markPanelBusy, markPanelResult, panelKeyForMarketplace, pollJobSkippingHeldPanels } from "./panel-queue.js"
 import { localEncryptionAvailable } from "./local-secrets.js"
@@ -63,6 +64,7 @@ import { buildAiMemoryPayload, disableLocalProcedure } from "./ai-memory-panel.j
 import { nextFollowUpDelayMs, nightlyFollowUpOnly, nightlyWindowStatus, shouldSkipFollowUpCycle } from "./follow-up-window.js"
 import { needsTicketStatusAi, proposeTicketStatus, runRoutedAssist } from "./ai-center-assist.js"
 import { classifyMeeshoTicketPageText, TICKET_PAGE_TEXT_MAX_CHARS } from "./marketplaces/meesho.js"
+import { MYNTRA_SIGNED_IN_LOGIN_SCRIPT, myntraAccountMismatch } from "./marketplaces/myntra.js"
 import { handleAiCenterRoute } from "./ai-center-routes.js"
 import { revealProviderKey } from "./ai-provider-store.js"
 import { runAgentCycle } from "./claim-agent/worker.js"
@@ -186,6 +188,8 @@ function portalUrlForPanel(panelKey: string): string {
 
 const heldReloginBrowserByPanel = new Map<string, SupplierBrowserHandle>()
 const checkingLoginPanels = new Set<string>()
+/** Per Myntra panel, the other-account login its window last showed: warned and re-read once per new reading. */
+const refusedMyntraLogin = new Map<string, string>()
 const viewSettleTimers = new Map<string, NodeJS.Timeout>()
 let reloginWatchTimer: NodeJS.Timeout | null = null
 
@@ -232,6 +236,30 @@ export async function checkPanelLoginAndResume(panelKey: string): Promise<{ ok: 
     const panelName = panelDisplayName(key)
     const signedIn = isPortalLoggedIn(panelName, snapshot.href, snapshot.text, snapshot.hasPassword)
     if (!signedIn) return { ok: true, loggedIn: false, resumed: false }
+
+    // Myntra VB and EJ share one portal: a view signed in to the other account's login is not this panel's session.
+    // Checked once a claim on the panel has given this engine its saved login; the filer checks every claim anyway.
+    if (key.startsWith("myntra_") && filingCredentials.get(key)?.username) {
+      const shown = (held ? await held.browser.evaluate<string>(MYNTRA_SIGNED_IN_LOGIN_SCRIPT).catch(() => "") : "") ||
+        (await evaluateSupplierView<string>(key, MYNTRA_SIGNED_IN_LOGIN_SCRIPT)) || ""
+      if (shown && myntraAccountMismatch(panelName, shown, filingCredentials.get(key)?.username || "")) {
+        const newReading = refusedMyntraLogin.get(key) !== shown
+        if (newReading) {
+          refusedMyntraLogin.set(key, shown)
+          // The saved login may have been corrected since a claim cached it: read it again once per new reading
+          // (Admin sign-in; otherwise the cached one stays the reference).
+          const fresh = await secretFromAdminApi(panelName).catch(() => null)
+          if (fresh) filingCredentials.set(key, { username: fresh.username, password: fresh.password })
+        }
+        const wrongAccount = myntraAccountMismatch(panelName, shown, filingCredentials.get(key)?.username || "")
+        if (wrongAccount) {
+          // Once per reading: the relogin watch asks every 2.5 s.
+          if (newReading) logger.warn(`${wrongAccount} Its claims stay paused until then.`)
+          return { ok: true, loggedIn: false, resumed: false }
+        }
+      }
+      refusedMyntraLogin.delete(key)
+    }
 
     const adapterKind = resolveBrowserAdapterKind()
     const sessionDir = supplierSessionDir(config.userDataDir, panelName, adapterKind)
@@ -412,9 +440,14 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
     // pause first (409 WORKER_ACTIVE_PAUSE_REQUIRED). Opening the tab here
     // also keeps the tab strip honest while the worker drives the view.
     // Focus discipline (VAL-WIN-004): background preparation never touches OS
-    // focus; the view attaches silently for automation.
-    openSupplierTab(panelKey)
-    attachSupplierViewForBackground(panelKey)
+    // focus; the view attaches silently for automation. It takes the main
+    // window's tab only when the operator is not on another panel's docked tab
+    // (Myntra VB and EJ look alike); otherwise it runs in the background.
+    const showWorkerTab = workerMayShowTab(panelKey)
+    if (showWorkerTab) {
+      openSupplierTab(panelKey)
+      attachSupplierViewForBackground(panelKey)
+    }
     // Paused here means the *claim* is paused for an operator step, never the
     // worker loop. A manual Poll Now drives the tab even while the loop is
     // paused, so paused must start false: the close guard (409) stays armed
@@ -473,6 +506,8 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
       panelKey,
       profileDir: profileDirFor(config.userDataDir, bundle.marketplace),
       headless: config.browserMode === "headless" || bundle.automationMode === "headless",
+      // Asked again: the evidence download can take minutes, and the operator may have moved to another tab.
+      background: !workerMayShowTab(panelKey),
     })
     const browserRunner = supplierBrowser.browser
 
@@ -534,11 +569,13 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
         // The operator must see the exact prepared form to approve it: keep
         // the browser open and the view shown in the bounded workspace.
         // markPanelResult(panelKey, "prepared") guards this panel against other jobs leasing it before approval, without blocking other panels.
-        // showSupplierView never steals OS focus and is fail-closed (false
-        // when the workspace rect is not measurable, e.g. off the Browsers
-        // tab) — the session survives either way.
+        // openSupplierTab makes it the active tab (the strip and the view
+        // always match), never steals OS focus and is fail-closed off the
+        // Browsers tab. Only when the operator is not on another panel's
+        // docked tab: then the tab row shows "prepared" and their click opens
+        // it, so another account's form never covers theirs.
         keepBrowserOpen = true
-        showSupplierView(panelKey)
+        if (workerMayShowTab(panelKey)) openSupplierTab(panelKey)
         markPanelResult(panelKey, "prepared", "Prepared on the supplier panel. Waiting for approval.")
         await client.updateProgress(jobHeader.jobId, {
           stage: "prepared",
@@ -941,12 +978,17 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
     // Stale check before opening any browser work: a newer cycle owns the
     // profile now, so a stale check must not launch a second browser on it.
     if (generation !== cycleGeneration) return false
-    openSupplierTab(panelKey)
-    attachSupplierViewForBackground(panelKey)
+    // Same rule as filing: never swap the view under an operator on another panel's tab.
+    const showCheckTab = workerMayShowTab(panelKey)
+    if (showCheckTab) {
+      openSupplierTab(panelKey)
+      attachSupplierViewForBackground(panelKey)
+    }
     const supplierBrowser = await openSupplierBrowser({
       panelKey,
       profileDir: profileDirFor(config.userDataDir, followUp.marketplace),
       headless: config.browserMode === "headless",
+      background: !showCheckTab,
     })
     const browserRunner = supplierBrowser.browser
     let engine: ReturnType<typeof getAutomationEngine>

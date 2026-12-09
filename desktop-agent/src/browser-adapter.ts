@@ -146,13 +146,24 @@ function assertBrowserRunnerSurface(runner: BrowserRunner): asserts runner is Br
   }
 }
 
+/**
+ * External adapter: each panel's Chromium gets its own DevTools port. On one shared port a second panel's browser
+ * could not bind it, and the launch probe then connected to the first panel's still-open browser, so a Myntra EJ job
+ * ran in Myntra VB's session. Meesho keeps 9222; the sign-in flow's 9333 stays apart.
+ */
+const EXTERNAL_PANEL_PORTS: Record<string, number> = { meesho: 9222, flipkart: 9223, amazon: 9224, myntra_vb: 9225, myntra_ej: 9226, ajio: 9227 }
+
+export function externalDebugPort(panelKey: string): number {
+  return EXTERNAL_PANEL_PORTS[panelKey] ?? 9228
+}
+
 async function openExternalBrowser(options: SupplierBrowserOptions): Promise<SupplierBrowserHandle> {
   const runner = new BrowserRunner()
   assertBrowserRunnerSurface(runner)
   const session = await runner.launch({
     profileDir: options.profileDir,
     headless: options.headless,
-    port: options.port,
+    port: options.port ?? externalDebugPort(options.panelKey),
   })
   await runner.connectToPage(session.port)
   return {

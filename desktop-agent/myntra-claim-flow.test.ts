@@ -5,7 +5,8 @@ import os from "node:os"
 import path from "node:path"
 import type { JobExecutionBundle } from "./src/agent-client.js"
 import type { SupplierBrowserApi } from "./src/browser-adapter.js"
-import { MYNTRA_SPF_URL, MyntraAutomation } from "./src/marketplaces/myntra.js"
+import type { ClaimStatusCheckResult } from "./src/marketplaces/base-automation.js"
+import { MYNTRA_SPF_URL, MyntraAutomation, myntraSpfTicketUrl } from "./src/marketplaces/myntra.js"
 
 // Numbers in the live formats (read 2026-12-08): 12-digit Order ID, 11-digit Order Line ID, 12-digit Return ID, 7-8 digit tickets.
 const ORDER = "100000000123"
@@ -92,6 +93,12 @@ type PortalOptions = {
   listedAfter?: number
   confirmation?: string
   wrongForm?: boolean
+  /** The login the portal's left menu shows; the job's saved login (SYN-USER) unless set. "" = no menu. */
+  signedInAs?: string
+  /** The left menu (with the login) renders only after this many reads. */
+  menuLateReads?: number
+  /** The ticket page asks for a Relationship Type first (fresh sign-in). */
+  ticketRelationship?: boolean
 }
 
 /** A fake Partner Portal that answers the filer's scripts the way the live SPF pages did on 2026-12-08. */
@@ -99,7 +106,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
   type Form = { orderId: string; lineId: string; category: string; description: string; label: string[]; photos: string[]; video: string[]; declaration: boolean }
   const page = {
     url: "",
-    relationship: Boolean(opts.relationship),
+    relationship: Boolean(opts.relationship || opts.ticketRelationship),
     listValue: "",
     listSearched: "",
     readsSinceSearch: 0,
@@ -115,6 +122,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     searchesAfterSubmit: 0,
     submittedForm: null as Form | null,
     navigations: [] as string[],
+    loginReads: 0,
   }
   const max: Record<string, number> = { label: 1, photos: 10, video: 1 }
   const claims = () => [
@@ -154,6 +162,10 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
   const formText = (form: Form) =>
     `${chrome}New SPF Claim\nIssue Order ID/ Return ID/ Tracking ID\nYouthnic\nSYN Kurti\nSeller SKU\nSYN-SKU-2\nOrder Release Id:\n${form.orderId}\nReturn ID:\n${RETURN_ID}\nOrder Line ID:\n${form.lineId}\nReturn Created on:\n27 Nov 2026, 10:51 AM\nForward Tracking ID:\nSYN-MYEC1\nReturn Tracking ID:\nSYN-MYER1\nIssue Category *\nUpload photo proof of shipping label *\nUpload photo proof of product & outer packing. *\nUpload video proof of damaged product or outer packaging.\nAdditional Info *\nCancel\nSave Progress\nSubmit`
   const text = (): string => {
+    if (page.url === myntraSpfTicketUrl(NEW_TICKET)) {
+      if (page.relationship) return "OR/SOR/JIT\n\nPartner Portal\n\nSelect Relationship Type\nOR/SOR/JIT\n\nFBM/PPMP/MDirect\n\nDONE"
+      return `${chrome}Seller Protection Fund\nTicket Number: ${NEW_TICKET}\nIn Review\nOrder ID: ${ORDER}`
+    }
     if (page.url === MYNTRA_SPF_URL && page.relationship) {
       return "OR/SOR/JIT\n\nPartner Portal\n\nPlease select a partner from admin page.\nSelect Relationship Type\nOR/SOR/JIT\n\nFBM/PPMP/MDirect\n\nDONE"
     }
@@ -188,6 +200,11 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     },
     async evaluate(script: string) {
       if (script.includes("isPortalLoggedIn")) return true
+      if (script.includes("my:signed-in-login")) {
+        page.loginReads++
+        if (page.relationship || page.loginReads <= (opts.menuLateReads || 0)) return ""
+        return opts.signedInAs ?? "SYN-USER"
+      }
       if (script.includes('input[type="password"]')) return false
       if (script.includes("my:relationship")) {
         page.relationship = false
@@ -434,5 +451,82 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
       assert.equal(result.checkpoint, checkpoint, JSON.stringify(claim))
       assert.equal(page.navigations.length, 0, "the portal is not opened")
     }
+  })
+
+  it("never files in the other Myntra account: a window signed in to another login stops before any claim box opens", async () => {
+    const { result, page } = await run({ signedInAs: "SYN-OTHER-ACCOUNT@example.test" }, makeJob("Myntra EJ", false), "submit")
+    assert.equal(result.stage, "manual_intervention_required")
+    assert.equal(result.checkpoint, "wrong_myntra_account")
+    assert.equal(result.loginRequired, true, "the panel is held like an ended session, so its claims wait instead of going to manual one by one")
+    assert.match(result.manualActionReason || "", /Myntra EJ window is signed in to another Myntra account \(SY…@example\.test\).*Nothing was filed/)
+    assert.equal(page.modalsOpened, 0, "Create New Claim is never opened")
+    assert.equal(page.formsOpened, 0)
+    assert.equal(page.submitted, false)
+  })
+
+  it("stops when the signed-in login cannot be read, and files when it matches without case", async () => {
+    const unread = await run({ signedInAs: "" }, makeJob("Myntra VB", false), "submit")
+    assert.equal(unread.result.checkpoint, "wrong_myntra_account")
+    assert.match(unread.result.manualActionReason || "", /Could not read which Myntra account the Myntra VB window is signed in to/)
+    assert.equal(unread.result.loginRequired, undefined, "an unreadable page stops only this claim")
+    assert.equal(unread.page.modalsOpened, 0)
+    const matched = await run({ signedInAs: " syn-user " }, makeJob("Myntra VB", false), "submit")
+    assert.equal(matched.result.stage, "completed")
+    assert.equal(matched.result.marketplaceClaimId, NEW_TICKET)
+  })
+
+  it("waits a few seconds for the menu that shows the login before deciding", async () => {
+    const late = await run({ menuLateReads: 3 }, makeJob("Myntra EJ", false), "submit")
+    assert.equal(late.result.stage, "completed", "a menu that renders late is not a wrong account")
+    const never = await run({ menuLateReads: 99 }, makeJob("Myntra EJ", false), "submit")
+    assert.equal(never.result.checkpoint, "wrong_myntra_account")
+    assert.equal(never.page.loginReads, 6, "read for about 5 seconds, then stopped")
+  })
+
+  it("does not record a ticket another account's list shows for this order", async () => {
+    const { result, page } = await run({ existing: "list", signedInAs: "SYN-OTHER-ACCOUNT@example.test" }, makeJob("Myntra VB", false), "submit")
+    assert.equal(result.checkpoint, "wrong_myntra_account")
+    assert.equal(result.marketplaceClaimId, undefined)
+    assert.equal(page.submitted, false)
+  })
+})
+
+describe("MyntraAutomation ticket status", () => {
+  async function check(opts: PortalOptions, job = makeJob("Myntra VB", false)) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-myntra-ticket-"))
+    const { browser, page } = fakePartnerPortal(tmpDir, opts)
+    try {
+      const result = await new MyntraAutomation(browser, job, new Map(), tmpDir).checkClaimStatus(NEW_TICKET)
+      assert.ok(result.supported, "Myntra reads its own tickets")
+      return { result: result as Extract<ClaimStatusCheckResult, { supported: true }>, page }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  }
+
+  it("reads the status from the ticket's own page", async () => {
+    const { result } = await check({})
+    assert.equal(result.statusText, "In Review")
+  })
+
+  it("picks the Relationship Type a fresh sign-in asks for, then reads the ticket", async () => {
+    const { result, page } = await check({ ticketRelationship: true })
+    assert.equal(result.statusText, "In Review")
+    assert.equal(result.loginRequired, undefined, "a fresh sign-in is not an expired session")
+    assert.equal(page.navigations.filter((url) => url === myntraSpfTicketUrl(NEW_TICKET)).length, 2, "opened again after the choice")
+  })
+
+  it("reports no status when the window is signed in to the other Myntra account", async () => {
+    const { result } = await check({ signedInAs: "SYN-OTHER-ACCOUNT@example.test" })
+    assert.equal(result.statusText, "")
+    assert.equal(result.loginRequired, true, "held like an ended session, never counted as a failed check")
+    assert.match(result.note || "", /signed in to another Myntra account/)
+  })
+
+  it("still reads when the saved login is not known to this engine yet (read-only)", async () => {
+    const job = makeJob("Myntra VB", false)
+    job.credentials = { username: "", password: "", authState: {} }
+    const { result } = await check({ signedInAs: "SYN-OTHER-ACCOUNT@example.test" }, job)
+    assert.equal(result.statusText, "In Review")
   })
 })

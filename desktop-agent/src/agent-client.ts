@@ -179,6 +179,14 @@ export type JobExecutionBundle = {
   }>
 }
 
+/**
+ * Time allowed for one evidence download, body included: 90 s plus about 4 Mbit/s for its size, at most 10 minutes
+ * (inside the 15-minute job lease). A flat 90 s aborted a large HD video on a slow line on every retry.
+ */
+export function evidenceDownloadTimeoutMs(sizeBytes: number): number {
+  return Math.min(10 * 60_000, 90_000 + Math.ceil(Math.max(0, sizeBytes || 0) / 500))
+}
+
 export class AgentBackendClient {
   private apiKey: string
   private agentId = 0
@@ -509,19 +517,20 @@ export class AgentBackendClient {
 
         try {
           logger.info(`Downloading evidence file in parallel: ${f.fieldKey} (${f.originalFilename})...`)
+          // One deadline for both routes and the body: a slow 404 must not give the fallback a second full limit.
+          const signal = AbortSignal.timeout(evidenceDownloadTimeoutMs(f.sizeBytes))
           // The agent's own route for the job it leased; a server without it (404/405) gets the operator route.
           let res = jobId
-            ? await this.fetchWithTimeout(
-                `${this.config.backendUrl}/api/automation/jobs/${jobId}/media/${f.id}`,
-                { headers: { "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey } },
-                90_000,
-              )
+            ? await this.fetchWithTimeout(`${this.config.backendUrl}/api/automation/jobs/${jobId}/media/${f.id}`, {
+                headers: { "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey },
+                signal,
+              })
             : null
           if (!res || res.status === 404 || res.status === 405) {
             const headers: Record<string, string> = { "X-Agent-UUID": this.config.agentUuid }
             const authorization = operatorAuthorization()
             if (authorization) headers.Authorization = authorization
-            res = await this.fetchWithTimeout(`${this.config.backendUrl}/api/claims/${claimId}/media/${f.id}`, { headers }, 90_000)
+            res = await this.fetchWithTimeout(`${this.config.backendUrl}/api/claims/${claimId}/media/${f.id}`, { headers, signal })
           }
 
           if (res.ok && res.body) {

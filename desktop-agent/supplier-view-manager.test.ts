@@ -2,6 +2,7 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import {
   activeSupplierTabPanelKey,
+  detachSupplierTab,
   ensureSupplierView,
   getBrowserWorkspaceRect,
   hasSupplierView,
@@ -20,6 +21,7 @@ import {
   supplierTabRegistry,
   supplierViewStatus,
   unregisterSupplierView,
+  workerMayShowTab,
   type SupplierViewHost,
 } from "./src/native-browser-view.js"
 import type { SupplierBrowserOptions } from "./src/browser-adapter.js"
@@ -151,14 +153,24 @@ function fakeElectronApi(): FakeElectron {
   class FakeContents {
     url = ""
     loading = false
+    downloadListeners = 0
     session = {
       setUserAgent: (): void => undefined,
-      on: (): void => undefined,
+      on: (event: string): void => {
+        if (event === "will-download") this.downloadListeners++
+      },
+      removeListener: (event: string): void => {
+        if (event === "will-download") this.downloadListeners--
+      },
     }
     navigationHistory = { canGoBack: (): boolean => false, canGoForward: (): boolean => false }
     on(_event: string, _handler: () => void): void {}
     setUserAgent(): void {}
-    setWindowOpenHandler(): void {}
+    openHandler: ((details: { url: string }) => unknown) | null = null
+    setWindowOpenHandler(handler: (details: { url: string }) => unknown): void {
+      this.openHandler = handler
+    }
+    once(_event: string, _handler: () => void): void {}
     async loadURL(next: string): Promise<void> {
       this.url = next
     }
@@ -434,6 +446,86 @@ describe("dashboard browser workspace rect", () => {
     }
     unregisterSupplierView("SYN-meesho", toView(view))
     setBrowserWorkspaceRect(null)
+    setSupplierViewHost(null)
+  })
+})
+
+describe("two accounts of one marketplace (Myntra VB and EJ)", () => {
+  it("a worker shows its tab only when the operator is not on another panel's docked tab", () => {
+    resetSupplierTabsForTests()
+    const { host } = fakeHost()
+    setSupplierViewHost(host)
+    setBrowserWorkspaceRect({ x: 240, y: 150, width: 980, height: 520 })
+    assert.equal(workerMayShowTab("syn-myntra_ej"), true, "no tab open: the worker may show its own")
+    const vb = fakeView()
+    registerSupplierView("syn-myntra_vb", toView(vb))
+    openSupplierTab("syn-myntra_vb")
+    assert.equal(workerMayShowTab("syn-myntra_vb"), true, "its own tab")
+    assert.equal(workerMayShowTab("syn-myntra_ej"), false, "the operator is working in the other account's tab")
+    detachSupplierTab("syn-myntra_vb")
+    assert.equal(workerMayShowTab("syn-myntra_ej"), true, "VB moved to its own window: the main window is free")
+    unregisterSupplierView("syn-myntra_vb", toView(vb))
+    resetSupplierTabsForTests()
+    setBrowserWorkspaceRect(null)
+    setSupplierViewHost(null)
+  })
+
+  it("a worker's view in a detached window stays there after the job, and the next job drives that same view", async () => {
+    resetSupplierTabsForTests()
+    const { host } = fakeHost()
+    setSupplierViewHost(host)
+    const electron = fakeElectronApi()
+    const options: SupplierBrowserOptions = { panelKey: "syn-detached", profileDir: "/tmp/syn-profile-5", headless: false }
+    const job = new NativeSupplierBrowser(electron, options)
+    await job.open()
+    const view = (job as unknown as { view: unknown }).view
+    detachSupplierTab("syn-detached")
+    await job.close()
+    assert.equal(hasSupplierView("syn-detached"), true, "the detached window's view is still known")
+    const contents = (view as { webContents: { downloadListeners: number } }).webContents
+    assert.equal(contents.downloadListeners, 1, "and keeps its download handler for the next job")
+    const next = new NativeSupplierBrowser(electron, options)
+    await next.open()
+    assert.equal((next as unknown as { view: unknown }).view, view, "adopted, not a second view on the partition")
+    await next.close()
+    resetSupplierTabsForTests()
+    setSupplierViewHost(null)
+  })
+
+  it("a background job's portal popup never covers the operator's other tab, and shows with its own tab", async () => {
+    resetSupplierTabsForTests()
+    const { host, calls } = fakeHost()
+    setSupplierViewHost(host)
+    setBrowserWorkspaceRect({ x: 240, y: 150, width: 980, height: 520 })
+    const vb = fakeView()
+    registerSupplierView("syn-pop-vb", toView(vb))
+    openSupplierTab("syn-pop-vb")
+    const job = new NativeSupplierBrowser(fakeElectronApi(), { panelKey: "syn-pop-ej", profileDir: "/tmp/syn-profile-7", headless: false, background: true })
+    await job.open()
+    const contents = (job as unknown as { view: { webContents: { openHandler: (d: { url: string }) => unknown } } }).view.webContents
+    const before = calls.filter((call) => call === "add").length
+    contents.openHandler({ url: "https://syn.example/otp" })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(calls.filter((call) => call === "add").length, before, "nothing is put over the operator's tab")
+    assert.equal(activeSupplierTabPanelKey(), "syn-pop-vb")
+    openSupplierTab("syn-pop-ej")
+    assert.ok(calls.filter((call) => call === "add").length >= before + 2, "its tab brings the view and the tracked popup")
+    await job.close()
+    unregisterSupplierView("syn-pop-vb", toView(vb))
+    resetSupplierTabsForTests()
+    setBrowserWorkspaceRect(null)
+    setSupplierViewHost(null)
+  })
+
+  it("removes its download handler from the partition session when the view closes", async () => {
+    const { host } = fakeHost()
+    setSupplierViewHost(host)
+    const browser = new NativeSupplierBrowser(fakeElectronApi(), { panelKey: "syn-downloads", profileDir: "/tmp/syn-profile-6", headless: false })
+    await browser.open()
+    const contents = (browser as unknown as { view: { webContents: { downloadListeners: number } } }).view.webContents
+    assert.equal(contents.downloadListeners, 1)
+    await browser.close()
+    assert.equal(contents.downloadListeners, 0, "the session outlives the view; its listener must not")
     setSupplierViewHost(null)
   })
 })
