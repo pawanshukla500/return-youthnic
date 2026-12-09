@@ -5,7 +5,7 @@ import os from "node:os"
 import { spawn } from "node:child_process"
 import { Readable, Transform } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { app, BrowserWindow, Menu, Tray, nativeImage, Notification, ipcMain, powerSaveBlocker, protocol, screen, session, type NativeImage } from "electron"
+import { app, BrowserWindow, clipboard, Menu, Tray, nativeImage, Notification, ipcMain, powerSaveBlocker, protocol, screen, session, type NativeImage } from "electron"
 import {
   enginePause,
   engineRunOnceNow,
@@ -19,6 +19,7 @@ import { notifyWindowGeometryChanged, setBrowserWorkspaceRect, setDetachedViewHo
 import { isInsecureRemoteUrl, isSameOrigin, localEngineUrl, resolveEngineBind, type EngineBind } from "../desktop-agent/src/engine-config.js"
 import { logger } from "../desktop-agent/src/logger.js"
 import { clampWindowBounds, parseSavedBounds } from "./window-bounds.js"
+import { copySecretToClipboard } from "./secret-clipboard.js"
 
 // Hardware efficiency switches for low-spec PCs (4GB RAM, 2-Core CPUs)
 app.commandLine.appendSwitch("js-flags", "--max-old-space-size=256")
@@ -1207,6 +1208,10 @@ ipcMain.handle("desktop:get-engine-target", async () => {
 ipcMain.handle("desktop:get-bot-status", async () => shellStatus())
 
 ipcMain.handle("desktop:toggle-bot", async () => toggleWorker())
+
+// Saved-login dialog: the password is copied here, not in the renderer, so its timed clear works while the operator
+// pastes into the supplier view (navigator.clipboard needs the dashboard focused). Never logged.
+ipcMain.handle("desktop:copy-secret", (_event, text) => copySecretToClipboard(clipboard, text))
 
 // Update installer download with progress: streams to Downloads in the main
 // process (no renderer fetch, no CSP change) and reports receivedBytes while

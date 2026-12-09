@@ -75,6 +75,8 @@ declare global {
       getEngineTarget: () => Promise<EngineTarget>
       getBotStatus: () => Promise<DesktopBotStatus>
       toggleBot: () => Promise<DesktopBotStatus>
+      /** Copies a saved supplier password; the shell clears it a minute later if still there. False = refused. */
+      copySecret?: (text: string) => Promise<boolean>
       onBotStatusChange: (callback: (status: DesktopBotStatus) => void) => () => void
       sendNotification: (title: string, body: string) => void
       downloadUpdate: (url: string) => Promise<UpdateDownloadResult>

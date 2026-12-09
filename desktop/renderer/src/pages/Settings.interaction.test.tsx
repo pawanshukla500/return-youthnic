@@ -12,13 +12,12 @@
  */
 
 import assert from 'node:assert/strict'
-import { afterEach, describe, it, mock } from 'node:test'
+import { afterEach, describe, it } from 'node:test'
 // Registers happy-dom + the React global BEFORE React/Testing Library and the
 // page modules evaluate (same pattern as app.component.test.tsx).
 import '../../test-setup/register-dom'
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import SettingsPage from './Settings'
-import { PASSWORD_CLIPBOARD_MS } from '../components/SavedLoginModal'
 import { MARKETPLACES } from './Settings'
 import { SessionProvider } from '../state/SessionContext'
 import type { PortalChannelStatus } from '../types/engine'
@@ -162,14 +161,20 @@ describe('Settings supplier-login disclosure', () => {
 describe('Settings saved-login popup', () => {
   afterEach(() => {
     Reflect.deleteProperty(navigator, 'clipboard')
+    Reflect.deleteProperty(window, 'desktopApp')
   })
 
-  it('shows the saved ID, hides the password until Show, copies each value, drops both on close and clears a copied password a minute later', async () => {
+  it('shows the saved ID, hides the password until Show, copies the ID itself and the password through the shell, and drops both on close', async () => {
     installFetchStub(ALL_READY)
     const copied: string[] = []
+    const shellCopies: string[] = []
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: { writeText: async (text: string) => void copied.push(text) },
+    })
+    Object.defineProperty(window, 'desktopApp', {
+      configurable: true,
+      value: { copySecret: async (text: string) => (shellCopies.push(text), true) },
     })
     renderSettings()
 
@@ -183,27 +188,27 @@ describe('Settings saved-login popup', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Copy ID' }))
     await screen.findByText('ID copied. Paste it into the Meesho sign-in page.')
-    mock.timers.enable({ apis: ['setTimeout'] })
-    try {
-      await act(async () => {
-        fireEvent.click(screen.getByRole('button', { name: 'Copy password' }))
-      })
-      assert.ok(screen.getByText('Password copied. Paste it into the Meesho sign-in page within a minute; then it is cleared from the clipboard.'))
-      assert.deepEqual(copied, ['SYN-user', 'SYN-pass'])
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Copy password' }))
+    })
+    assert.ok(screen.getByText('Password copied. Paste it into the Meesho sign-in page within a minute; then it is cleared from the clipboard.'))
+    assert.deepEqual(copied, ['SYN-user'], 'the password never goes through the renderer clipboard')
+    assert.deepEqual(shellCopies, ['SYN-pass'], 'the shell copies the password and owns its timed clear')
 
-      fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }))
-      assert.equal(screen.queryByRole('dialog'), null)
-      assert.equal(document.body.innerHTML.includes('SYN-user'), false, 'nothing of the login stays on the page')
-      assert.equal(screen.queryByDisplayValue('SYN-pass'), null)
-      assert.deepEqual(copied, ['SYN-user', 'SYN-pass'], 'closing keeps the clipboard: the operator closes the dialog to paste')
+    fireEvent.click(screen.getByRole('button', { name: 'Close dialog' }))
+    assert.equal(screen.queryByRole('dialog'), null)
+    assert.equal(document.body.innerHTML.includes('SYN-user'), false, 'nothing of the login stays on the page')
+    assert.equal(screen.queryByDisplayValue('SYN-pass'), null)
+  })
 
-      mock.timers.tick(PASSWORD_CLIPBOARD_MS - 1)
-      assert.equal(copied.at(-1), 'SYN-pass')
-      mock.timers.tick(1)
-      assert.deepEqual(copied, ['SYN-user', 'SYN-pass', ''], 'the password leaves the clipboard a minute after the copy')
-    } finally {
-      mock.timers.reset()
-    }
+  it('says so when the shell refuses the password copy', async () => {
+    installFetchStub(ALL_READY)
+    Object.defineProperty(window, 'desktopApp', { configurable: true, value: { copySecret: async () => false } })
+    renderSettings()
+    fireEvent.click((await screen.findAllByRole('button', { name: 'Show saved login' }))[0])
+    await screen.findByDisplayValue('SYN-user')
+    fireEvent.click(screen.getByRole('button', { name: 'Copy password' }))
+    assert.ok(await screen.findByText('Could not copy the password. Select it and copy it by hand.'))
   })
 
   it("shows the route's message when the server refuses", async () => {

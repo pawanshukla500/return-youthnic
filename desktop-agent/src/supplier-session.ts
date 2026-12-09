@@ -1,5 +1,6 @@
 import fs from "node:fs"
 import path from "node:path"
+import { logger } from "./logger.js"
 
 /**
  * Supplier-session locations shared by the login, status and worker code.
@@ -79,12 +80,19 @@ export function writeSessionMarker(sessionDir: string, accountName: string): voi
  */
 export function recordSessionCheck(sessionDir: string, valid: boolean): void {
   if (!sessionDir) return
+  const file = sessionMarkerPath(sessionDir)
+  let marker: Record<string, unknown>
   try {
-    const file = sessionMarkerPath(sessionDir)
-    const marker = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>
-    fs.writeFileSync(file, JSON.stringify({ ...marker, checkedAt: new Date().toISOString(), valid }), "utf8")
+    marker = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>
   } catch {
-    // No marker (never signed in) or an unreadable one: nothing to record.
+    return // No marker (never signed in) or an unreadable one: nothing to record.
+  }
+  try {
+    fs.writeFileSync(file, JSON.stringify({ ...marker, checkedAt: new Date().toISOString(), valid }), "utf8")
+  } catch (error) {
+    // Not thrown: the sign-in expiry paths call this and must carry on. The status keeps the previous check, which
+    // ages out of "Signed in" on its own.
+    logger.warn(`Could not record the session check (${valid ? "signed in" : "signed out"}) in ${file}: ${error instanceof Error ? error.message : String(error)}`)
   }
 }
 

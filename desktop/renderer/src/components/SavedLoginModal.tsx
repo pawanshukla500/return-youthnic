@@ -11,16 +11,10 @@ const BUTTON_CLASS =
   'rounded-lg border border-line bg-surface px-3 py-2 text-xs font-medium text-ink hover:bg-surface-2'
 
 /**
- * A copied password is wiped from the clipboard this long after the copy. Not on close: the dialog hides the supplier
- * page, so the operator closes it to paste. The timer outlives the dialog for the same reason.
- */
-export const PASSWORD_CLIPBOARD_MS = 60_000
-let passwordClearTimer: ReturnType<typeof setTimeout> | undefined
-
-/**
  * The saved supplier ID and password for one marketplace (web: Marketplace accounts), to copy into the portal's
- * sign-in page. The values live only in this component's state: closing the dialog unmounts it and drops them, and a
- * copied password leaves the clipboard after PASSWORD_CLIPBOARD_MS.
+ * sign-in page. The values live only in this component's state: closing the dialog unmounts it and drops them. The
+ * password is copied by the desktop shell (desktopApp.copySecret), which clears it a minute later if it is still on
+ * the clipboard. Not on close: the dialog hides the supplier page, so the operator closes it to paste.
  */
 export function SavedLoginModal({ marketplace, onClose }: { marketplace: string; onClose: () => void }) {
   const { handleAuthError } = useSession()
@@ -46,15 +40,13 @@ export function SavedLoginModal({ marketplace, onClose }: { marketplace: string;
 
   const copy = async (label: string, value: string) => {
     try {
-      await navigator.clipboard.writeText(value)
-      if (label === 'Password') {
-        clearTimeout(passwordClearTimer)
-        passwordClearTimer = setTimeout(() => {
-          navigator.clipboard?.writeText('').catch(() => undefined)
-        }, PASSWORD_CLIPBOARD_MS)
+      const copySecret = window.desktopApp?.copySecret
+      if (label === 'Password' && copySecret) {
+        if (!(await copySecret(value))) throw new Error('copy refused')
         setNote(`Password copied. Paste it into the ${marketplace} sign-in page within a minute; then it is cleared from the clipboard.`)
         return
       }
+      await navigator.clipboard.writeText(value)
       setNote(`${label} copied. Paste it into the ${marketplace} sign-in page.`)
     } catch {
       setNote(`Could not copy the ${label.toLowerCase()}. Select it and copy it by hand.`)

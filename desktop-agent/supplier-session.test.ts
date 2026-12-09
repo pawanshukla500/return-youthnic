@@ -2,7 +2,7 @@
 // their own marker, native partitions get a marker dir beside the profiles
 // so a native marker can never be mistaken for an external profile.
 
-import test from "node:test"
+import test, { mock } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import os from "node:os"
@@ -18,6 +18,7 @@ import {
   writeSessionMarker,
 } from "./src/supplier-session.ts"
 import { getPanelStatuses, resetPanelRuntime } from "./src/panel-queue.ts"
+import { logger } from "./src/logger.ts"
 
 test("external sessions keep the profile directory", () => {
   const root = path.join(os.tmpdir(), "SYN-supplier-session")
@@ -58,6 +59,23 @@ test("a sign-in is a check; a signed-out check keeps savedAt but no longer count
 
   recordSessionCheck(dir, true)
   assert.equal(readSessionSavedAt(dir), signedIn.savedAt, "a later signed-in check restores the saved session")
+})
+
+test("a check that cannot be written says so in the log instead of passing silently", { skip: process.getuid?.() === 0 && "root ignores file permissions" }, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-supplier-readonly-"))
+  writeSessionMarker(dir, "SYN-Account")
+  const before = fs.readFileSync(sessionMarkerPath(dir), "utf8")
+  fs.chmodSync(sessionMarkerPath(dir), 0o444)
+  const warn = mock.method(logger, "warn", () => undefined)
+  try {
+    assert.doesNotThrow(() => recordSessionCheck(dir, false), "the sign-in expiry paths must carry on")
+    assert.equal(warn.mock.callCount(), 1)
+    assert.match(String(warn.mock.calls[0].arguments[0]), /^Could not record the session check \(signed out\)/)
+    assert.equal(fs.readFileSync(sessionMarkerPath(dir), "utf8"), before, "the old marker stays as it was")
+  } finally {
+    warn.mock.restore()
+    fs.chmodSync(sessionMarkerPath(dir), 0o644)
+  }
 })
 
 test("a check never creates a marker for a panel that was never signed in", () => {
