@@ -1173,6 +1173,8 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       for (const digits of String(value || "").match(/\d{8,25}/g) || []) known.add(digits)
     }
     let extractedTicketId = ""
+    // What Meesho showed after Submit (its own words, e.g. a refusal), kept for the stop reason when no ticket came back.
+    let afterSubmitPage = ""
     const started = Date.now()
     while (!extractedTicketId && Date.now() - started < 16000) {
       const confirmation = await this.browser.evaluate<{ href: string; text: string; cells?: number }>(`
@@ -1184,6 +1186,9 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       `).catch(() => ({ href: "", text: "", cells: 0 }))
       // A ticket list names other sub orders' tickets: only a /ticket/<id> address is read there, the search finds ours.
       extractedTicketId = extractTicketIdFromConfirmation(confirmation.href, confirmation.cells ? "" : confirmation.text, known)
+      // A failed read (empty text) never overwrites what an earlier read caught.
+      const shown = confirmation.cells ? "" : String(confirmation.text || "").replace(/\s+/g, " ").trim().slice(0, 240)
+      if (shown) afterSubmitPage = shown
       if (!extractedTicketId) await this.delay(1000)
     }
     const formStillOpen = await this.browser.evaluate<boolean>(`Boolean(document.querySelector(${JSON.stringify(subOrderInputSelector)}))`).catch(() => false)
@@ -1222,10 +1227,10 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         manualActionReason: newTickets.length > 1
           ? `Meesho lists ${newTickets.length} new tickets (${newTickets.join(", ")}) for sub order ${subOrderId} under "${issueLabel}" after Submit. Check which one is this claim's on My Tickets; none was recorded.`
           : formErrors.length
-            ? `Meesho did not raise the ticket: ${formErrors.slice(0, 3).join(" | ")}`
+            ? `Meesho did not raise the ticket: ${formErrors.slice(0, 3).join(" | ")}${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`
             : unreadAfterSubmit
-              ? `Meesho form closed after Submit, but its My Tickets search did not take effect (${unreadAfterSubmit}), so the new ticket was not read. Find sub order ${subOrderId} on My Tickets and record its ticket by hand; do not file it again.`
-              : `Meesho form closed but My Tickets showed no new ticket for sub order ${subOrderId}. Check the open browser or My Tickets before retrying.`,
+              ? `Meesho form closed after Submit, but its My Tickets search did not take effect (${unreadAfterSubmit}), so the new ticket was not read. Find sub order ${subOrderId} on My Tickets and record its ticket by hand; do not file it again.${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`
+              : `Meesho form closed but My Tickets showed no new ticket for sub order ${subOrderId}. Check the open browser or My Tickets before retrying.${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`,
       }
     }
 

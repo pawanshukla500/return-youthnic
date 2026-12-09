@@ -57,6 +57,11 @@ type SimulatedFormState = {
   listAfterSubmit?: boolean
   /** That list is cards, not a table (no <td>). */
   listAsCards?: boolean
+  /** The page text Meesho shows after Submit when it shows no ticket (e.g. a refusal). */
+  pageAfterSubmit?: string
+  /** Page reads after the first one after Submit fail (the evaluate throws). */
+  pageReadFailsAfterFirst?: boolean
+  pageReads?: number
   /** Every sub order the bot searched My Tickets for. */
   searches?: string[]
   /** waitedMs at each of those searches. */
@@ -303,7 +308,10 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
             text: `Ticket ID: ${state.ticketAfterSubmit} created successfully`,
           } as unknown as T
         }
-        return { href: state.route, text: "" } as unknown as T
+        if (state.formSubmitted && state.pageReadFailsAfterFirst && (state.pageReads = (state.pageReads || 0) + 1) > 1) {
+          throw new Error("SYN evaluate failed")
+        }
+        return { href: state.route, text: state.formSubmitted ? state.pageAfterSubmit || "" : "" } as unknown as T
       }
 
       // Form validation error scan
@@ -318,7 +326,9 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
         state.formSubmitted = true
         // Meesho lists the new ticket (and any raised beside it) first on My Tickets, under the create page's issue.
         const issue = LIVE_ISSUES.find(([, id]) => state.route.endsWith(`/support/1/${id}/create`))?.[0] || ""
-        state.tickets = [...(state.extraTicketsAfterSubmit || []), { ticketId: state.ticketAfterSubmit, subOrderId: state.subOrderId, issue }, ...state.tickets]
+        // An empty ticketAfterSubmit is a Submit Meesho refused: no ticket is created.
+        const created = state.ticketAfterSubmit ? [{ ticketId: state.ticketAfterSubmit, subOrderId: state.subOrderId, issue }] : []
+        state.tickets = [...(state.extraTicketsAfterSubmit || []), ...created, ...state.tickets]
         if (state.listAfterSubmit) go(TICKETS_URL)
       }
       return true
@@ -831,6 +841,28 @@ describe("Meesho end-to-end claim automation flow", () => {
     assert.equal(result.stage, "completed", result.manualActionReason)
     assert.equal(result.checkpoint, "ticket_extracted")
     assert.equal(result.marketplaceClaimId, "900000001009", "the earlier ticket is never stored for the Reclaim")
+  })
+
+  it("when Submit raises no ticket, the stop names what Meesho showed after Submit, and the claim is not re-queued", async (t) => {
+    const realNow = Date.now.bind(Date)
+    const ev = makeTempEvidence()
+    tempDirs.push(ev.dir)
+    // Seen live 2026-12-09: three RTO claims closed the form after Submit with no ticket on My Tickets.
+    const state = liveState("", { showTicketInline: false, pageAfterSubmit: "SYN Packet ID does not match this RTO shipment. Please check and raise again." })
+    t.mock.method(Date, "now", () => realNow() + (state.waitedMs || 0))
+    const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 136 }), ev.filesMap, ev.dir).execute("prepare")
+    assert.equal(result.stage, "manual_intervention_required", "never failed (re-queued) after Submit")
+    assert.equal(result.checkpoint, "ticket_id_missing")
+    assert.match(result.manualActionReason || "", /Meesho showed after Submit: "SYN Packet ID does not match this RTO shipment/)
+
+    // A later page read that fails keeps the refusal an earlier read caught.
+    const ev2 = makeTempEvidence()
+    tempDirs.push(ev2.dir)
+    const flaky = liveState("", { showTicketInline: false, pageAfterSubmit: "SYN Packet ID does not match this RTO shipment.", pageReadFailsAfterFirst: true })
+    t.mock.method(Date, "now", () => realNow() + (flaky.waitedMs || 0))
+    const kept = await new MeeshoAutomation(createStatefulMeeshoBrowser(flaky, ev2.dir), makeBundle({ jobId: 137 }), ev2.filesMap, ev2.dir).execute("prepare")
+    assert.ok((flaky.pageReads || 0) > 1, "the later reads failed")
+    assert.match(kept.manualActionReason || "", /Meesho showed after Submit: "SYN Packet ID does not match this RTO shipment\."/)
   })
 
   it("never takes a ticket ID from a ticket list shown after Submit, which names other sub orders' tickets, as a table or as cards", async (t) => {
