@@ -27,11 +27,11 @@ This document explains the end-to-end architecture, field mappings, mobile captu
                             │                                            │
                             ▼                                            ▼
 ┌───────────────────────────────────────┐            ┌───────────────────────────────────────────────────┐
-│           Web App Register            │            │       Windows Desktop Claim Bot (Node SEA EXE)    │
+│           Web App Register            │            │       Windows Desktop Claim Bot (Electron app)    │
 │  - /register (Return Scan Register)   │            │  - Electron claim bot (npm run desktop)           │
-│  - Real-time Ticket ID & Status Badge │            │  - Chrome DevTools Protocol (CDP) / Puppeteer     │
+│  - Real-time Ticket ID & Status Badge │            │  - Built-in supplier browser (WebContentsView)    │
 │  - Approved 19-Column CSV/XLSX Export │            │  - Automates Meesho Supplier Portal Submissions   │
-│  - /claims (Claims & Automation Hub)  │            │  - Extracts Meesho Claim Ticket ID -> Database    │
+│  - /claims (Claims & Automation Hub)  │            │  - Reads ticket ID from My Tickets -> Database    │
 └───────────────────────────────────────┘            └───────────────────────────────────────────────────┘
 ```
 
@@ -45,7 +45,7 @@ All identifiers are derived directly from the loaded marketplace return reports 
 | :--- | :--- | :--- |
 | **Sub Order Number** | `expected_return_items.display_order_item_id` / `order_line_id` / `receipt_scan_items.order_item_id` | **Order Item ID**. Pre-filled automatically. Has quick copy button. |
 | **AWB Number** | `expected_returns.tracking_id` / `receipt_scans.scanned_tracking` | **Tracking ID**. Pre-filled automatically. Has barcode scan fallback. |
-| **State of the packet** | Operator-observed condition (`Intact` / `Tampered` / `Unknown`) | The operator records the actual shipment condition in the app. `Unknown` blocks automatic submission and routes the claim to operator review; the bot never assumes `Tampered`. |
+| **State of the packet** | Operator-observed condition (`Intact` / `Tampered` / `Unknown`) | The phone's picker starts on **Tampered**, with Intact as the other choice (APK v1.0.176). The desktop picks Intact only when Intact was recorded; anything else, `Unknown` and empty included, is filed as Tampered (owner decision 2026-12-08, "Tampered everywhere"). |
 | **Packet ID** | `receipt_scans.flyer_id` | **Meesho Flyer ID**. Pre-filled if scanned during return. Manual edit & barcode scan allowed. If no flyer was scanned, defaults to `"NA"`. |
 | **Product SKU Details** | `skus.code`, `product_master`, catalog thumbnail image | Removed Good / Bad counters (as opening a claim implies bad quantity by default). Displays catalog photo, SKU, Master SKU, and badge `Bad Qty: 1 (Issue Claim)`. |
 
@@ -53,7 +53,7 @@ All identifiers are derived directly from the loaded marketplace return reports 
 
 ## 3. Auto-Generated Description Template (Team Tullipprints)
 
-When the issue is selected, the description is pre-filled automatically with the exact Tullipprints team format:
+When the issue is selected, the claim's description in Return App is pre-filled automatically with the exact Tullipprints team format below. **The desktop does not type this text into Meesho** (since 1.3.59): it types the short factual description described in [section 6](#6-desktop-claim-bot-installed-app).
 
 ### For "I have received wrong return":
 ```text
@@ -99,7 +99,7 @@ Located in [`server/claim-automation-service.ts`](../server/claim-automation-ser
    - Marks the return scan in the Return Register with status `Draft`.
    - Attaches to the saved bench scan only: it never creates a scan and never invents a received line (a scan with no line keeps just its ticket).
 2. **On Desktop Automation Bot Submission (`completeJobSubmission`) / Manual Resolve**:
-   - The desktop bot extracts the actual Meesho Support Ticket / Claim Reference ID (e.g., `777535617152` — Meesho ticket IDs are 12-digit numbers, never `M-` prefixed).
+   - The desktop bot extracts the actual Meesho Support Ticket / Claim Reference ID (e.g., `777535617152` — Meesho ticket IDs are digits only, never `M-` prefixed; every one so far has 12 digits, and the reader accepts 9–15).
    - Updates `claim_tickets.ticket_code = marketplaceClaimId` and `status = 'Raised'`.
    - Inserts audit entry in `claim_ticket_history`.
 3. **Visibility**:
@@ -155,13 +155,29 @@ npm run desktop           # dev: bundle and launch from the repo
 npm run desktop:pack      # local unpacked build (dist-electron/win-unpacked) for rapid testing
 ```
 
-Sign in on that window. The bot then keeps polling while the app is running, including after the window is closed to the tray. Scan stays on the website and the phone. The installed app (NSIS, `npm run desktop:dist`) starts with Windows via auto-start plus the `ReturnAppClaimBot` Scheduled Task, which also restarts it after a crash. First-time supplier logins are set up panel-by-panel in the dashboard's First-time setup wizard.
+Sign in on that window. The bot then keeps polling while the app is running, including after the window is closed to the tray. Scan stays on the website and the phone. The installed app (NSIS, `npm run desktop:dist`) starts with Windows via auto-start plus the `ReturnAppClaimBot` Scheduled Task, which also restarts it after a crash. Supplier logins are set up panel by panel in **Settings** (Connect, Show saved login); see [DESKTOP-APP.md](DESKTOP-APP.md) §2. The server queues Meesho jobs because `meesho` is in `CLAIM_AUTOMATION_MARKETPLACES` (the default), and only the active desktop leases them.
 
 Sign out asks for confirmation first, because it stops the 24/7 bot until the next sign-in.
 
 A refused order is never claimed. When Meesho shows its red packaging-policy "not eligible" message under the AWB field, the job moves to stage `not_eligible`: the browser is closed, the cached evidence is deleted, the bot continues with the next job, and the server sets the claim to `manual_action_required` with the refusal text as a remark. It also clears any marketplace reference and completion time the job may carry from an earlier run, so a refused order never shows a ticket number. The Claims page shows these jobs under the **Not eligible (manual)** tab with a **Record Manual Claim** action.
 
-One ticket per sub order: My Tickets rows name no order, so before filing the bot types the claim's exact sub order (`<order>_<item>`; a claim with only an order number goes to a person) into the My Tickets search. A ticket listed there under the claim's issue is recorded instead of filing again, and one under another issue stops for a person; a claim reopened as Reclaim files a new ticket beside the earlier one. Success is strict: only a 9-15 digit ticket number that My Tickets did not list before Submit counts as filed, read from the confirmation or from the same search under the claim's issue. Text such as "Raise" in that position means the ticket was not created, and the job is not completed.
+### Filing flow (desktop 1.3.59 – 1.3.63, built from the live Supplier Panel on 2026-12-08)
+
+1. **Checks before the portal opens.** The claim needs an item-numbered sub order (`<order>_<item>`), the AWB and the Packet ID; any one missing stops with `claim_ids_missing` and nothing is filed. A scan with issues on more than one sub order stops with `multiple_sub_orders` (Meesho takes one sub order per ticket).
+2. **Sign-in.** A signed-out panel is signed in with the saved login; the desktop presses Log in itself and holds for a person on a captcha or a one-time code ([DESKTOP-APP.md](DESKTOP-APP.md) §2).
+3. **One ticket per sub order.** My Tickets rows name no order, so the bot types the claim's exact sub order into the My Tickets search box, which matches only that exact sub order (the bare order number returns nothing). A ticket listed under the claim's issue is recorded (`ticket_recovered`) instead of filing again; one under another issue stops for a person (`duplicate_ticket_found`); a claim reopened as Reclaim files a new ticket beside the earlier one. A search that does not take effect stops with `ticket_search_unsettled` and says why (`no_search_box`, `list_not_loaded`, `search_chip_missing`, `list_not_filtered`, `script_error`, with the page path); nothing is filed and the job is queued again.
+4. **The issue page.** Returns/RTO & Exchange (`/support/1`) is one flat list of issue buttons, so the bot clicks the claim's issue by its **exact label** (never partial text, which once hit the "Reduce RTO and returns" side link). If that does not open it, it opens the issue page directly: `/support/1/1` "I have received wrong return", `/support/1/2` "Item/s are missing in my return", `/support/1/139` "I have received a wrong barcoded package in RTO". Then **Raise a Ticket** opens the form, and the form's **Issue** box must name the claim's issue (`issue_mismatch` or `issue_unconfirmed` otherwise).
+5. **Fields.** Sub Order Number, AWB, State of the packet (Intact only when recorded, otherwise Tampered), Packet ID, and the Callback Number only when the claim carries one.
+6. **Uploads, per form.** Each box counts only when the portal acknowledges the file. The customer-return forms (wrong return, missing items) have boxes ending `_6` (barcode image), `_7` (product images), `_8` (reverse waybill), `_9` (unpacking video, `.mp4` of at most 23 MB) and `_12` (extra attachments); the RTO form has `_6`, `_7`, `_8` and `_10`.
+7. **Description** (at most 1000 characters, read back; `description_not_taken` otherwise). It is short and built only from the claim's own data (`meeshoFilingDescription`): one sentence for the issue, for missing items the missing parts and units, then the references, then a line about the attachments. The packet state appears only when it was recorded. Example with synthetic data: *We received a wrong product in the return. Sub Order ID: SYN-1234567890_1, AWB: SYN-AWB-1, Packet ID: SYN-PKT-1, Ordered SKU: SYN-SKU-1. Product images, the reverse waybill and the unpacking video are attached.*
+8. **Submit.** An account that needs approval stops at `prepared`. Otherwise the desktop records the `submitting_clicked` checkpoint on the server and presses Submit.
+9. **After Submit.** My Tickets is searched again for the sub order, and the one new ticket under the claim's issue is stored (never a sibling sub order's ticket). Several new ones stop for a person. No new ticket stops with `ticket_id_missing`; since 1.3.63 the message quotes what Meesho showed after Submit ("Meesho showed after Submit: …"), and form messages stop with `submit_form_errors`. If the search itself did not take effect, the message says the ticket was not read and must be recorded by hand.
+10. **Retries before Submit only.** A page hiccup before Submit (form not opening, search unsettled, description not taken) returns `failed`, so the server queues the job again until its attempts run out; on a run an operator approved, it stops for a person instead. After `submitting_clicked`, every stop goes to a person: search the sub order on My Tickets first, and never retry blind.
+
+### Result on 2026-12-09 (production, warehouse PC)
+
+- Filed by the desktop with no person: claims 802, 803, 805, 806 (wrong barcoded RTO), 807 and 829, tickets 796798529641, 796798588238, 796798699675, 796798738508, 796798777284 and 796798460825. Each ticket was checked on My Tickets under its own sub order and issue.
+- RTO claims 804, 808, 809 and 830 reached Submit, but Meesho raised no ticket (My Tickets: No Results). The owner recorded them as rejected: "Meesho RTO Policy: RTO claims require genuine barcoded packet & AWB barcode scanned". Do not file them again. Why RTO claim 806 was accepted is not known; for the next RTO claim with no ticket, read the post-Submit text that 1.3.63 records before changing the filer.
 
 ### Bot log file
 
@@ -175,21 +191,14 @@ The installed app has no console, so every bot message is also appended to a dai
 2. **Automated Polling Queue**:
    - Continuously queries `/api/automation/agent/poll`.
    - When a Meesho claim job is queued or approved, claims the job (`stage = downloading_media` -> `submitting`).
-3. **Browser Automation via Chrome DevTools Protocol (CDP)**:
-   - Connects to an existing Chrome session or launches Chrome with a dedicated persistent user profile (`--user-data-dir`).
-   - Keeps Meesho supplier login cookies alive across sessions so 2FA/OTP is only needed once.
-4. **CAPTCHA & 2FA Handling**:
-   - If Cloudflare / Arkose / OTP challenge is detected on Meesho panel:
-     - Captures full-page screenshot.
-     - Updates stage to `manual_intervention_required` with notification to warehouse supervisor.
-     - Leaves browser open for human supervisor to solve challenge.
-5. **Form Submission & Ticket Extraction**:
-   - Types `subOrderId`, selects the verified parcel condition (`Intact`/`Tampered`; anything else stops for review), fills `packetId`.
-   - Attaches received product photos, reverse waybill photo, and 480p SD unpacking video.
-   - Puts auto-generated description.
-   - Clicks `Submit Claim`.
-   - Captures confirmation screenshot and extracts Meesho Claim Ref ID.
-   - Calls `/api/automation/agent/jobs/:id/complete` which triggers `syncClaimTicketToRegister()`.
+3. **Built-in supplier browser**:
+   - The desktop app's own browser (Electron `WebContentsView`, the default) with one persistent profile per panel; `BROWSER_ADAPTER=external` drives Edge/Chrome over the Chrome DevTools Protocol instead.
+   - Keeps the Meesho supplier cookies across restarts. While idle, the engine checks the saved session at most every 6 hours without typing anything ([DESKTOP-APP.md](DESKTOP-APP.md) §3).
+4. **Sign-in, captcha and one-time codes**:
+   - The desktop types the saved login and presses Log in itself, at most twice in 30 minutes.
+   - On a captcha, a one-time code or a refused login it holds: the claim waits with `login_required`, the panel shows Needs sign-in, and the claim continues once a person finishes the login in the Browsers tab.
+5. **Form submission and the ticket ID**:
+   - Follows the filing flow above, then calls `POST /api/automation/jobs/:id/complete` with the ticket read from My Tickets, which triggers `syncClaimTicketToRegister()`.
 6. **Local Disk Space Cleanup (`cleanClaimEvidenceFiles`)**:
    - Once the submission completes successfully (`stage === 'completed'`), the agent immediately invokes `cleanClaimEvidenceFiles(claimId)`.
    - Recursively deletes the temporary `claim-${claimId}` directory, removing downloaded photos and unboxing videos so the workstation disk never runs out of space.

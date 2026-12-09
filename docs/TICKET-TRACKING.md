@@ -6,6 +6,8 @@ This document describes the ticket tracking and follow-up architecture across th
 
 ## 1. Executive Summary & Live Database Audit
 
+**Since the audit below (2026-12-09):** the desktop files Meesho and Flipkart claims itself (`CLAIM_AUTOMATION_MARKETPLACES=meesho,flipkart` since 2026-12-08). Every Flipkart ticket is stored as the **Incident ID** (`IN` + 20 digits): the 25 desktop filings of 7–8 Dec that held an SPF Claim ID were corrected on 2026-12-08, leaving all 228 Flipkart tickets as Incident IDs. The desktop filed its first Meesho claims on 2026-12-09, each ticket found on Meesho My Tickets by its exact sub order ([MEESHO_CLAIM_AUTOMATION.md](MEESHO_CLAIM_AUTOMATION.md) §6). The counts below are the 2026-11 audits and are not refreshed here.
+
 As of **2026-11-23**, Return App tracks **142 total claims** recorded in the live production database (`return-scan_youthnic`):
 
 | Metric | Count | Value (₹) | Key Details |
@@ -50,7 +52,7 @@ Ticket IDs, sub-order IDs and AWBs are customer data and are not recorded in thi
               │                                         │
               ▼                                         ▼
     [Submit to Marketplace]                   [Deep-link inspection]
- (Creates claim_automation_follow_ups)    (meesho.ts:1040 /support/ticket/{id})
+ (Creates claim_automation_follow_ups)    (meesho.ts: /support/ticket/{id})    
               │                                         │
               └────────────────────┬────────────────────┘
                                    │
@@ -66,10 +68,17 @@ Ticket IDs, sub-order IDs and AWBs are customer data and are not recorded in thi
 ```
 
 ### 2.1 The Two Engine Loops
-1. **Filing Loop**: Leases claims in `ready_for_claim` status, launches the browser with persistent supplier profiles, populates the form, attaches photo/video evidence, and captures the official portal ticket ID.
-2. **Follow-Up Loop**: Leases active rows from `claim_automation_follow_ups` that are due for checking (`next_check_at <= NOW()`). Re-opens the supplier portal using saved session cookies, inspects ticket status, updates audit records, and triggers desktop OS notifications.
+1. **Filing Loop**: Leases filing jobs (claims `ready_for_claim`, `processing`, `reclaim` or `escalated`) for the marketplaces in `CLAIM_AUTOMATION_MARKETPLACES`, opens the panel's persistent supplier profile, fills the form, attaches photo/video evidence, and reads the portal's own ticket ID (Meesho: My Tickets by exact sub order; Flipkart: the Incident ID from the claim's details panel).
+2. **Follow-Up Loop**: Leases active rows from `claim_automation_follow_ups` that are due for checking (`next_check_at <= NOW()`). Re-opens the supplier portal using saved session cookies (signing in again with the login from the latest filing on that panel, held in memory only, when the session has ended), inspects ticket status, updates audit records, and triggers desktop OS notifications. When no ticket is due, the same slot may run one read-only **session check** of a saved supplier session (desktop 1.3.64, each panel at most every 6 hours; [DESKTOP-APP.md](DESKTOP-APP.md) §3).
 
-*Rule 14 Enforcement*: The two loops never run concurrently; `poll-guard.ts` ensures only one task operates the supplier browser at a time.
+*Rule 14 Enforcement*: The two loops never run concurrently; `poll-guard.ts` ensures only one task operates the supplier browser at a time. Only the active desktop (one PC at a time) gets filing jobs, due follow-ups and claim-agent readings.
+
+### 2.2 How each marketplace's ticket is read (`checkClaimStatus()`)
+
+- **Meesho** (`meesho.ts`): opens the ticket's own page `…/support/ticket/{ticketId}` and classifies its text deterministically (terminal verdicts before progress and action-required states, status chips first; a bare "Resolved" is never read as approval without payout or approval wording). `extractMeeshoResolution` takes the rejection reason or approved amount from the page, and `analyzeMeeshoFollowUpResponse` flags a seller response Meesho asks for (`video_proof`, `clear_waybill`, `outer_box_photo`, `item_details`, `general_reply`). The Support ticket table is the fallback. A signed-out panel is signed in again with the saved login; if that needs a person, the check reports `login_required`.
+- **Flipkart** (`flipkart.ts`): the ticket is the **Incident ID** (`IN` + 20 digits). The SPF Claims search never finds an `IN…` ID, so a ticket stored as an Incident ID is read by the claim's tracking ID (sent with the follow-up lease); a stored SPF Claim ID (20–25 digits) is searched directly. The claim lands in one status card (Awaiting your Response, Processing, Approved, Closed for No Response, Not Approved); its details panel gives the approved amount or Flipkart's reason and the claim's Incident ID. A result carrying `incidentId` corrects a stored Claim ID on the server; `incidentChecked: true` with no Incident ID raises a `tracking_failure` operator task (older desktops send neither field).
+- **Myntra VB/EJ** (`myntra.ts`): opens `/SPF?ticketId=<ticket>` on the Partner Portal and reads the status line under "Ticket Number".
+- **Amazon and Ajio**: no reader yet; the follow-up stops with `check_not_supported` instead of guessing.
 
 ---
 
@@ -92,7 +101,7 @@ The master record of the dispute:
 ### 3.2 `claim_automation_follow_ups`
 The automation scheduler table for status checks:
 - `claim_id`: Foreign key to `claims`.
-- `marketplace_claim_id`: Marketplace ticket or incident ID.
+- `marketplace_claim_id`: the marketplace's own ticket: Meesho's 9–15 digit ticket (every one so far has 12 digits), Flipkart's Incident ID (`IN` + 20 digits, never the SPF Claim ID), Myntra's 7–8 digit ticket.
 - `status_at_last_check`: Full raw text or summary returned by portal.
 - `last_checked_at`: Timestamp of previous automated check.
 - `next_check_at`: Scheduled timestamp for subsequent check (default +48h).
@@ -142,18 +151,15 @@ The **Follow-ups** header includes a **Check tickets now** button that calls `PO
 
 ---
 
-## 5. Machine Learning Scenario & Response Detection
+## 5. Meesho Scenarios & Response Detection
 
-The system employs `desktop-agent/src/marketplaces/meesho-scenarios.ts` to categorize ticket responses into 10 deterministic scenarios:
+`desktop-agent/src/marketplaces/meesho-scenarios.ts` holds the deterministic rules (no model involved):
 
-| Scenario Code | Classification | Action Taken |
-|---|---|---|
-| `APPROVED_FULL` | Approved for full claimed amount | Set `approved`, record payout, mark `ticket_resolved` |
-| `APPROVED_PARTIAL` | Approved for partial amount | Set `approved`, record partial payout, mark `ticket_resolved` |
-| `REJECTED_FINAL` | Explicit rejection by portal team | Set `rejected`, record reason, mark `ticket_resolved` |
-| `PROOF_REQUIRED` | Portal asks for unboxing video / label photo | Flag `isResponseNeeded = true`, trigger OS notification |
-| `INVESTIGATION_PENDING` | Portal courier investigation in progress | Keep active, schedule next check in 48 hours |
-| `APPEAL_WINDOW` | Rejected with option to re-open | Mark `manual_action_required` for operator review |
+- **Filing scenarios** (`MEESHO_SCENARIOS`): `customer_wrong_return`, `customer_missing_items`, `customer_damaged_return`, `customer_used_return`, `courier_wrong_barcode`, `courier_damaged_rto`, resolved from the claim's issue code by `resolveMeeshoScenario()`.
+- **Seller-response detection** (`analyzeMeeshoFollowUpResponse()`): when the ticket text asks for a new unboxing video, a clear waybill image, outer-box photos, item details, or any reply, the reading is marked action-required (`responseType`: `video_proof`, `clear_waybill`, `outer_box_photo`, `item_details`, `general_reply`) and the desktop raises an OS notification.
+- **Terminal states** (`isMeeshoTicketTerminal()`): approved, rejected, paid, reconciled, closed and resolved count as final. The server stops a follow-up once the ticket is approved, rejected, paid or reconciled (`ticket_resolved`); any other reading keeps it active with the next check 48 hours out.
+
+What happens next for each reading (wait, close, draft a reply or an appeal, or hand to a person) is decided by the claim agent on the desktop; see [CLAIM-AGENT.md](CLAIM-AGENT.md).
 
 ---
 

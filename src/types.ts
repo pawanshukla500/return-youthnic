@@ -994,6 +994,10 @@ export type AutomationPanelStatus = {
   state: string
   reloginRequired: boolean
   sessionSavedAt: string | null
+  /** K1: ISO time of the last real check of the session; older desktops send neither field. */
+  sessionCheckedAt?: string | null
+  /** K1: true = signed in at that check, false = signed out, null/absent = never checked. */
+  sessionValid?: boolean | null
   lastResult: string | null
   lastResultAt: string | null
   consecutiveErrors: number

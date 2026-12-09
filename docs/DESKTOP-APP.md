@@ -14,8 +14,11 @@ The renderer architecture is documented in
 The app signs the operator in, keeps six supplier panels logged in with their
 own cookies, polls the Return App server for claim jobs, and files them
 through the supplier browser window built into the app — no Edge, Chrome, or
-Chromium install needed. Meesho files fully automatically, the other panels
-assisted (prepare + evidence, operator confirms submit). Filing a claim also
+Chromium install needed. Meesho and Flipkart file on their own (the server
+queues desktop jobs only for the marketplaces in `CLAIM_AUTOMATION_MARKETPLACES`,
+`meesho,flipkart` since 2026-12-08); the Myntra VB/EJ filer is built but not
+switched on; Amazon and Ajio are assisted (prepare + evidence, a person
+submits). Only one desktop files at a time (§4). Filing a claim also
 creates a ticket follow-up: the engine re-opens that panel every 2 days to
 read the ticket status until the ticket is finished. Meesho, Flipkart and
 Myntra VB/EJ implement `checkClaimStatus()`; Amazon and Ajio tickets still stop
@@ -26,7 +29,8 @@ running in the tray.
 ## 1. Install
 
 1. Take the matching setup from the latest `desktop-v*` GitHub release:
-   Windows `Return.App.Setup.<version>.exe` (1.3.5).
+   Windows `Return.App.Setup.<version>.exe` (for example
+   `Return.App.Setup.1.3.63.exe` in release `desktop-v1.3.63.374`).
 2. Run it (admin rights needed — it installs per-machine into
    `C:\Program Files\Return App\` with Desktop and Start Menu shortcuts).
 3. The installer automatically:
@@ -49,19 +53,46 @@ running in the tray.
    (Admin or Supervisor). The 24/7 worker starts only after sign-in.
 2. The **Dashboard** lists the six panels in order: Meesho, Flipkart, Amazon,
    Myntra VB, Myntra EJ, Ajio.
-3. Per panel: enter the supplier ID + password (or leave blank to reuse the
-   bot login saved on the web), Save, then **Connect** (or **Test login**). The
-   supplier page opens as a supplier tab inside this app window with the saved
-   ID and password **filled in, never submitted**: you click **Log in** yourself
-   (and type any OTP/CAPTCHA) within about 3 minutes, so the portal sees a
-   person signing in. Cookies are then saved on this PC, one browser profile per
-   panel (Myntra VB and Myntra EJ never share cookies).
-   The same rule applies when a session expires during filing: the claim stops
-   with `login_required`, the form is filled, and the claim continues on its own
-   once you click **Log in** in the Browsers tab.
-4. The counter tracks `X of 6 connected`. A panel whose session expires drops
-   back to Connect with "ID saved — sign in again".
-5. Supplier passwords are stored encrypted on the server; the operator token
+3. Per panel, in **Settings**: the supplier login comes from the web (Admin →
+   Marketplace accounts → **Bot Login** for that account). **Connect** (or
+   **Reconnect** once a session is saved) opens the supplier page as a tab
+   inside this app window, types the saved ID and password and presses **Log
+   in**; a panel with no saved ID opens the **Fix or change a supplier login**
+   form first. That form saves a different ID and password (server-encrypted),
+   and its **Sign in and save cookies** button runs the same sign-in with them;
+   left blank, it reuses the login saved on the web. Finish any captcha or
+   one-time code in that tab within about 3 minutes. Cookies are then saved on
+   this PC, one browser profile per panel (Myntra VB and Myntra EJ never share
+   cookies), and the sign-in counts as a session check (§3).
+4. **When a session ends during filing or a ticket check (since 1.3.55)**, the
+   desktop types the saved login and presses **Log in** itself, at most twice
+   per panel in 30 minutes (the count survives a restart). It stops for a
+   person when the portal shows a captcha or asks for a one-time code, when
+   the portal refused this same login before (a corrected password is tried
+   again), or after those two presses. The panel then shows **Needs sign-in**,
+   the claim waits with `login_required`, and it continues on its own once you
+   finish the login in the Browsers tab. A ticket check has no login of its
+   own: it types the one from the latest filing on that panel, kept in memory
+   only, so after an engine restart or an operator sign-out it has none until
+   a claim on that panel runs, and an ended session goes straight to **Needs
+   sign-in**.
+5. **Show saved login (1.3.64)** is for typing a login into a portal by hand.
+   The button sits on each panel row in Settings and in the Browsers toolbar
+   (for the open tab). The dialog shows the supplier ID and, after **Show**,
+   the password saved under Admin → Marketplace accounts, with **Copy ID** and
+   **Copy password**; paste them into the portal's sign-in page. Only an
+   Admin operator can open it: a Supervisor sees "Only an administrator can
+   view the saved login for …", and a marketplace with no saved login says
+   "No login is saved for … under Marketplace accounts." (its Settings button
+   is disabled). The values are read from the server each time the dialog
+   opens, are never logged or cached (`Cache-Control: no-store`), and are
+   dropped when it closes. While the dialog is open the supplier page is
+   hidden, so it cannot draw over the dialog.
+6. Settings shows `N of 6 connected`: panels with a saved session that the
+   last check did not find signed out. Each row reads "Signed in — checked …",
+   "Not checked — cookies saved …", "Signed out — sign in again", "ID saved"
+   or "Not connected"; only "Signed in" is green.
+7. Supplier passwords are stored encrypted on the server; the operator token
    and PC API key are encrypted with the Windows credential store (DPAPI) on
    this PC. **Settings** shows which mode is active.
 
@@ -107,7 +138,10 @@ running in the tray.
   (one per panel — never delete while connected).
 - **Tray menu**: open, pause/resume, check-now, quit. Quit stops the worker;
   closing the window does not.
-- **Updates**: Updates tab → Check now (or wait for the automatic check) →
+- **Updates**: the app **never installs an update by itself**; someone at the
+  PC must do it. The update banner checks right after the operator signs in
+  and then every 30 minutes (while the Updates tab's auto-check is on).
+  Updates tab → Check now (or wait for the banner) →
   **Download update** streams the new setup into your Downloads folder with
   live progress (indeterminate when the server sends no content length); a
   failed download shows an inline error with **Retry**. **Run installer** asks
@@ -133,9 +167,12 @@ running in the tray.
   on GitHub Releases (`.github/workflows/desktop-release.yml`; only the
   newest two desktop releases are kept, and Android releases are never
   touched).
-- Installed apps see the new release on their next check (30s after launch,
-  then every 6h; the banner + Updates tab). Install over — cookies, logins,
-  and queue state are preserved.
+- Installed apps see the new release on their next check (right after the
+  operator signs in, then every 30 minutes; the banner + Updates tab). Nothing
+  installs until someone on that PC clicks **Download update** and then **Run
+  installer**; check the PC's version in the web app (Claims → **Desktop EXE
+  Automation**, from its heartbeat). Install over — cookies, logins, and
+  queue state are preserved.
 - Server-side changes deploy separately via the VPS workflow; the desktop
   release carries the engine (`desktop-agent/`) inside the installer.
 
@@ -143,17 +180,73 @@ running in the tray.
 
 The Dashboard headline answers "is anything waiting on me?":
 
-- **All panels green** — every panel has saved cookies, the bot is running, and
-  no ticket check is failing. Each panel chip is green with its own name.
+- **All panels green** — the bot is running, every assisted panel (Amazon,
+  Ajio) has a saved session that was not found signed out, no panel says
+  *Needs you* or *Cooling down*, and no ticket check is failing.
 - **Action required** — the headline turns amber and names exactly what to do:
-  sign in, start the paused bot, connect the panels that have no saved
-  session, open the panels that say *Needs you*, or look at ticket checks that
-  are failing.
+  sign in, start the paused bot, connect the assisted panels that have no
+  session, open the panels that say *Needs you*, look at panels that stopped
+  after repeated failures, or look at ticket checks that are failing.
 
 The headline is derived, not typed: it reads the same `/api/status` and
-`/api/panels` data the rest of the page shows, so it can never disagree with
-the panel strip underneath it. Each chip carries its own state (*Ready* /
-*Working* / *Needs you* / *Cooling down* / *Connect*).
+`/api/panels` data the rest of the page shows. It does not count *Not
+checked* chips, nor *Signed out* or *Connect* chips on an automated panel
+(Meesho, Flipkart, Myntra VB/EJ), so the headline can be green while a chip
+is amber. Hover a chip for its detail. Each chip, in this order of priority (1.3.64):
+
+| Chip | Colour | Meaning |
+|---|---|---|
+| *Needs sign-in* | amber | The portal asked for a login during a claim or a ticket check, and the bot could not finish it (captcha, code, refused login, or two presses used). Log in in the Browsers tab. |
+| *Signed out* | amber | The last session check found the portal signed out. Meesho and Flipkart sign in again when they next file a claim; Myntra VB/EJ files nothing until its filing is switched on, so nothing signs it in before then. For an assisted panel (Amazon, Ajio), sign in again. |
+| *Connect* | amber | No session was ever saved on this PC. |
+| *Needs you* | amber | A claim waits for a person in the supplier browser. |
+| *Cooling down* | amber | The panel stopped after repeated failures. |
+| *Working* | blue | The panel is filing or checking now. |
+| *Ready* | green | Idle, and a check found it signed in within the last 24 hours (hover: "Signed in · checked 2h ago"). |
+| *Not checked* | amber | Idle, with a saved session that no check has confirmed in the last 24 hours (hover: when it was saved). An older engine that sends no check fields always shows this. |
+
+The web app's Claims → **Desktop EXE Automation** card shows the same rule
+for each PC's panels, from its heartbeat: *Needs sign-in*, a red chip with the
+last result when claims keep failing, *Signed out · bot signs in when it
+next files a claim* (or *· sign in again* for an assisted panel), *Signed in ·
+checked …* (green; a check stamped more than 5 minutes ahead of the browser's
+clock, from a PC clock running fast, does not count), *Not checked · saved …*
+or *· last checked …*, and *Not set up*.
+
+### Session checks (1.3.64)
+
+A saved session can end on the portal while its marker on this PC still
+exists; until 1.3.64 a panel that files no claims (Amazon) stayed green on
+that marker. The engine now re-checks each saved session on its own:
+
+- **Only when idle.** It runs from the ticket follow-up timer when no ticket
+  was due (default every 30 minutes, `FOLLOWUP_INTERVAL_MS`), and not while
+  the worker is paused, the operator is signed out, a claim is being filed, a
+  sign-in browser is held, or the claim agent is deciding. It takes the
+  follow-up slot, so a filing waits for it (`poll-guard.ts`); there is no
+  separate timer.
+- **One panel per run, each at most once every 6 hours**: the panel whose
+  session was confirmed longest ago. Skipped: a panel holding a sign-in
+  browser, a claim waiting on a person, a detached tab, a panel being
+  login-checked, and every panel while a supplier page is showing in the
+  Browsers tab (opening another panel would switch your tab).
+- **Read-only.** It opens the panel's login address with the saved cookies
+  and reads the page every 2 seconds for up to 20 seconds. It never types a
+  password or presses Log in. Signed in → the check is recorded and the
+  cookies are saved; signed out → the session is marked signed out (the
+  marker is kept, so the chip says *Signed out*, not *Connect*); the page
+  never loaded → nothing is recorded and it is tried again 6 hours later. A
+  2-minute limit ends a check that hangs.
+- An Amazon page counts as signed in only on `sellercentral.amazon.*`: a
+  signed-out visit can land on the public `sell.amazon.*` site.
+- A sign-in the desktop completes (Connect, **Sign in and save cookies**, or
+  the bot's own Log in) also counts as a check, and a hold for a person
+  (captcha, code) marks the session signed out.
+- The bot log says `<Panel> session check: still signed in.`, `<Panel>
+  session check: signed out.` with what happens next, or `<Panel> session
+  check could not read the portal: …`.
+- Each check time and result go to the server with the heartbeat
+  (`sessionCheckedAt`, `sessionValid`), so the web app shows the same state.
 
 ### Ticket follow-ups (checked every 2 days)
 
@@ -188,7 +281,7 @@ The check stops by itself when there is nothing left to chase:
 | Ticket approved / rejected / paid / reconciled | *Finished — ticket resolved*; the claim status moves with it |
 | Three checks in a row fail | *Stopped — the check kept failing*; look at the ticket once by hand |
 | The panel has no automatic status reader yet | *Paused — this panel has no automatic check yet* (see [section 4](#4-what-each-panel-does-today)) |
-| The saved session expired | The ticket stays active, and the dashboard asks you to connect that panel again |
+| The saved session expired | The bot signs in again with the login from the latest filing on that panel (kept in memory, so none after an engine restart or an operator sign-out until a claim on that panel runs; §2); if a person is needed the ticket stays active and the panel shows *Needs sign-in* |
 
 Follow-up checks never run while a claim is being filed, and filing never runs
 while a check is open: both use the same supplier browser profile.
@@ -205,11 +298,11 @@ by rules alone. It never runs alongside filing or a ticket check. Details:
 
 | Panel | Mode | Confirmation rule |
 |---|---|---|
-| Meesho | Fully automatic | Filed only on a **new 9–15 digit Meesho ticket** absent before Submit |
+| Meesho | Fully automatic (live since 2026-12-09) | Opens the issue by its exact label (`/support/1/1` wrong return, `/support/1/2` missing items, `/support/1/139` wrong barcoded RTO) and checks the form's Issue box names it. Searches **My Tickets by the exact sub order** before filing (a ticket under the same issue is recorded, one under another issue stops for a person) and again after Submit, where the one new ticket under the claim's issue is stored. Parcel condition files as Tampered unless Intact was recorded; the description is short and factual. A page hiccup before Submit queues the job again (on a run an operator approved, it stops for a person instead); any stop after Submit goes to a person. Full flow: [MEESHO_CLAIM_AUTOMATION.md](MEESHO_CLAIM_AUTOMATION.md) |
 | Myntra VB / Myntra EJ | Files on the live SPF form (1.3.54); queued only once `myntra vb` / `myntra ej` is in `CLAIM_AUTOMATION_MARKETPLACES` | Partner Portal `/SPF` (picks FBM/PPMP/MDirect if a fresh sign-in asks): searches the SPF list by the 12-digit Order ID; a ticket already listed for this Order Line ID (or shown by the claim search as View Claim) is recorded instead of raised again. Create New Claim → search the Order ID → the item's Apply Claim (`/SPF?type=new&id=…`), checked against the form's Order Release Id and Order Line ID. The exact Issue Category, the mobile description (read back), 1 shipping label, 4–10 product photos and the video, each checked to land once, then the declaration. Filed only on a **new 7–8 digit Ticket Number** read back from the SPF list for this Order Line ID. "Wrong Returns-Received own product" (needs the received SKU) and "Partial Return" (needs a disputed amount), "No valid orders found", or a list search that does not answer stop for a person. Live form notes: `docs/notes/myntra-spf-claim-flow.md` |
 | Ajio | Assisted | Prepares form + evidence, waits for operator; never auto-completes |
 | Amazon | Assisted | SAFE-T categorized filing (Contents 2 + Package/Label 2 + Serial 1, JPEG/PNG, mobile-stored description); unknown inputs pause for manual review |
-| Flipkart | Files on the live SPF form (1.3.45; parts, quantity, OBD and recovery 1.3.47); queued only once `flipkart` is in `CLAIM_AUTOMATION_MARKETPLACES` | SPF Claims → Raise New Claim → "Issue(s) with a received return packet": finds the return by tracking ID, Issue Area "Main Product" + the exact Issue Type (wrong → "I received a wrong product", damaged → "I received a damaged product", used → "I received a used product", a set missing Top/Bottom/Dupatta → "One of the components was missing from product", Complete Product missing → "Product was missing from the received return"), Quantity Affected = the scan's affected units (never above Flipkart's eligible count), the mobile description (cut to 1000), 1 Shipping Label + 4–5 photos (each checked to land once). The form's 3 Safety Verifications (OBD, Flyer ID, OTC) are read-only and written to the job log. Filed only on a **new 23-digit Claim ID** read back from the SPF list by tracking ID. A claim Flipkart already holds for this tracking ID **and item** is recorded with its Claim ID instead of raised again (a run that filed but lost contact, or a hand-raised claim). Blank OBD Remarks, a missing-items claim with no parts named, an ineligible product, another item's existing claim, or an issue type the form lacks stops for a person |
+| Flipkart | Fully automatic: files on the live SPF form (1.3.45; parts, quantity, OBD and recovery 1.3.47; Incident ID 1.3.58); `flipkart` is in `CLAIM_AUTOMATION_MARKETPLACES` since 2026-12-08 | SPF Claims → Raise New Claim → "Issue(s) with a received return packet": finds the return by tracking ID, Issue Area "Main Product" + the exact Issue Type (wrong → "I received a wrong product", damaged → "I received a damaged product", used → "I received a used product", a set missing Top/Bottom/Dupatta → "One of the components was missing from product", Complete Product missing → "Product was missing from the received return"), Quantity Affected = the scan's affected units (never above Flipkart's eligible count), the mobile description (cut to 1000), 1 Shipping Label + 4–5 photos (each checked to land once). The form's 3 Safety Verifications (OBD, Flyer ID, OTC) are read-only and written to the job log. After Submit the new SPF Claim ID is read back from the SPF list by tracking ID, then the claim's details panel is opened and its **Incident ID** (`IN` + 20 digits, from the same minute) is stored as the ticket; the Claim ID goes only into the job notes. No Incident ID found stops as `incident_id_missing` (the claim is filed; a retry finds it by tracking ID and never files twice). A claim Flipkart already holds for this tracking ID **and item** is recorded the same way instead of raised again (a run that filed but lost contact, or a hand-raised claim). `wrong_barcode_rto` files as Main Product, "I received a wrong product". An open claim panel is closed before any search (`claim_panel_stuck` if it will not close). Blank OBD Remarks, a missing-items claim with no parts named, an ineligible product, another item's existing claim, or an issue type the form lacks stops for a person |
 
 A job is never marked submitted from a screenshot alone. Duplicate filing is
 prevented by server-side leases + bounded attempts; an uncertain submission
@@ -235,7 +328,7 @@ or `reclaim` get desktop jobs. An escalated or filed claim never gets a new job
 from the backfill, a re-sent claim or a ticket read as escalated; a second
 ticket is filed only after someone reopens the claim as **Reclaim**.
 
-**Ticket status reading exists for Meesho.** `desktop-agent/src/marketplaces/meesho.ts` implements `checkClaimStatus()` by opening the ticket's own deep link (`…/support/ticket/{ticketId}`) and classifying the page deterministically across priority tiers (terminal verdicts before progress/action-required states before open state, preferring status chips inside each tier; bare `"Resolved"` is never auto-treated as approval without payout/approval wording), with the Support ticket-table DOM reader as the fallback. **Flipkart and Myntra VB/EJ readers** were built from the live portal pages (read-only, 2026-12-05). Flipkart searches the SPF Claims page (`#dashboard/payments/spf`, query in the URL) by the 23-digit claim ID and reads the one status card the claim lands in (Awaiting your Response, Processing, Approved, Closed for No Response, Not Approved); an approved claim adds the final approved amount and an unapproved one Flipkart's latest message as the reason, both from the claim's details panel. Myntra opens `/SPF?ticketId=<ticket>` on the Partner Portal and reads the status line under "Ticket Number" (In Review, Rejected, Approved, Paid, Awaiting Seller Response, Awaiting Agent Response, Dispute Opened); "No orders found" means no such ticket on that account. Amazon and Ajio use the shared default that answers "not implemented", which stops the follow-up for that panel instead of guessing.
+**Ticket status reading exists for Meesho.** `desktop-agent/src/marketplaces/meesho.ts` implements `checkClaimStatus()` by opening the ticket's own deep link (`…/support/ticket/{ticketId}`) and classifying the page deterministically across priority tiers (terminal verdicts before progress/action-required states before open state, preferring status chips inside each tier; bare `"Resolved"` is never auto-treated as approval without payout/approval wording), with the Support ticket-table DOM reader as the fallback. **Flipkart and Myntra VB/EJ readers** were built from the live portal pages (read-only, 2026-12-05). Flipkart searches the SPF Claims page (`#dashboard/payments/spf`, query in the URL) by the SPF Claim ID, or by the claim's tracking ID when the stored ticket is an Incident ID (the search never finds an `IN…` ID), and reads the one status card the claim lands in (Awaiting your Response, Processing, Approved, Closed for No Response, Not Approved); an approved claim adds the final approved amount and an unapproved one Flipkart's latest message as the reason, both from the claim's details panel, which also gives the Incident ID (a stored Claim ID is then corrected to it). Myntra opens `/SPF?ticketId=<ticket>` on the Partner Portal and reads the status line under "Ticket Number" (In Review, Rejected, Approved, Paid, Awaiting Seller Response, Awaiting Agent Response, Dispute Opened); "No orders found" means no such ticket on that account. Amazon and Ajio use the shared default that answers "not implemented", which stops the follow-up for that panel instead of guessing.
 
 ## 5. Recovery
 
@@ -260,7 +353,44 @@ ticket is filed only after someone reopens the claim as **Reclaim**.
   engine start (watch the log); otherwise restart the app and check the tray.
   The window itself is fine — it renders this state by design.
 - **Bot idle, jobs queued**: check operator still signed in (`/api/status`),
-  panel cookies on the Dashboard, backend URL reachable (Test Ping).
+  panel cookies on the Dashboard, backend URL reachable (Test Ping). Only the
+  active desktop files: while another PC holds a live job lease, or is online
+  and leased a job most recently, this one gets no jobs (Claims → **Desktop
+  EXE Automation** shows the Active PC).
+- **A panel chip stays *Not checked***: the engine checks one idle panel per
+  follow-up interval and each panel at most every 6 hours, never while the
+  bot is busy or a supplier page is showing in the Browsers tab. Leave the
+  Browsers tab on another page for a while, or use **Reconnect** in Settings
+  (a confirmed sign-in counts as a check).
+- **What the job log says when a claim stops** (Claims → View details, or the
+  job in Desktop EXE Automation):
+  - *"… asks for verification (captcha / one-time code). Finish the login in
+    the Browsers tab …"*, *"… refused the saved login …"* or *"… still asks
+    for a login after the bot pressed Log in 2 times in 30 minutes …"*: a
+    person logs in in the Browsers tab; the claim continues on its own.
+  - Meesho `ticket_search_unsettled`: the My Tickets search did not take
+    effect (`no_search_box`, `list_not_loaded`, `search_chip_missing`,
+    `list_not_filtered` or `script_error`, with the page path). Nothing was
+    filed; the job is queued again.
+  - Meesho `ticket_recovered`: a ticket for this exact sub order and issue
+    already existed and was recorded. `duplicate_ticket_found`: one exists
+    under another issue; a person decides.
+  - Meesho `issue_mismatch` / `issue_unconfirmed`: the form's Issue box did
+    not name the claim's issue; nothing was filed.
+  - Meesho `claim_ids_missing`: the AWB, the Packet ID or an item-numbered sub
+    order is missing; it stops before the portal opens.
+  - Meesho `ticket_id_missing` after Submit: *"Meesho form closed but My
+    Tickets showed no new ticket for sub order …"* and, since 1.3.63, *"Meesho
+    showed after Submit: …"* with Meesho's own words. Search the sub order on
+    My Tickets before doing anything; never retry it blind.
+    `submit_form_errors` quotes the form's own error messages.
+  - Flipkart `incident_id_missing`: filed, but the Incident ID was not read; a
+    retry finds the claim by tracking ID and never files twice.
+    `claim_panel_stuck`: an open claim panel would not close, so nothing was
+    typed.
+  - Any stop after the `submitting_clicked` checkpoint goes to **Manual
+    required** ("verify whether the marketplace created a ticket"); only an
+    operator's Retry or Approve runs it again.
 - **Browser never opens**: the bundled browser needs no install. This entry
   only applies with `BROWSER_ADAPTER=external`: then install Edge/Chrome or
   set `BROWSER_PATH`, and see the bot log for `No compatible Chromium browser`.
@@ -292,7 +422,7 @@ and consumed by the bundled renderer over the preload bridge:
 | `GET /api/status` | Worker state, active job, next poll, backend URL, follow-up worker state, nightly-window opt-in status, browser adapter |
 | `GET /api/operator/session` | Whether a claim-bot-capable operator is signed in |
 | `POST /api/operator/login` / `POST /api/operator/logout` | Operator sign-in (Admin/Supervisor only) and sign-out |
-| `GET /api/panels` | Six panels: state, active job, cookie status, last result |
+| `GET /api/panels` | Six panels: state, active job, `sessionSavedAt`, `sessionCheckedAt`, `sessionValid`, last result |
 | `GET /api/jobs` | Recent claim jobs |
 | `GET /api/follow-ups` | Ticket follow-ups (proxied to the server with the operator's token; supports `search`, `page`, `pageSize`, `activeOnly`) |
 | `POST /api/follow-ups/poll-now` | Trigger one due follow-up ticket check immediately without changing scheduler running/paused state (`409` if busy) |
@@ -300,7 +430,8 @@ and consumed by the bundled renderer over the preload bridge:
 | `POST /api/panels/:key/clear` | Clear a panel hold so it rejoins rotation |
 | `GET /api/security` | Whether OS credential store encryption is active |
 | `GET /api/updates/check` | Newest `desktop-v*` release vs running version + download links |
-| `GET /api/portal-logins` | Per-panel ID-saved + cookie-saved status |
+| `GET /api/portal-logins` | Per-panel ID saved, session saved (`sessionSavedAt`, null once a check found it signed out), `sessionCheckedAt` and `sessionValid` |
+| `GET /api/portal-logins/secret?marketplace=` | The saved supplier ID and password for the Show saved login dialog (1.3.64). Reads `GET /api/automation/portal-login-secret` with the operator's own sign-in, so only an Admin gets it (403 otherwise; 404 when none is saved; 401 when the desktop sign-in has ended). A local engine answers only when the Host header is `localhost`, `127.0.0.1` or `::1` (403 otherwise, against DNS rebinding). `Cache-Control: no-store`; the values are never logged |
 | `POST /api/portal-logins` | Save a supplier ID/password (server-encrypted) |
 | `POST /api/portal-logins/test` | Open the visible browser and save that panel's cookies |
 | `POST /api/jobs/run-one` | Queue one waiting claim immediately |
@@ -462,27 +593,52 @@ Full server setup, health checks, systemd and Docker are in
 - **1.3.6 – 1.3.26** — added per-cycle watchdogs (`desktop-agent/src/cycle-watchdog.ts`: 20 min filing, 8 min follow-up) so a hung browser await resets cleanly; expanded `FollowUps.tsx` with search, status tabs (`All`, `Action Required`, `Active`, `Resolved`), marketplace pills, 18-digit sub-order context, approved ₹ badges, and 1-click ticket copy; added deterministic resolution extraction (`extractMeeshoResolution`) and seller-demand detection (`analyzeMeeshoFollowUpResponse`).
 - **1.3.27** — hardened Meesho ticket classification priority so earlier `"Open Tickets"` / `"Ticket created"` / `"In Progress"` headers cannot mask final approvals or rejections, removed bare `"resolved"` from `"approved"`, aligned server action-prompt wording, and synced terminal outcomes back into `claim_tickets` (`Approved` / `Rejected` + `rejection_reason` + `claim_ticket_history`) with `approved_amount` backfill; hardened upload acknowledgement so `files.length > 0` or helper `".mp4"` instructions never pass `portalAck`; added legacy RTO Customer Return tab fallback (without issue substitution) and primary `subOrderId` trimming; preserved `packet_state_snapshot` in `unified-create` and enabled `Tampered`/`Intact` selection on web `Claims.tsx`; added **Check tickets now** (`POST /api/follow-ups/poll-now`) in desktop Follow-ups.
 
+### Recent releases (from the session log)
+
+- **1.3.50** — Flipkart: an open claim panel is closed before every SPF search
+  and filing; the post-Submit list read retries; ticket checks read a
+  non-Claim-ID ticket by tracking ID.
+- **1.3.54** — Myntra VB/EJ SPF filer rebuilt from the live Partner Portal
+  (not switched on).
+- **1.3.55** — the bot presses Log in itself (holds for captcha, code or a
+  refused login); heartbeat carries version, per-panel state and last error;
+  Windows is kept from sleeping while the bot runs; Flipkart RTO mapping.
+- **1.3.58** — Flipkart tickets are stored as the Incident ID.
+- **1.3.59** — Meesho filer rebuilt from the live Supplier Panel (exact-label
+  issue pages, Issue box check, My Tickets search by exact sub order, short
+  description, Tampered default).
+- **1.3.61 – 1.3.63** — the detached supplier view is not throttled while a
+  worker drives it; a My Tickets miss says why; when Submit raises no ticket
+  the stop quotes what Meesho showed (1.3.61 never published; 1.3.62 carries
+  it).
+- **1.3.64** — session checks, *Signed out* / *Not checked* chips, and the
+  Show saved login dialog. The web change that goes with it (1.3.65) touches
+  `src/types.ts` and `package.json`, which also trigger
+  `desktop-release.yml`, so its merge publishes `desktop-v1.3.65.*` with no
+  further desktop change. Merge the desktop PR first: a desktop 1.3.64 merged
+  after 1.3.65 would be older than the release already offered.
+
 ## 11. Honestly not yet done
 
 - Full auto-filing for Amazon/Ajio (assisted today; writing
   untested portal scripts would be mock automation). Myntra's filer (1.3.54) was
   built from the live form read on 2026-12-08 but has not pressed Submit yet; it stays
-  off the server queue until one trial claim per account (VB, EJ) is filed and checked. Flipkart's filer (1.3.45) was
-  walked step by step on the live form up to Submit; it stays off the server queue until
-  one real claim per account has been filed and its Claim ID checked. Until then only
-  Meesho is useful in headless remote mode.
+  off the server queue until one trial claim per account (VB, EJ) is filed and checked.
 - **Amazon and Ajio have no `checkClaimStatus()` yet**; Meesho, Flipkart and
   Myntra VB/EJ do. Each remaining marketplace's status page needs its own reader
-  before its tickets are tracked; no ticket state is ever guessed. Flipkart
-  filing still uses generic steps: real claims start from **Raise New Claim** on
-  the SPF Claims page, whose form waits for a trial claim.
+  before its tickets are tracked; no ticket state is ever guessed.
+- Why Meesho raised no ticket for RTO claims 804, 808, 809 and 830 (while RTO
+  claim 806 was accepted) is not known; 1.3.63 quotes Meesho's post-Submit
+  text for the next one.
+- The 1.3.64 session check has not yet been run against the live portals.
 - Esc is not forwarded from a focused supplier WebContentsView; exit the
   expanded browser with the Exit Fullscreen button.
 - Silent auto-update (needs code signing + notarization first).
 - The installer is **not code-signed**. Windows SmartScreen will warn on first
   run until a certificate is bought.
-- No live claim has been filed from this exact build in this session; Meesho
-  flow is proven by prior runs, the rest by assisted screenshots + tests.
+- Live filing is proven for Meesho (1.3.59–1.3.63, 2026-12-09) and Flipkart
+  (2026-12-07/08) on the warehouse PC; Myntra, Amazon and Ajio are proven only
+  by tests and read-only runs on the live pages.
 - No live claim has been filed from a Linux server. The Linux paths are written
   and reviewed, not exercised end to end.
 - AI assistance runs through the AI Center page (6 providers, routing,

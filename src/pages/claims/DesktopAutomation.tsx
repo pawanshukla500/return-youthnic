@@ -67,10 +67,27 @@ function agentState(agent: AutomationAgent): { label: string; tone: string } {
   return { label: "Online", tone: "success" }
 }
 
-function panelChip(panel: AutomationPanelStatus): { tone: string; text: string } {
+const SESSION_CHECK_FRESH_MS = 24 * 60 * 60 * 1000
+// The check time comes from the PC's clock; one stamped further ahead than this (a fast clock) is not fresh.
+const SESSION_CHECK_CLOCK_SKEW_MS = 5 * 60 * 1000
+
+// K2: green only for a real check that found the panel signed in within 24 h. A saved session marker alone
+// (all an older desktop sends) proves nothing, because the portal may have signed it out since.
+function panelChip(panel: AutomationPanelStatus, now: number): { tone: string; text: string } {
   if (panel.reloginRequired) return { tone: "warning", text: "Needs sign-in" }
   if (panel.consecutiveErrors > 0) return { tone: "danger", text: panel.lastResult || `${panel.consecutiveErrors} failed in a row` }
-  if (panel.sessionSavedAt) return { tone: "success", text: "Signed in" }
+  if (panel.sessionValid === false) {
+    // "when it next files": an automated panel whose marketplace the server does not queue (Myntra today) never files.
+    return { tone: "warning", text: `Signed out · ${panel.automated ? "bot signs in when it next files a claim" : "sign in again"}` }
+  }
+  const age = now - (panel.sessionCheckedAt ? new Date(panel.sessionCheckedAt).getTime() : Number.NaN)
+  if (panel.sessionValid === true && age > -SESSION_CHECK_CLOCK_SKEW_MS && age < SESSION_CHECK_FRESH_MS) {
+    return { tone: "success", text: `Signed in · checked ${ago(panel.sessionCheckedAt, now)}` }
+  }
+  if (panel.sessionSavedAt) {
+    const when = panel.sessionCheckedAt ? `last checked ${ago(panel.sessionCheckedAt, now)}` : `saved ${ago(panel.sessionSavedAt, now)}`
+    return { tone: "neutral", text: `Not checked · ${when}` }
+  }
   return { tone: "neutral", text: "Not set up" }
 }
 
@@ -100,7 +117,7 @@ function AgentCard({ agent, now, active }: { agent: AutomationAgent; now: number
       {info.panels?.length ? (
         <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }} aria-label={`Marketplace sign-ins on ${agent.agentName}`}>
           {info.panels.map((panel) => {
-            const chip = panelChip(panel)
+            const chip = panelChip(panel, now)
             return (
               <span
                 key={panel.key}
