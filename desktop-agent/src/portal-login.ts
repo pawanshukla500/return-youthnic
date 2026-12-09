@@ -5,8 +5,8 @@ import path from "node:path"
 import { loadAgentConfig } from "./config.js"
 import { operatorAuthorization } from "./operator-session.js"
 import { CHALLENGE_STRUCTURE_SCRIPT, openSupplierBrowser, resolveBrowserAdapterKind, type SupplierBrowserApi } from "./browser-adapter.js"
-import { clearPanelHold, panelKeyForMarketplace } from "./panel-queue.js"
-import { clearSessionMarker, profileDirFor, readSessionSavedAt, supplierSessionDir, writeSessionMarker } from "./supplier-session.js"
+import { CLAIM_PANELS, clearPanelHold, panelKeyForMarketplace } from "./panel-queue.js"
+import { profileDirFor, readSessionMarker, readSessionSavedAt, recordSessionCheck, supplierSessionDir, writeSessionMarker } from "./supplier-session.js"
 import { logger } from "./logger.js"
 import { writeSecretFile } from "./paths.js"
 
@@ -35,7 +35,11 @@ type PortalChannelStatus = {
   configured: boolean
   usernameMasked: string
   autoSubmit: boolean
+  /** The bot files this panel's claims and signs in again on its own (CLAIM_PANELS); assisted panels need a person. */
+  automated: boolean
   sessionSavedAt: string | null
+  sessionCheckedAt: string | null
+  sessionValid: boolean | null
 }
 
 /**
@@ -127,12 +131,18 @@ export async function listPortalLogins(): Promise<{ channels: PortalChannelStatu
   const kind = resolveBrowserAdapterKind()
   const channels = PORTAL_CHANNELS.map((channel) => {
     const row = rows.find((item) => item.accountName.toLowerCase() === channel.name.toLowerCase() || item.marketplaceName.toLowerCase() === channel.name.toLowerCase())
+    const marker =
+      (row ? readSessionMarker(supplierSessionDir(config.userDataDir, row.accountName, kind)) : null) ||
+      readSessionMarker(supplierSessionDir(config.userDataDir, channel.name, kind))
     return {
       name: channel.name,
       configured: Boolean(row?.usernameMasked),
       usernameMasked: row?.usernameMasked || "",
       autoSubmit: row ? !row.requireApprovalBeforeSubmit : false,
+      automated: CLAIM_PANELS.some((panel) => panel.name === channel.name && panel.automated),
       sessionSavedAt: row?.sessionSavedAt || readSessionSavedAt(supplierSessionDir(config.userDataDir, channel.name, kind)),
+      sessionCheckedAt: marker?.checkedAt ?? null,
+      sessionValid: marker?.valid ?? null,
     }
   })
   return { channels }
@@ -180,6 +190,30 @@ async function secretFromAdminApi(accountName: string): Promise<PortalSecret | n
   const body = (await res.json()) as PortalSecret
   if (!body.username || !body.password) return null
   return body
+}
+
+/**
+ * The saved login of one marketplace (web: Marketplace accounts) for the person signed in on this desktop, read with
+ * their own sign-in so the server's Admin rule decides who may see it. The values go to the caller only, never a log.
+ */
+export async function savedPortalLoginForOperator(
+  marketplace: string,
+): Promise<{ status: number; body: { username: string; password: string } | { error: string } }> {
+  const name = marketplace.trim()
+  if (!name) return { status: 400, body: { error: "Choose a marketplace." } }
+  const authorization = operatorAuthorization()
+  if (!authorization) return { status: 401, body: { error: "Sign in on this desktop app first." } }
+  const res = await fetch(`${backend()}/api/automation/portal-login-secret?account=${encodeURIComponent(name)}`, {
+    headers: { Authorization: authorization },
+  })
+  const missing = { status: 404, body: { error: `No login is saved for ${name} under Marketplace accounts.` } }
+  if (res.status === 401) return { status: 401, body: { error: "Your sign-in on this desktop app has ended. Sign in again." } }
+  if (res.status === 403) return { status: 403, body: { error: `Only an administrator can view the saved login for ${name}.` } }
+  if (res.status === 404) return missing
+  if (!res.ok) return { status: 502, body: { error: `Could not read the saved login for ${name} (the server answered ${res.status}).` } }
+  const secret = (await res.json()) as { username?: string; password?: string }
+  if (!secret.username || !secret.password) return missing
+  return { status: 200, body: { username: secret.username, password: secret.password } }
 }
 
 /**
@@ -378,7 +412,7 @@ export async function completePortalLogin(
     await browser.showForManualStep?.()
   }
   const hold = async (message: string): Promise<{ ok: boolean; loginRequired: boolean; message: string }> => {
-    clearSessionMarker(resolvedSessionDir)
+    recordSessionCheck(resolvedSessionDir, false)
     await show()
     return { ok: false, loginRequired: true, message }
   }
@@ -487,7 +521,7 @@ export async function completePortalLogin(
     if (!username || !password) {
       await show()
       if (input.failFastOnManualPrompt && Date.now() - startedAt >= 3500) {
-        clearSessionMarker(resolvedSessionDir)
+        recordSessionCheck(resolvedSessionDir, false)
         return {
           ok: false,
           loginRequired: true,
@@ -499,7 +533,7 @@ export async function completePortalLogin(
     await browser.delay(2500)
   }
 
-  clearSessionMarker(resolvedSessionDir)
+  recordSessionCheck(resolvedSessionDir, false)
   if (!username || !password) {
     return {
       ok: false,
@@ -578,6 +612,9 @@ export function isPortalLoggedIn(marketplace: string, url: string, text: string 
     const publicLanding = /\bLOGIN\b/.test(text) && /\bREGISTER\b/.test(text) && !text.includes("Partner Portal")
     return (inPanel || hasPartnerContext) && !publicLanding
   }
+  // Seller Central signed in stays on sellercentral.amazon.*; a signed-out visit can land on the public sell.amazon.* site,
+  // and an expired session can stop on the auth platform's step-up pages (/ap/mfa, /ap/cvf), which have no password box.
+  if (normMarketplace.includes("amazon") && (!lowerUrl.includes("sellercentral.amazon.") || lowerUrl.includes("/ap/"))) return false
   return text.length > 80
 }
 

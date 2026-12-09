@@ -10,11 +10,14 @@ import path from "node:path"
 import {
   accountKey,
   profileDirFor,
+  readSessionMarker,
   readSessionSavedAt,
+  recordSessionCheck,
   sessionMarkerPath,
   supplierSessionDir,
   writeSessionMarker,
 } from "./src/supplier-session.ts"
+import { getPanelStatuses, resetPanelRuntime } from "./src/panel-queue.ts"
 
 test("external sessions keep the profile directory", () => {
   const root = path.join(os.tmpdir(), "SYN-supplier-session")
@@ -36,4 +39,52 @@ test("markers round-trip through the adapter-scoped dir", () => {
   assert.match(readSessionSavedAt(dir) || "", /^\d{4}-\d{2}-\d{2}T/)
   assert.equal(sessionMarkerPath(dir), path.join(dir, "return-app-session.json"))
   assert.equal(accountKey("Myntra EJ"), "myntra_ej")
+})
+
+test("a sign-in is a check; a signed-out check keeps savedAt but no longer counts as a saved session", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-supplier-check-"))
+  writeSessionMarker(dir, "SYN-Account")
+  const signedIn = readSessionMarker(dir)!
+  assert.equal(signedIn.valid, true, "a confirmed sign-in counts as a check")
+  assert.equal(signedIn.checkedAt, signedIn.savedAt)
+
+  recordSessionCheck(dir, false)
+  const out = readSessionMarker(dir)!
+  assert.equal(out.valid, false)
+  assert.equal(out.savedAt, signedIn.savedAt, "savedAt survives the check")
+  assert.match(out.checkedAt || "", /^\d{4}-\d{2}-\d{2}T/)
+  assert.equal(readSessionSavedAt(dir), null, "every 'has a session' reader treats signed out as no session")
+  assert.equal(JSON.parse(fs.readFileSync(sessionMarkerPath(dir), "utf8")).accountName, "SYN-Account")
+
+  recordSessionCheck(dir, true)
+  assert.equal(readSessionSavedAt(dir), signedIn.savedAt, "a later signed-in check restores the saved session")
+})
+
+test("a check never creates a marker for a panel that was never signed in", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-supplier-nocheck-"))
+  recordSessionCheck(dir, false)
+  assert.equal(fs.existsSync(sessionMarkerPath(dir)), false)
+  assert.equal(readSessionMarker(dir), null)
+})
+
+test("panel status reports when the session was checked and what the check found (K1)", () => {
+  resetPanelRuntime()
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-supplier-status-"))
+  const amazon = supplierSessionDir(root, "Amazon", "external")
+  writeSessionMarker(amazon, "Amazon")
+  recordSessionCheck(amazon, false)
+  // A marker written before checks existed: savedAt only.
+  const ajio = supplierSessionDir(root, "Ajio", "external")
+  fs.mkdirSync(ajio, { recursive: true })
+  fs.writeFileSync(sessionMarkerPath(ajio), JSON.stringify({ accountName: "Ajio", savedAt: "2026-10-01T00:00:00.000Z" }))
+
+  const statuses = getPanelStatuses(root)
+  const amazonStatus = statuses.find((panel) => panel.key === "amazon")!
+  assert.equal(amazonStatus.sessionValid, false)
+  assert.match(amazonStatus.sessionCheckedAt || "", /^\d{4}-/)
+  assert.equal(amazonStatus.sessionSavedAt, null)
+  const ajioStatus = statuses.find((panel) => panel.key === "ajio")!
+  assert.deepEqual([ajioStatus.sessionSavedAt, ajioStatus.sessionCheckedAt, ajioStatus.sessionValid], ["2026-10-01T00:00:00.000Z", null, null])
+  const meesho = statuses.find((panel) => panel.key === "meesho")!
+  assert.deepEqual([meesho.sessionSavedAt, meesho.sessionCheckedAt, meesho.sessionValid], [null, null, null])
 })

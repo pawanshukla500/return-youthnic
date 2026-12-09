@@ -9,6 +9,8 @@ process.env.AGENT_DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-agent-cl
 
 const { AgentBackendClient, scrubLocalPaths, setHeartbeatJob } = await import("./src/agent-client.ts")
 const { markPanelResult, resetPanelRuntime } = await import("./src/panel-queue.ts")
+const { recordSessionCheck, supplierSessionDir, writeSessionMarker } = await import("./src/supplier-session.ts")
+const { resolveBrowserAdapterKind } = await import("./src/browser-adapter.ts")
 
 type Call = { url: string; method: string; headers: Record<string, string>; body: any }
 const realFetch = globalThis.fetch
@@ -75,7 +77,7 @@ describe("heartbeat (contract C1)", () => {
     assert.equal(busy.marketplace, "Flipkart")
     assert.equal(typeof busy.version, "string")
     assert.equal(busy.panels.length, 6)
-    assert.deepEqual(Object.keys(busy.panels[0]).sort(), ["automated", "consecutiveErrors", "key", "lastResult", "lastResultAt", "name", "reloginRequired", "sessionSavedAt", "state"])
+    assert.deepEqual(Object.keys(busy.panels[0]).sort(), ["automated", "consecutiveErrors", "key", "lastResult", "lastResultAt", "name", "reloginRequired", "sessionCheckedAt", "sessionSavedAt", "sessionValid", "state"])
     const flipkart = busy.panels.find((panel: { key: string }) => panel.key === "flipkart")
     assert.equal(flipkart.lastResult, "ENOENT: open '[local path]'")
     assert.equal(flipkart.consecutiveErrors, 1)
@@ -89,6 +91,22 @@ describe("heartbeat (contract C1)", () => {
     assert.equal(idle.uptime, 5)
     assert.equal("activeJobId" in idle, false)
     assert.equal("marketplace" in idle, false)
+  })
+
+  it("sends what the last session check found, and null for a panel never checked", async () => {
+    serve([registered(), [/\/agent\/heartbeat$/, () => Response.json({ ok: true })]])
+    const amazonDir = supplierSessionDir(path.join(workDir, "browser-profiles"), "Amazon", resolveBrowserAdapterKind())
+    writeSessionMarker(amazonDir, "Amazon")
+    recordSessionCheck(amazonDir, false)
+    await client().sendHeartbeat("online")
+    const panels = calls.find((call) => call.url.endsWith("/heartbeat"))!.body.currentTaskInfo.panels
+    const amazon = panels.find((panel: { key: string }) => panel.key === "amazon")
+    assert.equal(amazon.sessionValid, false, "the web chip turns Signed out from this")
+    assert.match(amazon.sessionCheckedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/)
+    const ajio = panels.find((panel: { key: string }) => panel.key === "ajio")
+    assert.equal(ajio.sessionValid, null)
+    assert.equal(ajio.sessionCheckedAt, null)
+    fs.rmSync(amazonDir, { recursive: true, force: true })
   })
 
   it("reports a failed job poll as lastError until a poll gets through", async () => {

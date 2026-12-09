@@ -167,6 +167,10 @@ export type PanelStatus = {
   automated: boolean
   profileDir: string
   sessionSavedAt: string | null
+  /** Last real check of the saved session; null when never checked. Absent on older engines. */
+  sessionCheckedAt?: string | null
+  /** What that check found: true signed in, false signed out, null never checked. Absent on older engines. */
+  sessionValid?: boolean | null
   state: PanelRuntimeState
   reloginRequired?: boolean
   activeJobId: number | null
@@ -275,7 +279,17 @@ export type PortalChannelStatus = {
   usernameMasked: string
   /** True when claims on this panel submit without a per-claim approval (Meesho full-auto). Absent on older engines. */
   autoSubmit?: boolean
+  /** The bot files this panel's claims and signs in again on its own. Absent on older engines. */
+  automated?: boolean
   sessionSavedAt: string | null
+  sessionCheckedAt?: string | null
+  sessionValid?: boolean | null
+}
+
+/** GET /api/portal-logins/secret?marketplace= (the saved login to copy into a portal; never stored) */
+export type SavedPortalLogin = {
+  username: string
+  password: string
 }
 
 export type PortalLoginsResponse = {

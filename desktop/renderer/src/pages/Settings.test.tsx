@@ -2,7 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import React from 'react'
 import { renderToString } from 'react-dom/server'
-import SettingsPage, { MARKETPLACES, channelStatusLabel, panelKeyForMarketplaceName, pingLabel } from './Settings'
+import SettingsPage, { MARKETPLACES, channelStatusClass, channelStatusLabel, panelKeyForMarketplaceName, pingLabel } from './Settings'
 import type { PortalChannelStatus, TestConnectionResult } from '../types/engine'
 
 // tsx compiles JSX with the classic React.createElement transform when the
@@ -31,11 +31,31 @@ function channel(partial: Partial<PortalChannelStatus>): PortalChannelStatus {
   return { name: 'Meesho', configured: false, usernameMasked: '', sessionSavedAt: null, ...partial }
 }
 
-test('channelStatusLabel follows session > configured > missing', () => {
-  assert.equal(channelStatusLabel(channel({})), 'Not connected')
-  assert.equal(channelStatusLabel(channel({ configured: true, usernameMasked: 'ab***' })), 'ID saved')
-  assert.equal(channelStatusLabel(channel({ configured: true, sessionSavedAt: '2026-11-04T00:00:00Z' })), 'Connected — cookies saved')
-  assert.equal(channelStatusLabel(channel({ configured: true, sessionSavedAt: '2026-11-04T00:00:00Z', autoSubmit: true })), 'Connected — cookies saved · claims submit automatically')
+test('channelStatusLabel follows checked session > configured > missing', () => {
+  const now = Date.parse('2026-11-04T12:00:00Z')
+  const checked = { sessionSavedAt: '2026-11-04T00:00:00Z', sessionCheckedAt: '2026-11-04T09:00:00Z', sessionValid: true }
+  assert.equal(channelStatusLabel(channel({}), now), 'Not connected')
+  assert.equal(channelStatusLabel(channel({ configured: true, usernameMasked: 'ab***' }), now), 'ID saved')
+  assert.equal(channelStatusLabel(channel({ configured: true, ...checked }), now), 'Signed in — checked 3h ago')
+  assert.equal(channelStatusLabel(channel({ configured: true, autoSubmit: true, ...checked }), now), 'Signed in — checked 3h ago · claims submit automatically')
+  assert.match(channelStatusLabel(channel({ configured: true, sessionSavedAt: '2026-11-04T00:00:00Z' }), now), /^Not checked — cookies saved .+/)
+  const signedOut = { configured: true, sessionSavedAt: null, sessionCheckedAt: '2026-11-04T09:00:00Z', sessionValid: false }
+  assert.equal(channelStatusLabel(channel({ name: 'Amazon', automated: false, ...signedOut }), now), 'Signed out — sign in again')
+  assert.equal(
+    channelStatusLabel(channel({ automated: true, ...signedOut }), now),
+    'Signed out — the bot signs in again on its next claim',
+    'same K2 meaning as the Dashboard chip for an automated panel',
+  )
+})
+
+test('channelStatusClass is green only for a session checked signed in within 24 hours', () => {
+  const now = Date.parse('2026-11-04T12:00:00Z')
+  const saved = { configured: true, sessionSavedAt: '2026-11-01T00:00:00Z' }
+  assert.equal(channelStatusClass(channel({ ...saved, sessionCheckedAt: '2026-11-04T09:00:00Z', sessionValid: true }), now), 'text-green-dark')
+  assert.equal(channelStatusClass(channel(saved), now), 'text-orange', 'cookies saved but never checked')
+  assert.equal(channelStatusClass(channel({ ...saved, sessionCheckedAt: '2026-11-02T09:00:00Z', sessionValid: true }), now), 'text-orange', 'checked over 24 h ago')
+  assert.equal(channelStatusClass(channel({ ...saved, sessionCheckedAt: '2026-11-04T09:00:00Z', sessionValid: false }), now), 'text-orange', 'signed out')
+  assert.equal(channelStatusClass(channel({ sessionSavedAt: '2026-11-01T00:00:00Z' }), now), 'text-muted')
 })
 
 test('pingLabel reports latency on success and the message on failure', () => {

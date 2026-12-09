@@ -8,6 +8,8 @@ import { ErrorState } from '../components/ui/ErrorState'
 import { MarketplaceBadge } from '../components/ui/MarketplaceBadge'
 import { PanelStateDot } from '../components/ui/PanelStateDot'
 import { Spinner } from '../components/ui/Spinner'
+import { formatEngineTime, sessionState } from './dashboard/dashboard-logic'
+import { whenText } from './FollowUps'
 import type { JobRow, JobsResponse, PanelClearResponse, PanelStatus, PanelsResponse } from '../types/engine'
 
 /* ------------------------------------------------------------------ */
@@ -91,6 +93,15 @@ export function formatBytes(sizeBytes: number): string {
     unit += 1
   }
   return `${value >= 100 ? Math.round(value) : value.toFixed(1)} ${units[unit]}`
+}
+
+/** A panel card's saved-session line, same meaning as the Dashboard chip: cookies alone are not "signed in". */
+export function panelSessionText(panel: PanelStatus, now: number = Date.now()): string {
+  const state = sessionState(panel, now)
+  if (state === 'signed-in') return `Signed in · checked ${whenText(panel.sessionCheckedAt, now)}`
+  if (state === 'signed-out') return 'Signed out'
+  if (state === 'not-checked') return `Not checked · saved ${formatEngineTime(panel.sessionSavedAt)}`
+  return 'No saved session'
 }
 
 /* ------------------------------------------------------------------ */
@@ -565,7 +576,9 @@ export default function ClaimsPage() {
                   <div className="mt-2 truncate text-sm font-semibold text-ink" title={panel.name}>
                     {panel.name}
                   </div>
-                  <div className="text-xs text-muted">{panel.sessionSavedAt ? 'Cookies ✓' : 'No saved session'}</div>
+                  <div className="truncate text-xs text-muted" title={panelSessionText(panel)}>
+                    {panelSessionText(panel)}
+                  </div>
                   <div className="truncate text-xs text-muted" title={panel.lastResult ?? undefined}>
                     {panel.lastResult || 'No activity yet'}
                   </div>

@@ -195,6 +195,7 @@ export default function DashboardPage() {
               {chips.map((chip) => (
                 <span
                   key={chip.key}
+                  title={chip.title}
                   className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold leading-4 ${CHIP_TONE_CLASSES[chip.tone]}`}
                 >
                   <span aria-hidden="true" className={`inline-block h-1.5 w-1.5 rounded-full ${CHIP_DOT_CLASSES[chip.tone]}`} />

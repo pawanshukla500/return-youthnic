@@ -43,23 +43,49 @@ export function sessionMarkerPath(sessionDir: string): string {
   return path.join(sessionDir, "return-app-session.json")
 }
 
-export function readSessionSavedAt(sessionDir: string): string | null {
+/** The marker as written: when the session was saved, when it was last really checked, and what that check found. */
+export type SessionMarker = { savedAt: string | null; checkedAt: string | null; valid: boolean | null }
+
+export function readSessionMarker(sessionDir: string): SessionMarker | null {
   try {
-    const parsed = JSON.parse(fs.readFileSync(sessionMarkerPath(sessionDir), "utf8")) as { savedAt?: string }
-    return parsed.savedAt || null
+    const parsed = JSON.parse(fs.readFileSync(sessionMarkerPath(sessionDir), "utf8")) as { savedAt?: string; checkedAt?: string; valid?: unknown }
+    return { savedAt: parsed.savedAt || null, checkedAt: parsed.checkedAt || null, valid: typeof parsed.valid === "boolean" ? parsed.valid : null }
   } catch {
     return null
   }
 }
 
+/** When the saved session was saved; null when there is none, or when the last check found the portal signed out. */
+export function readSessionSavedAt(sessionDir: string): string | null {
+  const marker = readSessionMarker(sessionDir)
+  return marker?.valid === false ? null : marker?.savedAt ?? null
+}
+
+/** A confirmed sign-in: saves the session and counts as a check that found it signed in. */
 export function writeSessionMarker(sessionDir: string, accountName: string): void {
   if (!sessionDir) return
   fs.mkdirSync(sessionDir, { recursive: true })
+  const now = new Date().toISOString()
   fs.writeFileSync(
     sessionMarkerPath(sessionDir),
-    JSON.stringify({ accountName, savedAt: new Date().toISOString() }),
+    JSON.stringify({ accountName, savedAt: now, checkedAt: now, valid: true }),
     "utf8",
   )
+}
+
+/**
+ * Records a real check of a saved session beside its savedAt. A signed-out answer keeps the marker, so the status
+ * can say "Signed out" instead of "Not set up"; with no marker there is no saved session to describe.
+ */
+export function recordSessionCheck(sessionDir: string, valid: boolean): void {
+  if (!sessionDir) return
+  try {
+    const file = sessionMarkerPath(sessionDir)
+    const marker = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>
+    fs.writeFileSync(file, JSON.stringify({ ...marker, checkedAt: new Date().toISOString(), valid }), "utf8")
+  } catch {
+    // No marker (never signed in) or an unreadable one: nothing to record.
+  }
 }
 
 export function clearSessionMarker(sessionDir: string): boolean {

@@ -79,6 +79,29 @@ export function shouldRunDecideCycle(state: Omit<PollCycleState, "portalBrowserH
 }
 
 /**
+ * True when an idle session check (session-check.ts) may open a supplier portal in the follow-up slot: the worker is
+ * on with an operator signed in, no ticket was checked in this slot, the nightly-only window is open, and nothing
+ * owns or is about to own a supplier profile (a filing cycle, ticket check, login test, held login browser, a
+ * sign-in reading of a live tab, or a decide pass). Rule 14: the check never overlaps either engine loop.
+ */
+export function shouldRunSessionCheck(state: {
+  workerRunning: boolean
+  operatorSignedIn: boolean
+  ticketChecked: boolean
+  outsideTrackingWindow: boolean
+  isCurrentlyProcessing: boolean
+  pollInFlight: boolean
+  portalTestInFlight: boolean
+  followUpInFlight: boolean
+  agentDecideInFlight: boolean
+  portalBrowserHeld: boolean
+  loginCheckInFlight: boolean
+}): boolean {
+  if (!state.workerRunning || !state.operatorSignedIn || state.ticketChecked || state.outsideTrackingWindow) return false
+  return !(supplierProfileInUse(state) || state.agentDecideInFlight || state.loginCheckInFlight)
+}
+
+/**
  * True while the engine must be treated as busy.
  *
  * `isCurrentlyProcessing` is set only after the queue lease returns a job, so it

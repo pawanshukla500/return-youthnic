@@ -5,6 +5,7 @@ import { useEnginePolling } from '../hooks/useEnginePolling'
 import { Badge } from '../components/ui/Badge'
 import { ErrorState } from '../components/ui/ErrorState'
 import { Modal } from '../components/ui/Modal'
+import { SavedLoginModal } from '../components/SavedLoginModal'
 import { Spinner } from '../components/ui/Spinner'
 import type { BrowserSnapshot, BrowserTab } from '../types/engine'
 
@@ -75,6 +76,8 @@ export default function BrowsersPage() {
   const viewportRef = useRef<HTMLDivElement>(null)
   const [snapshot, setSnapshot] = useState<BrowserSnapshot | null>(null)
   const [chooserOpen, setChooserOpen] = useState(false)
+  // Marketplace whose saved login is shown for copying; null when the dialog is closed (the values go with it).
+  const [savedLoginFor, setSavedLoginFor] = useState<string | null>(null)
   const [fullscreen, setFullscreen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState<ActionMessage>(null)
@@ -202,7 +205,9 @@ export default function BrowsersPage() {
   // Fail-closed: only report bounds while the Browsers route is active, the
   // engine says the browser is open, and the operator has not expanded to
   // fullscreen. Every other case reports null and the native view hides.
-  const workspaceActive = Boolean(snapshot?.open) && !fullscreen && !isDetached && routeActive && !chooserOpen
+  // A dialog hides the native view too: the supplier page would otherwise draw over it.
+  const workspaceActive = Boolean(snapshot?.open) && !fullscreen && !isDetached && routeActive && !chooserOpen && !savedLoginFor
+  const activePanelName = SUPPLIER_PANELS.find((panel) => panel.key === activeTab?.panelKey)?.name ?? null
   useBrowserWorkspaceRect(viewportRef, workspaceActive)
 
   if (!snapshot && pollError && isSessionError(pollError)) {
@@ -398,6 +403,21 @@ export default function BrowsersPage() {
         <Badge title="Isolated session partition (cookies and login stay in this tab)">
           {hasActive && activeTab?.partition ? activeTab.partition : 'no session'}
         </Badge>
+        <button
+          type="button"
+          disabled={!hasActive || !activePanelName}
+          title={
+            !hasActive
+              ? 'Open a supplier tab first'
+              : activePanelName
+                ? `Show the saved ${activePanelName} ID and password to copy into the sign-in page`
+                : 'This tab is not one of the marketplace panels'
+          }
+          onClick={() => setSavedLoginFor(activePanelName)}
+          className="rounded-lg border border-line px-2.5 py-1 text-xs font-medium text-ink hover:bg-surface-2"
+        >
+          Show saved login
+        </button>
 
         <button
           type="button"
@@ -593,6 +613,8 @@ export default function BrowsersPage() {
           </p>
         ) : null}
       </div>
+
+      {savedLoginFor ? <SavedLoginModal marketplace={savedLoginFor} onClose={() => setSavedLoginFor(null)} /> : null}
 
       {chooserOpen ? (
         <Modal title="Open a supplier panel" onClose={() => setChooserOpen(false)}>

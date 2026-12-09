@@ -54,6 +54,11 @@ export type SupplierBrowserOptions = {
   headless?: boolean
   /** CDP/debug port for the external adapter. Ignored by the native adapter. */
   port?: number
+  /**
+   * Native adapter: open without touching the Browsers tabs (no active-tab switch, the operator's visible tab stays on
+   * screen) and drop the tab row this open created when it closes. Used by idle session checks.
+   */
+  background?: boolean
 }
 
 /**
