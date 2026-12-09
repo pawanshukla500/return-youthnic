@@ -4574,3 +4574,21 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
   - match Meesho tickets by order numbers in My Tickets rows;
   - default the Meesho parcel condition to Intact;
   - file a Meesho claim whose sub-order search did not take effect.
+
+### 2026-12-09, Claude Code (Opus 5.5), Meesho filing live on the warehouse; hidden-view rendering, miss reasons, post-Submit text (`desktop-app` 1.3.61–1.3.63 + `web-app` 1.3.62)
+- **Results (production, checked on Meesho My Tickets by exact sub order):**
+  - The warehouse filed Meesho claims 802, 803, 805, 806 (wrong-barcoded RTO), 807 and 829 by itself. Their tickets are 796798529641, 796798588238, 796798699675, 796798738508, 796798777284 and 796798460825; each one is listed for its own sub order with the right issue.
+  - RTO claims 804, 808, 809 and 830 reached Submit, but Meesho raised no ticket (My Tickets: No Results). The owner recorded them as rejected: "Meesho RTO Policy: RTO claims require genuine barcoded packet & AWB barcode scanned".
+- **Changed (`desktop-app`):**
+  - **1.3.61 (PR #172):** `NativeSupplierBrowser` turns background throttling off while a worker drives the detached supplier view, and back on in `close()`. The My Tickets search returns a miss reason (`no_search_box`, `list_not_loaded`, `search_chip_missing`, `list_not_filtered`, `script_error`) with the page path and a text sample, and the job log carries it.
+  - **1.3.63 (PR #174):** when Submit raises no ticket, the stop quotes what Meesho showed after Submit. A failed later page read keeps an earlier capture.
+- **Changed (`web-app` 1.3.62, PR #173):**
+  - **Why:** main went red after #172 because `Claims.dom.test.tsx` "asks for both custom dates" typed From = 2026-12-09, which was the run day.
+  - **Fix:** the test now types To = 2000-01-01 first, then From = 2000-01-09, so the range is never valid on any day.
+  - **Release:** the 1.3.62 bump re-ran the desktop release, because 1.3.61 never published.
+- **Ran:** every PR passed `Verify Web & API` and `Build Desktop Setup`. Locally: `npm run typecheck` and `npm run desktop:build` exit 0, and `npm test` passes 1,639 tests, 1,536 pass, 0 fail, 103 skipped (DB-gated). Mutation checks were run for each fix. Releases: desktop-v1.3.62.371 and desktop-v1.3.63.374; the warehouse heartbeat shows 1.3.63.
+- **Not run / not known:** Meesho's exact post-Submit text for a refused RTO claim, because the owner closed those four before a 1.3.63 retry. Why RTO claim 806 was accepted when the other four were not is also unknown.
+- **The next agent must not:**
+  - retry a Meesho job stopped after Submit without first searching its sub order on My Tickets;
+  - re-file the four RTO claims the owner rejected;
+  - type real dates near today into date-range tests.
