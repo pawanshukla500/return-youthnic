@@ -87,6 +87,8 @@ export type SupplierBrowserApi = {
   close(): Promise<void>
   /** Bring the panel on screen for manual steps. No-op when the adapter has no window to show. */
   showForManualStep?(): Promise<void>
+  /** Native adapter: keeps the page drawn while a job drives it. False when the job ends but its page stays open. */
+  keepRendering?(on: boolean): void
 }
 
 /** An opened supplier browser: the automation surface plus teardown. */
