@@ -468,7 +468,7 @@ export default function ClaimsPage() {
       header: 'Actions',
       render: (row) => (
         <div className="flex flex-col items-start gap-1">
-          {row.stage !== 'completed' ? (
+          {jobBucket(row.stage, row.claimStatus) !== 'completed' ? (
             <button
               type="button"
               disabled={runningId === row.id}
