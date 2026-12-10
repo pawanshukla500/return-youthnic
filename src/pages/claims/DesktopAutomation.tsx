@@ -2,6 +2,7 @@
 // ticket follow-ups and open operator tasks. Each feed loads on its own, so one refused or failed request never blanks the rest.
 import { useEffect, useRef, useState } from "react"
 import { ApiError, api } from "../../api"
+import { LiveSyncBadge, useLiveChanges } from "../../live"
 import { Loading } from "../../shell"
 import {
   CLAIM_STATUS_LABELS,
@@ -73,22 +74,27 @@ const SESSION_CHECK_CLOCK_SKEW_MS = 5 * 60 * 1000
 
 // K2: green only for a real check that found the panel signed in within 24 h. A saved session marker alone
 // (all an older desktop sends) proves nothing, because the portal may have signed it out since.
-function panelChip(panel: AutomationPanelStatus, now: number): { tone: string; text: string } {
+// The tab shows the cookie/session detail as its own columns (session, cookies saved, last check),
+// so each panel reads in full without hunting through a tooltip.
+function panelSession(panel: AutomationPanelStatus, now: number): { tone: string; text: string } {
   if (panel.reloginRequired) return { tone: "warning", text: "Needs sign-in" }
   if (panel.consecutiveErrors > 0) return { tone: "danger", text: panel.lastResult || `${panel.consecutiveErrors} failed in a row` }
   if (panel.sessionValid === false) {
     // "when it next files": an automated panel whose marketplace the server does not queue (Myntra today) never files.
-    return { tone: "warning", text: `Signed out · ${panel.automated ? "bot signs in when it next files a claim" : "sign in again"}` }
+    return { tone: "warning", text: panel.automated ? "Signed out · bot signs in when it next files" : "Signed out · sign in again" }
   }
   const age = now - (panel.sessionCheckedAt ? new Date(panel.sessionCheckedAt).getTime() : Number.NaN)
   if (panel.sessionValid === true && age >= -SESSION_CHECK_CLOCK_SKEW_MS && age < SESSION_CHECK_FRESH_MS) {
-    return { tone: "success", text: `Signed in · checked ${ago(panel.sessionCheckedAt, now)}` }
+    return { tone: "success", text: "Signed in" }
   }
-  if (panel.sessionSavedAt) {
-    const when = panel.sessionCheckedAt ? `last checked ${ago(panel.sessionCheckedAt, now)}` : `saved ${ago(panel.sessionSavedAt, now)}`
-    return { tone: "neutral", text: `Not checked · ${when}` }
-  }
+  if (panel.sessionSavedAt) return { tone: "neutral", text: "Not checked" }
   return { tone: "neutral", text: "Not set up" }
+}
+
+function panelCheckText(panel: AutomationPanelStatus, now: number): string {
+  if (!panel.sessionCheckedAt) return "Never checked"
+  const verdict = panel.sessionValid === true ? "Signed in" : panel.sessionValid === false ? "Signed out" : "Checked"
+  return `${verdict} · ${ago(panel.sessionCheckedAt, now)}`
 }
 
 // An in-flight job whose lease ran out: the PC that took it stopped reporting.
@@ -115,21 +121,34 @@ function AgentCard({ agent, now, active }: { agent: AutomationAgent; now: number
         <div style={{ fontSize: 12 }}>Working on job #{info.activeJobId}{info.marketplace ? ` (${info.marketplace})` : ""}</div>
       ) : null}
       {info.panels?.length ? (
-        <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }} aria-label={`Marketplace sign-ins on ${agent.agentName}`}>
-          {info.panels.map((panel) => {
-            const chip = panelChip(panel, now)
-            return (
-              <span
-                key={panel.key}
-                className={`badge ${chip.tone}`}
-                style={{ whiteSpace: "normal" }}
-                title={panel.lastResultAt ? `Last result ${ago(panel.lastResultAt, now)}` : undefined}
-              >
-                {panel.name}: {chip.text}
-              </span>
-            )
-          })}
-        </div>
+        <table aria-label={`Marketplace sign-ins on ${agent.agentName}`} style={{ borderCollapse: "collapse", width: "100%", fontSize: 12 }}>
+          <thead>
+            <tr style={{ textAlign: "left", color: "var(--muted)" }}>
+              <th style={{ fontWeight: 600, padding: "2px 6px 2px 0" }}>Marketplace</th>
+              <th style={{ fontWeight: 600, padding: "2px 6px 2px 0" }}>Session</th>
+              <th style={{ fontWeight: 600, padding: "2px 6px 2px 0" }}>Cookies saved</th>
+              <th style={{ fontWeight: 600, padding: "2px 0" }}>Last check</th>
+            </tr>
+          </thead>
+          <tbody>
+            {info.panels.map((panel) => {
+              const session = panelSession(panel, now)
+              const cookies = panel.sessionSavedAt ? ago(panel.sessionSavedAt, now) : "Not saved"
+              const check = panelCheckText(panel, now)
+              const detail = panel.lastResultAt ? `Last result ${ago(panel.lastResultAt, now)}` : undefined
+              return (
+                <tr key={panel.key} title={detail}>
+                  <td style={{ padding: "3px 6px 3px 0", verticalAlign: "top" }}><strong>{panel.name}</strong></td>
+                  <td style={{ padding: "3px 6px 3px 0", verticalAlign: "top" }}>
+                    <span className={`badge ${session.tone}`} style={{ whiteSpace: "normal" }}>{session.text}</span>
+                  </td>
+                  <td style={{ padding: "3px 6px 3px 0", verticalAlign: "top", whiteSpace: "normal" }}>{cookies}</td>
+                  <td style={{ padding: "3px 0", verticalAlign: "top", whiteSpace: "normal" }}>{check}</td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
       ) : null}
       {info.lastError?.message && (
         <div className="form-error">Last error ({ago(info.lastError.at, now)}): {info.lastError.message}</div>
@@ -189,9 +208,12 @@ export function DesktopAutomationTab() {
 
   useEffect(() => {
     loadData()
+    // Heartbeats arrive on this poll (the desktop does not write audit rows for them);
+    // server changes below refresh instantly instead of waiting up to 8 seconds.
     const timer = setInterval(loadData, 8000)
     return () => clearInterval(timer)
   }, [])
+  useLiveChanges(() => loadData(), 800)
 
   const resolveTask = async (task: OperatorTask) => {
     const resolution = window.prompt(`Resolve "${task.title}"? Write what was done.`)?.trim()
@@ -225,9 +247,12 @@ export function DesktopAutomationTab() {
         <div className="panel-head" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <div>
             <h2>Connected 24/7 Desktop Claim Processing Bots</h2>
-            <p>Always-on background automation bot running on the server PC processing marketplace claims</p>
+            <p>Always-on background automation bot running on the server PC processing marketplace claims. Updates live on server changes, plus every 8 seconds for PC heartbeats.</p>
           </div>
-          <button className="btn secondary small" onClick={loadData}>↻ Refresh</button>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            <LiveSyncBadge compact />
+            <button className="btn secondary small" onClick={loadData}>↻ Refresh</button>
+          </div>
         </div>
 
         <div style={{ display: "grid", gap: 12, padding: "16px 0" }}>
