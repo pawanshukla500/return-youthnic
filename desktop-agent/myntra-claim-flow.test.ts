@@ -96,6 +96,16 @@ type PortalOptions = {
   unlisted?: boolean
   listedAfter?: number
   confirmation?: string
+  /** Submit opens no "Confirm Submission" box. */
+  confirmMissing?: boolean
+  /** Myntra answers the confirmed claim with "Failed to submit" and this reason. */
+  refusal?: string
+  /** The claim reaches the SPF list late, but the page opens the new ticket's own address. */
+  redirectOnly?: boolean
+  /** After the claim is confirmed, this many loads of the SPF list fail. */
+  listLoadsFail?: number
+  /** The Disputed Amount box keeps no value. */
+  amountStuck?: boolean
   wrongForm?: boolean
   /** The login the portal's left menu shows; the job's saved login (SYN-USER) unless set. "" = no menu. */
   signedInAs?: string
@@ -107,7 +117,7 @@ type PortalOptions = {
 
 /** A fake Partner Portal that answers the filer's scripts the way the live SPF pages did on 2026-12-08. */
 function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
-  type Form = { orderId: string; lineId: string; category: string; description: string; label: string[]; photos: string[]; video: string[]; declaration: boolean }
+  type Form = { orderId: string; lineId: string; category: string; description: string; amount: string; label: string[]; photos: string[]; video: string[]; declaration: boolean }
   const page = {
     url: "",
     relationship: Boolean(opts.relationship || opts.ticketRelationship),
@@ -127,6 +137,10 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     submittedForm: null as Form | null,
     navigations: [] as string[],
     loginReads: 0,
+    confirmOpen: false,
+    confirmPresses: 0,
+    listLoads: 0,
+    refused: "",
     lateReads: 0,
   }
   const max: Record<string, number> = { label: 1, photos: 10, video: 1 }
@@ -135,7 +149,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     ...(opts.existing === "list" ? [{ ticket: EXISTING_TICKET, orderId: ORDER, lineId: LINE }] : []),
     ...(opts.otherLineClaim ? [{ ticket: "10000003", orderId: ORDER, lineId: "11000000457" }] : []),
     // A new claim can reach the list only from a later search after Submit (`listedAfter`).
-    ...(page.submitted && !opts.unlisted && page.searchesAfterSubmit >= (opts.listedAfter || 0) ? [{ ticket: NEW_TICKET, orderId: ORDER, lineId: LINE }] : []),
+    ...(page.submitted && !opts.unlisted && !opts.redirectOnly && page.searchesAfterSubmit >= (opts.listedAfter || 0) ? [{ ticket: NEW_TICKET, orderId: ORDER, lineId: LINE }] : []),
   ]
   // Page chrome around every page; its notice must never be read as this return's eligibility.
   const chrome = "FBM/PPMP/MDirect\n\nPartner Portal\n\nHome\nOrders & Returns\nPayments\nSupport\nSYN notice: claim window closed for OR/SOR/JIT partners\n\nSYN-user\n\n"
@@ -175,13 +189,13 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
       return "OR/SOR/JIT\n\nPartner Portal\n\nPlease select a partner from admin page.\nSelect Relationship Type\nOR/SOR/JIT\n\nFBM/PPMP/MDirect\n\nDONE"
     }
     if (page.url === MYNTRA_SPF_URL) return listText()
-    if (page.form) return formText(page.form)
+    if (page.form) return formText(page.form) + (page.confirmOpen ? "\nConfirm Submission\nAre you sure you want to submit?" : "") + (page.refused ? `\nFailed to submit\n${page.refused}` : "")
     if (page.submitted) return `${chrome}${opts.confirmation ?? "SYN confirmation: SPF claim created successfully"}`
     return `${chrome}Business Growth Dashboard`
   }
   const ready = () => {
     const form = page.form
-    return Boolean(form && form.category && form.description && form.label.length === 1 && form.photos.length >= 4 && form.declaration)
+    return Boolean(form && form.category && form.description && form.label.length === 1 && form.photos.length >= 4 && form.declaration && (form.category !== "Partial Return" || form.amount))
   }
   const want = (script: string) => JSON.parse(script.match(/const want = ("(?:[^"\\]|\\.)*")/)?.[1] || '""') as string
 
@@ -191,6 +205,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     async send() { return {} },
     async navigate(url: string) {
       page.navigations.push(url)
+      if (url === MYNTRA_SPF_URL && page.confirmPresses && page.listLoads++ < (opts.listLoadsFail || 0)) throw new Error("SYN navigation timed out")
       page.url = url
       page.modal = false
       page.form = null
@@ -200,7 +215,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
       const id = url.match(/SPF\?type=new&id=(\d+)/)?.[1]
       if (id) {
         page.formsOpened++
-        page.form = { orderId: ORDER, lineId: id === RETURN_ID ? LINE : "11000000400", category: "", description: "", label: [], photos: [], video: [], declaration: false }
+        page.form = { orderId: ORDER, lineId: id === RETURN_ID ? LINE : "11000000400", category: "", description: "", amount: "", label: [], photos: [], video: [], declaration: false }
       }
     },
     async evaluate(script: string) {
@@ -220,6 +235,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
         const value = want(script)
         if (script.includes("aui-modal-modal")) return page.modal ? (page.modalValue = value) : ""
         if (script.includes("type here")) return page.form ? (page.form.description = value) : ""
+        if (script.includes("Disputed Amount")) return page.form?.category === "Partial Return" && !opts.amountStuck ? (page.form.amount = value) : ""
         return page.url === MYNTRA_SPF_URL ? (page.listValue = value) : ""
       }
       if (script.includes("my:search-list")) {
@@ -262,13 +278,26 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
         if (script.includes("if (true &&") && !opts.declarationStuck) page.form.declaration = true
         return page.form.declaration
       }
+      if (script.includes("my:field-value")) return script.includes("Disputed Amount") ? page.form?.amount || "" : page.form?.description || ""
       if (script.includes("my:submit-ready")) return ready()
       if (script.includes("my:submit-press")) {
         if (!ready()) return false
+        page.confirmOpen = !opts.confirmMissing
+        return true
+      }
+      if (script.includes("my:confirm-ready")) return page.confirmOpen
+      if (script.includes("my:confirm-press")) {
+        if (!page.confirmOpen) return false
+        page.confirmOpen = false
+        page.confirmPresses++
+        if (opts.refusal) {
+          page.refused = opts.refusal
+          return true
+        }
         page.submitted = true
         page.submittedForm = page.form
         page.form = null
-        page.url = "https://partners.myntrainfo.com/SPF?model=PPMP"
+        page.url = opts.unlisted || opts.confirmation ? "https://partners.myntrainfo.com/SPF?model=PPMP" : myntraSpfTicketUrl(NEW_TICKET)
         return true
       }
       if (script.includes("window.location.href")) return page.url
@@ -332,7 +361,8 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
     assert.ok(page.navigations.includes(`https://partners.myntrainfo.com/SPF?type=new&id=${RETURN_ID}`), "the form opens from the item's Apply Claim link")
     const form = page.form!
     assert.equal(form.category, "Wrong Returns-Received other seller's product")
-    assert.equal(form.description, DESCRIPTION, "the claim text exactly, with Windows line breaks normalised")
+    assert.match(form.description, new RegExp(`^Issue: Wrong Returns-Received other seller's product\\nOrder ID: ${ORDER}\\nOrder Line ID: ${LINE}\\n`), "the right ids, not the saved text's")
+    assert.match(form.description, /Evidence attached: 1 shipping label photo, 6 product and outer packing photos and 1 video$/)
     assert.deepEqual(form.label, ["SYN-label.jpg"])
     assert.deepEqual(form.photos, ["SYN-photo-1.jpg", "SYN-photo-2.jpg", "SYN-photo-3.jpg", "SYN-photo-4.jpg", "SYN-photo-5.jpg", "SYN-photo-6.jpg"])
     assert.deepEqual(form.video, ["SYN-unbox.mp4"])
@@ -345,7 +375,7 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
     const { result, page, checkpoints, myntra } = await run({}, makeJob("Myntra EJ", false), "submit")
     assert.equal(myntra.marketplaceName, "Myntra EJ")
     assert.equal(page.submitted, true)
-    assert.equal(page.submittedForm?.description, DESCRIPTION)
+    assert.match(page.submittedForm?.description || "", new RegExp(`Order ID: ${ORDER}\\nOrder Line ID: ${LINE}\\n`))
     assert.equal(result.stage, "completed")
     assert.equal(result.marketplaceClaimId, NEW_TICKET)
     assert.ok(checkpoints.indexOf("submitting_clicked") >= 0 && checkpoints.indexOf("submitting_clicked") < checkpoints.indexOf("ticket_extracted"))
@@ -477,6 +507,85 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
     assert.equal(result.marketplaceClaimId, NEW_TICKET)
   })
 
+  it("confirms Myntra's Confirm Submission box once, and a prepare run awaiting approval never opens it", async () => {
+    const sent = await run({}, makeJob("Myntra VB", true), "submit")
+    assert.equal(sent.result.stage, "completed")
+    assert.equal(sent.page.confirmPresses, 1)
+    const waiting = await run({}, makeJob("Myntra VB", true), "prepare")
+    assert.equal(waiting.result.stage, "prepared")
+    assert.equal(waiting.page.confirmOpen, false)
+    assert.equal(waiting.page.confirmPresses, 0)
+  })
+
+  it("files nothing and records no submit when the confirmation box does not open (claim 824, 2026-12-10)", async () => {
+    const { result, page, checkpoints } = await run({ confirmMissing: true }, makeJob("Myntra EJ", false), "submit")
+    assert.equal(result.checkpoint, "submit_confirm_missing")
+    assert.match(result.manualActionReason || "", /Nothing was submitted; retry this claim/)
+    assert.equal(page.submitted, false)
+    assert.equal(checkpoints.includes("submitting_clicked"), false)
+  })
+
+  it("quotes Myntra's own reason when it refuses the claim, never the form's small print", async () => {
+    const { result, page } = await run({ refusal: "SYN order is past its claim date" }, makeJob("Myntra VB", true), "submit")
+    assert.equal(result.checkpoint, "submit_refused")
+    assert.match(result.manualActionReason || "", /Myntra showed: "Failed to submit \| SYN order is past its claim date"/)
+    assert.equal(page.submitted, false)
+  })
+
+  it("takes the new ticket from the page Myntra opens when the SPF list is late or does not load", async () => {
+    const late = await run({ redirectOnly: true }, makeJob("Myntra VB", true), "submit")
+    assert.equal(late.result.marketplaceClaimId, NEW_TICKET)
+    const down = await run({ redirectOnly: true, listLoadsFail: 99 }, makeJob("Myntra VB", true), "submit")
+    assert.equal(down.result.marketplaceClaimId, NEW_TICKET, "a page that does not load never loses a raised ticket")
+    const blip = await run({ listLoadsFail: 1 }, makeJob("Myntra VB", true), "submit")
+    assert.equal(blip.result.marketplaceClaimId, NEW_TICKET)
+    const unknown = await run({ unlisted: true, listLoadsFail: 99 }, makeJob("Myntra VB", true), "submit")
+    assert.equal(unknown.result.checkpoint, "ticket_id_missing", "kept for a person, not a crash")
+  })
+
+  it("never records a ticket that Myntra names while refusing, and says when the list could not be read", async () => {
+    const named = await run({ refusal: "SYN a claim is already open for this order. Ticket Number: 10000088" }, makeJob("Myntra EJ", false), "submit")
+    assert.equal(named.result.checkpoint, "submit_refused")
+    assert.equal(named.result.marketplaceClaimId, undefined)
+    assert.match(named.result.manualActionReason || "", /10000088.*shows no ticket for it/)
+    const unread = await run({ refusal: "SYN service unavailable", listLoadsFail: 99 }, makeJob("Myntra EJ", false), "submit")
+    assert.match(unread.result.manualActionReason || "", /could not be read, so it is not known whether Myntra kept the claim/)
+  })
+
+  it("a retry after a Submit whose ticket never showed finds it by lookup and files nothing again", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-myntra-retry-"))
+    const opts: PortalOptions = { unlisted: true }
+    // One portal for both runs: the retry must find the first run's own claim.
+    const { browser, page } = fakePartnerPortal(tmpDir, opts)
+    const file = () => new MyntraAutomation(browser, makeJob("Myntra EJ", false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    try {
+      assert.equal((await file()).checkpoint, "ticket_id_missing")
+      assert.equal(page.submitted, true)
+      opts.unlisted = false
+      const retry = await file()
+      assert.equal(retry.checkpoint, "ticket_recovered")
+      assert.equal(retry.marketplaceClaimId, NEW_TICKET)
+      assert.equal(page.confirmPresses, 1, "the claim was sent once")
+      assert.equal(page.formsOpened, 1, "and the retry opened no second form")
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it("files a Partial Return with the order line's Disputed Amount, for both accounts", async () => {
+    for (const [account, amount, parts] of [["Myntra VB", "150", "SYN-Dupatta x1"], ["Myntra EJ", "350", "SYN-Top + Dupatta x1"], ["Myntra EJ", "700", "SYN-Top + Dupatta x2"]] as const) {
+      const job = makeJob(account, false, { marketplaceIssueCode: "missing_items", partialReturn: { amount, parts, problem: "" } })
+      const { result, page } = await run({}, job, "submit")
+      assert.equal(result.stage, "completed", `${account} ${parts}: ${result.manualActionReason}`)
+      assert.equal(page.submittedForm?.category, "Partial Return")
+      assert.equal(page.submittedForm?.amount, amount)
+      assert.ok(page.submittedForm?.description.includes(`Missing from the set: ${parts}\nDisputed amount: Rs ${amount}\n`))
+    }
+    const stuck = await run({ amountStuck: true }, makeJob("Myntra VB", false, { marketplaceIssueCode: "missing_items", partialReturn: { amount: "150", parts: "SYN-Dupatta x1", problem: "" } }), "submit")
+    assert.equal(stuck.result.checkpoint, "disputed_amount_not_taken")
+    assert.equal(stuck.page.submitted, false)
+  })
+
   it("falls back to the ticket Myntra names after Submit, and asks a person when there is none", async () => {
     const named = await run({ unlisted: true, confirmation: "Claim raised successfully. Ticket Number: 10000009" }, makeJob("Myntra EJ", false), "submit")
     assert.equal(named.result.marketplaceClaimId, "10000009")
@@ -489,7 +598,9 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
   it("stops before opening the portal for claims the form cannot take from this job", async () => {
     const cases: Array<[Partial<JobExecutionBundle["claim"]>, string, ((dir: string) => Map<string, string[]>)?]> = [
       [{ marketplaceIssueCode: "wrong_return_own_product" }, "issue_needs_details"],
-      [{ marketplaceIssueCode: "missing_items" }, "issue_needs_details"],
+      [{ marketplaceIssueCode: "missing_items" }, "disputed_amount_missing"],
+      [{ marketplaceIssueCode: "missing_items", partialReturn: { amount: "", parts: "SYN-Dupatta x1", problem: "SYN no amount is set for Dupatta." } }, "disputed_amount_missing"],
+      [{ marketplaceIssueCode: "missing_items", partialReturn: { amount: "0", parts: "SYN-Dupatta x1", problem: "" } }, "disputed_amount_missing"],
       [{ marketplaceIssueCode: "SYN-unknown" }, "issue_type_unmapped"],
       [{ subOrderId: "SYN-1" }, "order_ids_unclear"],
       [{}, "evidence_missing", (dir) => makeEvidenceSet(dir, 3)],

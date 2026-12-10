@@ -2,10 +2,12 @@ import path from "node:path"
 import fs from "node:fs"
 import {
   BaseMarketplaceAutomation,
+  newPageLines,
   type ClaimStatusCheckResult,
   type MarketplaceAutomationResult,
 } from "./base-automation.js"
 import { completePortalLogin, resolvePortalLoginUrl } from "../portal-login.js"
+import type { JobExecutionBundle } from "../agent-client.js"
 import { logger } from "../logger.js"
 import { panelKeyForMarketplace } from "../panel-queue.js"
 import { exactValueScript } from "./flipkart.js"
@@ -37,12 +39,14 @@ export function resolveMyntraIssueLabel(issueCode: string): string | null {
 
 /**
  * Categories whose form asks for a value the job does not carry (live 2026-12-08): "Wrong Returns-Received own
- * product" adds "Physical Recieved Sku *" and "Partial Return" adds "Disputed Amount *". A person files these.
+ * product" adds "Physical Recieved Sku *". A person files these.
  */
 export const MYNTRA_LABELS_NEEDING_DETAILS: Record<string, string> = {
   "Wrong Returns-Received own product": "the SKU that was physically received (Physical Received Sku)",
-  "Partial Return": "the disputed amount",
 }
+
+/** "Partial Return" adds "Disputed Amount *", filled with the amount the server resolved for this order line. */
+export const MYNTRA_PARTIAL_RETURN = "Partial Return"
 
 /** Phrases in the Create New SPF Claim search's answer that rule a return out ("No valid orders found" seen live). */
 const MYNTRA_EARLY_BLOCKERS = [
@@ -87,6 +91,7 @@ export const MYNTRA_UPLOADS = {
 // The SPF list's search box; the Create New SPF Claim box has the same placeholder inside `.aui-modal-modal`.
 const LIST_SEARCH_INPUT = 'input[placeholder="Type"]'
 const MODAL_SEARCH_INPUT = '.aui-modal-modal input[placeholder="Type"]'
+const AMOUNT_INPUT = 'input[placeholder="Disputed Amount"]'
 const DESCRIPTION_INPUT = 'textarea[placeholder="type here"]'
 const MODAL_TEXT_SCRIPT = `/*my:modal-text*/(() => { const m = document.querySelector('.aui-modal-modal'); return m ? m.innerText : '' })()`
 
@@ -138,13 +143,28 @@ export function myntraOversizeFile(
   return null
 }
 
-/** The claim's stored description (verbatim from the app), else a plain one. The live box has no length limit. */
+/**
+ * Myntra's Additional Info, built only from what the job records, so it names the right Order ID and Order Line ID and
+ * never states a fact nobody recorded (the saved claim text calls the Order Line ID "Order ID"). Left out on purpose:
+ * claim.remarks, which is internal and collects the automation's own stop reasons, and claim.sku, which is the parcel's
+ * first item and can be another order line's.
+ */
 export function buildMyntraDescription(
-  claim: { claimDescription: string; claimContent: string; orderNumber: string; subOrderId: string; trackingId: string },
+  claim: Pick<JobExecutionBundle["claim"], "orderNumber" | "subOrderId" | "trackingId" | "partialReturn">,
   issueLabel: string,
+  evidence: Pick<MyntraEvidence, "photos" | "video">,
 ): string {
-  return (claim.claimDescription || claim.claimContent || "").replace(/\r\n?/g, "\n").trim() ||
-    `Order ID: ${claim.orderNumber}\nOrder Line ID: ${claim.subOrderId}\nReturn Tracking ID: ${claim.trackingId || "NA"}\nIssue: ${issueLabel}\n\nPlease review the attached shipping label, photos and video and approve the SPF claim.`
+  const partial = issueLabel === MYNTRA_PARTIAL_RETURN ? claim.partialReturn : undefined
+  const lines: Array<[string, string | undefined]> = [
+    ["Issue", issueLabel],
+    ["Missing from the set", partial?.parts],
+    ["Disputed amount", partial && `Rs ${partial.amount}`],
+    ["Order ID", claim.orderNumber],
+    ["Order Line ID", claim.subOrderId],
+    ["Return Tracking ID", claim.trackingId],
+    ["Evidence attached", `1 shipping label photo, ${evidence.photos.length} product and outer packing photos${evidence.video ? " and 1 video" : ""}`],
+  ]
+  return lines.map(([name, value]) => [name, String(value || "").replace(/\s+/g, " ").trim()]).filter(([, value]) => value).map(([name, value]) => `${name}: ${value}`).join("\n")
 }
 
 export type MyntraClaimRow = { ticket: string | null; orderId: string; lineId: string; canApply: boolean }
@@ -304,6 +324,21 @@ export function myntraSubmitScript(press: boolean): string {
 }
 
 /**
+ * Submit only opens Myntra's "Confirm Submission" box ("Are you sure you want to submit?"); the claim is sent by that
+ * box's own Submit (read from the page's code 2026-12-10, after claim 824's first Submit filed nothing). Whether the
+ * box is ready, or presses it.
+ */
+export function myntraConfirmSubmitScript(press: boolean): string {
+  return `/*my:confirm-${press ? "press" : "ready"}*/(() => {
+    const box = Array.from(document.querySelectorAll('.aui-modal-modal')).find((m) => (m.textContent || '').includes('Confirm Submission'));
+    const button = box && Array.from(box.querySelectorAll('button')).find((b) => b.id !== 'btn' && (b.textContent || '').trim() === 'Submit' && !b.disabled);
+    if (!button) return false;
+    ${press ? "button.click();" : ""}
+    return true;
+  })()`
+}
+
+/**
  * The login the Partner Portal shows in its left menu (live 2026-12-09 on the SPF list and the dashboard, once the
  * Relationship Type is chosen); "" when the menu is not there. Myntra VB and EJ share the portal and differ only here.
  */
@@ -348,6 +383,10 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     }
     const needs = MYNTRA_LABELS_NEEDING_DETAILS[issueLabel]
     if (needs) return manual("issue_needs_details", `Myntra's "${issueLabel}" claim asks for ${needs}, which this claim does not carry. File it by hand.`)
+    const amount = issueLabel === MYNTRA_PARTIAL_RETURN ? (claim.partialReturn?.amount || "").trim() : ""
+    if (issueLabel === MYNTRA_PARTIAL_RETURN && !(/^\d+(\.\d{1,2})?$/.test(amount) && Number(amount) > 0)) {
+      return manual("disputed_amount_missing", `Myntra's "Partial Return" claim needs a Disputed Amount: ${claim.partialReturn?.problem || "the server sent none for this order line."} File it by hand, or fix this and retry.`)
+    }
     const orderId = (claim.orderNumber || "").trim()
     const lineId = (claim.subOrderId || "").trim()
     if (!/^\d{12}$/.test(orderId) || !/^\d{11}$/.test(lineId)) {
@@ -460,8 +499,12 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
       return this.stop("issue_type_missing", `Myntra's Issue Category list did not take "${issueLabel}". Choose it by hand.`)
     }
 
+    if (amount && (await this.browser.evaluate<string>(exactValueScript(AMOUNT_INPUT, amount)).catch(() => "")) !== amount) {
+      return this.stop("disputed_amount_not_taken", `Myntra's Disputed Amount box did not take ${amount}. Fill it by hand.`)
+    }
+
     // Step 4: the description (set exactly and read back), the label, the photos one at a time, the video, the declaration.
-    const description = buildMyntraDescription(claim, issueLabel)
+    const description = buildMyntraDescription(claim, issueLabel, evidence)
     const typed = await this.browser.evaluate<string>(exactValueScript(DESCRIPTION_INPUT, description)).catch(() => "")
     if (typed.replace(/\r\n/g, "\n") !== description) return this.stop("description_not_taken", "Myntra's Additional Info box did not take the claim text.")
     const deadline = Date.now() + MYNTRA_UPLOAD_BUDGET_MS
@@ -475,10 +518,16 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     if (!(await this.browser.evaluate<boolean>(declarationScript(false)).catch(() => false))) {
       return this.stop("declaration_not_ticked", "Myntra's declaration (\"I confirm that the information & evidences ... is true\") could not be ticked. Check the form in the open browser.")
     }
+    // The uploads redraw the form, so what will be submitted is read once more, whole.
+    const value = (selector: string) => this.browser.evaluate<string>(`/*my:field-value*/(() => { const e = document.querySelector(${JSON.stringify(selector)}); return e ? e.value : '' })()`).catch(() => "")
+    if ((await this.browser.evaluate<string>(myntraSelectScript("value")).catch(() => "")) !== issueLabel ||
+      (amount && (await value(AMOUNT_INPUT)) !== amount) || (await value(DESCRIPTION_INPUT)).replace(/\r\n/g, "\n") !== description) {
+      return this.stop("form_changed", "Myntra's form no longer shows the category, amount or text this claim filled in. Nothing was submitted; retry this claim.")
+    }
     if (!(await this.browser.evaluate<boolean>(myntraSubmitScript(false)).catch(() => false))) {
       return this.stop("submit_disabled", "Myntra's Submit button stayed disabled after the form was filled. Check the form in the open browser.")
     }
-    await this.reportCheckpoint("details_filled", `Filled the ${this.marketplaceName} SPF claim: ${issueLabel}, 1 label, ${evidence.photos.length} photos${evidence.video ? " and the video" : ""}.`)
+    await this.reportCheckpoint("details_filled", `Filled the ${this.marketplaceName} SPF claim: ${issueLabel}${amount ? ` (Disputed Amount ${amount})` : ""}, 1 label, ${evidence.photos.length} photos${evidence.video ? " and the video" : ""}.`)
 
     const prepScreenshot = path.join(this.workDir, `prepared-myntra-${this.job.jobId}.png`)
     await this.browser.captureScreenshot(prepScreenshot)
@@ -487,58 +536,77 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
       return { success: true, stage: "prepared", screenshotPath: prepScreenshot, checkpoint: "details_filled" }
     }
 
-    // Step 5: Submission. The server records "submitting_clicked" before Submit is pressed: if this run stops
-    // after the click, the claim goes to a person instead of being filed a second time. No record, no click.
+    // Step 5: Submission. Submit opens Myntra's confirmation box, which files nothing by itself.
+    const notSubmitted = (checkpoint: string, reason: string) => this.stop(checkpoint, `${reason} Nothing was submitted; retry this claim.`)
+    if (!(await this.browser.evaluate<boolean>(myntraSubmitScript(true)).catch(() => false))) {
+      return notSubmitted("submit_button_missing", `${this.marketplaceName} showed no Submit button to press.`)
+    }
+    let confirmReady = false
+    for (let i = 0; i < 10 && !confirmReady; i++) {
+      await this.delay(500)
+      confirmReady = await this.browser.evaluate<boolean>(myntraConfirmSubmitScript(false)).catch(() => false)
+    }
+    if (!confirmReady) return notSubmitted("submit_confirm_missing", `${this.marketplaceName}'s "Confirm Submission" box did not open.`)
     const before = await this.pageText()
-    // An approved claim already holds the server's "submitting" lease, which the server sends to a person if the run
-    // stops, so only an auto-submit run (no approval) must have this record before it may press Submit.
+    // The server records "submitting_clicked" before the claim is sent: if this run stops after it, the claim goes to a
+    // person instead of being filed a second time. No record, no press. An approved claim already holds the server's
+    // "submitting" lease, which the server sends to a person if the run stops, so only an auto-submit run needs it.
     const submitRecorded = await this.reportCheckpoint("submitting_clicked", `Pressing Submit on the ${this.marketplaceName} SPF form; a retry must not file it again.`)
     if (action !== "submit" && !submitRecorded) {
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: prepScreenshot,
-        checkpoint: "submit_not_recorded",
-        manualActionReason: "The server did not confirm the submit step, so Submit was not pressed. Retry this claim.",
-      }
+      return { ...manual("submit_not_recorded", "The server did not confirm the submit step, so Submit was not pressed. Retry this claim."), screenshotPath: prepScreenshot }
     }
     logger.info(`Submitting ${this.marketplaceName} SPF claim (Job #${this.job.jobId})...`)
-    if (!(await this.browser.evaluate<boolean>(myntraSubmitScript(true)).catch(() => false))) {
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: prepScreenshot,
-        checkpoint: "submit_button_missing",
-        manualActionReason: `${this.marketplaceName} showed no Submit button to press. Check the form in the open browser.`,
-      }
+    // false: the box was gone. A read that failed may still have pressed it, so only Myntra's list can tell.
+    if ((await this.browser.evaluate<boolean>(myntraConfirmSubmitScript(true)).catch(() => null)) === false) {
+      return notSubmitted("submit_confirm_missing", `${this.marketplaceName}'s "Confirm Submission" box closed before it was confirmed.`)
     }
-    await this.delay(4000)
+
+    // Myntra says "Claim submitted successfully, redirecting..." and 5 s later opens /SPF?ticketId=<the new ticket>, or
+    // shows "Failed to submit" with its reason. What it added to the page is kept for the record.
+    const said = new Set<string>()
+    let urlTicket = ""
+    let refused = false
+    for (let i = 0; i < 60 && !urlTicket && !refused; i++) {
+      await this.delay(1000)
+      urlTicket = (await this.browser.evaluate<string>(`window.location.href`).catch(() => "")).match(/[?&]ticketId=(\d{7,8})(?!\d)/)?.[1] || ""
+      const text = await this.pageText()
+      if (!urlTicket) for (const line of newPageLines(before, text)) said.add(line)
+      refused = /Failed to submit/i.test(text)
+    }
+    // In the job log at once: a run that stops while reading the list must not lose the ticket Myntra opened.
+    if (urlTicket) await this.reportCheckpoint("ticket_extracted", `Myntra opened ticket ${urlTicket} after Submit; reading it back from the SPF list.`)
+    const quote = [...said].filter((line) => !/^Submitting/i.test(line)).join(" | ").slice(0, 300)
     const confScreenshot = path.join(this.workDir, `submitted-myntra-${this.job.jobId}.png`)
     await this.browser.captureScreenshot(confScreenshot)
-    const postText = await this.pageText()
-    // Not seen live yet: the first trial records Myntra's own answer to Submit in the job log.
-    const said = postText.split("\n").find((line) => /ticket|success|submitted|raised|error/i.test(line))?.trim().slice(0, 200) || ""
 
-    // The SPF list had no row for this item before Submit, so the row it shows now is the new claim. A new claim can
-    // take a few seconds to reach the list: up to three reads, 10 s apart. The page's own message is the fallback.
+    // The list had no row for this item before Submit, so the row it shows now is the new claim: up to three reads,
+    // 10 s apart (one after a refusal, in case Myntra kept the claim anyway). The redirect's ticket is the fallback.
     let ticket: string | null = null
-    for (let attempt = 0; attempt < 3 && !ticket; attempt++) {
+    let listRead = false
+    for (let attempt = 0; attempt < (refused ? 1 : 3) && !ticket; attempt++) {
       if (attempt) await this.delay(10000)
-      const after = await this.searchSpfList(orderId)
-      ticket = after && after !== "no_page" && after.found === "rows" ? after.rows.find((r) => r.lineId === lineId)?.ticket || null : null
+      // A page that does not load is one failed read here, never the end of the run: the claim may be filed.
+      const after = await this.searchSpfList(orderId).catch(() => "no_page" as const)
+      if (!after || after === "no_page") continue
+      listRead = true
+      ticket = after.found === "rows" ? after.rows.find((r) => r.lineId === lineId)?.ticket || null : null
     }
-    ticket = ticket || extractMyntraTicketId(postText, before)
+    // A ticket named in a refusal is another claim's: this item's own would be on the list.
+    ticket = ticket || urlTicket || (refused ? null : extractMyntraTicketId([...said].join("\n"), before))
+    const showed = quote ? ` (Myntra showed: "${quote}")` : ""
     if (ticket) {
       logger.info(`${this.marketplaceName} SPF claim submitted. Ticket Number: ${ticket}`)
-      await this.reportCheckpoint("ticket_extracted", `Ticket raised: ${ticket}${said ? ` (Myntra showed: "${said}")` : ""}`)
+      await this.reportCheckpoint("ticket_extracted", `Ticket raised: ${ticket}${showed}`)
       return { success: true, stage: "completed", marketplaceClaimId: ticket, screenshotPath: confScreenshot, checkpoint: "ticket_extracted" }
     }
+    const item = `order ${orderId}, item ${lineId}`
     return {
-      success: false,
-      stage: "manual_intervention_required",
+      ...(refused
+        ? manual("submit_refused", `Myntra refused the claim for ${item}${showed}${listRead
+          ? ", and its SPF list shows no ticket for it. Fix what Myntra names, then retry."
+          : ", and its SPF list could not be read, so it is not known whether Myntra kept the claim. Search the order on the SPF page before filing it by hand; a retry looks there first."}`)
+        : manual("ticket_id_missing", `Submit was confirmed for ${item}, but its Ticket Number was not found on the SPF list${showed}. Search the order on the SPF page and record the ticket before filing it again; a retry looks there first.`)),
       screenshotPath: confScreenshot,
-      checkpoint: "ticket_id_missing",
-      manualActionReason: `Submit was pressed for order ${orderId}, item ${lineId}, but its Ticket Number was not found on the SPF list${said ? ` (Myntra showed: "${said}")` : ""}. Search the order on the SPF page and record the ticket before filing it again.`,
     }
   }
 
