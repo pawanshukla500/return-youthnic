@@ -102,14 +102,15 @@ function leaseExpired(job: AutomationJob, now: number): boolean {
   return jobMatchesFilter(job, "active") && Boolean(job.leaseExpiresAt) && new Date(job.leaseExpiresAt as string).getTime() <= now
 }
 
-function AgentCard({ agent, now, active }: { agent: AutomationAgent; now: number; active?: boolean }) {
+function AgentCard({ agent, now, active, primary }: { agent: AutomationAgent; now: number; active?: boolean; primary?: boolean }) {
   const info = agent.currentTaskInfo || {}
   const state = agentState(agent)
   return (
-    <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 14, background: state.label === "Offline" ? "#fff" : "#f0fdf4", display: "grid", gap: 6 }}>
+    <div style={{ border: primary ? "2px solid var(--blue)" : "1px solid var(--border)", borderRadius: 8, padding: 14, background: state.label === "Offline" ? "#fff" : "#f0fdf4", display: "grid", gap: 6 }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
         <strong>{agent.agentName}</strong>
         <span style={{ display: "flex", gap: 6 }}>
+          {primary && <span className="badge" style={{ background: "var(--blue)", color: "#fff" }}>Primary agent</span>}
           {active && <span className="badge" style={{ background: "var(--green)", color: "#fff" }}>Active PC</span>}
           <Badge tone={state.tone}>{state.label}</Badge>
         </span>
@@ -240,6 +241,16 @@ export function DesktopAutomationTab() {
   const oneActive = agents.filter((agent) => agent.active).length === 1
   const recentAgents = agents.filter((agent) => agent.status !== "offline" || now - new Date(agent.lastHeartbeatAt).getTime() < STALE_AGENT_MS)
   const staleAgents = agents.filter((agent) => !recentAgents.includes(agent))
+  // One PC is the primary agent: the single active filer when the server has picked one, else the most
+  // recently seen PC that is not offline (the server lists newest first). Every other PC folds away
+  // below it, so a second registration never sits beside the warehouse PC as an equal card.
+  const primaryAgent =
+    (oneActive ? agents.find((agent) => agent.active) : undefined) ??
+    recentAgents.find((agent) => agent.status !== "offline") ??
+    recentAgents[0] ??
+    staleAgents[0]
+  const otherRecentAgents = recentAgents.filter((agent) => agent !== primaryAgent)
+  const otherStaleAgents = staleAgents.filter((agent) => agent !== primaryAgent)
   const tickets = followUps?.active ?? 0
 
   return (
@@ -276,16 +287,24 @@ export function DesktopAutomationTab() {
             </div>
           ) : (
             <>
-              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 16 }}>
-                {recentAgents.map((agent) => <AgentCard key={agent.id} agent={agent} now={now} active={agent.active && oneActive} />)}
-              </div>
-              {staleAgents.length > 0 && (
+              {primaryAgent && <AgentCard agent={primaryAgent} now={now} active={primaryAgent.active && oneActive} primary />}
+              {otherRecentAgents.length > 0 && (
                 <details>
                   <summary style={{ cursor: "pointer", color: "var(--muted)", fontSize: 13 }}>
-                    {staleAgents.length} PC{staleAgents.length === 1 ? "" : "s"} offline for more than 7 days
+                    {otherRecentAgents.length} other PC{otherRecentAgents.length === 1 ? "" : "s"} — {oneActive ? "only the primary agent files claims" : "the primary agent is the card above"}
                   </summary>
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 16, marginTop: 12 }}>
-                    {staleAgents.map((agent) => <AgentCard key={agent.id} agent={agent} now={now} active={agent.active && oneActive} />)}
+                    {otherRecentAgents.map((agent) => <AgentCard key={agent.id} agent={agent} now={now} active={agent.active && oneActive} />)}
+                  </div>
+                </details>
+              )}
+              {otherStaleAgents.length > 0 && (
+                <details>
+                  <summary style={{ cursor: "pointer", color: "var(--muted)", fontSize: 13 }}>
+                    {otherStaleAgents.length} PC{otherStaleAgents.length === 1 ? "" : "s"} offline for more than 7 days
+                  </summary>
+                  <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 16, marginTop: 12 }}>
+                    {otherStaleAgents.map((agent) => <AgentCard key={agent.id} agent={agent} now={now} active={agent.active && oneActive} />)}
                   </div>
                 </details>
               )}
