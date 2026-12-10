@@ -18,7 +18,8 @@ import { after, describe, it } from "node:test"
 import { Window } from "happy-dom"
 import type { JobExecutionBundle } from "./src/agent-client.ts"
 import { resolveBrowserAdapterKind, type SupplierBrowserApi } from "./src/browser-adapter.ts"
-import { MEESHO_AFTER_SUBMIT_SCRIPT, MeeshoAutomation, meeshoFilingDescription, meeshoNewPageLines, meeshoTicketSearchScript } from "./src/marketplaces/meesho.ts"
+import { MEESHO_AFTER_SUBMIT_SCRIPT, MeeshoAutomation, meeshoFilingDescription, meeshoTicketSearchScript } from "./src/marketplaces/meesho.ts"
+import { newPageLines } from "./src/marketplaces/base-automation.ts"
 import {
   clearPanelHold,
   getPanelStatuses,
@@ -924,11 +925,11 @@ describe("Meesho end-to-end claim automation flow", () => {
     const chrome = '<div class="SYN-hdr"><div>SYN-tulipprints</div><div>Notices (1)</div><div>Support</div></div><div class="SYN-side"><div>Home</div><div>Manage Business</div><div>Orders</div></div>'
     document.body.innerHTML = `${chrome}<div class="SYN-page"><form><div>Packet ID*</div><input><div><button>Submit</button></div></form></div>`
     const before = document.body.innerText
-    assert.deepEqual(meeshoNewPageLines(before, document.body.innerText), [], "nothing new before Meesho answers")
+    assert.deepEqual(newPageLines(before, document.body.innerText), [], "nothing new before Meesho answers")
     document.querySelector("form")!.remove()
     document.body.insertAdjacentHTML("beforeend", '<div class="MuiSnackbar-root" role="alert"><svg></svg><div>SYN-RTO claims need a scanned packet barcode.</div></div>')
-    assert.deepEqual(meeshoNewPageLines(before, document.body.innerText), ["SYN-RTO claims need a scanned packet barcode."])
-    assert.equal(meeshoNewPageLines("", "x".repeat(500))[0].length, 200, "each line is bounded")
+    assert.deepEqual(newPageLines(before, document.body.innerText), ["SYN-RTO claims need a scanned packet barcode."])
+    assert.equal(newPageLines("", "x".repeat(500))[0].length, 200, "each line is bounded")
   })
 
   it("quotes only Meesho's alert when the page could not be read before Submit, never the header and menu", async (t) => {

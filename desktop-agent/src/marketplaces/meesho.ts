@@ -1,7 +1,8 @@
 import fs from "node:fs"
 import path from "node:path"
 import type { JobExecutionBundle } from "../agent-client.js"
-import { BaseMarketplaceAutomation, type ClaimStatusCheckResult, type MarketplaceAutomationResult } from "./base-automation.js"
+import {
+  newPageLines, BaseMarketplaceAutomation, type ClaimStatusCheckResult, type MarketplaceAutomationResult } from "./base-automation.js"
 import { completePortalLogin, isPortalLoggedIn, resolvePortalLoginUrl } from "../portal-login.js"
 import { agentDataDir } from "../paths.js"
 import { proposeSelectorFallback, type VisibleDomCandidate } from "../ai-center-assist.js"
@@ -496,16 +497,6 @@ export const MEESHO_AFTER_SUBMIT_SCRIPT = `
           alerts: Array.from(document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="dialog"], [role="status"]')).map((el) => el.innerText || '').join('\\n')
         })
       `
-
-/**
- * Lines of the page after Submit that were not on it just before: Meesho's toast, dialog or field message, never the
- * panel's header and side menu, which both reads share. Each line at most 200 characters.
- */
-export function meeshoNewPageLines(before: string, after: string): string[] {
-  const clean = (line: string) => line.replace(/\s+/g, " ").trim()
-  const seen = new Set(String(before || "").split("\n").map(clean))
-  return String(after || "").split("\n").map(clean).filter((line) => line && !seen.has(line)).map((line) => line.slice(0, 200))
-}
 
 /**
  * Extracts a newly created numeric Meesho ticket ID (9-15 digits) from either
@@ -1206,9 +1197,9 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       // A ticket list names other sub orders' tickets: only a /ticket/<id> address is read there, the search finds ours.
       extractedTicketId = extractTicketIdFromConfirmation(confirmation.href, confirmation.cells ? "" : confirmation.text, known)
       // A failed read (empty text) never overwrites what an earlier read caught.
-      for (const line of meeshoNewPageLines(pageBefore, confirmation.alerts || "")) alertLines.add(line)
+      for (const line of newPageLines(pageBefore, confirmation.alerts || "")) alertLines.add(line)
       // Without a before-Submit read every line looks new (the header and menu again): then only the alerts are quoted.
-      if (pageBefore && !confirmation.cells) for (const line of meeshoNewPageLines(pageBefore, confirmation.text)) afterSubmitLines.add(line)
+      if (pageBefore && !confirmation.cells) for (const line of newPageLines(pageBefore, confirmation.text)) afterSubmitLines.add(line)
       if (!extractedTicketId) await this.delay(1000)
     }
     const afterSubmitPage = [...new Set([...alertLines, ...afterSubmitLines])].join(" | ").slice(0, 400)

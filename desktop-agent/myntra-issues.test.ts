@@ -11,6 +11,7 @@ import {
   detectMyntraEarlyBlocker,
   extractMyntraTicketId,
   myntraAccountMismatch,
+  myntraConfirmSubmitScript,
   myntraOversizeFile,
   myntraVideoWaitTries,
   myntraSearchClickScript,
@@ -145,10 +146,29 @@ describe("Myntra evidence", () => {
     assert.match(String(myntraOversizeFile(evidence, (f) => (f.endsWith(".mp4") ? mb(201) : 0))), /at most 200 MB/)
   })
 
-  it("keeps the app's claim text, with Windows line breaks normalised", () => {
-    const claim = { claimDescription: "SYN line 1\r\nSYN line 2", claimContent: "", orderNumber: "100000000123", subOrderId: "11000000456", trackingId: "SYN-T" }
-    assert.equal(buildMyntraDescription(claim, "Damaged Returns"), "SYN line 1\nSYN line 2")
-    assert.match(buildMyntraDescription({ ...claim, claimDescription: "" }, "Damaged Returns"), /Order Line ID: 11000000456\n.*\nIssue: Damaged Returns/)
+  it("builds Additional Info from the job's facts, with the Order ID and the Order Line ID under their own names", () => {
+    const claim = { orderNumber: "100000000123", subOrderId: "11000000456", trackingId: "SYN-MYER1", sku: "SYN-OTHER-LINE", remarks: "SYN internal\nManual action required: SYN reason" }
+    const photos = ["a", "b", "c", "d"]
+    assert.equal(
+      buildMyntraDescription(claim, "Damaged Returns", { photos, video: "v" }),
+      "Issue: Damaged Returns\nOrder ID: 100000000123\nOrder Line ID: 11000000456\nReturn Tracking ID: SYN-MYER1\nEvidence attached: 1 shipping label photo, 4 product and outer packing photos and 1 video",
+    )
+    const partial = buildMyntraDescription({ ...claim, trackingId: "", partialReturn: { amount: "350", parts: "SYN-Top + Dupatta x1", problem: "" } }, "Partial Return", { photos, video: null })
+    assert.equal(partial, "Issue: Partial Return\nMissing from the set: SYN-Top + Dupatta x1\nDisputed amount: Rs 350\nOrder ID: 100000000123\nOrder Line ID: 11000000456\nEvidence attached: 1 shipping label photo, 4 product and outer packing photos")
+  })
+
+  it("presses Submit inside Myntra's Confirm Submission box, never the form's own Submit or another box", () => {
+    const form = '<button id="btn">Submit</button>'
+    const box = '<div class="aui-modal-modal"><h1>Confirm Submission</h1><h3>Are you sure you want to submit?</h3><div class="aui-modal-actions"><button>Submit</button><button>Cancel</button></div></div>'
+    assert.equal(page(form).run(myntraConfirmSubmitScript(true)), false, "no box: nothing to confirm")
+    assert.equal(page(`${form}<div class="aui-modal-modal"><h1>Example</h1><button>Submit</button></div>`).run(myntraConfirmSubmitScript(false)), false)
+    const p = page(form + box)
+    const clicked: string[] = []
+    p.document.querySelectorAll("button").forEach((b) => b.addEventListener("click", () => clicked.push(b.closest(".aui-modal-modal") ? `box ${b.textContent}` : "form")))
+    assert.equal(p.run(myntraConfirmSubmitScript(false)), true)
+    assert.deepEqual(clicked, [], "a check presses nothing")
+    assert.equal(p.run(myntraConfirmSubmitScript(true)), true)
+    assert.deepEqual(clicked, ["box Submit"])
   })
 
   it("the server seed's partners.myntra.com address opens the Partner Portal", () => {

@@ -44,6 +44,16 @@ export type ClaimStatusCheckResult =
       incidentChecked?: boolean
     }
 
+/**
+ * Lines of the page after Submit that were not on it just before: the portal's toast, dialog or field message, never the
+ * header and side menu, which both reads share. Each line at most 200 characters.
+ */
+export function newPageLines(before: string, after: string): string[] {
+  const clean = (line: string) => line.replace(/\s+/g, " ").trim()
+  const seen = new Set(String(before || "").split("\n").map(clean))
+  return String(after || "").split("\n").map(clean).filter((line) => line && !seen.has(line)).map((line) => line.slice(0, 200))
+}
+
 export abstract class BaseMarketplaceAutomation {
   abstract readonly marketplaceName: string
   private progressReporter?: (checkpoint: string, message?: string) => Promise<void>
