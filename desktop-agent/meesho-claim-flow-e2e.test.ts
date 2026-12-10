@@ -18,7 +18,7 @@ import { after, describe, it } from "node:test"
 import { Window } from "happy-dom"
 import type { JobExecutionBundle } from "./src/agent-client.ts"
 import { resolveBrowserAdapterKind, type SupplierBrowserApi } from "./src/browser-adapter.ts"
-import { MeeshoAutomation, meeshoFilingDescription, meeshoNewPageLines, meeshoTicketSearchScript } from "./src/marketplaces/meesho.ts"
+import { MEESHO_AFTER_SUBMIT_SCRIPT, MeeshoAutomation, meeshoFilingDescription, meeshoNewPageLines, meeshoTicketSearchScript } from "./src/marketplaces/meesho.ts"
 import {
   clearPanelHold,
   getPanelStatuses,
@@ -928,6 +928,17 @@ describe("Meesho end-to-end claim automation flow", () => {
     document.body.insertAdjacentHTML("beforeend", '<div class="MuiSnackbar-root" role="alert"><svg></svg><div>SYN-RTO claims need a scanned packet barcode.</div></div>')
     assert.deepEqual(meeshoNewPageLines(before, document.body.innerText), ["SYN-RTO claims need a scanned packet barcode."])
     assert.equal(meeshoNewPageLines("", "x".repeat(500))[0].length, 200, "each line is bounded")
+  })
+
+  it("the after-Submit read is valid JavaScript on a real page and returns every alert and dialog, one per line", () => {
+    const window = new Window({ url: "https://supplier.meesho.com/panel/v3/new/experience/SYN/support/1/139/create" })
+    window.document.body.innerHTML = `<p>SYN page</p><div role="alert">SYN-RTO claims need a scanned packet barcode.</div>
+      <div role="dialog">SYN-dialog text</div><table><tr><td>SYN-a</td><td>SYN-b</td></tr></table>`
+    const read = (window as unknown as { eval(code: string): { href: string; text: string; cells: number; alerts: string } }).eval(MEESHO_AFTER_SUBMIT_SCRIPT)
+    assert.equal(read.alerts, "SYN-RTO claims need a scanned packet barcode.\nSYN-dialog text")
+    assert.equal(read.cells, 2)
+    assert.match(read.href, /\/support\/1\/139\/create$/)
+    assert.match(read.text, /SYN page/)
   })
 
   it("never takes a ticket ID from a ticket list shown after Submit, which names other sub orders' tickets, as a table or as cards", async (t) => {

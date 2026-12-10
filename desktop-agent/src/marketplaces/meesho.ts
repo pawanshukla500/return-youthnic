@@ -487,6 +487,16 @@ export function meeshoSubmitClickScript(): string {
   })()`
 }
 
+/** One read of the page after Submit: its address, text, ticket-list cells, and alert/dialog/status text (Meesho's answer). */
+export const MEESHO_AFTER_SUBMIT_SCRIPT = `
+        ({
+          href: window.location.href || '',
+          text: (document.body && document.body.innerText) || '',
+          cells: document.querySelectorAll('td').length,
+          alerts: Array.from(document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="dialog"], [role="status"]')).map((el) => el.innerText || '').join('\\n')
+        })
+      `
+
 /**
  * Lines of the page after Submit that were not on it just before: Meesho's toast, dialog or field message, never the
  * panel's header and side menu, which both reads share. Each line at most 200 characters.
@@ -1191,14 +1201,8 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     const afterSubmitLines = new Set<string>()
     const started = Date.now()
     while (!extractedTicketId && Date.now() - started < 16000) {
-      const confirmation = await this.browser.evaluate<{ href: string; text: string; cells?: number; alerts?: string }>(`
-        ({
-          href: window.location.href || '',
-          text: (document.body && document.body.innerText) || '',
-          cells: document.querySelectorAll('td').length,
-          alerts: Array.from(document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="dialog"], [role="status"]')).map((el) => el.innerText || '').join('\n')
-        })
-      `).catch(() => ({ href: "", text: "", cells: 0, alerts: "" }))
+      const confirmation = await this.browser.evaluate<{ href: string; text: string; cells?: number; alerts?: string }>(MEESHO_AFTER_SUBMIT_SCRIPT)
+        .catch(() => ({ href: "", text: "", cells: 0, alerts: "" }))
       // A ticket list names other sub orders' tickets: only a /ticket/<id> address is read there, the search finds ours.
       extractedTicketId = extractTicketIdFromConfirmation(confirmation.href, confirmation.cells ? "" : confirmation.text, known)
       // A failed read (empty text) never overwrites what an earlier read caught.
