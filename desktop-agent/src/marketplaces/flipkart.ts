@@ -267,11 +267,11 @@ export function flipkartClaimQuantity(affected: number | undefined, eligibleQty:
 }
 
 /**
- * Whether the claim must wait for a person because Flipkart's OBD Remarks for this return are blank. A blank remark
- * counts as "no issue recorded at OBD" (the scan's existing NoIssues rule), so the claim is reviewed before filing.
- * Servers before 1.3.47 send no OBD fields, and a scan the OBD rule does not cover says "not_applicable".
+ * Whether Flipkart's OBD Remarks for an OBD-checked issue are blank ("no issue recorded at Open Box Delivery"). The
+ * claim is filed anyway (owner, 2026-12-09: a capture marked "no issue" by mistake must still be filed) and the job
+ * log says so. Servers before 1.3.47 send no OBD fields, and a scan the OBD rule does not cover says "not_applicable".
  */
-export function flipkartObdNeedsReview(claim: { obdRemarks?: string; obdCheck?: string }): boolean {
+export function flipkartObdBlank(claim: { obdRemarks?: string; obdCheck?: string }): boolean {
   return claim.obdCheck !== undefined && claim.obdCheck !== "not_applicable" && !String(claim.obdRemarks || "").trim()
 }
 
@@ -452,14 +452,6 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
           : `Claim issue "${claim.marketplaceIssueCode || "missing"}" has no verified Flipkart SPF category. An operator must review this claim manually.`,
       }
     }
-    if (flipkartObdNeedsReview(claim)) {
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        checkpoint: "obd_remarks_missing",
-        manualActionReason: "Flipkart's OBD Remarks are blank for this return, so it counts as \"No Issues\" at Open Box Delivery. Review the claim before filing it; Flipkart may reject an issue OBD did not record.",
-      }
-    }
     const trackingId = (claim.trackingId || "").trim()
     const evidence = pickFlipkartEvidence(this.evidenceFilesMap)
     if (!trackingId || !evidence.label || evidence.photos.length < FLIPKART_MIN_PHOTOS) {
@@ -617,7 +609,10 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
       safety = await this.browser.evaluate<Array<{ name: string; status: string; reason: string }>>(SAFETY_CHECKS_SCRIPT).catch(() => [])
     }
     const safetyNote = Array.isArray(safety) && safety.length ? ` Safety verifications: ${describeFlipkartSafetyChecks(safety)}.` : ""
-    await this.reportCheckpoint("category_opened", `Opened the Flipkart SPF claim form for ${trackingId}. Issue: ${issueLabel}.${safetyNote}`)
+    const obdNote = flipkartObdBlank(claim)
+      ? " OBD Remarks are blank in Flipkart's file (no issue recorded at Open Box Delivery); filed anyway, Flipkart may reject it as OBD issue not marked."
+      : ""
+    await this.reportCheckpoint("category_opened", `Opened the Flipkart SPF claim form for ${trackingId}. Issue: ${issueLabel}.${safetyNote}${obdNote}`)
 
     // Step 3: issue area and type in the portal's exact wording; a type the form does not list goes to a person.
     for (const [field, option] of [["Issue Area of Affected Item", FLIPKART_SPF_ISSUE_AREA], ["Issue Type", issueLabel]]) {

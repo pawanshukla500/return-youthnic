@@ -16,6 +16,7 @@ import {
   myntraSearchClickScript,
   myntraSelectScript,
   myntraSubmitScript,
+  myntraUploadReportScript,
   myntraUploadSectionScript,
   pickMyntraEvidence,
   readMyntraClaimRows,
@@ -225,6 +226,17 @@ describe("Myntra form scripts on the live markup", () => {
     assert.equal(p.run(myntraUploadSectionScript("Upload photo proof of product & outer packing", "photos")), 0, "the label's upload is not counted here")
     assert.equal(p.document.querySelector('[data-return-app-upload="photos"]')?.id, "free")
     assert.equal(p.run(myntraUploadSectionScript("Upload video proof of damaged product or outer packaging", "video")), -1)
+  })
+
+  it("reports what an upload box shows, with picture addresses cut before any storage token", () => {
+    const p = page(`<div><div class="aui-layout-stack"><div class="aui-text-body"><span>Upload photo proof of <b>product &amp; outer packing.</b></span></div></div>
+      <div class="aui-grid-container"><div class="aui-grid-column"><div class="p-imageVideoProofs-module-css-uploadBox"><img src="https://myntrascmuistaticassets.blob.core.windows.net/spf-claims/SYN_1?sv=SYN-secret-token"><button>remove</button><p>File too large</p></div></div></div></div>`)
+    const report = String(p.run(myntraUploadReportScript("Upload photo proof of product & outer packing")))
+    assert.match(report, /remove/)
+    assert.match(report, /File too large/)
+    assert.match(report, /\[https:\/\/myntrascmuistaticassets\.blob\.core\.windows\.net\/spf-claims\/SYN_1\]$/)
+    assert.equal(report.includes("SYN-secret-token"), false)
+    assert.equal(page("<p>no box</p>").run(myntraUploadReportScript("Upload photo proof of product & outer packing")), "")
   })
 
   it("counts an uploaded video once whether Myntra puts its address on the video or on a source, and not a local preview", () => {

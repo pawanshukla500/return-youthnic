@@ -106,6 +106,12 @@ export function pickMyntraEvidence(files: Map<string, string[]>): MyntraEvidence
   return { label, photos, video }
 }
 
+/**
+ * All of a claim's uploads (label, photos, video) finish inside this: with the evidence download and sign-in it stays
+ * under the 20-minute cycle watchdog. Each file that shows also renews the 15-minute job lease (evidence_uploading).
+ */
+export const MYNTRA_UPLOAD_BUDGET_MS = 10 * 60_000
+
 /** Upload checks for the video (500 ms each): 2 minutes, or about 4 Mbit/s of upload for a larger file. */
 export function myntraVideoWaitTries(bytes: number): number {
   return Math.max(240, Math.ceil(bytes / 250_000))
@@ -254,6 +260,22 @@ export function myntraUploadSectionScript(title: string, key: string): string {
     const box = section.querySelector('input[type="file"]');
     if (box) box.setAttribute('data-return-app-upload', ${JSON.stringify(key)});
     return Array.from(section.querySelectorAll('img, video')).filter((media) => [media.getAttribute('src') || '', ...Array.from(media.querySelectorAll('source')).map((s) => s.getAttribute('src') || '')].some((src) => src.includes('spf-claims'))).length;
+  })()`
+}
+
+/**
+ * What an upload section shows, for a stop reason: its text squashed to 200 characters and up to 3 picture addresses,
+ * each cut at "?" (no storage token is kept) and to 80 characters.
+ */
+export function myntraUploadReportScript(title: string): string {
+  return `/*my:upload-report*/(() => {
+    const head = Array.from(document.querySelectorAll('span')).filter((e) => (e.textContent || '').replace(/\\s+/g, ' ').trim().startsWith(${JSON.stringify(title)})).sort((a, b) => a.textContent.length - b.textContent.length)[0];
+    let section = head;
+    while (section && !section.querySelector('[class*="uploadBox"]')) section = section.parentElement;
+    if (!section) return '';
+    const text = (section.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
+    const srcs = Array.from(section.querySelectorAll('img, video, source')).map((m) => (m.getAttribute('src') || '').split('?')[0].slice(0, 80)).filter(Boolean).slice(0, 3);
+    return srcs.length ? text + ' [' + srcs.join(', ') + ']' : text;
   })()`
 }
 
@@ -440,11 +462,12 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     const description = buildMyntraDescription(claim, issueLabel)
     const typed = await this.browser.evaluate<string>(exactValueScript(DESCRIPTION_INPUT, description)).catch(() => "")
     if (typed.replace(/\r\n/g, "\n") !== description) return this.stop("description_not_taken", "Myntra's Additional Info box did not take the claim text.")
-    const uploaded = (await this.attach(MYNTRA_UPLOADS.label.title, "label", [evidence.label])) &&
-      (await this.attach(MYNTRA_UPLOADS.photos.title, "photos", evidence.photos)) &&
+    const deadline = Date.now() + MYNTRA_UPLOAD_BUDGET_MS
+    const notTaken = (await this.attach(MYNTRA_UPLOADS.label.title, "label", [evidence.label], deadline)) ||
+      (await this.attach(MYNTRA_UPLOADS.photos.title, "photos", evidence.photos, deadline)) ||
       // A video can take a while to reach Myntra's storage: 2 minutes, or longer for a large one (about 4 Mbit/s).
-      (!evidence.video || (await this.attach(MYNTRA_UPLOADS.video.title, "video", [evidence.video], myntraVideoWaitTries(fileSize(evidence.video)))))
-    if (!uploaded) return this.stop("evidence_upload_failed", `${this.marketplaceName} did not take the evidence files. Attach them in the open browser, or retry this claim.`)
+      (evidence.video ? await this.attach(MYNTRA_UPLOADS.video.title, "video", [evidence.video], deadline, myntraVideoWaitTries(fileSize(evidence.video))) : "")
+    if (notTaken) return this.stop("evidence_upload_failed", `${this.marketplaceName} did not take the evidence files (${notTaken}). Attach them in the open browser, or retry this claim.`)
     await this.browser.evaluate(declarationScript(true)).catch(() => false)
     await this.delay(300)
     if (!(await this.browser.evaluate<boolean>(declarationScript(false)).catch(() => false))) {
@@ -597,22 +620,36 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
   }
 
   /** Attaches files one at a time to a form section; each must end as exactly one more upload in that section. */
-  private async attach(title: string, key: string, files: string[], waitTries = 30): Promise<boolean> {
+  /**
+   * Attaches files one at a time to a form section; each must end as exactly one more upload in that section. "" when
+   * every file went in, else what went wrong and what the box showed, for the stop reason. A phone photo must reach
+   * Myntra's storage before its picture shows, so each file gets 2 minutes (a good upload ends on its first two
+   * matching reads; the first live photos did not show within 15 s, 2026-12-09).
+   */
+  private async attach(title: string, key: string, files: string[], deadline: number, waitTries = 240): Promise<string> {
     const count = () => this.browser.evaluate<number>(myntraUploadSectionScript(title, key)).catch(() => -1)
-    for (const file of files) {
+    const shows = async () => (await this.browser.evaluate<string>(myntraUploadReportScript(title)).catch(() => "")) || "nothing readable"
+    for (const [index, file] of files.entries()) {
+      const name = `${path.basename(file)} (${fileSize(file)} bytes)`
       const before = await count()
-      if (before < 0 || !(await this.uploadFiles(`input[type="file"][data-return-app-upload="${key}"]`, [file]))) return false
+      if (before < 0) return `${key} box not found on the form`
+      if (!(await this.uploadFiles(`input[type="file"][data-return-app-upload="${key}"]`, [file]))) return `${key} box: the browser did not take ${name}`
       // The picture shows once Myntra's storage has the file: wait for one more, the same on two reads.
       let now = before
       let last = -2
-      for (let i = 0; i < waitTries && !(now === before + 1 && now === last); i++) {
+      for (let i = 0; i < waitTries && Date.now() < deadline && !(now === before + 1 && now === last); i++) {
         await this.delay(500)
         last = now
         now = await count()
       }
-      if (now !== before + 1) return false
+      if (now !== before + 1) {
+        const late = Date.now() >= deadline ? ` (the ${MYNTRA_UPLOAD_BUDGET_MS / 60_000}-minute upload time ran out)` : ""
+        return `${key} box: ${before} -> ${now} uploads after ${name}, expected ${before + 1}${late}; it shows: ${await shows()}`
+      }
+      // Renews the job lease (15 minutes from each report) while a slow claim's files go up one by one.
+      await this.reportCheckpoint("evidence_uploading", `${this.marketplaceName}: ${key} ${index + 1} of ${files.length} shows on the form.`)
     }
-    return true
+    return ""
   }
 
   /** Reads one SPF ticket from its own page on the Partner Portal: the status sits right under "Ticket Number". */

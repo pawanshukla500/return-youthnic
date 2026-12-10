@@ -596,15 +596,16 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     assert.equal(navigated, false)
   })
 
-  it("routes a claim with blank OBD Remarks to review before opening the portal", async () => {
+  it("files a claim with blank OBD Remarks (a capture marked 'no issue' by mistake) and notes it in the job log", async () => {
     const tmpDir = tempDir("SYN-fk-obd-")
     const { browser } = fakeSellerHub(tmpDir)
-    let navigated = false
-    browser.navigate = async () => { navigated = true }
-    const result = await new FlipkartAutomation(browser, makeBundle({ obdCheck: "not_recorded", obdRemarks: "" }, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
-    assert.equal(result.stage, "manual_intervention_required")
-    assert.equal(result.checkpoint, "obd_remarks_missing")
-    assert.equal(navigated, false)
+    const messages: string[] = []
+    const fk = new FlipkartAutomation(browser, makeBundle({ obdCheck: "not_recorded", obdRemarks: "" }, true), makeEvidenceSet(tmpDir), tmpDir)
+    fk.setProgressReporter(async (chk, message) => { messages.push(`${chk}: ${message}`) })
+    const result = await fk.execute("prepare")
+    assert.equal(result.stage, "prepared", "never stopped for review")
+    assert.notEqual(result.checkpoint, "obd_remarks_missing")
+    assert.ok(messages.some((m) => m.startsWith("category_opened") && m.includes("OBD Remarks are blank") && m.includes("filed anyway")))
   })
 
   it("files a claim whose OBD Remarks say NoIssues (the existing rule) and records Flipkart's safety checks", async () => {
@@ -617,6 +618,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     assert.equal(result.stage, "prepared")
     assert.equal(page.safetyRead, true)
     assert.ok(messages.some((m) => m.startsWith("category_opened") && m.includes("Open Box Delivery: Verification Failed (Item is different")))
+    assert.equal(messages.some((m) => m.includes("OBD Remarks are blank")), false, "a NoIssues remark is not blank")
   })
 
   it("records the safety checks when that section loads after the form opens", async () => {
