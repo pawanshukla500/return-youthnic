@@ -350,6 +350,26 @@ describe("http: the phone's claim calls", () => {
         assert.deepEqual([answer.jobId, answer.requeued, answer.updated, answer.ticketCode], [null, false, true, ticket], status)
       }
 
+      // Refused by the marketplace (1.3.73): closed with its placeholder ticket Rejected, and no new job.
+      const refused = await claimAt("rejected", "", "")
+      await pool.query(
+        `INSERT INTO claim_tickets (receipt_scan_id, ticket_code, status, rejection_reason)
+         SELECT receipt_scan_id, 'CLM-' || id, 'Rejected', 'SYN packaging policy' FROM claims WHERE id = $1`,
+        [refused],
+      )
+      await pool.query(
+        `INSERT INTO claim_automation_jobs (claim_id, stage, checkpoint) VALUES ($1, 'not_eligible', 'refused_by_policy')`,
+        [refused],
+      )
+      await resend(refused)
+      assert.deepEqual(await register(refused), [{ code: `CLM-${refused}`, status: "Rejected", changes: 0 }])
+      const reason = await pool.query(
+        `SELECT t.rejection_reason FROM claim_tickets t JOIN claims c ON c.receipt_scan_id = t.receipt_scan_id WHERE c.id = $1`,
+        [refused],
+      )
+      assert.equal(reason.rows[0].rejection_reason, "SYN packaging policy")
+      assert.deepEqual(await jobs(refused), ["not_eligible"])
+
       // A reclaim is filed again, and so is one the desktop has started on ("processing"). The register keeps the first
       // ticket until the new one replaces it.
       for (const status of ["reclaim", "processing"]) {

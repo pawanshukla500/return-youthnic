@@ -4669,7 +4669,7 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
   - Of 616 filed or closed claims, 612 hold their own marketplace ticket and 4 hold none (the RTO claims the owner rejected, which never had one).
   - The 14 placeholders all belong to claims that were never filed. No repair is needed.
   - Limit: saving a scan's issues again deletes its ticket and that ticket's history, so an overwrite that was deleted later would not show. No filed claim is missing its ticket today.
-- **Tests:** `claim-api-http-db.test.ts` sends claims again in all seven filed states, in reclaim, in processing after a reclaim, and unfiled. It failed on the old code (the ticket became `CLM-1` / `Draft`). `claim-idempotency-m8.test.ts` checks the placeholder rule without a database. Breaking each of the four guards in turn failed a test.
+- **Tests:** `claim-api-http-db.test.ts` sends claims again in all seven filed states, refused by policy (the `CLM-<id>` ticket stays Rejected with its reason), in reclaim, in processing after a reclaim, and unfiled. It failed on the old code (the ticket became `CLM-1` / `Draft`). `claim-idempotency-m8.test.ts` checks the placeholder rule without a database. Breaking each of the four guards in turn failed a test.
 - **Ran:** `npm run typecheck` and `npm run build` exit 0; `npm test` with PostgreSQL 16: 1,731 tests, 1,731 pass, 0 fail, 0 skipped, on top of 1.3.73.
 - **Not run:** a re-send from a real phone.
 - **Seen, not changed:**
