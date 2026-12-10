@@ -556,7 +556,7 @@ test("Scenario 7: Flipkart SPF Claim - one evidence photo is held for a person b
   fs.rmSync(workDir, { recursive: true, force: true })
 })
 
-test("Scenario 8: Myntra SPF Claim - a missing-items claim is held for a person before the portal opens (the live Partial Return form needs a Disputed Amount)", async () => {
+test("Scenario 8: Myntra SPF Claim - a missing-items claim with no Disputed Amount from the server is held for a person before the portal opens", async () => {
   // The full live-form flow (existing-ticket check, Apply Claim, Issue Category, uploads, ticket read-back) is in myntra-claim-flow.test.ts.
   const workDir = createTempDir("SYN-myntra-s8-")
   const evidenceMap = new Map<string, string[]>([
@@ -593,8 +593,8 @@ test("Scenario 8: Myntra SPF Claim - a missing-items claim is held for a person 
 
   const result = await new MyntraAutomation(browser, job, evidenceMap, workDir).execute("submit")
   assert.equal(result.stage, "manual_intervention_required")
-  assert.equal(result.checkpoint, "issue_needs_details")
-  assert.match(String(result.manualActionReason), /Partial Return.*disputed amount/)
+  assert.equal(result.checkpoint, "disputed_amount_missing")
+  assert.match(String(result.manualActionReason), /Partial Return.*Disputed Amount: the server sent none for this order line\. File it by hand/)
   assert.equal(navigated, false, "the portal is not opened for a claim the filer cannot complete")
   assert.equal(state.formSubmitted, false)
   fs.rmSync(workDir, { recursive: true, force: true })

@@ -163,6 +163,12 @@ export type JobExecutionBundle = {
     missingComponents?: string[]
     /** Units of the item the issue affects, from the bench scan's issues; 0 or missing means "not recorded". */
     affectedQuantity?: number
+    /**
+     * Myntra "Partial Return": the disputed amount for the missing parts of this order line, from the amounts set in
+     * Admin ("350" or "350.50", exact rupees), and the parts it covers. `problem` says why there is no amount.
+     * Servers before 1.3.71 send none.
+     */
+    partialReturn?: { amount: string; parts: string; problem: string }
     /** Flipkart: the uploaded "OBD Remarks" saved with the scan and the server's OBD check of the issues against them. */
     obdRemarks?: string
     obdCheck?: string
