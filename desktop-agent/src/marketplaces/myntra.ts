@@ -633,7 +633,7 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
       const name = `${path.basename(file)} (${fileSize(file)} bytes)`
       const before = await count()
       if (before < 0) return `${key} box not found on the form`
-      if (!(await this.uploadFiles(`input[type="file"][data-return-app-upload="${key}"]`, [file]))) return `${key} box: the browser did not take ${name}`
+      if (!(await this.uploadFiles(`input[type="file"][data-return-app-upload="${key}"]`, [file]))) return `${key} box: the browser did not take ${name}; it shows: ${await shows()}`
       // The picture shows once Myntra's storage has the file: wait for one more, the same on two reads.
       let now = before
       let last = -2

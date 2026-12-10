@@ -84,6 +84,8 @@ type PortalOptions = {
   notEligible?: boolean
   categories?: string[]
   uploadRefused?: "label" | "photos" | "video"
+  /** The browser itself refuses the file for this box. */
+  browserRejects?: "label" | "photos" | "video"
   /** An upload shows in its box only after this many reads (Myntra's storage is slow). */
   uploadLateReads?: number
   doubleUpload?: boolean
@@ -289,7 +291,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     // The live boxes take one file per input; each upload replaces its input with a new one (or none once full).
     async setFileInputFiles(selector: string, files: string[]) {
       const key = selector.match(/data-return-app-upload="(\w+)"/)?.[1] || ""
-      if (!page.form || !page.tagged[key]) return false
+      if (!page.form || !page.tagged[key] || opts.browserRejects === key) return false
       page.tagged[key] = false
       page.lateReads = 0
       if (opts.uploadRefused === key) return true
@@ -417,6 +419,8 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
 
   it("says which box failed and what it showed, so the next stop explains itself", async () => {
     const { result } = await run({ uploadRefused: "photos" }, makeJob("Myntra VB", false), "submit")
+    const rejected = await run({ browserRejects: "label" }, makeJob("Myntra VB", false), "submit")
+    assert.match(rejected.result.manualActionReason || "", /label box: the browser did not take SYN-label\.jpg \(512 bytes\); it shows: SYN upload box text/)
     assert.match(result.manualActionReason || "", /did not take the evidence files \(photos box: 0 -> 0 uploads after SYN-photo-1\.jpg \(512 bytes\), expected 1; it shows: SYN upload box text \[https:\/\/syn\.example\/spf-claims\/SYN_1\]\)/)
   })
 

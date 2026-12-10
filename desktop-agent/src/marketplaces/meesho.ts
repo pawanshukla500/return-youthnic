@@ -1207,7 +1207,8 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       extractedTicketId = extractTicketIdFromConfirmation(confirmation.href, confirmation.cells ? "" : confirmation.text, known)
       // A failed read (empty text) never overwrites what an earlier read caught.
       for (const line of meeshoNewPageLines(pageBefore, confirmation.alerts || "")) alertLines.add(line)
-      if (!confirmation.cells) for (const line of meeshoNewPageLines(pageBefore, confirmation.text)) afterSubmitLines.add(line)
+      // Without a before-Submit read every line looks new (the header and menu again): then only the alerts are quoted.
+      if (pageBefore && !confirmation.cells) for (const line of meeshoNewPageLines(pageBefore, confirmation.text)) afterSubmitLines.add(line)
       if (!extractedTicketId) await this.delay(1000)
     }
     const afterSubmitPage = [...new Set([...alertLines, ...afterSubmitLines])].join(" | ").slice(0, 400)

@@ -224,7 +224,8 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
         return (await myTicketsPage(shown, state.formSubmitted && state.searchBreaksAfterSubmit ? "no-chip" : state.ticketsPage)(script)) as T
       }
 
-      if (script.startsWith("/*ms:page-text*/")) return (state.pageBeforeSubmit || "") as unknown as T
+      // A live page always has text (its header and menu); "" stands for a read that failed.
+      if (script.startsWith("/*ms:page-text*/")) return (state.pageBeforeSubmit ?? "SYN-header\nSYN-menu") as unknown as T
 
       // Login check
       if (script.includes("isPortalLoggedIn")) {
@@ -928,6 +929,22 @@ describe("Meesho end-to-end claim automation flow", () => {
     document.body.insertAdjacentHTML("beforeend", '<div class="MuiSnackbar-root" role="alert"><svg></svg><div>SYN-RTO claims need a scanned packet barcode.</div></div>')
     assert.deepEqual(meeshoNewPageLines(before, document.body.innerText), ["SYN-RTO claims need a scanned packet barcode."])
     assert.equal(meeshoNewPageLines("", "x".repeat(500))[0].length, 200, "each line is bounded")
+  })
+
+  it("quotes only Meesho's alert when the page could not be read before Submit, never the header and menu", async (t) => {
+    const realNow = Date.now.bind(Date)
+    const ev = makeTempEvidence()
+    tempDirs.push(ev.dir)
+    const state = liveState("", {
+      showTicketInline: false,
+      pageBeforeSubmit: "",
+      pageAfterSubmit: "SYN-tulipprints\nNotices (1)\nHome\nSYN-RTO claims need a scanned packet barcode.",
+      alertsAfterSubmit: "SYN-RTO claims need a scanned packet barcode.",
+    })
+    t.mock.method(Date, "now", () => realNow() + (state.waitedMs || 0))
+    const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 140 }), ev.filesMap, ev.dir).execute("prepare")
+    assert.match(result.manualActionReason || "", /Meesho showed after Submit: "SYN-RTO claims need a scanned packet barcode\."/)
+    assert.equal((result.manualActionReason || "").includes("tulipprints"), false)
   })
 
   it("the after-Submit read is valid JavaScript on a real page and returns every alert and dialog, one per line", () => {
