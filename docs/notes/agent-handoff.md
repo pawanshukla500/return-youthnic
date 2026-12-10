@@ -4652,3 +4652,27 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
   - reject a claim on policy text shown before Submit, or on a page Meesho moved to after it;
   - count `rejected` or `escalated` as proof that a claim was filed;
   - add another wording to `isMeeshoPolicyRefusal` without Meesho's live text.
+
+### 2026-12-10, Claude Code (Opus 5.5), a re-sent claim keeps its Return Register ticket (`web-app` 1.3.75)
+- **Why:** `POST /api/claims/unified-create` ended every call by writing a `CLM-<id>` Draft ticket to the Return Register and asking for a job. Sending an already filed or closed claim again, unchanged, replaced its marketplace ticket and status there (the line dates from 2026-10-15). The claim row itself was not touched. A changed issue was already refused with 409.
+- **Changed (server):**
+  - `updateExistingClaimForSubmission` also returns `alreadyFiled`. For such a claim the route queues no job and leaves the register alone.
+  - `syncClaimTicketToRegister` never writes a `CLM-` placeholder over a marketplace ticket. It still updates the issue category. A blank ticket code counts as no ticket.
+  - `PLACEHOLDER_TICKET` is the one pattern for `CLM-<id>`; `claim-follow-up-service.ts` uses it too.
+  - The route's `ticketCode` is now the register's ticket, or `CLM-<id>` when it has none.
+- **Decided from the code:**
+  - **Escalated counts as filed when it is sent again** (it is still not proof of a filing, see 1.3.73). It sits in the submitted tab, its ticket is tracked as open, and the job backfill already skips it because the ticket may have been filed by hand. Before this, a re-sent escalated claim with no completed job got a new filing job. Now a changed issue answers 409 and Reclaim is the way to file it again.
+  - **Reclaim is queued but keeps its old ticket** until the new one is filed, and so does a reclaim the desktop already moved to processing.
+  - **Side effect:** a new claim on a scan that already holds a marketplace ticket typed at the bench keeps that ticket. Tickets have not been typed at the bench since 2026-10-11.
+- **Production damage: none found** (2026-12-10, signed-in console, GET requests only).
+  - The history of all 653 register tickets has no change from a marketplace ticket to a placeholder, and no change back to Draft.
+  - Of 616 filed or closed claims, 612 hold their own marketplace ticket and 4 hold none (the RTO claims the owner rejected, which never had one).
+  - The 14 placeholders all belong to claims that were never filed. No repair is needed.
+  - Limit: saving a scan's issues again deletes its ticket and that ticket's history, so an overwrite that was deleted later would not show. No filed claim is missing its ticket today.
+- **Tests:** `claim-api-http-db.test.ts` sends claims again in all seven filed states, in reclaim, in processing after a reclaim, and unfiled. It failed on the old code (the ticket became `CLM-1` / `Draft`). `claim-idempotency-m8.test.ts` checks the placeholder rule without a database. Breaking each of the four guards in turn failed a test.
+- **Ran:** `npm run typecheck` and `npm run build` exit 0; `npm test` with PostgreSQL 16: 1,731 tests, 1,731 pass, 0 fail, 0 skipped, on top of 1.3.73.
+- **Not run:** a re-send from a real phone.
+- **Seen, not changed:**
+  - `claim-api-http-db.test.ts` run on its own against a brand-new database fails one existing check, because claim templates are only seeded by the second schema run. `npm test` is not affected.
+  - Four production tickets have no code, although `schema.sql` declares `ticket_code` NOT NULL and UNIQUE, so the production column differs from the schema.
+- **The next agent must not:** call `syncClaimTicketToRegister` with a placeholder for a filed claim, queue a job for an escalated claim that was only sent again, or write `ticket_code` without keeping the old code in `claim_ticket_history`.
