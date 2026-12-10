@@ -24,7 +24,7 @@ const JOB_FILTERS: { id: JobFilter; label: string }[] = [
   { id: "all", label: "All" },
   { id: "active", label: "In progress" },
   { id: "manual", label: "Needs manual action" },
-  { id: "not_eligible", label: "Not eligible (manual)" },
+  { id: "not_eligible", label: "Not eligible" },
   { id: "completed", label: "Filed" },
 ]
 
@@ -44,9 +44,10 @@ function jobMatchesFilter(job: AutomationJob, filter: JobFilter): boolean {
   return !["not_eligible", "manual_intervention_required", "failed", "completed"].includes(job.stage)
 }
 
-function jobStageLabel(stage: string): string {
-  if (stage === "not_eligible") return "not eligible · manual"
-  return stage
+// A claim the marketplace refused under its own policy is Rejected already: nobody has to act on it.
+function jobStageLabel(job: AutomationJob): string {
+  if (job.stage === "not_eligible") return job.claimStatus === "rejected" ? "refused · rejected" : "not eligible · manual"
+  return job.stage
 }
 
 // "just now", "5m ago", "3h ago", "2d ago"; a future time reads "in 5m".
@@ -402,7 +403,7 @@ export function DesktopAutomationTab() {
           <div>
             <h2>Automated Claims Processing Queue</h2>
             <p>
-              Live marketplace submission tasks and execution status. Orders the marketplace refuses are never claimed; they wait under “Not eligible” for a manual check.
+              Live marketplace submission tasks and execution status. A claim the marketplace refuses under its own policy is marked Rejected; other orders it does not accept wait under “Not eligible” for a manual check.
               {" "}Showing {jobs.length} of {jobTotal} job{jobTotal === 1 ? "" : "s"}{jobTotal > jobs.length ? " (newest first; the filter counts cover these only)" : ""}.
             </p>
           </div>
@@ -450,7 +451,7 @@ export function DesktopAutomationTab() {
                                   : "blue"
                         }
                       >
-                        {jobStageLabel(row.stage)}
+                        {jobStageLabel(row)}
                       </Badge>
                       {leaseExpired(row, now) && <Badge tone="danger">Lease expired, worker offline</Badge>}
                     </div>
@@ -530,7 +531,7 @@ export function DesktopAutomationTab() {
 
             {selectedJob.manualActionReason && (
               <div style={{ background: "#fef3c7", padding: 12, borderRadius: 6, color: "#92400e" }}>
-                ⚠️ <strong>Intervention reason:</strong> {selectedJob.manualActionReason}
+                ⚠️ <strong>{selectedJob.stage === "not_eligible" ? "Refused:" : "Intervention reason:"}</strong> {selectedJob.manualActionReason}
               </div>
             )}
 

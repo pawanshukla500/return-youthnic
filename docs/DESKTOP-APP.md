@@ -350,7 +350,8 @@ ticket is filed only after someone reopens the claim as **Reclaim**.
 | Window renderer dies | The window reloads automatically; filing continues |
 | Network drop | Saved sign-in kept; the UI shows its connecting/offline state and recovers on its own; the worker retries with backoff |
 | Portal OTP/CAPTCHA | Browser stays open, panel shows Needs you, others keep filing |
-| Order not eligible (e.g. Meesho packaging policy) | Job marked `not_eligible`, skipped, manual review on web |
+| Order not eligible | Job marked `not_eligible`, skipped, manual review on web |
+| Meesho refuses the claim under its packaging policy (1.3.74) | My Tickets is searched; with no ticket for the sub order the claim is **Rejected** with Meesho's words, and nobody has to act on it. A new ticket under the claim's issue is recorded; any other ticket, or a search that does not take effect, goes to a person |
 
 ## 6. Troubleshooting
 
@@ -398,9 +399,10 @@ ticket is filed only after someone reopens the claim as **Reclaim**.
     retry finds the claim by tracking ID and never files twice.
     `claim_panel_stuck`: an open claim panel would not close, so nothing was
     typed.
-  - Any stop after the `submitting_clicked` checkpoint goes to **Manual
-    required** ("verify whether the marketplace created a ticket"); only an
-    operator's Retry or Approve runs it again.
+  - Any stop after the `submitting_clicked` checkpoint, except a Meesho policy
+    refusal (Rejected), goes to **Manual required** ("verify whether the
+    marketplace created a ticket"); only an operator's Retry or Approve runs it
+    again.
 - **Browser never opens**: the bundled browser needs no install. This entry
   only applies with `BROWSER_ADAPTER=external`: then install Edge/Chrome or
   set `BROWSER_PATH`, and see the bot log for `No compatible Chromium browser`.
@@ -643,9 +645,8 @@ Full server setup, health checks, systemd and Docker are in
 - **Amazon and Ajio have no `checkClaimStatus()` yet**; Meesho, Flipkart and
   Myntra VB/EJ do. Each remaining marketplace's status page needs its own reader
   before its tickets are tracked; no ticket state is ever guessed.
-- Why Meesho raised no ticket for RTO claims 804, 808, 809 and 830 (while RTO
-  claim 806 was accepted) is not known; 1.3.63 quotes Meesho's post-Submit
-  text for the next one.
+- Meesho refuses an RTO claim unless both the AWB and the packet barcode were
+  scanned (its own words, 2026-12-10). The app cannot see that before Submit.
 - The 1.3.64 session check has not yet been run against the live portals.
 - Esc is not forwarded from a focused supplier WebContentsView; exit the
   expanded browser with the Exit Fullscreen button.

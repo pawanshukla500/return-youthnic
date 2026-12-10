@@ -935,7 +935,7 @@ function ClaimDetailModal({
 
               {automationJob.manualActionReason && (
                 <div style={{ background: "#fef3c7", padding: "10px 14px", borderRadius: 6, fontSize: 13, color: "#92400e", marginBottom: 8 }}>
-                  ⚠️ <strong>{automationJob.stage === "not_eligible" ? "Not eligible, the bot did not claim it:" : "Manual Action Required:"}</strong>{" "}
+                  ⚠️ <strong>{automationJob.stage !== "not_eligible" ? "Manual Action Required:" : claim.status === "rejected" ? "Refused by the marketplace, claim Rejected:" : "Not eligible, the bot did not claim it:"}</strong>{" "}
                   {automationJob.manualActionReason}
                 </div>
               )}
