@@ -24,6 +24,8 @@
 //  - One desktop files at a time (C3): a second online agent gets no job while the first is live; it takes over when the
 //    first holds no live lease and its heartbeat is older than 90 s or it says it is offline. A live lease keeps an
 //    offline desktop active. The file's agents are unauthorized at the end, so their live leases steer no later poll.
+//  - A claim Meesho refuses under its own policy is Rejected with its register ticket; its evidence stays until a person's
+//    Reclaim has filed it.
 //  - Approve and a claim edit reset a spent job's attempts, so an exhausted prepared job can still be filed.
 //  - Flipkart: a ticket check's Incident ID replaces the stored SPF Claim ID on the job, follow-up and register (audited);
 //    a check with no Incident ID while a Claim ID is stored raises a tracking_failure task and changes nothing.
@@ -35,6 +37,7 @@ import { ensureReferenceData } from "../reference-data.js"
 import {
   approveJobForSubmission,
   completeJobSubmission,
+  createOrQueueAutomationJob,
   pollNextAutomationJob,
   retryAutomationJob,
   updateExistingClaimForSubmission,
@@ -47,6 +50,7 @@ import {
   teachClaimStatus,
   trackClaimTicket,
 } from "../claim-follow-up-service.js"
+import { purgeFiledClaimEvidence, updateClaimStatus } from "../claims-service.js"
 import { ServiceError, type Actor } from "../register-service.js"
 import type { AccountScope } from "../access.js"
 
@@ -297,6 +301,43 @@ test("db: on an approved lease the Submit marker is stored and survives a later 
   const row = await jobRow(jobId)
   assert.equal(row.stage, "manual_intervention_required")
   assert.equal(row.checkpoint, "submitting_clicked", "the marker outlives the later report, so an edit cannot re-queue it")
+})
+
+test("db: a policy refusal rejects the claim and its register ticket, keeps the evidence, and only a person's Reclaim files it again", { skip: skip || false }, async () => {
+  const claimId = await makeClaim("REFUSED")
+  const credId = await makeCredential("REFUSED-ACCT", false)
+  const jobId = await makeJob(claimId, credId, "queued")
+  const scanId = Number((await pool.query(`SELECT receipt_scan_id FROM claims WHERE id = $1`, [claimId])).rows[0].receipt_scan_id)
+  await pool.query(`INSERT INTO claim_tickets (receipt_scan_id, ticket_code, status, rejection_reason, created_by) VALUES ($1, $2, 'Draft', '', $3)`, [scanId, `CLM-${claimId}`, supervisor.id])
+  await pool.query(`INSERT INTO claim_media (claim_id, field_key, storage_object_path, uploaded_by) VALUES ($1, 'SYN-photo', $2, $3)`, [claimId, `SYN/${run}/refused.jpg`, supervisor.id])
+  assert.ok(await pollNextAutomationJob(pool, agentUuid1, scope))
+  await updateJobProgress(pool, jobId, { stage: "filling_form", checkpoint: "submitting_clicked", logMessage: "SYN-pressing" }, agent1)
+  const reason = "SYN-refused: RTO claims can only be raised for barcoded packages"
+  await updateJobProgress(pool, jobId, { stage: "not_eligible", checkpoint: "refused_by_policy", logMessage: reason, manualActionReason: reason }, agent1)
+
+  assert.equal((await claimRow(claimId)).status, "rejected")
+  assert.deepEqual((await statusHistory(claimId)).at(-1), { from_status: "ready_for_claim", to_status: "rejected", reason })
+  const ticket = (await pool.query(`SELECT status, rejection_reason FROM claim_tickets WHERE receipt_scan_id = $1`, [scanId])).rows[0]
+  assert.deepEqual(ticket, { status: "Rejected", rejection_reason: reason })
+  assert.equal((await pool.query(`SELECT is_active FROM claim_media WHERE claim_id = $1`, [claimId])).rows[0].is_active, true)
+  assert.equal((await jobRow(jobId)).stage, "not_eligible")
+  assert.equal(await pollNextAutomationJob(pool, agentUuid1, scope), null, "a refused claim is never filed again by itself")
+
+  assert.equal(await createOrQueueAutomationJob(pool, claimId, { requeueReopened: true }), jobId, "nor by a re-sent claim")
+
+  // Escalated counts as filed for other claims; this one never was, so its files stay for the Reclaim.
+  await updateClaimStatus(pool, supervisor, scope, claimId, { status: "escalated" })
+  assert.equal(await purgeFiledClaimEvidence(pool, claimId, supervisor.id, async () => true), 0)
+  await updateClaimStatus(pool, supervisor, scope, claimId, { status: "reclaim" })
+  const again = await createOrQueueAutomationJob(pool, claimId, { requeueReopened: true })
+  assert.notEqual(again, jobId)
+  await pool.query(`UPDATE claim_automation_jobs SET marketplace_credential_id = $2 WHERE id = $1`, [again, credId]) // this test's own login
+  const leased = await pollNextAutomationJob(pool, agentUuid1, scope)
+  assert.equal(leased?.jobId, again, "the reopened claim is filed again")
+  await completeJobSubmission(pool, Number(again), { marketplaceClaimId: `SYN-${run}-T-REFUSED` }, scope, { agentId: agent1 })
+  assert.equal(await purgeFiledClaimEvidence(pool, claimId, supervisor.id, async () => true), 1, "once filed, its evidence goes as usual")
+  const filed = (await pool.query(`SELECT status, rejection_reason FROM claim_tickets WHERE receipt_scan_id = $1`, [scanId])).rows[0]
+  assert.deepEqual(filed, { status: "Raised", rejection_reason: "" }, "the register no longer shows the refusal")
 })
 
 test("db: an auto-submit account completes from a live prepare lease", { skip: skip || false }, async () => {

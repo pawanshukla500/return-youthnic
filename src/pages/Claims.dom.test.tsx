@@ -85,6 +85,8 @@ const CLAIMS: Record<number, ClaimDetail> = {
   12: claim(12, "submitted", [media(3, { active: false, purgedAt: "2026-12-04T12:00:00.000Z" })]),
   // A Meesho claim saved without its parcel condition.
   13: { ...claim(13, "manual_action_required", []), marketplaceId: 1, marketplace: "Meesho" },
+  // Meesho refused this one under its own policy (job 33).
+  16: { ...claim(16, "rejected", []), marketplaceId: 1, marketplace: "Meesho" },
   // A Flipkart claim an older desktop filed with the SPF Claim ID instead of the Incident ID.
   15: {
     ...claim(15, "submitted", []),
@@ -163,6 +165,9 @@ const JOBS: AutomationJob[] = [
     ],
   }),
   job(32, 14, "submitting", { checkpoint: "upload_evidence", leaseExpiresAt: ago(60_000), claimStatus: "processing" }),
+  // Meesho refused this one under its own policy (Rejected); the next order's refusal still needs a person.
+  job(33, 16, "not_eligible", { claimStatus: "rejected", manualActionReason: "SYN-policy refusal" }),
+  job(34, 17, "not_eligible"),
 ]
 
 function metrics(raised: number, approved: number, rejected: number, submitted: number, open: number, value: number) {
@@ -443,7 +448,9 @@ describe("desktop automation tab", () => {
   it("lists the newest 100 jobs with their PC, step and lease, and resolves an operator task", async () => {
     await openAutomation(() => assert.ok(screen.getByText("SYN-AWB-14")))
     assert.ok(calls.some((c) => c.path === "/api/automation/jobs" && c.search === "?pageSize=100"))
-    assert.ok(screen.getByText(/Showing 2 of 140 jobs/))
+    assert.ok(screen.getByText(/Showing 4 of 140 jobs/))
+    assert.ok(screen.getByText("refused · rejected"), "a policy refusal does not read as manual work")
+    assert.ok(screen.getByText("not eligible · manual"))
     assert.equal(screen.getAllByText("Lease expired, worker offline").length, 1, "only the in-flight job with a past lease")
     assert.ok(screen.getByText("SYN-Parcel condition not recorded"), "the reason sits under the step")
     globalThis.prompt = () => " SYN signed in again "
@@ -525,6 +532,13 @@ describe("Meesho parcel condition", () => {
     assert.ok(calls.some((c) => c.path === "/api/automation/jobs" && c.search === "?claimId=13"))
     fireEvent.click(screen.getByRole("button", { name: "Retry Automation" }))
     await waitFor(() => assert.ok(calls.some((c) => c.method === "POST" && c.path === "/api/automation/jobs/31/retry")))
+  })
+
+  it("says the marketplace refused a Rejected claim, and offers no Retry for it", async () => {
+    await mountQueue()
+    await openDetails(4)
+    await waitFor(() => assert.ok(screen.getByText("Refused by the marketplace, claim Rejected:")))
+    assert.ok(!screen.queryByRole("button", { name: "Retry Automation" }))
   })
 
   it("shows no parcel choice on a Meesho claim that is already filed", async () => {

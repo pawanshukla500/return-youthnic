@@ -436,7 +436,7 @@ Every PR in this phase bumps the version (rule 20) and keeps both modes building
   - **Rules:** 6.
   - **Needs you:** a read-only duplicate check on production, or approval for an agent to run one. Without it, the new index could stop the server from starting.
 
-- [ ] **4.3 unified-create leaves an existing claim alone.** P1, M, confirmed.
+- [ ] **4.3 unified-create leaves an existing claim alone.** P1, M, confirmed. Partly done (1.3.75): a claim already filed or closed keeps its register ticket and gets no job, and a placeholder never replaces a marketplace ticket. Still open: a re-sent filed claim can still fill in its amount, sub-order, AWB and packet snapshots without an audit row, and a sub-order from another return is not refused.
   - **Why:** SRV-04.
     - When a claim already exists, `server/claim-automation-routes.ts:218-226` carries on, and `:255-281` overwrites the amount, sub-order, AWB, packet ID and content with no status check and no audit row.
     - The bot files with those values (`claim-automation-service.ts:757-758`).

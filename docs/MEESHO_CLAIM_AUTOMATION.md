@@ -95,6 +95,7 @@ Located in [`server/claim-automation-service.ts`](../server/claim-automation-ser
 
 1. **On Mobile Claim Creation (`POST /api/claims/unified-create`)**:
    - Creates a pending claim ticket with initial code `CLM-<claimId>`.
+   - The same claim sent again after it was filed or closed keeps its ticket and status, and queues no job. A claim in Reclaim is queued and keeps its old ticket until the new one is filed: a `CLM-` placeholder never replaces a marketplace ticket.
    - Links `receipt_scan_issues.claim_ticket_id` to `claim_tickets.id`.
    - Marks the return scan in the Return Register with status `Draft`.
    - Attaches to the saved bench scan only: it never creates a scan and never invents a received line (a scan with no line keeps just its ticket).
@@ -159,7 +160,7 @@ Sign in on that window. The bot then keeps polling while the app is running, inc
 
 Sign out asks for confirmation first, because it stops the 24/7 bot until the next sign-in.
 
-A refused order is never claimed. When Meesho shows its red packaging-policy "not eligible" message under the AWB field, the job moves to stage `not_eligible`: the browser is closed, the cached evidence is deleted, the bot continues with the next job, and the server sets the claim to `manual_action_required` with the refusal text as a remark. It also clears any marketplace reference and completion time the job may carry from an earlier run, so a refused order never shows a ticket number. The Claims page shows these jobs under the **Not eligible (manual)** tab with a **Record Manual Claim** action.
+A refused order is never claimed. When Meesho shows its red packaging-policy "not eligible" message under the AWB field, the job moves to stage `not_eligible`: the browser is closed, the cached evidence is deleted, the bot continues with the next job, and the server sets the claim to `manual_action_required` with the refusal text as a remark. It also clears any marketplace reference and completion time the job may carry from an earlier run, so a refused order never shows a ticket number. The Claims page shows these jobs under the **Not eligible** tab with a **Record Manual Claim** action.
 
 ### Filing flow (desktop 1.3.59 – 1.3.63, built from the live Supplier Panel on 2026-12-08)
 
@@ -172,12 +173,13 @@ A refused order is never claimed. When Meesho shows its red packaging-policy "no
 7. **Description** (at most 1000 characters, read back; `description_not_taken` otherwise). It is short and built only from the claim's own data (`meeshoFilingDescription`): one sentence for the issue, for missing items the missing parts and units, then the references, then a line about the attachments. The packet state appears only when it was recorded. Example with synthetic data: *We received a wrong product in the return. Sub Order ID: SYN-1234567890_1, AWB: SYN-AWB-1, Packet ID: SYN-PKT-1, Ordered SKU: SYN-SKU-1. Product images, the reverse waybill and the unpacking video are attached.*
 8. **Submit.** An account that needs approval stops at `prepared`. Otherwise the desktop records the `submitting_clicked` checkpoint on the server and presses Submit.
 9. **After Submit.** My Tickets is searched again for the sub order, and the one new ticket under the claim's issue is stored (never a sibling sub order's ticket). Several new ones stop for a person. No new ticket stops with `ticket_id_missing`; since 1.3.63 the message quotes what Meesho showed after Submit ("Meesho showed after Submit: …"), and form messages stop with `submit_form_errors`. If the search itself did not take effect, the message says the ticket was not read and must be recorded by hand.
-10. **Retries before Submit only.** A page hiccup before Submit (form not opening, search unsettled, description not taken) returns `failed`, so the server queues the job again until its attempts run out; on a run an operator approved, it stops for a person instead. After `submitting_clicked`, every stop goes to a person: search the sub order on My Tickets first, and never retry blind.
+   **Policy refusals (1.3.74; owner, 2026-12-10).** Meesho answers Submit with one of two messages when the order breaks its own packaging policy: "As Per Meesho's Packaging policy, … are not eligible for Wrong/Damaged/Missing/Used Claims" (customer returns) or "As per the updated RTO Claims Policy …, RTO claims can only be raised for orders shipped in genuine barcoded packages where both the AWB and packet barcode have been …" (RTO). When the form is still open and one of them is the only thing Meesho added to the page, the desktop searches My Tickets too. No ticket for the sub order: the job ends `not_eligible` with checkpoint `refused_by_policy` and the server marks the claim and its register ticket **Rejected** with Meesho's words. The evidence is kept, and **Reclaim** sends the claim again. A new ticket is recorded as usual; any other ticket (a Reclaim's earlier one too), or a search that does not take effect, goes to a person. So does any other message, and the same words before Submit or after the form closed.
+10. **Retries before Submit only.** A page hiccup before Submit (form not opening, search unsettled, description not taken) returns `failed`, so the server queues the job again until its attempts run out; on a run an operator approved, it stops for a person instead. After `submitting_clicked`, every stop except a policy refusal (step 9) goes to a person: search the sub order on My Tickets first, and never retry blind.
 
 ### Result on 2026-12-09 (production, warehouse PC)
 
 - Filed by the desktop with no person: claims 802, 803, 805, 806 (wrong barcoded RTO), 807 and 829, tickets 796798529641, 796798588238, 796798699675, 796798738508, 796798777284 and 796798460825. Each ticket was checked on My Tickets under its own sub order and issue.
-- RTO claims 804, 808, 809 and 830 reached Submit, but Meesho raised no ticket (My Tickets: No Results). The owner recorded them as rejected: "Meesho RTO Policy: RTO claims require genuine barcoded packet & AWB barcode scanned". Do not file them again. Why RTO claim 806 was accepted is not known; for the next RTO claim with no ticket, read the post-Submit text that 1.3.63 records before changing the filer.
+- RTO claims 804, 808, 809 and 830 reached Submit, but Meesho raised no ticket (My Tickets: No Results). The owner recorded them as rejected: "Meesho RTO Policy: RTO claims require genuine barcoded packet & AWB barcode scanned". Do not file them again. Meesho's own text for this, first read on 2026-12-10, is in step 9.
 
 ### Bot log file
 
@@ -212,7 +214,7 @@ The installed app has no console, so every bot message is also appended to a dai
   - Status lifecycle breakdown: `Ready for Claim`, `Submitted`, `Processing`, `Waiting for Approval`, `Approved`, `Rejected`, and `Manual Action Required`.
   - Manual `↻ Refresh` button and auto-reload on tab activation.
 - **Desktop Automation Job Tabs** (Claims > Desktop automation):
-  - `All` · `In progress` · `Needs manual action` · `Not eligible (manual)` · `Filed`.
+  - `All` · `In progress` · `Needs manual action` · `Not eligible` · `Filed`.
   - Not-eligible and manual-intervention jobs carry a warning badge with the reason; the claim view offers **Record Manual Claim** for them.
   - A marketplace reference is shown only when the job stage is `completed`.
 - **View Details Modal**:

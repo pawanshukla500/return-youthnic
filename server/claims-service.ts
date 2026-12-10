@@ -1559,6 +1559,9 @@ export async function deactivateClaimMedia(
 // the evidence again until it approves, so an Ajio claim keeps it until approved. A claim in Reclaim is being filed
 // again and needs its files, so it keeps them until it is filed again. Pure, so the rule is tested alone.
 const FILED_CLAIM_STATUSES: readonly string[] = ["submitted", "under_review", "escalated", "approved", "rejected", "reconciled", "paid"]
+// A status that proves the claim was filed once. Rejected and escalated do not: a claim the marketplace refused outright
+// reaches both without a ticket, and its evidence is what a Reclaim files with.
+const PROVES_FILED_STATUSES: readonly string[] = ["submitted", "under_review", "approved", "reconciled", "paid"]
 const APPROVED_CLAIM_STATUSES: readonly string[] = ["approved", "reconciled", "paid"]
 // The purge shipped in 1.3.38 (PR #142, merged 2026-12-04 15:20 UTC). The user chose to keep the files of claims filed
 // before it, and later status changes and ticket readings also call the purge, so the rule checks when the claim was
@@ -1590,7 +1593,7 @@ export async function purgeFiledClaimEvidence(
        JOIN claims c ON c.id = cm.claim_id
        JOIN marketplaces m ON m.id = c.marketplace_id
        WHERE cm.claim_id = $1 AND cm.purged_at IS NULL`,
-      [claimId, FILED_CLAIM_STATUSES],
+      [claimId, PROVES_FILED_STATUSES],
     )
     const firstFiledAt = rows[0]?.first_filed_at ? new Date(rows[0].first_filed_at) : null
     if (!rows[0] || !evidencePurgeDue(String(rows[0].marketplace), String(rows[0].status), firstFiledAt)) return 0

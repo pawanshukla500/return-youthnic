@@ -127,6 +127,7 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
       let updated = false
       let updatedIssue = false
       let requeued = false
+      let alreadyFiled = false
 
       if (existingClaim.rows[0]) {
         const claimId = Number(existingClaim.rows[0].id)
@@ -150,6 +151,7 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
         updated = true
         updatedIssue = result.updatedIssue
         requeued = result.requeued
+        alreadyFiled = result.alreadyFiled
       } else {
         // Create claim
         claim = await createClaim(db, actor, scope, {
@@ -203,34 +205,37 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
         )
       }
 
-      // Queue automation job
+      // A claim already filed or closed keeps its register ticket and gets no job: the phone only sent it again.
       let jobId: number | null = null
-      try {
-        jobId = await createOrQueueAutomationJob(db, claim.id, { requeueReopened: updated })
-      } catch (err) {
-        console.warn("[unified-create] createOrQueueAutomationJob warning:", err)
-      }
-
-      // Sync ticket ID and issue category to return register
       const initialTicketCode = text(body.ticketCode) || `CLM-${claim.id}`
-      try {
-        await syncClaimTicketToRegister(db, {
-          receiptScanId,
-          ticketCode: initialTicketCode,
-          status: "Draft",
-          actorId: actor.id,
-          issueCategoryCode: claim.marketplaceIssueCode || text(body.marketplaceIssueCode) || "wrong_item",
-          issueCategoryLabel: claim.claimReason || text(body.claimReason) || "Wrong Product",
-          notes: updatedIssue
-            ? `Claim issue updated (${initialTicketCode}): ${claim.claimReason}`
-            : `Claim created: ${initialTicketCode}`,
-        })
-      } catch (err) {
-        console.warn("[unified-create] syncClaimTicketToRegister warning:", err)
+      if (!alreadyFiled) {
+        // Queue automation job
+        try {
+          jobId = await createOrQueueAutomationJob(db, claim.id, { requeueReopened: updated })
+        } catch (err) {
+          console.warn("[unified-create] createOrQueueAutomationJob warning:", err)
+        }
+
+        // Sync ticket ID and issue category to return register
+        try {
+          await syncClaimTicketToRegister(db, {
+            receiptScanId,
+            ticketCode: initialTicketCode,
+            status: "Draft",
+            actorId: actor.id,
+            issueCategoryCode: claim.marketplaceIssueCode || text(body.marketplaceIssueCode) || "wrong_item",
+            issueCategoryLabel: claim.claimReason || text(body.claimReason) || "Wrong Product",
+            notes: updatedIssue
+              ? `Claim issue updated (${initialTicketCode}): ${claim.claimReason}`
+              : `Claim created: ${initialTicketCode}`,
+          })
+        } catch (err) {
+          console.warn("[unified-create] syncClaimTicketToRegister warning:", err)
+        }
       }
 
       publishChange({ kind: "claim.updated", marketplaceId: claim.marketplaceId, actorId: actor.id })
-      res.status(201).json({ claim, jobId, ticketCode: initialTicketCode, updated, updatedIssue, requeued: requeued || Boolean(jobId) })
+      res.status(201).json({ claim, jobId, ticketCode: claim.registerTicketCode || initialTicketCode, updated, updatedIssue, requeued: requeued || Boolean(jobId) })
     } catch (error) {
       console.error("[unified-create error]", error)
       sendError(res, error, next)
