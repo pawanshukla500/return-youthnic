@@ -452,17 +452,27 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     if (!(await this.browser.clickByExactText("Create New Claim")) || !(await this.waitForSelector(MODAL_SEARCH_INPUT, 8000))) {
       return this.stop("create_claim_missing", "Myntra's Create New SPF Claim box did not open. Check the SPF page in the open browser.")
     }
-    await this.browser.evaluate(exactValueScript(MODAL_SEARCH_INPUT, orderId)).catch(() => "")
-    await this.delay(300)
-    await this.browser.evaluate(myntraSearchClickScript(true)).catch(() => false)
+    const emptyBox = await this.browser.evaluate<string>(MODAL_TEXT_SCRIPT).catch(() => "")
+    // The box empties itself just after it opens (its own start-up step, live 2026-12-10). An order typed before that is
+    // wiped and Search stays off, so it is typed again until Search takes the press.
+    let searched = false
+    for (let i = 0; i < 10 && !searched; i++) {
+      await this.browser.evaluate(exactValueScript(MODAL_SEARCH_INPUT, orderId)).catch(() => "")
+      await this.delay(300)
+      searched = await this.browser.evaluate<boolean>(myntraSearchClickScript(true)).catch(() => false)
+    }
     let modalText = ""
     let found: MyntraSearch | null = null
-    for (let i = 0; i < 15 && !found; i++) {
+    for (let i = 0; i < 15 && searched && !found; i++) {
       await this.delay(1000)
       modalText = await this.browser.evaluate<string>(MODAL_TEXT_SCRIPT).catch(() => "")
       found = readMyntraSearch(modalText, orderId)
     }
-    if (!found) return this.stop("return_search_unanswered", `Myntra did not answer the claim search for order ${orderId}. Retry this claim.`)
+    if (!found) {
+      const showed = newPageLines(emptyBox, modalText).join(" | ").slice(0, 300)
+      const why = !searched ? ": its Search button stayed off" : showed ? ` (Myntra showed: "${showed}")` : ""
+      return this.stop("return_search_unanswered", `Myntra did not answer the claim search for order ${orderId}${why}. Nothing was filed; retry this claim.`)
+    }
     const row = found.found === "rows" ? found.rows.find((r) => r.lineId === lineId) : undefined
     if (row?.ticket) return this.recordExisting(row.ticket, action, "the Create New SPF Claim search")
     const blocker = detectMyntraEarlyBlocker(modalText)

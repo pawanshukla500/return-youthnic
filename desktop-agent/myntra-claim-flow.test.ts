@@ -111,6 +111,10 @@ type PortalOptions = {
   signedInAs?: string
   /** The left menu (with the login) renders only after this many reads. */
   menuLateReads?: number
+  /** The claim box empties itself after this many typings (its start-up effect, live 2026-12-10). */
+  boxWipes?: number
+  /** The claim box answers the search with this error. */
+  boxError?: string
   /** The ticket page asks for a Relationship Type first (fresh sign-in). */
   ticketRelationship?: boolean
 }
@@ -127,6 +131,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     modal: false,
     modalsOpened: 0,
     modalValue: "",
+    modalTyped: 0,
     modalSearched: "",
     form: null as Form | null,
     formsOpened: 0,
@@ -171,6 +176,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
   const modalText = () => {
     const base = "Create New SPF Claim\nSearch Style IDs/ Returns eligible for SPF\nBusiness Model\nPPMP\nSJIT\nOrder ID/ Return ID/ Tracking ID\nSearch\nFor delayed Return and Return not received, Please upload fileHere"
     if (!page.modalSearched) return base
+    if (opts.boxError) return `${base}\n${opts.boxError}`
     if (opts.notEligible || page.modalSearched !== ORDER) {
       return `${base}\nError in fetching claim : No valid orders found /api/spf/fetchNewClaim?fetchAccio=true&id=${page.modalSearched}`
     }
@@ -233,7 +239,11 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
       }
       if (script.includes("fk:exact-value")) {
         const value = want(script)
-        if (script.includes("aui-modal-modal")) return page.modal ? (page.modalValue = value) : ""
+        if (script.includes("aui-modal-modal")) {
+          if (!page.modal) return ""
+          page.modalValue = page.modalTyped++ < (opts.boxWipes || 0) ? "" : value
+          return value
+        }
         if (script.includes("type here")) return page.form ? (page.form.description = value) : ""
         if (script.includes("Disputed Amount")) return page.form?.category === "Partial Return" && !opts.amountStuck ? (page.form.amount = value) : ""
         return page.url === MYNTRA_SPF_URL ? (page.listValue = value) : ""
@@ -245,6 +255,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
         page.readsSinceSearch = 0
         return true
       }
+      // The live box keeps Search disabled while it holds no order.
       if (script.includes("my:search-modal")) return page.modal ? Boolean((page.modalSearched = page.modalValue)) : false
       if (script.includes("my:modal-text")) return page.modal ? modalText() : ""
       if (script.includes("my:apply-href")) {
@@ -409,6 +420,23 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
     const { result } = await run({ otherLineClaim: true }, makeJob("Myntra EJ", false), "submit")
     assert.equal(result.stage, "completed")
     assert.equal(result.marketplaceClaimId, NEW_TICKET)
+  })
+
+  it("types the order again when the claim box empties itself just after it opens", async () => {
+    const { result, page } = await run({ boxWipes: 2 }, makeJob("Myntra VB", false), "submit")
+    assert.equal(result.stage, "completed")
+    assert.equal(result.marketplaceClaimId, NEW_TICKET)
+    assert.equal(page.modalTyped, 3, "typed until Search took it, then no more")
+  })
+
+  it("stops before any form when the claim box never takes the order, or answers with an error it quotes", async () => {
+    const wiped = await run({ boxWipes: 99 }, makeJob("Myntra VB", false), "submit")
+    assert.equal(wiped.result.checkpoint, "return_search_unanswered")
+    assert.match(String(wiped.result.manualActionReason), /its Search button stayed off\. Nothing was filed; retry this claim\.$/)
+    const failed = await run({ boxError: "SYN service unavailable" }, makeJob("Myntra VB", false), "submit")
+    assert.equal(failed.result.checkpoint, "return_search_unanswered")
+    assert.match(String(failed.result.manualActionReason), /\(Myntra showed: "SYN service unavailable"\)/)
+    for (const { page } of [wiped, failed]) assert.deepEqual([page.formsOpened, page.submitted], [0, false])
   })
 
   it("marks a return the claim search does not offer (No valid orders found) not_eligible without opening a form", async () => {
