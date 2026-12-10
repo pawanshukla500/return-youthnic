@@ -462,6 +462,15 @@ export function detectMeeshoEarlyBlocker(text: string): string | null {
 }
 
 /**
+ * Meesho refusing the order under its own packaging policy, in its words (live 2026-12-10, claims 1069-1074): no claim
+ * can be filed for it, so the server rejects the claim instead of asking a person (owner, 2026-12-10). Both halves
+ * must be there: a line that only names the policy refuses nothing.
+ */
+function isMeeshoPolicyRefusal(text: string): boolean {
+  return /packaging policy\b.*\bnot eligible/i.test(text) || /RTO claims policy\b.*\bcan only be raised/i.test(text)
+}
+
+/**
  * In-page click for the enabled Submit control. Exact visible text only: a
  * "Submit" inside "Submitted on" or a disabled button must not count as a
  * click, or the filer records a ticket that Meesho never created.
@@ -1202,7 +1211,8 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       if (pageBefore && !confirmation.cells) for (const line of newPageLines(pageBefore, confirmation.text)) afterSubmitLines.add(line)
       if (!extractedTicketId) await this.delay(1000)
     }
-    const afterSubmitPage = [...new Set([...alertLines, ...afterSubmitLines])].join(" | ").slice(0, 400)
+    const afterSubmit = [...new Set([...alertLines, ...afterSubmitLines])]
+    const afterSubmitPage = afterSubmit.join(" | ").slice(0, 400)
     const formStillOpen = await this.browser.evaluate<boolean>(`Boolean(document.querySelector(${JSON.stringify(subOrderInputSelector)}))`).catch(() => false)
     const confScreenshot = path.join(this.workDir, `submitted-meesho-job-${this.job.jobId}.png`)
     if (formErrors.length && formStillOpen && !extractedTicketId) {
@@ -1212,23 +1222,40 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         stage: "manual_intervention_required",
         checkpoint: "submit_form_errors",
         screenshotPath: confScreenshot,
-        manualActionReason: `Meesho kept the claim form open with errors: ${formErrors.slice(0, 3).join(" | ").slice(0, 400)}`,
+        manualActionReason: `Meesho kept the claim form open with errors: ${formErrors.slice(0, 3).join(" | ").slice(0, 400)}${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`,
       }
     }
+    // A refusal is the only thing Meesho added to the form (as on all seven live ones): a page it moves to may quote its
+    // policy beside an accepted claim, and any other new line may be an error a person can correct.
+    const refusal = (formStillOpen && pageBefore && afterSubmit.every(isMeeshoPolicyRefusal) && afterSubmit[0]) || ""
     // This claim's ticket is one My Tickets now lists for this sub order under this issue that it did not list before.
     let newTickets: string[] = []
     // Set while no search after Submit took effect: then My Tickets was never read, which is not "no new ticket".
     let unreadAfterSubmit = ""
-    if (!extractedTicketId && !formStillOpen) {
+    // Every ticket seen for this sub order, under any issue and from any time: with one, a refusal is not the last word.
+    let listed = ticketsBefore
+    if (!extractedTicketId && (!formStillOpen || refusal)) {
       for (let attempt = 0; attempt < 3 && !newTickets.length; attempt++) {
         if (attempt) await this.delay(5000)
         const found = await this.searchTicketsForSubOrder(ticketsUrl, subOrderId)
         unreadAfterSubmit = found ? "" : this.lastTicketSearchMiss
+        if (found?.length) listed = found
         newTickets = sameIssue(found || []).map((row) => row.ticketId).filter((id) => !known.has(id))
       }
       if (newTickets.length === 1) extractedTicketId = newTickets[0]
     }
     await this.browser.captureScreenshot(confScreenshot)
+
+    if (!extractedTicketId && refusal && !unreadAfterSubmit && !listed.length) {
+      logger.warn(`Meesho refused Job #${this.job.jobId} under its policy: ${refusal}`)
+      return {
+        success: false,
+        stage: "not_eligible",
+        checkpoint: "refused_by_policy",
+        screenshotPath: confScreenshot,
+        manualActionReason: `Meesho refused this claim: "${refusal}" My Tickets shows no ticket for sub order ${subOrderId}.`,
+      }
+    }
 
     if (!extractedTicketId) {
       return {
@@ -1240,8 +1267,12 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
           ? `Meesho lists ${newTickets.length} new tickets (${newTickets.join(", ")}) for sub order ${subOrderId} under "${issueLabel}" after Submit. Check which one is this claim's on My Tickets; none was recorded.`
           : formErrors.length
             ? `Meesho did not raise the ticket: ${formErrors.slice(0, 3).join(" | ")}${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`
+            : unreadAfterSubmit && refusal
+              ? `Meesho refused this claim: "${refusal}" Its My Tickets search did not take effect (${unreadAfterSubmit}). Search sub order ${subOrderId} there and record its ticket if it has one; otherwise retry this claim.`
             : unreadAfterSubmit
               ? `Meesho form closed after Submit, but its My Tickets search did not take effect (${unreadAfterSubmit}), so the new ticket was not read. Find sub order ${subOrderId} on My Tickets and record its ticket by hand; do not file it again.${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`
+              : refusal
+                ? `Meesho refused this claim, but My Tickets lists ${listed.map((row) => `ticket ${row.ticketId} (issue ${row.issue || "not shown"}, ${row.status || "status not shown"})`).join(", ")} for sub order ${subOrderId}; check it. Meesho showed after Submit: "${afterSubmitPage}"`
               : formStillOpen
                 ? `Meesho kept the claim form open after Submit and raised no ticket, so My Tickets was not searched. Check the open browser and My Tickets for sub order ${subOrderId} before retrying.${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`
                 : `Meesho form closed but My Tickets showed no new ticket for sub order ${subOrderId}. Check the open browser or My Tickets before retrying.${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`,

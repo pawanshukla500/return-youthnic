@@ -365,3 +365,27 @@ describe('Expired session ReloginBanner', () => {
     restoreFetch()
   })
 })
+
+describe('Claims list', () => {
+  it('offers no Run on a claim the marketplace refused, only on one that still needs a person', async () => {
+    const job = (id: number, claimStatus: string) => ({
+      id, claimId: id, marketplace: 'Meesho', accountName: 'Meesho', orderNumber: `SYN-ORDER-${id}`, trackingId: `SYN-AWB-${id}`,
+      marketplaceClaimId: '', stage: 'not_eligible', claimStatus, manualActionReason: 'SYN-policy', claimReason: null,
+      claimTitle: null, updatedAt: '2026-12-10T00:00:00.000Z', attempts: 1, maxAttempts: 3, logs: [],
+    })
+    installFetchStub((method, pathname) => {
+      if (method === 'GET' && pathname === '/api/operator/session') return { body: { signedIn: true, user: OPERATOR } }
+      if (method === 'GET' && pathname === '/api/status') return { body: makeStatus({ signedIn: true }) }
+      if (method === 'GET' && pathname === '/api/jobs') return { body: { rows: [job(41, 'rejected'), job(42, 'manual_action_required')], total: 2 } }
+      return shellPageRoutes(method, pathname) ?? { status: 404, body: { error: 'not stubbed' } }
+    })
+    window.location.hash = '#claims'
+    renderApp()
+
+    const refused = (await screen.findByText('Refused (Rejected)')).closest('tr') as HTMLElement
+    assert.ok(refused.textContent?.includes('No ticket'))
+    assert.ok(!refused.textContent?.includes('Run this claim'), 'one click must not file a refused claim again')
+    const manual = screen.getByText('Not Eligible (Manual)').closest('tr') as HTMLElement
+    assert.ok(manual.textContent?.includes('Run this claim'))
+  })
+})
