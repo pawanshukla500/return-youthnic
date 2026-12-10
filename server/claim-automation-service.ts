@@ -2,7 +2,7 @@ import crypto from "node:crypto"
 import type pg from "pg"
 import { accountCondition, scopeFor, type AccountScope } from "./access.js"
 import { ServiceError, savedScansFor, type Actor } from "./register-service.js"
-import { createFollowUpForJob, flipkartTicketError, isFlipkartClaimId } from "./claim-follow-up-service.js"
+import { createFollowUpForJob, flipkartTicketError, isFlipkartClaimId, syncClaimTicketFromFollowUp } from "./claim-follow-up-service.js"
 import {
   claimDescriptionError,
   claimReasonError,
@@ -401,6 +401,11 @@ export function isMeeshoAccountName(accountName: string): boolean {
 
 /** The checkpoint the desktop records just before it presses Submit; after it a retry could file the claim twice. */
 export const SUBMIT_CLICKED_CHECKPOINT = "submitting_clicked"
+/**
+ * Reported with stage "not_eligible" when the marketplace refused the claim under its own policy and lists no ticket
+ * for it (Meesho, owner 2026-12-10): the claim is Rejected with the marketplace's words instead of waiting for a person.
+ */
+export const POLICY_REFUSED_CHECKPOINT = "refused_by_policy"
 
 /**
  * Marketplace names (lower case) whose ready claims the desktop files: CLAIM_AUTOMATION_MARKETPLACES, comma separated.
@@ -574,8 +579,10 @@ export async function createOrQueueAutomationJob(
     [claimId],
   )
   const existingStage = String(existing.rows[0]?.stage || "")
-  // Submit may already have filed it: only an operator's Retry (after checking the portal) files it again.
-  const submitMayHaveHappened = String(existing.rows[0]?.checkpoint || "") === SUBMIT_CLICKED_CHECKPOINT
+  // Submit may already have filed it: only an operator's Retry (after checking the portal) files it again. A claim the
+  // marketplace refused (not_eligible) has no ticket, so a person's Reclaim sends it again.
+  const refusedReopened = existingStage === "not_eligible" && String(marketplace.rows[0]?.status || "") === "reclaim"
+  const submitMayHaveHappened = !refusedReopened && String(existing.rows[0]?.checkpoint || "") === SUBMIT_CLICKED_CHECKPOINT
   // A filed claim gets a new ticket only when someone reopened it as Reclaim, never from a re-sent claim or a ticket
   // that the follow-up reads as escalated.
   const filedNotReopened = existingStage === "completed" && String(marketplace.rows[0]?.status || "") !== "reclaim"
@@ -1199,7 +1206,8 @@ export async function updateJobProgress(
   try {
     await client.query("BEGIN")
     const currentJob = await client.query(
-      `SELECT j.attempts, j.max_attempts, j.stage, j.agent_id, j.lease_expires_at, j.checkpoint, c.marketplace_id
+      `SELECT j.attempts, j.max_attempts, j.stage, j.agent_id, j.lease_expires_at, j.checkpoint, c.marketplace_id,
+              c.id AS claim_id, c.receipt_scan_id
        FROM claim_automation_jobs j
        JOIN claims c ON c.id = j.claim_id
        WHERE j.id = $1
@@ -1305,9 +1313,12 @@ export async function updateJobProgress(
     )
 
     // Sync claim status with job stage
+    const refusedByPolicy = storedStage === "not_eligible" && data.checkpoint === POLICY_REFUSED_CHECKPOINT
     const targetClaimStatus =
       storedStage === "prepared"
         ? "waiting_for_approval"
+        : refusedByPolicy
+          ? "rejected"
         : storedStage === "manual_intervention_required" || storedStage === "not_eligible"
           ? "manual_action_required"
           : storedStage === "failed"
@@ -1333,6 +1344,15 @@ export async function updateJobProgress(
         `UPDATE claims SET status = 'manual_action_required', remarks = COALESCE(remarks, '') || '\nManual action required: ' || $2, updated_at = now() WHERE id = (SELECT claim_id FROM claim_automation_jobs WHERE id = $1)`,
         [jobId, finalManualReason || "Marketplace portal requires manual intervention"],
       )
+    } else if (refusedByPolicy) {
+      // Never filed, so its evidence is kept (nothing here purges it) and a person can still send it again with Reclaim.
+      const refusal = finalManualReason || "The marketplace refused this claim under its policy"
+      await client.query(
+        `UPDATE claims SET status = 'rejected', remarks = COALESCE(remarks, '') || '\nRejected: ' || $2, updated_at = now() WHERE id = (SELECT claim_id FROM claim_automation_jobs WHERE id = $1)`,
+        [jobId, refusal],
+      )
+      const { claim_id: claimId, receipt_scan_id: scanId } = currentJob.rows[0]
+      await syncClaimTicketFromFollowUp(client, Number(scanId), `CLM-${claimId}`, "rejected", refusal, refusal)
     } else if (storedStage === "not_eligible") {
       // The marketplace refused the order (for example Meesho's packaging policy). It is not claimed; the claim stays
       // for manual review, and the job is not picked up again unless someone retries it.
@@ -1432,7 +1452,8 @@ export async function syncClaimTicketToRegister(
 
       await dbOrClient.query(
         `UPDATE claim_tickets
-         SET ticket_code = $2, status = $3, updated_at = now()
+         SET ticket_code = $2, status = $3, updated_at = now(),
+             rejection_reason = CASE WHEN $3 = 'Rejected' THEN rejection_reason ELSE '' END
          WHERE id = $1`,
         [ticketId, safeCode, status],
       )

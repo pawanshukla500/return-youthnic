@@ -981,7 +981,8 @@ function extractFollowUpRejectionReason(note: string, statusText: string, normal
   return (explicitReason || statusText || normalizedStatus || "Rejected on marketplace portal").slice(0, 500)
 }
 
-async function syncClaimTicketFromFollowUp(
+/** Closes the scan's register ticket with the claim's outcome. Also used when a marketplace refuses a claim outright. */
+export async function syncClaimTicketFromFollowUp(
   client: pg.PoolClient,
   receiptScanId: number,
   ticketCodeHint: string,
