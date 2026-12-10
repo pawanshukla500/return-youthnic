@@ -282,7 +282,7 @@ Since v1.3.25, the page includes:
 - **1-Click Ticket ID Copy**: Copies the marketplace ticket number to the clipboard with visual checkmark feedback.
 - **Detailed Order Context**: Displays the 18-digit Meesho Sub-Order ID, AWB, and approved settlement amounts (+₹).
 - **Check tickets now (`1.3.27`)**: Triggers `POST /api/follow-ups/poll-now` for an immediate one-shot follow-up check (works even if the worker is paused or `FOLLOWUP_NIGHTLY_ONLY=1` is enabled; returns 409 if the worker is busy).
-See [docs/TICKET-TRACKING.md](docs/TICKET-TRACKING.md) for the full ticket tracking architecture, database tables, and live audit metrics.
+See [docs/TICKET-TRACKING.md](TICKET-TRACKING.md) for the full ticket tracking architecture, database tables, and live audit metrics.
 
 The check stops by itself when there is nothing left to chase:
 
@@ -576,7 +576,7 @@ Full server setup, health checks, systemd and Docker are in
   ticket-table reader is the fallback); RTO verified — the return type is read
   from the claim and an unverified return stops for review ("Courier Return
   (RTO)" tab); the graphify code knowledge graph was adopted (see
-  [AGENTS.md](AGENTS.md)).
+  [AGENTS.md](../AGENTS.md)).
 - **1.3.3** — update download reworked: the setup streams into Downloads with
   live progress, failures show an inline error + Retry, and **Run installer**
   takes a confirming double click before closing the app and launching the
