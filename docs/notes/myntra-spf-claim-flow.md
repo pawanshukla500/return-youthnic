@@ -1,6 +1,6 @@
 # Myntra SPF claim flow (live Partner Portal)
 
-Read on 2026-12-08 in the desktop app's built-in browser, signed in as ETHNIC JUNCTION (Myntra EJ). Nothing was submitted. One test form was filled with synthetic `SYN-TEST` text and two synthetic images to see how the upload boxes behave; both images were removed and the form was left with Cancel (not Save Progress). Searching the order afterwards still showed NO DATA FOUND. The VB account was not opened (separate login); its pages are assumed to be the same, and its trial claim checks that.
+Read on 2026-12-08 in the desktop app's built-in browser, signed in as ETHNIC JUNCTION (Myntra EJ). Nothing was submitted. One test form was filled with synthetic `SYN-TEST` text and two synthetic images to see how the upload boxes behave; both images were removed and the form was left with Cancel (not Save Progress). Searching the order afterwards still showed NO DATA FOUND. The VB account was not opened (separate login) that day. Its trial claim on 2026-12-10 went through the same pages and was filed ([live result](#live-result-2026-12-10)); no EJ claim has been filed by the desktop yet.
 
 The filer is `desktop-agent/src/marketplaces/myntra.ts`; its tests are `desktop-agent/myntra-claim-flow.test.ts` and `desktop-agent/myntra-issues.test.ts`.
 
@@ -21,6 +21,7 @@ The filer is `desktop-agent/src/marketplaces/myntra.ts`; its tests are `desktop-
 ## Create New Claim (modal)
 
 - Title **Create New SPF Claim**, subtitle "Search Style IDs/ Returns eligible for SPF", Business Model PPMP/SJIT, a search box "Order ID/ Return ID/ Tracking ID" (`input[placeholder="Type"]` inside `.aui-modal-modal`) and a **Search** button. An empty search does nothing.
+- The box empties itself just after it opens: its page code (React 17) resets the order in a start-up step that runs a moment after the box is drawn. An order typed before that is wiped and **Search** stays disabled (read and reproduced live 2026-12-10; on a fresh page the first typing was wiped and the second kept). The filer types again until Search takes the press (1.3.72). Myntra then answered in 0.3 to 0.6 seconds.
 - Result columns: Style, Ticket ID, Order Release ID, Order Line ID, Tracking Number, Return ID, Return Created Date, Action.
   - Not yet claimed: Ticket ID `---`, Action **Apply Claim**, an `<a href="/SPF?type=new&id=<Return ID>">`. An RTO has Return ID `---` and the link uses the Order Release ID.
   - Already claimed: the Ticket ID (e.g. 107…) and Action **View Claim**.
@@ -60,6 +61,12 @@ Read from the page's own code on 2026-12-10, after claim 824's first Submit file
    - a banner **Failed to submit** with Myntra's reason. The form stays open and nothing is filed.
 
 The filer opens the box, records `submitting_clicked` on the server, presses the box's Submit once, waits up to a minute for one of the two answers, then searches the SPF list for the Order ID and takes the ticket on this claim's Order Line ID (the redirect's ticket is the fallback). A ticket number inside a refusal is another claim's and is never recorded. Additional Info holds only the job's facts; internal remarks are never sent. Stops: `submit_confirm_missing` (nothing submitted), `submit_refused` (with Myntra's words), `ticket_id_missing` (confirmed, no ticket found yet). Every retry searches the list first, so a claim Myntra kept is recorded, never filed twice.
+
+### Live result (2026-12-10)
+
+The warehouse PC filed one Myntra VB claim (824, "Wrong Returns-Received other seller's product": 1 label, 4 photos, 1 video) on desktop 1.3.71, from an approved run. Seen live, not only read from the code: the confirmation box, "Claim submitted successfully, redirecting...", the redirect to the new ticket's own page about 6 seconds after the press, and the new ticket on the SPF list for the claim's Order Line ID. The Ticket Number was created by that run, not recovered; it is saved on the claim, the register and the ticket follow-up. Pickup to saved ticket took 33 seconds.
+
+Not seen live yet: Partial Return with its Disputed Amount, "Failed to submit", a claim on the EJ account, and any claim after the first status check.
 
 While the label photo uploads, Myntra also tries to read the order, line or tracking number on it and sends the result with the claim (`isOCRVerified`). An unreadable label does not block Submit, but a clear one helps the review.
 
