@@ -583,12 +583,12 @@ test("[synthetic] the tracking sync is limited to the scan's own account, bound 
       return { rows: [], rowCount: 1 }
     },
   }
-  const updated = await syncScanToReturnTracking(db, 42, 7, " syn-awb-1 ", " SYN-ORDER-1 ", 3, "clear")
-  assert.equal(updated, 1)
+  const updated = await syncScanToReturnTracking(db, 42, 7)
+  assert.equal(updated, 0)
   assert.equal(calls.length, 1)
   const sql = calls[0].text.replace(/\s+/g, " ")
-  assert.match(sql, /WHERE marketplace_id = \$6 AND \( tracking_id = \$4 .* OR \(order_id = \$5 AND \$5 <> ''\) \)/)
-  assert.deepEqual(calls[0].values, [7, 3, "clear", "SYN-AWB-1", "SYN-ORDER-1", 42])
+  assert.match(sql, /er.marketplace_id = \$2/)
+  assert.deepEqual(calls[0].values, [7, 42])
 })
 
 // ---- Flipkart Open Box Delivery remarks (synthetic remark texts) ----
