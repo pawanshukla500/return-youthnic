@@ -94,7 +94,7 @@ function fakeBrowser(pages: Page[]): SupplierBrowserApi & { visited: string[] } 
   }
 }
 
-const AMAZON_HOME: Page = { href: "https://sellercentral.amazon.in/home", text: "SYN Seller Central home: orders, inventory, payments and returns to manage today for this account.", hasPassword: false }
+const AMAZON_HOME: Page = { href: "https://sellercentral.amazon.in/home", text: "SYN Seller Central home. Manage Orders, Inventory, Payments. Sign out. Orders and returns to manage today for this account.", hasPassword: false }
 const AMAZON_SIGNIN: Page = { href: "https://sellercentral.amazon.in/ap/signin?SYN=1", text: "Sign in. Email or mobile phone number. Password.", hasPassword: true }
 const MEESHO_LOGIN: Page = { href: "https://supplier.meesho.com/panel/v3/new/root/login", text: "Login to your supplier panel", hasPassword: false }
 const MEESHO_PANEL: Page = { href: "https://supplier.meesho.com/panel/v3/new/growth/SYN-slug/home", text: "Welcome back SYN", hasPassword: false }
@@ -108,6 +108,9 @@ test("a signed-in portal reads true, even after the login page redirects", async
 
 test("a portal that stays on its sign-in page reads false", async () => {
   assert.equal(await readPortalSession(fakeBrowser([AMAZON_SIGNIN]), "Amazon", "https://sellercentral.amazon.in/", 30), false)
+  // Just opening Seller Central lands on this long public page (Sign in button, no password box): not a session.
+  const amazonLanding: Page = { href: "https://sellercentral.amazon.in/", text: "SYN Sell on Amazon. Seller Central. Sign in. Start selling and reach crores of customers across India today. Register now and grow your business.", hasPassword: false }
+  assert.equal(await readPortalSession(fakeBrowser([amazonLanding]), "Amazon", "https://sellercentral.amazon.in/", 30), false, "the signed-out Seller Central landing is not a session")
   const landing: Page = { href: "https://sell.amazon.in/", text: "SYN Start selling on Amazon today and reach crores of customers across India. Register now and grow.", hasPassword: false }
   assert.equal(await readPortalSession(fakeBrowser([landing]), "Amazon", "https://sellercentral.amazon.in/", 30), false, "the public sell.amazon site is not Seller Central")
 })
