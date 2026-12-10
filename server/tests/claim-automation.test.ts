@@ -287,6 +287,31 @@ test("job progress: not eligible clears a stale reference and sends the claim to
   assert.equal(queries.at(-1)?.sql, "COMMIT")
 })
 
+test("job progress: a claim the marketplace refused by its own policy is Rejected with its words, and needs nobody", async () => {
+  const refusal = "SYN-Meesho refused this claim: RTO claims can only be raised for barcoded packages"
+  const { pool, queries } = fakePool({ claim_id: 70, receipt_scan_id: 700 })
+  await updateJobProgress(pool, 7, { stage: "not_eligible", checkpoint: "refused_by_policy", logMessage: refusal, manualActionReason: refusal }, 9)
+
+  const claimUpdate = queries.find((q) => q.sql.includes("UPDATE claims"))!
+  assert.match(claimUpdate.sql, /status = 'rejected'/)
+  assert.match(claimUpdate.sql, /\nRejected: /)
+  assert.deepEqual(claimUpdate.params, [7, refusal])
+  const history = queries.find((q) => q.sql.includes("INSERT INTO claim_status_history"))!
+  assert.deepEqual(history.params, [7, "rejected", refusal])
+  const ticket = queries.find((q) => q.sql.includes("FROM claim_tickets"))!
+  assert.deepEqual(ticket.params, [700, "CLM-70"], "the register ticket of this claim's own scan follows")
+  assert.equal(queries.some((q) => q.sql.includes("claim_media")), false, "its evidence is kept: it was never filed")
+
+  // Only the refused order itself: any other checkpoint of a not-eligible order, or a stop after Submit, stays with a person.
+  for (const data of [{ stage: "not_eligible", checkpoint: "not_eligible" }, { stage: "manual_intervention_required", checkpoint: "refused_by_policy" }]) {
+    const other = fakePool({ claim_id: 70, receipt_scan_id: 700 })
+    await updateJobProgress(other.pool, 7, { ...data, manualActionReason: refusal }, 9)
+    assert.match(other.queries.find((q) => q.sql.includes("UPDATE claims"))!.sql, /status = 'manual_action_required'/, data.stage)
+    assert.equal(other.queries.find((q) => q.sql.includes("INSERT INTO claim_status_history"))!.params[1], "manual_action_required", data.stage)
+    assert.equal(other.queries.some((q) => q.sql.includes("claim_tickets")), false)
+  }
+})
+
 test("job progress: other stages keep the marketplace reference", async () => {
   const { pool, queries } = fakePool()
   await updateJobProgress(pool, 7, { stage: "filling_form", logMessage: "SYN-filling" })
@@ -500,6 +525,19 @@ test("createOrQueueAutomationJob: a job whose Submit may have filed it is never 
   } as unknown as pg.Pool
   assert.equal(await createOrQueueAutomationJob(pool, 12, { requeueReopened: true }), 88)
   assert.equal(inserts, 0)
+})
+
+test("createOrQueueAutomationJob: a refused claim is queued again by a person's Reclaim only", async () => {
+  for (const [status, expected] of [["reclaim", 99], ["rejected", 88], ["ready_for_claim", 88]] as const) {
+    const pool = {
+      query: async (sql: string) => {
+        if (sql.includes("SELECT m.name")) return { rows: [{ name: "Meesho", status }] }
+        if (sql.includes("FROM claim_automation_jobs WHERE claim_id")) return { rows: [{ id: 88, stage: "not_eligible", checkpoint: "submitting_clicked" }] }
+        return { rows: [{ id: 99 }] }
+      },
+    } as unknown as pg.Pool
+    assert.equal(await createOrQueueAutomationJob(pool, 12, { requeueReopened: true }), expected, status)
+  }
 })
 
 test("createOrQueueAutomationJob: only the configured marketplaces get desktop jobs", async () => {
