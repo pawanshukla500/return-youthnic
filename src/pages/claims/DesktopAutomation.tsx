@@ -291,7 +291,7 @@ export function DesktopAutomationTab() {
               {otherRecentAgents.length > 0 && (
                 <details>
                   <summary style={{ cursor: "pointer", color: "var(--muted)", fontSize: 13 }}>
-                    {otherRecentAgents.length} other PC{otherRecentAgents.length === 1 ? "" : "s"} — only the primary agent files claims
+                    {otherRecentAgents.length} other PC{otherRecentAgents.length === 1 ? "" : "s"} — {oneActive ? "only the primary agent files claims" : "the primary agent is the card above"}
                   </summary>
                   <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(280px, 1fr))", gap: 16, marginTop: 12 }}>
                     {otherRecentAgents.map((agent) => <AgentCard key={agent.id} agent={agent} now={now} active={agent.active && oneActive} />)}

@@ -437,6 +437,7 @@ describe("desktop automation tab", () => {
     const other = screen.getByText("SYN-PC-2")
     assert.ok(other.closest("details"), "the second online PC is folded away, not an equal card")
     assert.match(other.closest("details")?.querySelector("summary")?.textContent ?? "", /1 other PC/, "the fold names the other PCs")
+    assert.match(other.closest("details")?.querySelector("summary")?.textContent ?? "", /only the primary agent files claims/, "one active PC means the fold may say so")
   })
 
   it("lists the newest 100 jobs with their PC, step and lease, and resolves an operator task", async () => {
@@ -496,6 +497,7 @@ describe("desktop automation tab", () => {
     agentsList = [{ ...AGENTS[0], active: true }, { ...AGENTS[1], active: true }]
     await openAutomation(() => assert.ok(screen.getByRole("alert")))
     assert.ok(!screen.queryByText("Active PC"), "a badge on both would not tell the operator which PC files")
+    assert.ok(!screen.queryByText(/only the primary agent files claims/), "no PC is the sole filer yet, so the fold must not claim it")
   })
 
   it("shows a refused claim-bot list as a supervisor-only note and still renders the jobs", async () => {
