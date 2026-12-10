@@ -553,11 +553,23 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
   })
 
   it("a retry after a Submit whose ticket never showed finds it by lookup and files nothing again", async () => {
-    const lost = await run({ unlisted: true }, makeJob("Myntra EJ", false), "submit")
-    assert.equal(lost.result.checkpoint, "ticket_id_missing")
-    const retry = await run({ existing: "list" }, makeJob("Myntra EJ", false), "submit")
-    assert.equal(retry.result.marketplaceClaimId, EXISTING_TICKET)
-    assert.equal(retry.page.formsOpened, 0)
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-myntra-retry-"))
+    const opts: PortalOptions = { unlisted: true }
+    // One portal for both runs: the retry must find the first run's own claim.
+    const { browser, page } = fakePartnerPortal(tmpDir, opts)
+    const file = () => new MyntraAutomation(browser, makeJob("Myntra EJ", false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    try {
+      assert.equal((await file()).checkpoint, "ticket_id_missing")
+      assert.equal(page.submitted, true)
+      opts.unlisted = false
+      const retry = await file()
+      assert.equal(retry.checkpoint, "ticket_recovered")
+      assert.equal(retry.marketplaceClaimId, NEW_TICKET)
+      assert.equal(page.confirmPresses, 1, "the claim was sent once")
+      assert.equal(page.formsOpened, 1, "and the retry opened no second form")
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
   })
 
   it("files a Partial Return with the order line's Disputed Amount, for both accounts", async () => {
