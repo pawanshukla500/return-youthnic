@@ -6,7 +6,8 @@ import { logger } from "../logger.js"
 export type MarketplaceAutomationResult = {
   success: boolean
   // not_eligible: the marketplace refuses this order for a claim (for example Meesho's packaging policy). The bot does
-  // not claim it, keeps it for manual review, and moves on to the next job.
+  // not claim it, keeps it for manual review, and moves on to the next job. With checkpoint "refused_by_policy" the
+  // marketplace's own policy is the final answer and the server rejects the claim.
   stage: "prepared" | "completed" | "manual_intervention_required" | "not_eligible" | "failed"
   marketplaceClaimId?: string
   /** Extra facts for the filed ticket's record (sent as the completion notes), e.g. Flipkart's Claim ID next to its Incident ID. */
