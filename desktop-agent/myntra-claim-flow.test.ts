@@ -84,6 +84,10 @@ type PortalOptions = {
   notEligible?: boolean
   categories?: string[]
   uploadRefused?: "label" | "photos" | "video"
+  /** The browser itself refuses the file for this box. */
+  browserRejects?: "label" | "photos" | "video"
+  /** An upload shows in its box only after this many reads (Myntra's storage is slow). */
+  uploadLateReads?: number
   doubleUpload?: boolean
   declarationStuck?: boolean
   relationship?: boolean
@@ -123,6 +127,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     submittedForm: null as Form | null,
     navigations: [] as string[],
     loginReads: 0,
+    lateReads: 0,
   }
   const max: Record<string, number> = { label: 1, photos: 10, video: 1 }
   const claims = () => [
@@ -243,8 +248,15 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
         const key = script.includes("Upload photo proof of shipping label") ? "label" : script.includes("Upload video proof") ? "video" : "photos"
         if (!page.form) return -1
         page.tagged[key] = page.form[key as "label"].length < max[key]
-        return page.form[key as "label"].length
+        const shown = page.form[key as "label"].length
+        // A slow upload: the newest file shows only after `uploadLateReads` reads since it was attached.
+        if (opts.uploadLateReads && shown && page.lateReads < opts.uploadLateReads) {
+          page.lateReads++
+          return shown - 1
+        }
+        return shown
       }
+      if (script.includes("my:upload-report")) return "SYN upload box text [https://syn.example/spf-claims/SYN_1]"
       if (script.includes("my:declaration")) {
         if (!page.form) return false
         if (script.includes("if (true &&") && !opts.declarationStuck) page.form.declaration = true
@@ -279,8 +291,9 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     // The live boxes take one file per input; each upload replaces its input with a new one (or none once full).
     async setFileInputFiles(selector: string, files: string[]) {
       const key = selector.match(/data-return-app-upload="(\w+)"/)?.[1] || ""
-      if (!page.form || !page.tagged[key]) return false
+      if (!page.form || !page.tagged[key] || opts.browserRejects === key) return false
       page.tagged[key] = false
+      page.lateReads = 0
       if (opts.uploadRefused === key) return true
       for (const file of files) {
         page.form[key as "label"].push(path.basename(file))
@@ -325,7 +338,7 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
     assert.deepEqual(form.video, ["SYN-unbox.mp4"])
     assert.equal(form.declaration, true)
     assert.equal(page.submitted, false)
-    assert.deepEqual(checkpoints, ["portal_authenticated", "category_opened", "details_filled"])
+    assert.deepEqual(checkpoints, ["portal_authenticated", "category_opened", ...Array(8).fill("evidence_uploading"), "details_filled"])
   })
 
   it("submits for Myntra EJ and stores the new ticket read back from the SPF list, never an older one", async () => {
@@ -401,6 +414,42 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
       const { result, page } = await run(opts, makeJob("Myntra EJ", false), "submit")
       assert.equal(result.checkpoint, "evidence_upload_failed", JSON.stringify(opts))
       assert.equal(page.submitted, false)
+    }
+  })
+
+  it("says which box failed and what it showed, so the next stop explains itself", async () => {
+    const { result } = await run({ uploadRefused: "photos" }, makeJob("Myntra VB", false), "submit")
+    const rejected = await run({ browserRejects: "label" }, makeJob("Myntra VB", false), "submit")
+    assert.match(rejected.result.manualActionReason || "", /label box: the browser did not take SYN-label\.jpg \(512 bytes\); it shows: SYN upload box text/)
+    assert.match(result.manualActionReason || "", /did not take the evidence files \(photos box: 0 -> 0 uploads after SYN-photo-1\.jpg \(512 bytes\), expected 1; it shows: SYN upload box text \[https:\/\/syn\.example\/spf-claims\/SYN_1\]\)/)
+  })
+
+  it("waits for a photo that takes longer than 15 seconds to show (real phone photos, 2026-12-09)", async () => {
+    const { result, page, checkpoints } = await run({ uploadLateReads: 40 }, makeJob("Myntra VB", false), "submit")
+    assert.equal(result.stage, "completed", "40 reads (20 s) is inside the 2-minute wait")
+    assert.equal(page.submittedForm?.photos.length, 6)
+    // label + 6 photos + video: each one that shows renews the job lease.
+    assert.equal(checkpoints.filter((c) => c === "evidence_uploading").length, 8)
+  })
+
+  it("stops when the uploads run past their 10-minute budget, so the job never outlives its lease", async (t) => {
+    const realNow = Date.now.bind(Date)
+    let reads = 0
+    // Every upload-box read moves the clock 30 s: the budget ends partway through the photos.
+    t.mock.method(Date, "now", () => realNow() + reads * 30_000)
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-myntra-budget-"))
+    const { browser } = fakePartnerPortal(tmpDir, { uploadLateReads: 5 })
+    const evaluate = browser.evaluate.bind(browser)
+    browser.evaluate = (async (script: string) => {
+      if (script.includes("my:upload-section")) reads++
+      return evaluate(script)
+    }) as typeof browser.evaluate
+    try {
+      const result = await new MyntraAutomation(browser, makeJob("Myntra VB", false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+      assert.equal(result.checkpoint, "evidence_upload_failed")
+      assert.match(result.manualActionReason || "", /10-minute upload time ran out/)
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 

@@ -487,6 +487,26 @@ export function meeshoSubmitClickScript(): string {
   })()`
 }
 
+/** One read of the page after Submit: its address, text, ticket-list cells, and alert/dialog/status text (Meesho's answer). */
+export const MEESHO_AFTER_SUBMIT_SCRIPT = `
+        ({
+          href: window.location.href || '',
+          text: (document.body && document.body.innerText) || '',
+          cells: document.querySelectorAll('td').length,
+          alerts: Array.from(document.querySelectorAll('[role="alert"], [role="alertdialog"], [role="dialog"], [role="status"]')).map((el) => el.innerText || '').join('\\n')
+        })
+      `
+
+/**
+ * Lines of the page after Submit that were not on it just before: Meesho's toast, dialog or field message, never the
+ * panel's header and side menu, which both reads share. Each line at most 200 characters.
+ */
+export function meeshoNewPageLines(before: string, after: string): string[] {
+  const clean = (line: string) => line.replace(/\s+/g, " ").trim()
+  const seen = new Set(String(before || "").split("\n").map(clean))
+  return String(after || "").split("\n").map(clean).filter((line) => line && !seen.has(line)).map((line) => line.slice(0, 200))
+}
+
 /**
  * Extracts a newly created numeric Meesho ticket ID (9-15 digits) from either
  * the confirmation URL or page text, ignoring order/AWB/prior ticket numbers.
@@ -1134,6 +1154,8 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     if (action !== "submit" && !submitRecorded) {
       return retryLater("submit_not_recorded", "The server did not confirm the submit step, so Submit was not pressed.")
     }
+    // The page just before Submit: what Meesho adds after it is its answer; the header and side menu are on both.
+    const pageBefore = await this.browser.evaluate<string>(`/*ms:page-text*/(document.body && document.body.innerText) || ''`).catch(() => "")
     logger.info(`Submitting Meesho ticket (Job #${this.job.jobId})...`)
     let submitted = await this.browser.evaluate<boolean>(meeshoSubmitClickScript()).catch(() => false)
 
@@ -1174,23 +1196,22 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     }
     let extractedTicketId = ""
     // What Meesho showed after Submit (its own words, e.g. a refusal), kept for the stop reason when no ticket came back.
-    let afterSubmitPage = ""
+    // Toasts, dialogs and alerts first: a page Meesho moves to after Submit must not push its answer past the limit.
+    const alertLines = new Set<string>()
+    const afterSubmitLines = new Set<string>()
     const started = Date.now()
     while (!extractedTicketId && Date.now() - started < 16000) {
-      const confirmation = await this.browser.evaluate<{ href: string; text: string; cells?: number }>(`
-        ({
-          href: window.location.href || '',
-          text: (document.body && document.body.innerText) || '',
-          cells: document.querySelectorAll('td').length
-        })
-      `).catch(() => ({ href: "", text: "", cells: 0 }))
+      const confirmation = await this.browser.evaluate<{ href: string; text: string; cells?: number; alerts?: string }>(MEESHO_AFTER_SUBMIT_SCRIPT)
+        .catch(() => ({ href: "", text: "", cells: 0, alerts: "" }))
       // A ticket list names other sub orders' tickets: only a /ticket/<id> address is read there, the search finds ours.
       extractedTicketId = extractTicketIdFromConfirmation(confirmation.href, confirmation.cells ? "" : confirmation.text, known)
       // A failed read (empty text) never overwrites what an earlier read caught.
-      const shown = confirmation.cells ? "" : String(confirmation.text || "").replace(/\s+/g, " ").trim().slice(0, 240)
-      if (shown) afterSubmitPage = shown
+      for (const line of meeshoNewPageLines(pageBefore, confirmation.alerts || "")) alertLines.add(line)
+      // Without a before-Submit read every line looks new (the header and menu again): then only the alerts are quoted.
+      if (pageBefore && !confirmation.cells) for (const line of meeshoNewPageLines(pageBefore, confirmation.text)) afterSubmitLines.add(line)
       if (!extractedTicketId) await this.delay(1000)
     }
+    const afterSubmitPage = [...new Set([...alertLines, ...afterSubmitLines])].join(" | ").slice(0, 400)
     const formStillOpen = await this.browser.evaluate<boolean>(`Boolean(document.querySelector(${JSON.stringify(subOrderInputSelector)}))`).catch(() => false)
     const confScreenshot = path.join(this.workDir, `submitted-meesho-job-${this.job.jobId}.png`)
     if (formErrors.length && formStillOpen && !extractedTicketId) {
@@ -1230,7 +1251,9 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
             ? `Meesho did not raise the ticket: ${formErrors.slice(0, 3).join(" | ")}${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`
             : unreadAfterSubmit
               ? `Meesho form closed after Submit, but its My Tickets search did not take effect (${unreadAfterSubmit}), so the new ticket was not read. Find sub order ${subOrderId} on My Tickets and record its ticket by hand; do not file it again.${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`
-              : `Meesho form closed but My Tickets showed no new ticket for sub order ${subOrderId}. Check the open browser or My Tickets before retrying.${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`,
+              : formStillOpen
+                ? `Meesho kept the claim form open after Submit and raised no ticket, so My Tickets was not searched. Check the open browser and My Tickets for sub order ${subOrderId} before retrying.${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`
+                : `Meesho form closed but My Tickets showed no new ticket for sub order ${subOrderId}. Check the open browser or My Tickets before retrying.${afterSubmitPage ? ` Meesho showed after Submit: "${afterSubmitPage}"` : ""}`,
       }
     }
 

@@ -18,7 +18,7 @@ import { after, describe, it } from "node:test"
 import { Window } from "happy-dom"
 import type { JobExecutionBundle } from "./src/agent-client.ts"
 import { resolveBrowserAdapterKind, type SupplierBrowserApi } from "./src/browser-adapter.ts"
-import { MeeshoAutomation, meeshoFilingDescription, meeshoTicketSearchScript } from "./src/marketplaces/meesho.ts"
+import { MEESHO_AFTER_SUBMIT_SCRIPT, MeeshoAutomation, meeshoFilingDescription, meeshoNewPageLines, meeshoTicketSearchScript } from "./src/marketplaces/meesho.ts"
 import {
   clearPanelHold,
   getPanelStatuses,
@@ -59,6 +59,12 @@ type SimulatedFormState = {
   listAsCards?: boolean
   /** The page text Meesho shows after Submit when it shows no ticket (e.g. a refusal). */
   pageAfterSubmit?: string
+  /** The page text just before Submit (the form under the panel's header and side menu). */
+  pageBeforeSubmit?: string
+  /** Meesho keeps the claim form open after Submit. */
+  formOpenAfterSubmit?: boolean
+  /** Text of the page's toast, dialog or alert regions after Submit. */
+  alertsAfterSubmit?: string
   /** Page reads after the first one after Submit fail (the evaluate throws). */
   pageReadFailsAfterFirst?: boolean
   pageReads?: number
@@ -218,6 +224,9 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
         return (await myTicketsPage(shown, state.formSubmitted && state.searchBreaksAfterSubmit ? "no-chip" : state.ticketsPage)(script)) as T
       }
 
+      // A live page always has text (its header and menu); "" stands for a read that failed.
+      if (script.startsWith("/*ms:page-text*/")) return (state.pageBeforeSubmit ?? "SYN-header\nSYN-menu") as unknown as T
+
       // Login check
       if (script.includes("isPortalLoggedIn")) {
         const logged = state.authenticated && !state.route.includes("/login")
@@ -237,7 +246,7 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
 
       // Form open check
       if (script.includes("Sub Order") && script.includes("Boolean(")) {
-        return (state.route.endsWith("/create") && !state.formSubmitted) as unknown as T
+        return (state.route.endsWith("/create") && (!state.formSubmitted || Boolean(state.formOpenAfterSubmit))) as unknown as T
       }
 
       // Packet / AWB / Flyer field checks
@@ -311,7 +320,7 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
         if (state.formSubmitted && state.pageReadFailsAfterFirst && (state.pageReads = (state.pageReads || 0) + 1) > 1) {
           throw new Error("SYN evaluate failed")
         }
-        return { href: state.route, text: state.formSubmitted ? state.pageAfterSubmit || "" : "" } as unknown as T
+        return { href: state.route, text: state.formSubmitted ? state.pageAfterSubmit || "" : "", alerts: state.formSubmitted ? state.alertsAfterSubmit || "" : "" } as unknown as T
       }
 
       // Form validation error scan
@@ -863,6 +872,90 @@ describe("Meesho end-to-end claim automation flow", () => {
     const kept = await new MeeshoAutomation(createStatefulMeeshoBrowser(flaky, ev2.dir), makeBundle({ jobId: 137 }), ev2.filesMap, ev2.dir).execute("prepare")
     assert.ok((flaky.pageReads || 0) > 1, "the later reads failed")
     assert.match(kept.manualActionReason || "", /Meesho showed after Submit: "SYN Packet ID does not match this RTO shipment\."/)
+  })
+
+  it("quotes only what Meesho added after Submit, never the panel's header and side menu", async (t) => {
+    // Live 2026-12-09 (claim 1058): the old capture was the first 240 characters of the page, i.e. the header and menu.
+    const chrome = "SYN-tulipprints\nNotices (1)\nSupport\nHome\nManage Business\nOrders"
+    const realNow = Date.now.bind(Date)
+    for (const formOpenAfterSubmit of [false, true]) {
+      const ev = makeTempEvidence()
+      tempDirs.push(ev.dir)
+      const state = liveState("", {
+        showTicketInline: false,
+        formOpenAfterSubmit,
+        pageBeforeSubmit: `${chrome}\nSub Order ID*\nPacket ID*\nSubmit`,
+        pageAfterSubmit: `${chrome}\n${formOpenAfterSubmit ? "Sub Order ID*\nPacket ID*\nSubmit\n" : ""}SYN-RTO claims need a scanned packet barcode.`,
+      })
+      t.mock.method(Date, "now", () => realNow() + (state.waitedMs || 0))
+      const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 138 }), ev.filesMap, ev.dir).execute("prepare")
+      assert.equal(result.checkpoint, "ticket_id_missing")
+      assert.match(result.manualActionReason || "", /Meesho showed after Submit: "SYN-RTO claims need a scanned packet barcode\."$/)
+      assert.doesNotMatch(result.manualActionReason || "", /Notices|Manage Business/)
+      if (formOpenAfterSubmit) {
+        assert.match(result.manualActionReason || "", /kept the claim form open after Submit and raised no ticket, so My Tickets was not searched/)
+        assert.equal(state.searches?.length, 1, "only the search before Submit ran")
+      }
+    }
+  })
+
+  it("quotes Meesho's toast first when the page it moves to after Submit fills the quote", async (t) => {
+    const chrome = "SYN-tulipprints\nNotices (1)\nSupport\nHome\nManage Business\nOrders"
+    const help = Array.from({ length: 8 }, (_, i) => `SYN-help line ${i} about wrongly barcoded RTO parcels and how to raise them`).join("\n")
+    const toast = "SYN-RTO claims need a scanned packet barcode."
+    const realNow = Date.now.bind(Date)
+    const ev = makeTempEvidence()
+    tempDirs.push(ev.dir)
+    const state = liveState("", {
+      showTicketInline: false,
+      pageBeforeSubmit: `${chrome}\nSub Order ID*\nPacket ID*\nSubmit`,
+      pageAfterSubmit: `${chrome}\n${help}\n${toast}`,
+      alertsAfterSubmit: toast,
+    })
+    t.mock.method(Date, "now", () => realNow() + (state.waitedMs || 0))
+    const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 139 }), ev.filesMap, ev.dir).execute("prepare")
+    assert.equal(result.checkpoint, "ticket_id_missing")
+    assert.match(result.manualActionReason || "", /Meesho showed after Submit: "SYN-RTO claims need a scanned packet barcode\. \| SYN-help line 0/)
+  })
+
+  it("reads Meesho's toast as the only new line on a live-shaped page (happy-dom)", () => {
+    const window = new Window()
+    const document = window.document
+    const chrome = '<div class="SYN-hdr"><div>SYN-tulipprints</div><div>Notices (1)</div><div>Support</div></div><div class="SYN-side"><div>Home</div><div>Manage Business</div><div>Orders</div></div>'
+    document.body.innerHTML = `${chrome}<div class="SYN-page"><form><div>Packet ID*</div><input><div><button>Submit</button></div></form></div>`
+    const before = document.body.innerText
+    assert.deepEqual(meeshoNewPageLines(before, document.body.innerText), [], "nothing new before Meesho answers")
+    document.querySelector("form")!.remove()
+    document.body.insertAdjacentHTML("beforeend", '<div class="MuiSnackbar-root" role="alert"><svg></svg><div>SYN-RTO claims need a scanned packet barcode.</div></div>')
+    assert.deepEqual(meeshoNewPageLines(before, document.body.innerText), ["SYN-RTO claims need a scanned packet barcode."])
+    assert.equal(meeshoNewPageLines("", "x".repeat(500))[0].length, 200, "each line is bounded")
+  })
+
+  it("quotes only Meesho's alert when the page could not be read before Submit, never the header and menu", async (t) => {
+    const realNow = Date.now.bind(Date)
+    const ev = makeTempEvidence()
+    tempDirs.push(ev.dir)
+    const state = liveState("", {
+      showTicketInline: false,
+      pageBeforeSubmit: "",
+      pageAfterSubmit: "SYN-tulipprints\nNotices (1)\nHome\nSYN-RTO claims need a scanned packet barcode.",
+      alertsAfterSubmit: "SYN-RTO claims need a scanned packet barcode.",
+    })
+    t.mock.method(Date, "now", () => realNow() + (state.waitedMs || 0))
+    const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId: 140 }), ev.filesMap, ev.dir).execute("prepare")
+    assert.match(result.manualActionReason || "", /Meesho showed after Submit: "SYN-RTO claims need a scanned packet barcode\."/)
+    assert.equal((result.manualActionReason || "").includes("tulipprints"), false)
+  })
+
+  it("the after-Submit read is valid JavaScript on a real page and returns every alert and dialog, one per line", () => {
+    const window = new Window({ url: "https://supplier.meesho.com/panel/v3/new/experience/SYN/support/1/139/create" })
+    window.document.body.innerHTML = `<p>SYN page</p><div role="alert">SYN-RTO claims need a scanned packet barcode.</div>
+      <div role="dialog">SYN-dialog text</div><table><tr><td>SYN-a</td><td>SYN-b</td></tr></table>`
+    const read = (window as unknown as { eval(code: string): { href: string; text: string; cells: number; alerts: string } }).eval(MEESHO_AFTER_SUBMIT_SCRIPT)
+    assert.equal(read.alerts, "SYN-RTO claims need a scanned packet barcode.\nSYN-dialog text")
+    assert.equal(read.cells, 2)
+    assert.match(read.href, /\/support\/1\/139\/create$/)
+    assert.match(read.text, /SYN page/)
   })
 
   it("never takes a ticket ID from a ticket list shown after Submit, which names other sub orders' tickets, as a table or as cards", async (t) => {

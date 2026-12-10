@@ -18,7 +18,7 @@ import {
   readFlipkartReturnSearch,
   flipkartMissingComponents,
   flipkartClaimQuantity,
-  flipkartObdNeedsReview,
+  flipkartObdBlank,
   SAFETY_CHECKS_SCRIPT,
   quantityScript,
 } from "./src/marketplaces/flipkart.js"
@@ -230,13 +230,13 @@ describe("Flipkart Raise New SPF Claim form helpers (live form, 2026-12-05)", ()
     assert.equal(flipkartClaimQuantity(3, null), 3, "a card without a count does not cap it; the form's stepper does")
   })
 
-  it("routes blank OBD Remarks to review; NoIssues, older servers and uncovered issues pass", () => {
-    assert.equal(flipkartObdNeedsReview({ obdCheck: "not_recorded", obdRemarks: "" }), true)
-    assert.equal(flipkartObdNeedsReview({ obdCheck: "not_recorded", obdRemarks: "  " }), true)
-    assert.equal(flipkartObdNeedsReview({ obdCheck: "not_recorded", obdRemarks: "NoIssues" }), false)
-    assert.equal(flipkartObdNeedsReview({ obdCheck: "verified", obdRemarks: "Wrong product" }), false)
-    assert.equal(flipkartObdNeedsReview({ obdCheck: "not_applicable", obdRemarks: "" }), false)
-    assert.equal(flipkartObdNeedsReview({}), false)
+  it("tells blank OBD Remarks apart (they are noted, never a stop); NoIssues, older servers and uncovered issues are not blank", () => {
+    assert.equal(flipkartObdBlank({ obdCheck: "not_recorded", obdRemarks: "" }), true)
+    assert.equal(flipkartObdBlank({ obdCheck: "not_recorded", obdRemarks: "  " }), true)
+    assert.equal(flipkartObdBlank({ obdCheck: "not_recorded", obdRemarks: "NoIssues" }), false)
+    assert.equal(flipkartObdBlank({ obdCheck: "verified", obdRemarks: "Wrong product" }), false)
+    assert.equal(flipkartObdBlank({ obdCheck: "not_applicable", obdRemarks: "" }), false)
+    assert.equal(flipkartObdBlank({}), false)
   })
 
   it("matches an existing claim to the item strictly when recovering it", () => {
