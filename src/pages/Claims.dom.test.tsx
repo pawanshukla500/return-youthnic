@@ -428,6 +428,17 @@ describe("desktop automation tab", () => {
     assert.ok(screen.getByText("Tracking 4 tickets, 1 due. 2 ticket checks with errors, stopped ones included.", { exact: false }))
   })
 
+  it("keeps only the active PC as the primary agent and folds the other PCs away", async () => {
+    await openAutomation(() => assert.ok(screen.getByRole("alert")))
+    assert.equal(screen.getAllByText("Primary agent").length, 1)
+    const primaryCard = screen.getAllByText("SYN-PC-1")[0].parentElement?.parentElement as HTMLElement
+    assert.ok(primaryCard.textContent?.includes("Primary agent"), "the badge is on the active PC")
+    assert.ok(!primaryCard.closest("details"), "the primary agent card is not folded away")
+    const other = screen.getByText("SYN-PC-2")
+    assert.ok(other.closest("details"), "the second online PC is folded away, not an equal card")
+    assert.match(other.closest("details")?.querySelector("summary")?.textContent ?? "", /1 other PC/, "the fold names the other PCs")
+  })
+
   it("lists the newest 100 jobs with their PC, step and lease, and resolves an operator task", async () => {
     await openAutomation(() => assert.ok(screen.getByText("SYN-AWB-14")))
     assert.ok(calls.some((c) => c.path === "/api/automation/jobs" && c.search === "?pageSize=100"))
