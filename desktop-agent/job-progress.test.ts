@@ -14,6 +14,9 @@ describe("claim worker progress for a settled filing", () => {
     assert.equal(progress?.stage, "not_eligible")
     assert.equal(progress?.checkpoint, "not_eligible")
     assert.equal(progress?.logMessage, "SYN-policy")
+    assert.equal(settledJobProgress({ success: false, stage: "not_eligible", manualActionReason: "SYN" })?.checkpoint, "not_eligible")
+    // The server rejects the claim on this checkpoint, so it must reach it unchanged.
+    assert.equal(settledJobProgress({ success: false, stage: "not_eligible", checkpoint: "refused_by_policy", manualActionReason: "SYN" })?.checkpoint, "refused_by_policy")
   })
 
   it("leaves prepared, completed and manual results to the worker", () => {

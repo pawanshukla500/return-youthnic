@@ -665,7 +665,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
         markPanelResult(panelKey, "failed", progress.logMessage)
         await client.updateProgress(jobHeader.jobId, progress)
       } else if (result.stage === "not_eligible") {
-        logger.warn(`Job #${jobHeader.jobId} is not eligible for a claim. Kept for manual review; moving to the next job.`)
+        logger.warn(`Job #${jobHeader.jobId} is not eligible for a claim${result.checkpoint === "refused_by_policy" ? "; the marketplace's policy is final" : ". Kept for manual review"}; moving to the next job.`)
         markPanelResult(panelKey, "not_eligible", result.manualActionReason || "Marketplace says this order is not eligible.")
         await client.updateProgress(jobHeader.jobId, settledJobProgress(result)!)
         await client.cleanClaimEvidenceFiles(bundle.claimId, result.screenshotPath ? [result.screenshotPath] : [])

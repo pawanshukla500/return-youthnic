@@ -18,18 +18,21 @@ import type { JobRow, JobsResponse, PanelClearResponse, PanelStatus, PanelsRespo
 
 export type ClaimBucket = 'queued' | 'processing' | 'completed' | 'action'
 
+const isRefused = (stage: string, claimStatus?: string) => stage === 'not_eligible' && claimStatus === 'rejected'
+
 const PROCESSING_STAGES = new Set(['downloading_media', 'opening_portal', 'filling_form', 'submitting'])
 
 /**
  * Bucket a job stage into a pipeline lane. Parity with the old dashboard
  * (getDashboardHtml renderJobs): manual_intervention_required, failed and
  * prepared all land in the action lane; any unknown stage also goes there so
- * it is never silently hidden from the operator.
+ * it is never silently hidden from the operator. A claim the marketplace
+ * refused under its own policy is Rejected already, so nobody has to act on it.
  */
-export function jobBucket(stage: string): ClaimBucket {
+export function jobBucket(stage: string, claimStatus?: string): ClaimBucket {
   if (stage === 'queued') return 'queued'
   if (PROCESSING_STAGES.has(stage)) return 'processing'
-  if (stage === 'completed') return 'completed'
+  if (stage === 'completed' || isRefused(stage, claimStatus)) return 'completed'
   return 'action'
 }
 
@@ -121,7 +124,8 @@ const CHIPS: Array<{ id: ChipFilter; label: string }> = [
   { id: 'action', label: 'Manual Required' },
 ]
 
-function stageLabel(stage: string): string {
+function stageLabel(stage: string, claimStatus?: string): string {
+  if (isRefused(stage, claimStatus)) return 'Refused (Rejected)'
   if (stage === 'manual_intervention_required' || stage === 'failed') return 'Manual Required'
   if (stage === 'not_eligible') return 'Not Eligible (Manual)'
   if (stage === 'completed') return 'Done-Completed'
@@ -335,13 +339,13 @@ export default function ClaimsPage() {
 
   const counts = useMemo(() => {
     const result: Record<ChipFilter, number> = { all: rows.length, queued: 0, processing: 0, completed: 0, action: 0 }
-    for (const row of rows) result[jobBucket(row.stage)] += 1
+    for (const row of rows) result[jobBucket(row.stage, row.claimStatus)] += 1
     return result
   }, [rows])
 
   const filteredRows = useMemo(() => {
     const searched = filterJobs(rows, query)
-    return chip === 'all' ? searched : searched.filter((row) => jobBucket(row.stage) === chip)
+    return chip === 'all' ? searched : searched.filter((row) => jobBucket(row.stage, row.claimStatus) === chip)
   }, [rows, query, chip])
 
   const selectedRow = selectedId === null ? null : rows.find((row) => row.id === selectedId) ?? null
@@ -439,7 +443,7 @@ export default function ClaimsPage() {
       header: 'Status',
       render: (row) => (
         <div>
-          <Badge variant={stageVariant(row.stage)}>{stageLabel(row.stage)}</Badge>
+          <Badge variant={stageVariant(row.stage)}>{stageLabel(row.stage, row.claimStatus)}</Badge>
           {row.manualActionReason ? <div className="mt-1 text-xs text-red">{row.manualActionReason}</div> : null}
         </div>
       ),
@@ -451,7 +455,7 @@ export default function ClaimsPage() {
         row.marketplaceClaimId ? (
           <span className="font-mono text-green-dark">{row.marketplaceClaimId}</span>
         ) : (
-          <span className="text-muted">Pending Submit</span>
+          <span className="text-muted">{isRefused(row.stage, row.claimStatus) ? 'No ticket' : 'Pending Submit'}</span>
         ),
     },
     {
@@ -675,7 +679,7 @@ export default function ClaimsPage() {
                     <h3 className="font-display text-sm font-bold text-ink">
                       {selectedRow?.claimTitle || selectedRow?.trackingId || selectedRow?.orderNumber || 'Claim details'}
                     </h3>
-                    {selectedRow ? <Badge variant={stageVariant(selectedRow.stage)}>{stageLabel(selectedRow.stage)}</Badge> : null}
+                    {selectedRow ? <Badge variant={stageVariant(selectedRow.stage)}>{stageLabel(selectedRow.stage, selectedRow.claimStatus)}</Badge> : null}
                   </div>
                   <button
                     type="button"
@@ -706,7 +710,7 @@ export default function ClaimsPage() {
                       </div>
                       <div>
                         <dt className="text-xs text-muted">Marketplace ticket</dt>
-                        <dd className="font-mono text-ink">{selectedRow.marketplaceClaimId || 'Pending Submit'}</dd>
+                        <dd className="font-mono text-ink">{selectedRow.marketplaceClaimId || (isRefused(selectedRow.stage, selectedRow.claimStatus) ? 'No ticket' : 'Pending Submit')}</dd>
                       </div>
                       <div>
                         <dt className="text-xs text-muted">Reason</dt>

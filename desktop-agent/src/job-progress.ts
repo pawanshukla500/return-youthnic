@@ -5,14 +5,15 @@ export type JobProgress = { stage: string; checkpoint: string; logMessage: strin
 
 /**
  * Progress for an engine result that ends the run with nothing held open: "failed" makes the server queue the job again
- * with backoff, "not_eligible" keeps it for manual review. Null for the stages the worker handles itself.
+ * with backoff, "not_eligible" keeps it for manual review (with checkpoint "refused_by_policy" the server rejects the
+ * claim instead). Null for the stages the worker handles itself.
  */
 export function settledJobProgress(result: MarketplaceAutomationResult): JobProgress | null {
   if (result.stage !== "failed" && result.stage !== "not_eligible") return null
   const failed = result.stage === "failed"
   return {
     stage: result.stage,
-    checkpoint: failed ? result.checkpoint || "error_retry_scheduled" : "not_eligible",
+    checkpoint: result.checkpoint || (failed ? "error_retry_scheduled" : "not_eligible"),
     logMessage:
       result.manualActionReason ||
       (failed ? "The supplier panel did not answer; the claim is tried again." : "The marketplace says this order is not eligible for a claim."),

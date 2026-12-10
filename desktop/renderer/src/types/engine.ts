@@ -91,6 +91,8 @@ export type JobRow = {
   trackingId: string
   marketplaceClaimId: string
   stage: string
+  /** The claim's own status (ready_for_claim, rejected, ...). */
+  claimStatus?: string
   manualActionReason: string | null
   claimReason: string | null
   claimTitle: string | null

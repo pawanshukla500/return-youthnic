@@ -40,6 +40,8 @@ test('jobBucket maps every pipeline stage', () => {
   for (const stage of ['manual_intervention_required', 'failed', 'prepared', 'some_future_stage']) {
     assert.equal(jobBucket(stage), 'action', stage)
   }
+  assert.equal(jobBucket('not_eligible', 'manual_action_required'), 'action')
+  assert.equal(jobBucket('not_eligible', 'rejected'), 'completed', 'a policy refusal needs nobody')
 })
 
 test('filterJobs returns all rows for a blank query', () => {
