@@ -677,6 +677,33 @@ test("getJobExecutionBundle: sends the scan's missing parts, affected units and 
   assert.equal(bundle.claim.affectedQuantity, 2)
   assert.equal(bundle.claim.obdRemarks, "NoIssues")
   assert.equal(bundle.claim.obdCheck, "not_recorded")
+  assert.equal("partialReturn" in bundle.claim, false, "only a Myntra missing-parts claim carries a disputed amount")
+})
+
+test("getJobExecutionBundle: a Myntra missing-parts claim carries the disputed amount of its own order line", async () => {
+  const bundleFor = (marketplace: string, issue: string) => getJobExecutionBundle({
+    query: async (sql: string) => {
+      if (sql.includes("FROM claim_automation_jobs j")) {
+        return { rows: [{
+          job_id: 5, claim_id: 6, stage: "queued", claim_status: "ready_for_claim", marketplace, account_name: marketplace, username_encrypted: "", password_encrypted: "",
+          require_approval_before_submit: true, claim_reason: "SYN missing", sub_order_id_snapshot: "11000000456", order_number: "100000000123", tracking_id: "SYN-MYER1",
+          marketplace_issue_code: issue, receipt_scan_id: 78,
+        }] }
+      }
+      if (sql.includes("FROM receipt_scan_items line")) {
+        return { rows: [
+          { order_line_id: "11000000456", line_units: 2, label: "SYN-Top + Dupatta", units: 2, option_id: 3, claim_amount: "350.00" },
+          { order_line_id: "11000000457", line_units: 1, label: "SYN-Bottom", units: 1, option_id: 5, claim_amount: "250.00" },
+        ] }
+      }
+      return { rows: [] }
+    },
+  } as unknown as pg.Pool, 5)
+  for (const account of ["Myntra VB", "Myntra EJ"]) {
+    assert.deepEqual((await bundleFor(account, "missing_items")).claim.partialReturn, { amount: "700", parts: "SYN-Top + Dupatta x2", problem: "" }, account)
+  }
+  assert.equal((await bundleFor("Myntra VB", "wrong_return_other_seller")).claim.partialReturn, undefined)
+  assert.equal((await bundleFor("Meesho", "missing_items")).claim.partialReturn, undefined, "older jobs and other marketplaces keep their shape")
 })
 
 test("single worker (C3): the poll locks first, and an agent that is not the active one gets no job", async () => {

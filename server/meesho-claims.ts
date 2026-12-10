@@ -173,16 +173,17 @@ export function meeshoClaimDescription(
 /**
  * The sub-order a Meesho claim is about: the scan line(s) carrying an issue. Several issue
  * sub-orders stay joined with ", " so the desktop stops for a person instead of filing on
- * one of them; a scan with no issue rows keeps its first sub-order.
+ * one of them; a scan with no issue rows keeps its first sub-order. The "Claim Filed" row the register sync adds is not
+ * an issue the bench saw, so it never counts (it used to join a clean line's id to the claim's on every reopen).
  */
-export function meeshoClaimSubOrder(rows: Array<{ order_item_id?: unknown; category_code?: unknown }>): string {
+export function meeshoClaimSubOrder(rows: Array<{ order_item_id?: unknown; category_code?: unknown; sub_issue_label?: unknown }>): string {
   const all = new Set<string>()
   const withIssue = new Set<string>()
   for (const row of rows) {
     const subOrder = String(row.order_item_id || "").trim()
     if (!subOrder) continue
     all.add(subOrder)
-    if (String(row.category_code || "").trim()) withIssue.add(subOrder)
+    if (String(row.category_code || "").trim() && row.sub_issue_label !== "Claim Filed") withIssue.add(subOrder)
   }
   return (withIssue.size ? [...withIssue] : [...all].slice(0, 1)).join(", ")
 }
