@@ -191,6 +191,8 @@ export function DesktopAutomationTab() {
           setErrors((e) => ({ ...e, [feed]: "" }))
         })
         .catch((err: unknown) => {
+          if (seq < (shownSeq.current[feed] ?? 0)) return
+          shownSeq.current[feed] = seq
           const forbidden = err instanceof ApiError && err.status === 403 ? FORBIDDEN[feed] : undefined
           setErrors((e) => ({ ...e, [feed]: forbidden || (err instanceof Error ? err.message : "Request failed.") }))
         })
