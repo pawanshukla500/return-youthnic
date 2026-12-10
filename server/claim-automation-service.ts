@@ -25,6 +25,7 @@ import {
   normalizeMeeshoPacketState,
   prepareMeeshoClaim,
 } from "./meesho-claims.js"
+import { loadPartialReturn, type PartialReturn } from "./partial-return.js"
 import { OBD_ISSUE_FAMILIES } from "./register-rules.js"
 
 // AES-256-GCM encryption for marketplace portal credentials. Production must provide a unique key; there is no
@@ -1025,6 +1026,8 @@ export async function getJobExecutionBundle(
     missingComponents: string[]
     /** Units of the item the claim's issue affects, from the bench scan's issues; 0 when none were recorded. */
     affectedQuantity: number
+    /** Myntra missing_items claims: the "Partial Return" disputed amount for the claim's order line (partial-return.ts). */
+    partialReturn?: PartialReturn
     /** Flipkart: the "OBD Remarks" saved with the scan and the server's OBD check (advisory; the desktop decides). */
     obdRemarks: string
     obdCheck: string
@@ -1097,6 +1100,10 @@ export async function getJobExecutionBundle(
     [row.receipt_scan_id, categories],
   )
 
+  const partialReturn = /^myntra\b/i.test(String(row.marketplace)) && row.marketplace_issue_code === "missing_items"
+    ? await loadPartialReturn(db, Number(row.receipt_scan_id), String(row.sub_order_id_snapshot || ""))
+    : undefined
+
   const rawUser = decryptSecret(String(row.username_encrypted || ""))
   const rawPass = decryptSecret(String(row.password_encrypted || ""))
 
@@ -1134,6 +1141,7 @@ export async function getJobExecutionBundle(
       returnType: String(row.return_type_snapshot || ""),
       missingComponents: issueRes.rows[0]?.missing_components ?? [],
       affectedQuantity: Number(issueRes.rows[0]?.affected_quantity || 0),
+      ...(partialReturn ? { partialReturn } : {}),
       obdRemarks: String(row.obd_remarks_snapshot || ""),
       obdCheck: String(row.obd_check || "not_applicable"),
     },
@@ -1475,10 +1483,12 @@ export async function syncClaimTicketToRegister(
     [scanId],
   )
 
-  // The issue links to the scan's first line. Lines come only from the bench scan with the operator's counts: a scan
-  // without one keeps just its ticket, and no line is ever invented with a received or verified quantity.
+  // The issue links to the claim's own order line, else the scan's first. Lines come only from the bench scan with the
+  // operator's counts: a scan without one keeps just its ticket, and no line is ever invented with a received or
+  // verified quantity.
   const itemRes = await dbOrClient.query(
-    `SELECT id FROM receipt_scan_items WHERE receipt_scan_id = $1 ORDER BY id ASC LIMIT 1`,
+    `SELECT id FROM receipt_scan_items WHERE receipt_scan_id = $1
+     ORDER BY (btrim(order_item_id) = (SELECT btrim(sub_order_id_snapshot) FROM claims WHERE receipt_scan_id = $1)) DESC NULLS LAST, id ASC LIMIT 1`,
     [scanId],
   )
   if (!itemRes.rows[0]) return ticketId

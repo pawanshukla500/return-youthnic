@@ -4,7 +4,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import type pg from "pg"
-import { getMeeshoClaimDraft, prepareMeeshoClaim } from "../meesho-claims.js"
+import { meeshoClaimSubOrder, getMeeshoClaimDraft, prepareMeeshoClaim } from "../meesho-claims.js"
 import type { AccountScope } from "../access.js"
 
 const SCOPE: AccountScope = { all: true }
@@ -84,4 +84,11 @@ test("issues on more than one sub-order keep every sub-order so filing stops for
 test("a scan with no issue rows keeps the first sub-order", async () => {
   const draft = await getMeeshoClaimDraft(fakeDb([item(1, "SYN-SUB-A", null), item(2, "SYN-SUB-B", null)]), SCOPE, 11)
   assert.equal(draft.subOrderId, "SYN-SUB-A")
+})
+
+test("a claim's order line stays its own after the register sync marks another line 'Claim Filed'", () => {
+  const clean = { order_item_id: "SYN-LINE-A", category_code: "missing_component", sub_issue_label: "Claim Filed" }
+  const missing = { order_item_id: "SYN-LINE-B", category_code: "missing_component", sub_issue_label: "SYN-Dupatta" }
+  assert.equal(meeshoClaimSubOrder([clean, missing]), "SYN-LINE-B")
+  assert.equal(meeshoClaimSubOrder([{ ...clean, sub_issue_label: "" }, missing]), "SYN-LINE-A, SYN-LINE-B", "two real issues still stop for a person")
 })

@@ -19,6 +19,7 @@ import pg from "pg"
 import { applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
 import { getJobExecutionBundle, lookupReturnForClaim, resolveClaimScanId, syncClaimTicketToRegister } from "../claim-automation-service.js"
+import { loadPartialReturn } from "../partial-return.js"
 import { createClaim } from "../claims-service.js"
 import { ServiceError, recordScan, type Actor } from "../register-service.js"
 import type { AccountScope } from "../access.js"
@@ -275,9 +276,44 @@ test("db: the desktop's job bundle carries the bench scan's missing parts, affec
   const bundle = await getJobExecutionBundle(pool, Number(job.rows[0].id))
   assert.deepEqual([...bundle.claim.missingComponents].sort(), [`SYN-${run}-Dupatta`, `SYN-${run}-Top`])
   assert.equal(bundle.claim.affectedQuantity, 2, "one unit per missing-part row")
+  // Myntra's disputed amount, read for this order line only from the amounts set in Admin.
+  await pool.query(`UPDATE missing_component_options SET claim_amount = CASE WHEN id = $1 THEN 250 ELSE 150.50 END WHERE id = ANY($2::int[])`, [parts[0], parts])
+  const line = `SYN-${run}-LINE`
+  await pool.query(`UPDATE receipt_scan_items SET order_item_id = $2 WHERE receipt_scan_id = $1`, [receipt.scan.id, line])
+  assert.deepEqual(await loadPartialReturn(pool, receipt.scan.id, line), { amount: "400.50", parts: `SYN-${run}-Top x1, SYN-${run}-Dupatta x1`, problem: "" })
+  assert.equal((await loadPartialReturn(pool, receipt.scan.id, `SYN-${run}-other`)).amount, "")
+  // Saving the claim again adds the register sync's row to the claim's own line; the amount stays the bench's.
+  await pool.query(`UPDATE claims SET sub_order_id_snapshot = $2 WHERE id = $1`, [claim.id, line])
+  await syncClaimTicketToRegister(pool, { receiptScanId: receipt.scan.id, ticketCode: `SYN-${run}-PART`, issueCategoryCode: "missing_items", actorId: actor.id })
+  assert.equal((await loadPartialReturn(pool, receipt.scan.id, line)).amount, "400.50")
+  // Admin only switches a part off: its old amount is never used again.
+  await pool.query(`UPDATE missing_component_options SET active = false WHERE id = $1`, [parts[0]])
+  const removed = await loadPartialReturn(pool, receipt.scan.id, line)
+  assert.equal(removed.amount, "")
+  assert.match(removed.problem, /no claim amount is set for "SYN-.*-Top"/)
   // A Flipkart return with no uploaded OBD Remarks: blank remarks, which the scan's rule reads as not recorded.
   assert.equal(bundle.claim.obdRemarks, "")
   assert.equal(bundle.claim.obdCheck, "not_recorded")
+})
+
+test("db: a claim's ticket links to the claim's own order line, and a synced row is never a missing part", { skip: skip || false }, async () => {
+  const ret = await makeReturn("OWNLINE")
+  const scanId = await scanRow(ret.id)
+  const lines: number[] = []
+  for (const no of [1, 2]) {
+    const line = await pool.query(
+      `INSERT INTO receipt_scan_items (receipt_scan_id, line_no, order_item_id, product_sku_source, expected_qty, received_qty, verified)
+       VALUES ($1, $2, $3, 'unrecorded', 1, 1, true) RETURNING id`,
+      [scanId, no, `SYN-${run}-L${no}`],
+    )
+    lines.push(Number(line.rows[0].id))
+  }
+  const claim = await createClaim(pool, actor, scope, { receiptScanId: scanId, claimReason: "SYN missing items", claimTitle: `SYN own line ${run}`, claimDescription: "SYN", remarks: "" })
+  await pool.query(`UPDATE claims SET sub_order_id_snapshot = $2 WHERE id = $1`, [claim.id, `SYN-${run}-L2`])
+  await syncClaimTicketToRegister(pool, { receiptScanId: scanId, ticketCode: `SYN-${run}-OWNLINE`, issueCategoryCode: "missing_items", actorId: actor.id })
+  const issues = await pool.query(`SELECT receipt_scan_item_id FROM receipt_scan_issues WHERE receipt_scan_item_id = ANY($1::int[])`, [lines])
+  assert.deepEqual(issues.rows.map((row) => Number(row.receipt_scan_item_id)), [lines[1]])
+  assert.match((await loadPartialReturn(pool, scanId, `SYN-${run}-L2`)).problem, /records no missing part/)
 })
 
 test("db: a scan with no lines gets its ticket and no invented line", { skip: skip || false }, async () => {
