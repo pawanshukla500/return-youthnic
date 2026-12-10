@@ -614,7 +614,13 @@ export function isPortalLoggedIn(marketplace: string, url: string, text: string 
   }
   // Seller Central signed in stays on sellercentral.amazon.*; a signed-out visit can land on the public sell.amazon.* site,
   // and an expired session can stop on the auth platform's step-up pages (/ap/mfa, /ap/cvf), which have no password box.
-  if (normMarketplace.includes("amazon") && (!lowerUrl.includes("sellercentral.amazon.") || lowerUrl.includes("/ap/"))) return false
+  // The signed-out Seller Central landing is itself a long page with a Sign in button and no password box, so page
+  // length proves nothing there: only the signed-in workspace chrome (Seller Central with its orders/account
+  // navigation) counts. Merely opening the Amazon tab therefore never reads as a sign-in.
+  if (normMarketplace.includes("amazon")) {
+    if (!lowerUrl.includes("sellercentral.amazon.") || lowerUrl.includes("/ap/")) return false
+    return text.includes("Seller Central") && (text.includes("Manage Orders") || text.includes("Sign out") || text.includes("Sign Out"))
+  }
   return text.length > 80
 }
 

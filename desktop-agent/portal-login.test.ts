@@ -51,6 +51,27 @@ test("isPortalLoggedIn: Myntra's public landing page on the portal host is not a
   assert.equal(isPortalLoggedIn("Myntra VB", "https://partners.myntrainfo.com/Dashboard?tab=overview", dashboard, false), true)
 })
 
+test("isPortalLoggedIn: merely opening Seller Central is not an Amazon sign-in", () => {
+  // The signed-out landing is a long page with a Sign in button and no password box: length proves nothing.
+  const landing =
+    "Sell on Amazon Seller Central Sign in Start selling Reach millions of customers " +
+    "Grow your business with Fulfilment by Amazon, advertising and seller tools. " +
+    "Create your seller account today and list your products for buyers across India."
+  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/", landing, false), false)
+  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/home", landing, false), false)
+  // The auth platform's step-up pages have no password box either.
+  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/ap/mfa", landing, false), false)
+  // A long page on the public selling site is not Seller Central at all.
+  assert.equal(isPortalLoggedIn("Amazon", "https://sell.amazon.in/", landing, false), false)
+  // The signed-in workspace chrome counts.
+  const workspace =
+    "Seller Central Home Orders Manage Orders Inventory Payments Reports Advertising Your account Sign out " +
+    "Sales summary and account health for the store."
+  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/home", workspace, false), true)
+  // A password box always wins, workspace text or not.
+  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/home", workspace, true), false)
+})
+
 test("isPortalLoggedIn correctly recognizes Meesho supplier panel states", () => {
   // Logged-in Meesho experiences
   assert.equal(
