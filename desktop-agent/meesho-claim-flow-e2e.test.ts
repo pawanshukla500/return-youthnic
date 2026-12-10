@@ -64,6 +64,8 @@ type SimulatedFormState = {
   pageBeforeSubmit?: string
   /** Meesho keeps the claim form open after Submit. */
   formOpenAfterSubmit?: boolean
+  /** Short messages the form shows after Submit. */
+  formErrors?: string[]
   /** Text of the page's toast, dialog or alert regions after Submit. */
   alertsAfterSubmit?: string
   /** Page reads after the first one after Submit fail (the evaluate throws). */
@@ -326,7 +328,7 @@ function createStatefulMeeshoBrowser(state: SimulatedFormState, sessionDir: stri
 
       // Form validation error scan
       if (script.includes("el.childElementCount === 0") && script.includes("slice(0, 8)")) {
-        return [] as unknown as T
+        return (state.formErrors || []) as unknown as T
       }
 
       return false as unknown as T
@@ -722,6 +724,8 @@ describe("Meesho end-to-end claim automation flow", () => {
       [{ submitDisabled: true }, "submit", "manual_intervention_required", "submit_disabled"],
       [{ submitDisabled: true, fieldErrors: ["SYN Packet ID is invalid"] }, "prepare", "manual_intervention_required", undefined],
       [{ submitDisabled: true, fieldErrors: ["SYN Ticket already exists for this sub order"] }, "prepare", "not_eligible", undefined],
+      // Only an answer to Submit rejects a claim by itself: before Submit the same words still go to a person.
+      [{ submitDisabled: true, fieldErrors: ["As Per Meesho's Packaging policy, SYN orders are not eligible for Claims"] }, "prepare", "not_eligible", undefined],
     ]
     for (const [extra, action, stage, checkpoint] of cases) {
       const ev = makeTempEvidence()
@@ -873,6 +877,66 @@ describe("Meesho end-to-end claim automation flow", () => {
     const kept = await new MeeshoAutomation(createStatefulMeeshoBrowser(flaky, ev2.dir), makeBundle({ jobId: 137 }), ev2.filesMap, ev2.dir).execute("prepare")
     assert.ok((flaky.pageReads || 0) > 1, "the later reads failed")
     assert.match(kept.manualActionReason || "", /Meesho showed after Submit: "SYN Packet ID does not match this RTO shipment\."/)
+  })
+
+  // Meesho's own words after Submit, read live 2026-12-10 (claims 1069-1074).
+  const RTO_POLICY = "As per the updated RTO Claims Policy (effective December 2022), RTO claims can only be raised for orders shipped in genuine barcoded packages where both the AWB and packet barcode have been successfully scanned."
+  const PACKAGING_POLICY = "As Per Meesho's Packaging policy, orders returned by users, not scanned and shipped in barcoded packaging sold by Meesho recommended vendors, are not eligible for Wrong/Damaged/Missing/Used Claims. Please check."
+  const runRefused = async (t: { mock: typeof import("node:test").mock }, extra: Partial<SimulatedFormState>, jobId: number, bundle: Partial<JobExecutionBundle> = {}) => {
+    const realNow = Date.now.bind(Date)
+    const ev = makeTempEvidence()
+    tempDirs.push(ev.dir)
+    const state = liveState("", { showTicketInline: false, formOpenAfterSubmit: true, ...extra })
+    t.mock.method(Date, "now", () => realNow() + (state.waitedMs || 0))
+    const result = await new MeeshoAutomation(createStatefulMeeshoBrowser(state, ev.dir), makeBundle({ jobId, ...bundle }), ev.filesMap, ev.dir).execute("prepare")
+    return { result, state }
+  }
+
+  it("a claim Meesho refuses under its packaging policy is reported refused, after My Tickets shows no ticket for it", async (t) => {
+    for (const [i, text] of [RTO_POLICY, PACKAGING_POLICY].entries()) {
+      const { result, state } = await runRefused(t, { pageAfterSubmit: text }, 150 + i)
+      assert.equal(result.stage, "not_eligible", result.manualActionReason)
+      assert.equal(result.checkpoint, "refused_by_policy")
+      assert.match(result.manualActionReason || "", /^Meesho refused this claim: "As per .*" My Tickets shows no ticket for sub order SYN-/i)
+      assert.ok((state.searches?.length || 0) > 1, "My Tickets is searched again though the form stayed open")
+    }
+  })
+
+  it("never calls a claim refused while a ticket may exist: a new one is recorded, an unread list or any other ticket goes to a person", async (t) => {
+    const filed = await runRefused(t, { pageAfterSubmit: RTO_POLICY, ticketAfterSubmit: "900000001077" }, 152)
+    assert.equal(filed.result.stage, "completed", filed.result.manualActionReason)
+    assert.equal(filed.result.marketplaceClaimId, "900000001077")
+    const unread = await runRefused(t, { pageAfterSubmit: RTO_POLICY, searchBreaksAfterSubmit: true }, 153)
+    assert.equal(unread.result.stage, "manual_intervention_required")
+    assert.match(unread.result.manualActionReason || "", /^Meesho refused this claim: .*My Tickets search did not take effect .*otherwise retry this claim/)
+    const other = await runRefused(t, { pageAfterSubmit: RTO_POLICY, extraTicketsAfterSubmit: [{ ticketId: "900000001078", subOrderId: "SYN-SUB-1001_1", issue: "Other Returns/RTO and Exchange related issue" }] }, 154)
+    assert.equal(other.result.stage, "manual_intervention_required")
+    assert.match(other.result.manualActionReason || "", /900000001078/)
+    // A Reclaim keeps its earlier ticket on My Tickets, which may still be open: a person decides.
+    const reclaim = await runRefused(t, { pageAfterSubmit: RTO_POLICY, tickets: [{ ticketId: "900000001079", subOrderId: "SYN-SUB-1001_1", issue: "I have received wrong return" }, OTHER_TICKET] }, 156, { claimStatus: "reclaim" })
+    assert.equal(reclaim.result.stage, "manual_intervention_required")
+    assert.match(reclaim.result.manualActionReason || "", /ticket 900000001079 \(issue I have received wrong return, Issue Raised\)/)
+    const vanished = await runRefused(t, { pageAfterSubmit: RTO_POLICY, tickets: [{ ticketId: "900000001079", subOrderId: "SYN-SUB-1001_1", issue: "I have received wrong return" }, OTHER_TICKET], ticketAfterSubmit: "900000001079", ticketListedAfterSearches: 9 }, 157, { claimStatus: "reclaim" })
+    assert.equal(vanished.result.stage, "manual_intervention_required", "seen before Submit, missing after it")
+    assert.match(vanished.result.manualActionReason || "", /900000001079/)
+  })
+
+  it("only a refusal on the open form is final: every other answer after Submit goes to a person", async (t) => {
+    const cases: Array<[string, Partial<SimulatedFormState>, string, RegExp]> = [
+      ["the form closed, so the page may quote the policy beside an accepted claim", { pageAfterSubmit: RTO_POLICY, formOpenAfterSubmit: false, ticketAfterSubmit: "900000001080", ticketListedAfterSearches: 9 }, "ticket_id_missing", /RTO Claims Policy/],
+      ["a field error a person can correct", { pageAfterSubmit: RTO_POLICY, formErrors: ["SYN Packet ID is invalid. Please check"] }, "submit_form_errors", /SYN Packet ID is invalid.*RTO Claims Policy/],
+      ["a field error that comes later, with the policy", { pageAfterSubmit: `SYN Packet ID does not match this shipment.\n${RTO_POLICY}` }, "ticket_id_missing", /does not match this shipment.*RTO Claims Policy/],
+      ["the page before Submit was not read, so nothing is known to be new", { pageBeforeSubmit: "", alertsAfterSubmit: RTO_POLICY }, "ticket_id_missing", /RTO Claims Policy/],
+      ["a line that only names the RTO policy", { pageAfterSubmit: "SYN Read the updated RTO Claims Policy before raising a claim." }, "ticket_id_missing", /Read the updated/],
+      ["a line that only names the packaging policy", { pageAfterSubmit: "SYN Read Meesho's Packaging policy before raising a claim." }, "ticket_id_missing", /Read Meesho/],
+      ["another answer", { pageAfterSubmit: "SYN Packet ID does not match this RTO shipment." }, "ticket_id_missing", /does not match/],
+    ]
+    for (const [i, [name, extra, checkpoint, reason]] of cases.entries()) {
+      const { result } = await runRefused(t, extra, 160 + i)
+      assert.equal(result.stage, "manual_intervention_required", name)
+      assert.equal(result.checkpoint, checkpoint, name)
+      assert.match(result.manualActionReason || "", reason, name)
+    }
   })
 
   it("quotes only what Meesho added after Submit, never the panel's header and side menu", async (t) => {
