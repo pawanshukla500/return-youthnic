@@ -321,9 +321,11 @@ describe("Myntra form scripts on the live markup", () => {
     assert.equal(p.run(applyClaimHrefScript("11000000999")), "")
     const clicks: string[] = []
     for (const id of ["list-search", "modal-search"]) p.document.getElementById(id)!.addEventListener("click", () => clicks.push(id))
-    p.run(myntraSearchClickScript(true))
+    assert.equal(p.run(myntraSearchClickScript(true)), true)
     p.run(myntraSearchClickScript(false))
     assert.deepEqual(clicks, ["modal-search", "list-search"])
+    ;(p.document.getElementById("modal-search") as unknown as { disabled: boolean }).disabled = true
+    assert.equal(p.run(myntraSearchClickScript(true)), false, "Search is off while the box holds no order")
   })
 })
 
