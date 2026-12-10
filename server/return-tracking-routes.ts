@@ -1,305 +1,299 @@
-// API routes for Return Tracking, Monthly Return Data Ingestion,
-// Physical Reconciliation, and SPF Claim Eligibility.
+// API routes for Myntra EJ/VB return tracking: report preview and commit, list, counters, order counts, export,
+// operator notes, policy coverage, scan backfill and the SPF claim draft/submit lifecycle.
 //
-// Rule 1: Account scope on every query. Every route checks the signed-in user's
-// assigned marketplaces and binds the parameter.
+// Rule 1: every route resolves the signed-in user's accounts and binds them. Rule 2: coverage and backfill are Admin-only.
 
-import type { Express, RequestHandler } from "express"
+import type { Express, Request, RequestHandler } from "express"
 import multer from "multer"
-import { allowsAccount, NO_ACCESS_MESSAGE } from "./access.js"
+import { allowsAccount, isAdminRole, NO_ACCESS_MESSAGE } from "./access.js"
 import { getPool } from "./db.js"
-import { scopeOf, userOf } from "./http.js"
+import { requireAdmin, scopeOf, userOf } from "./http.js"
 import { publishChange } from "./live.js"
 import {
-  fileSpfClaimFromTracking,
+  TrackingClaimError,
+  backfillScanLinks,
+  commitTrackingReport,
+  fileHash,
   getReturnTrackingList,
+  getReturnTrackingOrderCounts,
   getReturnTrackingSummary,
-  ingestReturnTrackingRecords,
-  parseMyntraReturnsCsv,
+  parseMyntraReturnsReport,
+  prepareSpfClaimDraft,
+  reviewErrorCsv,
+  setOperatorNote,
+  submitSpfClaim,
+  trackingCsv,
+  type ParsedTrackingReport,
   type ReturnTrackingFilters,
 } from "./return-tracking.js"
 
-const uploadMemory = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 50 * 1024 * 1024 }, // 50MB
-})
+const uploadMemory = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024 } })
+
+async function allowedIds(req: Request): Promise<number[]> {
+  const scope = scopeOf(req)
+  if (scope.all) return (await getPool().query("SELECT id FROM marketplaces ORDER BY id")).rows.map((r: any) => Number(r.id))
+  return scope.marketplaceIds
+}
+
+function filtersOf(query: Record<string, unknown>): ReturnTrackingFilters {
+  const q = (k: string) => (typeof query[k] === "string" ? (query[k] as string) : undefined)
+  return {
+    marketplaceId: q("marketplaceId"),
+    reportMonth: q("reportMonth"),
+    dateFrom: q("dateFrom"),
+    dateTo: q("dateTo"),
+    returnType: q("returnType"),
+    warehouse: q("warehouse"),
+    model: q("model"),
+    receiptState: q("receiptState"),
+    status: q("status"),
+    search: q("search"),
+    page: q("page") ? Number(q("page")) : 1,
+    limit: q("limit") ? Number(q("limit")) : 50,
+  }
+}
+
+type Resolved = { error: string; status: number } | { parsed: ParsedTrackingReport; marketplaceId: number; hash: string; content: string }
+
+// Parses the upload and resolves its account from the exact seller ID; an explicitly selected account must agree.
+async function resolveUpload(req: Request): Promise<Resolved> {
+  const file = req.file
+  if (!file) return { status: 400, error: "Select the Myntra returns report CSV." }
+  let overrides: Record<string, string> = {}
+  const rawOverrides = String(req.body?.headerOverrides || "").trim()
+  if (rawOverrides) {
+    if (!isAdminRole(userOf(req).role)) return { status: 403, error: "Only an administrator can confirm a new header mapping." }
+    try {
+      overrides = JSON.parse(rawOverrides)
+    } catch {
+      return { status: 400, error: "Header overrides must be JSON." }
+    }
+  }
+  const content = file.buffer.toString("utf8")
+  const parsed = parseMyntraReturnsReport(content, {
+    overrides,
+    slashFormat: req.body?.slashFormat === "mdy" ? "mdy" : undefined,
+    exportAt: String(req.body?.exportAt || "").trim() || null,
+  })
+  let marketplaceId = 0
+  if (parsed.marketplaceName) {
+    const m = await getPool().query("SELECT id FROM marketplaces WHERE name = $1", [parsed.marketplaceName])
+    if (!m.rows[0]) parsed.fatal.push(`Account ${parsed.marketplaceName} (seller ${parsed.sellerId}) is not set up.`)
+    else marketplaceId = Number(m.rows[0].id)
+  }
+  const selected = String(req.body?.marketplaceId || "").trim()
+  if (marketplaceId && selected && selected !== "auto" && Number(selected) !== marketplaceId) {
+    parsed.fatal.push(`The selected account does not match seller ${parsed.sellerId} (${parsed.marketplaceName}) in the file.`)
+  }
+  if (marketplaceId && !allowsAccount(scopeOf(req), marketplaceId)) return { status: 403, error: NO_ACCESS_MESSAGE }
+  return { parsed, marketplaceId, hash: fileHash(file.buffer), content }
+}
+
+function previewBody(r: Extract<Resolved, { parsed: ParsedTrackingReport }>, filename: string) {
+  const p = r.parsed
+  return {
+    filename,
+    fileHash: r.hash,
+    marketplaceId: r.marketplaceId || null,
+    marketplaceName: p.marketplaceName,
+    sellerId: p.sellerId,
+    reportFrom: p.reportFrom,
+    reportTo: p.reportTo,
+    cohortMonths: [...new Set(p.rows.map((x) => x.record?.effectiveReturnDate?.slice(0, 7)).filter(Boolean))].sort(),
+    exportAt: p.exportAt,
+    exportPrecision: p.exportPrecision,
+    blocked: p.fatal.length > 0,
+    fatal: p.fatal,
+    headerMap: p.headerMap.mapping,
+    unknownColumns: p.headerMap.unknownColumns,
+    counts: p.counts,
+    rows: p.rows.slice(0, 200).map((x) => ({
+      lineNo: x.lineNo,
+      status: x.status,
+      reasons: x.reasons,
+      returnType: x.record?.returnTypeNormalized || "",
+      returnCreationDate: x.record?.effectiveReturnDate || null,
+      dateSource: x.record?.effectiveDateSource || "",
+      orderId: x.record?.orderId || String(x.raw.order_id ?? ""),
+      orderLineId: x.record?.orderLineId || String(x.raw.order_line_id ?? ""),
+      returnId: x.record?.returnId || "",
+      returnAwb: x.record?.returnTrackingNumber || "",
+      forwardAwb: x.record?.forwardTrackingNumber || "",
+      quantity: x.record?.quantity ?? null,
+    })),
+    errorCsv: reviewErrorCsv(p.rows),
+  }
+}
 
 export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHandler): void {
-  // Helper: resolve user's allowed marketplace numeric IDs
-  async function resolveAllowedMarketplaceIds(req: Parameters<RequestHandler>[0]): Promise<number[]> {
-    const scope = scopeOf(req)
-    if (scope.all) {
-      const all = await getPool().query("SELECT id FROM marketplaces ORDER BY id")
-      return all.rows.map((r: any) => Number(r.id))
-    }
-    return scope.marketplaceIds
-  }
-
-  // 1. Query Return Tracking records with pagination, filters, and summary metrics
   app.get("/api/returns/tracking", requireUser, async (req, res, next) => {
     try {
-      const allowedIds = await resolveAllowedMarketplaceIds(req)
-      const query = req.query as Record<string, string | undefined>
-
-      const filters: ReturnTrackingFilters = {
-        marketplaceId: query.marketplaceId,
-        status: query.status,
-        search: query.search,
-        returnType: query.returnType,
-        dateFrom: query.dateFrom,
-        dateTo: query.dateTo,
-        page: query.page ? parseInt(query.page, 10) : 1,
-        limit: query.limit ? parseInt(query.limit, 10) : 50,
-        sortKey: query.sortKey || "date",
-        sortDir: query.sortDir === "asc" ? "asc" : "desc",
-      }
-
-      const result = await getReturnTrackingList(getPool(), allowedIds, filters)
-      res.json(result)
+      const ids = await allowedIds(req)
+      const filters = filtersOf(req.query as Record<string, unknown>)
+      const [list, summary] = await Promise.all([
+        getReturnTrackingList(getPool(), ids, filters),
+        getReturnTrackingSummary(getPool(), ids, filters),
+      ])
+      res.json({ ...list, summary })
     } catch (error) {
       next(error)
     }
   })
 
-  // 2. Summary stats only
   app.get("/api/returns/tracking/summary", requireUser, async (req, res, next) => {
     try {
-      const allowedIds = await resolveAllowedMarketplaceIds(req)
-      const mktId = req.query.marketplaceId ? parseInt(String(req.query.marketplaceId), 10) : undefined
-      const summary = await getReturnTrackingSummary(getPool(), allowedIds, mktId)
-      res.json(summary)
+      res.json(await getReturnTrackingSummary(getPool(), await allowedIds(req), filtersOf(req.query as Record<string, unknown>)))
     } catch (error) {
       next(error)
     }
   })
 
-  // 3. Upload Monthly / Period Return Created Data CSV
-  app.post(
-    "/api/returns/tracking/upload",
-    requireUser,
-    uploadMemory.single("file"),
-    async (req, res, next) => {
-      try {
-        const file = req.file
-        if (!file) {
-          return res.status(400).json({ error: "Please select a return report CSV file to upload." })
-        }
+  app.get("/api/returns/tracking/order-counts", requireUser, async (req, res, next) => {
+    try {
+      const groupBy = req.query.groupBy === "day" ? "day" : "month"
+      res.json({ groupBy, rows: await getReturnTrackingOrderCounts(getPool(), await allowedIds(req), filtersOf(req.query as Record<string, unknown>), groupBy) })
+    } catch (error) {
+      next(error)
+    }
+  })
 
-        const scope = scopeOf(req)
-        const content = file.buffer.toString("utf8")
-        const parsed = parseMyntraReturnsCsv(content)
+  app.post("/api/returns/tracking/upload/preview", requireUser, uploadMemory.single("file"), async (req, res, next) => {
+    try {
+      const r = await resolveUpload(req)
+      if ("error" in r) return res.status(r.status).json({ error: r.error })
+      res.json(previewBody(r, req.file!.originalname))
+    } catch (error) {
+      next(error)
+    }
+  })
 
-        if (parsed.warnings.length && !parsed.records.length) {
-          return res.status(400).json({
-            error: parsed.warnings[0] || "Could not parse return report. Ensure valid CSV headers.",
-          })
-        }
+  const commit: RequestHandler = async (req, res, next) => {
+    try {
+      const r = await resolveUpload(req)
+      if ("error" in r) return res.status(r.status).json({ error: r.error })
+      if (r.parsed.fatal.length) return res.status(400).json({ error: r.parsed.fatal[0], preview: previewBody(r, req.file!.originalname) })
+      const expected = String(req.body?.fileHash || "").trim()
+      if (req.path.endsWith("/commit") && !expected) return res.status(400).json({ error: "Preview the file before committing it." })
+      if (expected && expected !== r.hash) return res.status(409).json({ error: "The file changed after preview. Preview it again." })
+      if (!r.parsed.rows.some(row => row.record)) return res.status(400).json({ error: "No trackable rows. Resolve the file errors before committing." })
+      const user = userOf(req)
+      const result = await commitTrackingReport(getPool(), {
+        marketplaceId: r.marketplaceId, filename: req.file!.originalname, fileHash: r.hash, parsed: r.parsed, userId: user.id, userName: user.name,
+      })
+      publishChange({ kind: "upload.activated", marketplaceId: r.marketplaceId })
+      res.json({ ...result, marketplaceId: r.marketplaceId, marketplaceName: r.parsed.marketplaceName })
+    } catch (error) {
+      next(error)
+    }
+  }
+  app.post("/api/returns/tracking/upload/commit", requireUser, uploadMemory.single("file"), commit)
+  app.post("/api/returns/tracking/upload", requireUser, uploadMemory.single("file"), commit)
 
-        // Determine target marketplace ID: explicit choice or auto-detect from seller_id
-        let targetMarketplaceId: number | null = null
-        const reqMkt = String(req.body?.marketplaceId || "").trim()
+  app.patch("/api/returns/tracking/:id/note", requireUser, async (req, res, next) => {
+    try {
+      const note = String(req.body?.note ?? "").trim()
+      if (note.length > 2000) return res.status(400).json({ error: "Keep the note under 2,000 characters." })
+      const ok = await setOperatorNote(getPool(), await allowedIds(req), Number(req.params.id), note, userOf(req).id)
+      if (!ok) return res.status(404).json({ error: "Return tracking record not found." })
+      res.json({ ok: true })
+    } catch (error) {
+      next(error)
+    }
+  })
 
-        if (reqMkt && reqMkt !== "auto" && !isNaN(Number(reqMkt))) {
-          targetMarketplaceId = Number(reqMkt)
-        } else {
-          // Auto-detect based on seller_id in file
-          if (parsed.detectedSellerId === "45833") {
-            const mktRow = await getPool().query(
-              "SELECT id FROM marketplaces WHERE name ILIKE '%EJ%' OR name ILIKE '%45833%' LIMIT 1",
-            )
-            if (mktRow.rows[0]) targetMarketplaceId = Number(mktRow.rows[0].id)
-          } else if (parsed.detectedSellerId === "10708") {
-            const mktRow = await getPool().query(
-              "SELECT id FROM marketplaces WHERE (name ILIKE '%VB%' AND name ILIKE '%Myntra%') OR name ILIKE '%10708%' LIMIT 1",
-            )
-            if (mktRow.rows[0]) targetMarketplaceId = Number(mktRow.rows[0].id)
-          }
-        }
+  const claimError = (error: unknown, res: Parameters<RequestHandler>[1], next: Parameters<RequestHandler>[2]) => {
+    if (error instanceof TrackingClaimError) return res.status(error.status).json({ error: error.message })
+    next(error)
+  }
 
-        if (!targetMarketplaceId) {
-          // Fallback to first available Myntra account or first permitted account
-          const fallback = await getPool().query(
-            "SELECT id FROM marketplaces WHERE name ILIKE '%Myntra%' ORDER BY id LIMIT 1",
-          )
-          targetMarketplaceId = fallback.rows[0] ? Number(fallback.rows[0].id) : null
-        }
-
-        if (!targetMarketplaceId) {
-          return res.status(400).json({
-            error: "Could not determine target marketplace account. Please select an account explicitly.",
-          })
-        }
-
-        // Rule 1: check account permission
-        if (!allowsAccount(scope, targetMarketplaceId)) {
-          return res.status(403).json({ error: NO_ACCESS_MESSAGE })
-        }
-
-        const mktNameRes = await getPool().query("SELECT name FROM marketplaces WHERE id = $1", [
-          targetMarketplaceId,
-        ])
-        const marketplaceName = mktNameRes.rows[0]?.name || "Myntra"
-
-        const ingestResult = await ingestReturnTrackingRecords(
-          getPool(),
-          targetMarketplaceId,
-          parsed.records,
-        )
-
-        publishChange({ kind: "upload.activated", marketplaceId: targetMarketplaceId })
-
-        res.json({
-          success: true,
-          marketplaceId: targetMarketplaceId,
-          marketplaceName,
-          detectedSellerId: parsed.detectedSellerId,
-          totalRowsParsed: parsed.records.length,
-          inserted: ingestResult.inserted,
-          matchedScans: ingestResult.matchedScans,
-          summary: ingestResult.summary,
-          warnings: parsed.warnings.slice(0, 5),
-        })
-      } catch (error) {
-        next(error)
-      }
-    },
-  )
-
-  // 4. 1-Click File SPF Claim from Tracking Record
   app.post("/api/returns/tracking/claim", requireUser, async (req, res, next) => {
     try {
-      const user = userOf(req)
-      const scope = scopeOf(req)
-      const trackingRecordId = parseInt(String(req.body?.trackingRecordId), 10)
-      const reason = String(req.body?.reason || "").trim()
+      const recordId = Number(req.body?.trackingRecordId)
+      if (!Number.isInteger(recordId) || recordId <= 0) return res.status(400).json({ error: "Invalid trackingRecordId" })
+      const result = await prepareSpfClaimDraft(getPool(), await allowedIds(req), recordId, userOf(req).id)
+      publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: userOf(req).id })
+      res.json({ success: true, ...result })
+    } catch (error) {
+      claimError(error, res, next)
+    }
+  })
 
-      if (isNaN(trackingRecordId)) {
-        return res.status(400).json({ error: "Invalid trackingRecordId" })
-      }
+  app.post("/api/returns/tracking/claims/:id/submit", requireUser, async (req, res, next) => {
+    try {
+      const result = await submitSpfClaim(getPool(), await allowedIds(req), Number(req.params.id), String(req.body?.ticketNumber || ""), userOf(req).id)
+      publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: userOf(req).id })
+      res.json({ success: true, ...result })
+    } catch (error) {
+      claimError(error, res, next)
+    }
+  })
 
-      // Check record and account authorization
-      const checkRes = await getPool().query(
-        "SELECT marketplace_id FROM return_tracking_records WHERE id = $1",
-        [trackingRecordId],
+  app.get("/api/returns/tracking/policy-scopes", requireUser, requireAdmin, async (req, res, next) => {
+    try {
+      const r = await getPool().query(
+        `SELECT ps.id, ps.marketplace_id, m.name AS marketplace, ps.model, ps.warehouse_id, ps.receiving_site, ps.active, ps.note, ps.updated_at
+         FROM return_tracking_policy_scopes ps JOIN marketplaces m ON m.id = ps.marketplace_id
+         WHERE ps.marketplace_id = ANY($1::int[]) ORDER BY m.name, ps.model, ps.warehouse_id`,
+        [await allowedIds(req)],
       )
-      if (!checkRes.rows.length) {
-        return res.status(404).json({ error: "Return tracking record not found" })
-      }
-
-      const mktId = Number(checkRes.rows[0].marketplace_id)
-      if (!allowsAccount(scope, mktId)) {
-        return res.status(403).json({ error: NO_ACCESS_MESSAGE })
-      }
-
-      const claimResult = await fileSpfClaimFromTracking(
-        getPool(),
-        trackingRecordId,
-        user.id,
-        reason,
-      )
-
-      publishChange({ kind: "claim.updated", marketplaceId: mktId, actorId: user.id })
-
-      res.json({
-        success: true,
-        claimId: claimResult.claimId,
-        trackingRecordId: claimResult.trackingRecordId,
-      })
+      res.json({ scopes: r.rows })
     } catch (error) {
       next(error)
     }
   })
 
-  // 5. CSV Export of Filtered Records
+  // Switched on or off, never deleted (rule 5); every change is audited.
+  app.post("/api/returns/tracking/policy-scopes", requireUser, requireAdmin, async (req, res, next) => {
+    try {
+      const marketplaceId = Number(req.body?.marketplaceId)
+      const model = String(req.body?.model || "").trim().toUpperCase()
+      const warehouseId = String(req.body?.warehouseId || "").trim()
+      if (!marketplaceId || !model || !warehouseId) return res.status(400).json({ error: "Account, model and warehouse ID are required." })
+      if (!allowsAccount(scopeOf(req), marketplaceId)) return res.status(403).json({ error: NO_ACCESS_MESSAGE })
+      const user = userOf(req)
+      const r = await getPool().query(
+        `INSERT INTO return_tracking_policy_scopes (marketplace_id, model, warehouse_id, receiving_site, active, note, updated_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (marketplace_id, model, warehouse_id) DO UPDATE SET receiving_site = EXCLUDED.receiving_site,
+           active = EXCLUDED.active, note = EXCLUDED.note, updated_by = EXCLUDED.updated_by, updated_at = now()
+         RETURNING id`,
+        [marketplaceId, model, warehouseId, String(req.body?.receivingSite || ""), req.body?.active !== false, String(req.body?.note || ""), user.id],
+      )
+      await getPool().query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES ($1, 'return_tracking.policy_scope', 'return_tracking_policy_scope', $2, $3::jsonb)`,
+        [user.id, String(r.rows[0].id), JSON.stringify(req.body || {})],
+      )
+      res.json({ id: Number(r.rows[0].id) })
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  app.post("/api/returns/tracking/reconcile", requireUser, requireAdmin, async (req, res, next) => {
+    try {
+      const marketplaceId = Number(req.body?.marketplaceId)
+      if (!marketplaceId || !allowsAccount(scopeOf(req), marketplaceId)) return res.status(403).json({ error: NO_ACCESS_MESSAGE })
+      res.json(await backfillScanLinks(getPool(), marketplaceId))
+    } catch (error) {
+      next(error)
+    }
+  })
+
   app.get("/api/returns/tracking/export", requireUser, async (req, res, next) => {
     try {
-      const allowedIds = await resolveAllowedMarketplaceIds(req)
-      const query = req.query as Record<string, string | undefined>
-
-      const filters: ReturnTrackingFilters = {
-        marketplaceId: query.marketplaceId,
-        status: query.status,
-        search: query.search,
-        returnType: query.returnType,
-        dateFrom: query.dateFrom,
-        dateTo: query.dateTo,
-        page: 1,
-        limit: 10000, // Export up to 10k rows
-        sortKey: query.sortKey || "date",
-        sortDir: query.sortDir === "asc" ? "asc" : "desc",
+      const filters = { ...filtersOf(req.query as Record<string, unknown>), page: 1, limit: 10_000 }
+      const ids = await allowedIds(req)
+      const first = await getReturnTrackingList(getPool(), ids, filters)
+      const records = first.records
+      for (let page = 2; records.length < first.total; page++) {
+        const next = await getReturnTrackingList(getPool(), ids, { ...filters, page })
+        if (!next.records.length) break
+        records.push(...next.records)
       }
-
-      const { records } = await getReturnTrackingList(getPool(), allowedIds, filters)
-
-      // CSV Header
-      const csvHeaders = [
-        "Effective Date",
-        "Age (Days)",
-        "Marketplace",
-        "Seller ID",
-        "Return Type",
-        "Tracking ID (AWB)",
-        "Forward AWB",
-        "Return AWB",
-        "Order ID",
-        "Order Line ID",
-        "SKU",
-        "Myntra SKU",
-        "Quantity",
-        "Portal Status",
-        "Portal Sub-Status",
-        "Physically Received",
-        "Physical Scan Date",
-        "Physical Outcome",
-        "Claim Eligibility Status",
-        "Claim Filing Deadline",
-        "Claim Ticket Code",
-      ]
-
-      const escapeCell = (val: unknown): string => {
-        if (val === null || val === undefined) return '""'
-        const s = String(val).replace(/"/g, '""')
-        // Prepend single quote if cell starts with formula characters
-        if (/^[=+\-@]/.test(s)) return `"'${s}"`
-        return `"${s}"`
-      }
-
-      const rows: string[] = [csvHeaders.map(escapeCell).join(",")]
-
-      for (const r of records) {
-        rows.push(
-          [
-            r.effectiveReturnDate,
-            r.ageDays,
-            r.marketplaceName,
-            r.sellerId,
-            r.returnType,
-            r.trackingId,
-            r.forwardTrackingNumber,
-            r.returnTrackingNumber,
-            r.orderId,
-            r.orderLineId,
-            r.sku,
-            r.myntraSkuCode,
-            r.quantity,
-            r.portalStatus,
-            r.portalSubStatus,
-            r.isPhysicallyReceived ? "YES" : "NO",
-            r.physicalScannedAt || "",
-            r.physicalOutcome || "",
-            r.claimEligibilityStatus,
-            r.claimFilingDeadline || "",
-            r.claimTicketCode || "",
-          ]
-            .map(escapeCell)
-            .join(","),
-        )
-      }
-
-      const csvContent = rows.join("\r\n")
       res.setHeader("Content-Type", "text/csv; charset=utf-8")
       res.setHeader("Content-Disposition", `attachment; filename=return-tracking-${new Date().toISOString().slice(0, 10)}.csv`)
-      res.send(csvContent)
+      res.send(`\uFEFF${trackingCsv(records)}`)
     } catch (error) {
       next(error)
     }

@@ -307,6 +307,22 @@ test("register sync: ticket replacement history keeps the replaced code", async 
   assert.match(String(history[0].params[3]), /OLD-1.*NEW-2|NEW-2.*OLD-1/, "history must keep both codes")
 })
 
+// A re-sent claim writes its CLM-<id> placeholder: over nothing or over a placeholder, never over a marketplace ticket.
+test("register sync: a placeholder never replaces a marketplace ticket, and still updates the issue", async () => {
+  for (const [oldCode, replaced] of [["SYN-TICKET-1", false], ["CLM-8", true], ["", true], [null, true]] as const) {
+    const { poolClient, queries } = fakePool((sql) => {
+      if (sql.includes("FROM claim_tickets WHERE receipt_scan_id")) return { rows: [{ id: 11, ticket_code: oldCode, status: "Rejected" }] }
+      if (sql.includes("FROM receipt_scan_items WHERE receipt_scan_id")) return { rows: [{ id: 21 }] }
+      if (sql.includes("FROM receipt_scan_issues WHERE receipt_scan_item_id")) return { rows: [{ id: 31, claim_ticket_id: 11 }] }
+      return { rows: [] }
+    })
+    await syncClaimTicketToRegister(poolClient, { receiptScanId: 8, ticketCode: "CLM-8", status: "Draft", issueCategoryCode: "damaged_return" })
+    assert.equal(queries.some((q) => q.sql.includes("UPDATE claim_tickets")), replaced, String(oldCode))
+    assert.equal(queries.some((q) => q.sql.includes("INTO claim_ticket_history")), replaced, String(oldCode))
+    assert.equal(queries.some((q) => q.sql.includes("UPDATE receipt_scan_issues")), true, String(oldCode))
+  }
+})
+
 // 2.3: a scan with no line keeps just its ticket. No line is invented with a received or verified quantity.
 test("register sync: a scan without lines records the ticket and invents no received line", async () => {
   const { poolClient, queries } = fakePool((sql) => {

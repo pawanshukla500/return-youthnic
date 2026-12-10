@@ -1,242 +1,125 @@
-// SYNTHETIC FIXTURES ONLY. All test values start with SYN-. No real marketplace secrets or customer PII.
-// Enforces Myntra SPF Policy v5.1 aging logic, return date calculations, CSV parsing, and Rule 1 account scoping.
-//
-// Run: npm test
-
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
-  calculateReturnDates,
-  computeClaimAging,
-  daysBetween,
-  parseMyntraReturnsCsv,
-  getReturnTrackingSummary,
-  getReturnTrackingList,
+  addDaysIso, computeSpfAging, fileHash, getReturnTrackingList, getReturnTrackingSummary,
+  istToday, mapHeaders, normalizeIdentifier, parseCsv, parseMyntraReturnsReport, parsePortalDate,
+  parsePortalTimestamp,
 } from "../return-tracking.js"
 
-// ---------- 1. Date Calculation Rules (RTO vs Return) ----------
-
-test("[synthetic] calculateReturnDates: Customer Return uses return_created_date", () => {
-  const result = calculateReturnDates({
-    type: "Return",
-    return_created_date: "2026-09-15 14:30:00",
-    order_rto_date: null,
-    order_created_date: "2026-09-01 10:00:00",
-  })
-
-  assert.equal(result.returnCreatedDate, "2026-09-15")
-  assert.equal(result.orderRtoDate, null)
-  assert.equal(result.effectiveReturnDate, "2026-09-15")
-})
-
-test("[synthetic] calculateReturnDates: RTO ignores 1970-01-01 placeholder and uses order_rto_date", () => {
-  const result = calculateReturnDates({
-    type: "RTO",
-    return_created_date: "1970-01-01 00:00:00",
-    order_rto_date: "2026-08-20 18:45:00",
-    order_created_date: "2026-08-10 11:00:00",
-  })
-
-  assert.equal(result.returnCreatedDate, null, "1970-01-01 must be treated as empty placeholder")
-  assert.equal(result.orderRtoDate, "2026-08-20")
-  assert.equal(result.effectiveReturnDate, "2026-08-20")
-})
-
-test("[synthetic] calculateReturnDates: Fallback to order_created_date when return dates are missing", () => {
-  const result = calculateReturnDates({
-    type: "RTO",
-    return_created_date: "",
-    order_rto_date: undefined,
-    order_created_date: "2026-07-04",
-  })
-
-  assert.equal(result.effectiveReturnDate, "2026-07-04")
-})
-
-test("[synthetic] daysBetween: accurately computes calendar day diffs", () => {
-  assert.equal(daysBetween("2026-09-01", "2026-09-01"), 0)
-  assert.equal(daysBetween("2026-09-01", "2026-09-10"), 9)
-  assert.equal(daysBetween("2026-08-01", "2026-10-01"), 61)
-})
-
-// ---------- 2. Myntra SPF Policy v5.1 Aging & Claim Eligibility ----------
-
-test("[synthetic] computeClaimAging: Undelivered < 60 days is 'transit'", () => {
-  const today = new Date("2026-10-23")
-  // 40 days ago
-  const result = computeClaimAging(
-    {
-      effectiveReturnDate: "2026-09-13",
-      isPhysicallyReceived: false,
-    },
-    today,
-  )
-
-  assert.equal(result.ageDays, 40)
-  assert.equal(result.status, "transit")
-  assert.equal(result.filingDeadline, null)
-})
-
-test("[synthetic] computeClaimAging: Undelivered 60-99 days is 'eligible_rnr' with 120-day deadline", () => {
-  const today = new Date("2026-10-23")
-  // 70 days ago (2026-08-14)
-  const result = computeClaimAging(
-    {
-      effectiveReturnDate: "2026-08-14",
-      isPhysicallyReceived: false,
-    },
-    today,
-  )
-
-  assert.equal(result.ageDays, 70)
-  assert.equal(result.status, "eligible_rnr")
-  assert.ok(result.filingDeadline !== null)
-  // Deadline is exactly 120 days from effective return date
-  assert.equal(daysBetween("2026-08-14", result.filingDeadline!), 120)
-})
-
-test("[synthetic] computeClaimAging: Undelivered 100-120 days is 'expiring_soon' (urgent window)", () => {
-  const today = new Date("2026-10-23")
-  // 110 days ago (2026-07-05)
-  const result = computeClaimAging(
-    {
-      effectiveReturnDate: "2026-07-05",
-      isPhysicallyReceived: false,
-    },
-    today,
-  )
-
-  assert.equal(result.ageDays, 110)
-  assert.equal(result.status, "expiring_soon")
-  assert.equal(daysBetween("2026-07-05", result.filingDeadline!), 120)
-})
-
-test("[synthetic] computeClaimAging: Undelivered > 120 days is 'expired_unclaimed' (SLA breached)", () => {
-  const today = new Date("2026-10-23")
-  // 130 days ago (2026-06-15)
-  const result = computeClaimAging(
-    {
-      effectiveReturnDate: "2026-06-15",
-      isPhysicallyReceived: false,
-    },
-    today,
-  )
-
-  assert.equal(result.ageDays, 130)
-  assert.equal(result.status, "expired_unclaimed")
-})
-
-test("[synthetic] computeClaimAging: Physically received within 120 days is 'delivered_normal'", () => {
-  const today = new Date("2026-10-23")
-  // 45 days ago, scanned 5 days ago
-  const result = computeClaimAging(
-    {
-      effectiveReturnDate: "2026-09-08",
-      isPhysicallyReceived: true,
-      physicalScannedAt: new Date("2026-10-18"),
-    },
-    today,
-  )
-
-  assert.equal(result.status, "delivered_normal")
-})
-
-test("[synthetic] computeClaimAging: Delayed RTS/RTO delivered after >120 days within 7 days is 'delayed_rts_eligible'", () => {
-  const today = new Date("2026-10-23")
-  // Return created 130 days ago, physically scanned 4 days ago (2026-10-19)
-  const result = computeClaimAging(
-    {
-      effectiveReturnDate: "2026-06-15",
-      isPhysicallyReceived: true,
-      physicalScannedAt: new Date("2026-10-19"),
-    },
-    today,
-  )
-
-  assert.equal(result.status, "delayed_rts_eligible")
-  assert.equal(result.filingDeadline, "2026-10-26") // Scanned date + 7 days
-})
-
-test("[synthetic] computeClaimAging: Delayed RTS/RTO delivered after >120 days but >7 days elapsed is 'delayed_rts_expired'", () => {
-  const today = new Date("2026-10-23")
-  // Return created 140 days ago, physically scanned 12 days ago (2026-10-11)
-  const result = computeClaimAging(
-    {
-      effectiveReturnDate: "2026-06-05",
-      isPhysicallyReceived: true,
-      physicalScannedAt: new Date("2026-10-11"),
-    },
-    today,
-  )
-
-  assert.equal(result.status, "delayed_rts_expired")
-})
-
-// ---------- 3. Myntra Returns CSV Ingestion Parsing ----------
-
-test("[synthetic] parseMyntraReturnsCsv: parses valid header row and extracts Return & RTO lines", () => {
-  const csvData = [
-    "seller_id,order_id,order_line_id,seller_order_id,return_id,tracking_number,forward_tracking_number,return_tracking_number,type,status,sub_status,return_reason,order_release_date,return_created_date,order_rto_date,delivery_date,seller_sku_code,myntra_sku_code,quantity,model,warehouse_id",
-    "SYN-45833,SYN-ORD-001,SYN-LINE-001,SYN-SORD-001,SYN-RET-001,SYN-TRK-001,,SYN-TRK-001,Return,Delivered,DLS,Defective,2026-09-01 10:00:00,2026-09-28 14:00:00,,2026-10-05 11:00:00,SYN-SKU-A,SYN-MSKU-A,1,PPMP,SYN-WH-1",
-    "SYN-45833,SYN-ORD-002,SYN-LINE-002,SYN-SORD-002,SYN-RET-002,SYN-FWD-002,SYN-FWD-002,,RTO,In-Transit,ITC,Customer Refused,2026-09-05 10:00:00,1970-01-01 00:00:00,2026-09-20 16:00:00,,SYN-SKU-B,SYN-MSKU-B,2,PPMP,SYN-WH-1",
-  ].join("\r\n")
-
-  const parsed = parseMyntraReturnsCsv(csvData)
-
-  assert.equal(parsed.detectedSellerId, "SYN-45833")
-  assert.equal(parsed.records.length, 2)
-  assert.equal(parsed.warnings.length, 0)
-
-  // Verify Return record
-  const ret = parsed.records[0]
-  assert.equal(ret.orderId, "SYN-ORD-001")
-  assert.equal(ret.returnType, "Return")
-  assert.equal(ret.trackingId, "SYN-TRK-001")
-  assert.equal(ret.returnCreatedDate, "2026-09-28 14:00:00")
-  assert.equal(ret.portalStatus, "Delivered")
-
-  // Verify RTO record
-  const rto = parsed.records[1]
-  assert.equal(rto.orderId, "SYN-ORD-002")
-  assert.equal(rto.returnType, "RTO")
-  assert.equal(rto.trackingId, "SYN-FWD-002")
-  assert.equal(rto.orderRtoDate, "2026-09-20 16:00:00")
-  assert.equal(rto.quantity, 2)
-})
-
-test("[synthetic] parseMyntraReturnsCsv: handles empty and malformed CSV", () => {
-  const emptyParsed = parseMyntraReturnsCsv("")
-  assert.equal(emptyParsed.records.length, 0)
-  assert.ok(emptyParsed.warnings.length > 0)
-
-  const missingCols = parseMyntraReturnsCsv("col1,col2,col3\r\nval1,val2,val3")
-  assert.equal(missingCols.records.length, 0)
-  assert.ok(missingCols.warnings[0].includes("Missing required columns"))
-})
-
-// ---------- 4. Rule 1: Account Scoping Invariant ----------
-
-test("[synthetic] Rule 1: getReturnTrackingSummary returns zero counts for empty allowed marketplace IDs", async () => {
-  const fakeDb = {
-    query: async () => {
-      throw new Error("Database should not be queried when no accounts allowed")
-    },
+const headers = ["seller_id", "type", "order_id", "order_line_id", "quantity", "return_id", "return_created_date",
+  "order_rto_date", "return_awb_no", "forward_awb_no", "model", "warehouse_id", "return_mode", "status", "lmdo_last_modified_on"]
+export function fixture(seller = "10708", overrides: Record<string, string> = {}, suffix = "1"): string {
+  const row: Record<string, string> = {
+    seller_id: seller, type: "Return", order_id: `SYN-ORDER-${suffix}`, order_line_id: `SYN-LINE-${suffix}`, quantity: "1",
+    return_id: `SYN-RETURN-${suffix}`, return_created_date: "2026-11-01", order_rto_date: "",
+    return_awb_no: `SYN-RETURN-AWB-${suffix}`, forward_awb_no: `SYN-FORWARD-AWB-${suffix}`, model: "PPMP",
+    warehouse_id: "SYN-WH", return_mode: "", status: "In Transit", lmdo_last_modified_on: "", ...overrides,
   }
+  return [headers.join(","), headers.map(h => row[h]).join(",")].join("\n")
+}
 
-  const summary = await getReturnTrackingSummary(fakeDb, [])
-  assert.equal(summary.totalTracked, 0)
-  assert.equal(summary.eligibleRnr, 0)
-  assert.equal(summary.inTransit, 0)
+test("SPF acceptance dates and inclusive day 60/120 with day zero at creation", () => {
+  assert.equal(addDaysIso("2026-11-01", 60), "2026-12-31")
+  assert.equal(addDaysIso("2026-11-01", 120), "2027-03-01")
+  assert.equal(addDaysIso("2026-11-01", 121), "2027-03-02")
+  assert.equal(addDaysIso("2026-11-30", 60), "2027-01-29")
+  for (const [age, status] of [[0, "awaiting_receipt"], [59, "awaiting_receipt"], [60, "eligible_rnr"],
+    [100, "eligible_rnr"], [120, "eligible_rnr"], [121, "expired_unclaimed"]] as const) {
+    const result = computeSpfAging({ effectiveDate: "2026-11-01" }, addDaysIso("2026-11-01", age))
+    assert.equal(result.ageDays, age)
+    assert.equal(result.status, status)
+    assert.equal(result.expiringSoon, age >= 100 && age <= 120)
+  }
+  assert.equal(istToday(new Date("2026-12-30T18:30:00Z")), "2026-12-31")
 })
 
-test("[synthetic] Rule 1: getReturnTrackingList returns empty records for empty allowed marketplace IDs", async () => {
-  const fakeDb = {
-    query: async () => {
-      throw new Error("Database should not be queried when no accounts allowed")
-    },
+test("verified receipts, portal-only delivery, late receipts, and submitted claims", () => {
+  const eff = "2026-11-01"
+  for (const [age, status] of [[60, "received"], [61, "received_late"], [120, "received_late"], [121, "delayed_rts_eligible"]] as const) {
+    const day = addDaysIso(eff, age)
+    assert.equal(computeSpfAging({ effectiveDate: eff, receivedAt: `${day}T10:00:00+05:30` }, day).status, status)
   }
+  const receipt = "2027-03-02T10:00:00+05:30"
+  assert.equal(computeSpfAging({ effectiveDate: eff, receivedAt: receipt }, "2027-03-09").status, "delayed_rts_eligible")
+  assert.equal(computeSpfAging({ effectiveDate: eff, receivedAt: receipt }, "2027-03-10").status, "delayed_rts_expired")
+  assert.equal(computeSpfAging({ effectiveDate: eff, portalDelivered: true }, "2027-01-10").status, "portal_delivered_discrepancy")
+  assert.equal(computeSpfAging({ effectiveDate: eff, spfState: "submitted", receivedAt: receipt }, "2027-03-10").status, "received_after_filing")
+  assert.equal(computeSpfAging({ effectiveDate: null }, "2027-01-10").status, "needs_verification")
+  assert.equal(computeSpfAging({ effectiveDate: eff, blocked: true }, "2027-01-10").status, "needs_verification")
+})
 
-  const result = await getReturnTrackingList(fakeDb, [], { status: "all" })
-  assert.equal(result.records.length, 0)
-  assert.equal(result.total, 0)
+test("1970 sentinel timestamp forms, calendar validation and explicit slash profile", () => {
+  for (const s of ["1970-01-01", "1970-01-01 00:00:00", "1970-01-01T00:00:00Z", "1970-01-01T00:00:00+05:30", "1/1/1970"]) {
+    assert.deepEqual(parsePortalDate(s), { value: null, status: "sentinel" })
+    assert.equal(parsePortalTimestamp(s), null)
+  }
+  assert.equal(parsePortalDate("2026-02-30").status, "invalid")
+  assert.equal(parsePortalDate("11/1/2026").status, "ambiguous")
+  assert.equal(parsePortalDate("11/1/2026", { slashFormat: "mdy" }).value, "2026-11-01")
+  assert.equal(parsePortalTimestamp("2026-11-01 10:00:00"), "2026-11-01T04:30:00.000Z")
+})
+
+test("identifiers remain full-digit text and only fully represented scientific notation expands", () => {
+  assert.equal(normalizeIdentifier("12345678901234567890").value, "12345678901234567890")
+  assert.deepEqual(normalizeIdentifier("1.23456789012E+11"), { value: "123456789012", status: "sci_expanded" })
+  for (const s of ["1E+11", "6.1E+09", "123.0"]) assert.equal(normalizeIdentifier(s).status, "unsafe")
+})
+
+test("BOM, quoted commas/newlines, escaped quotes and malformed CSV", () => {
+  assert.deepEqual(parseCsv('\uFEFFa,b\r\n"SYN,a","SYN\n""b"""').records[1].cells, ["SYN,a", 'SYN\n"b"'])
+  assert.match(parseCsv('a\n"SYN').error!, /never closed/)
+  assert.ok(mapHeaders(["Seller ID", "TYPE", "Order ID", "Order Item ID", "Qty"]).errors.length === 0)
+  assert.match(mapHeaders([...headers, "return_tracking_number"]).errors.join(), /both map/)
+  assert.match(parseMyntraReturnsReport("SYN-column\nSYN-value").fatal.join(), /Missing required columns/)
+})
+
+test("seller ID alone resolves EJ and VB; mixed, unknown and blank sellers block", () => {
+  for (const [seller, name] of [["45833", "Myntra EJ"], ["10708", "Myntra VB"]]) {
+    const parsed = parseMyntraReturnsReport(fixture(seller))
+    assert.deepEqual(parsed.fatal, [])
+    assert.equal(parsed.marketplaceName, name)
+  }
+  for (const seller of ["", "SYN-UNKNOWN"]) assert.ok(parseMyntraReturnsReport(fixture(seller)).fatal.length > 0)
+  assert.match(parseMyntraReturnsReport(fixture() + "\n" + fixture("45833", {}, "2").split("\n")[1]).fatal.join(), /Mixed seller/)
+})
+
+test("RTO uses order_rto_date without fallback; customer NO_PICKUP and unmapped models review", () => {
+  const rto = parseMyntraReturnsReport(fixture("10708", { type: "RTO", return_id: "", return_awb_no: "",
+    return_created_date: "1970-01-01 00:00:00", order_rto_date: "2026-11-30" })).rows[0].record!
+  assert.equal(rto.returnTypeNormalized, "Courier Return")
+  assert.equal(rto.effectiveReturnDate, "2026-11-30")
+  assert.equal(rto.effectiveDateSource, "order_rto_date")
+  assert.equal(rto.returnCreatedDate, null)
+  const missing = parseMyntraReturnsReport(fixture("10708", { type: "RTO", order_rto_date: "" })).rows[0]
+  assert.equal(missing.status, "review")
+  assert.equal(missing.record!.effectiveReturnDate, null)
+  assert.match(parseMyntraReturnsReport(fixture("10708", { return_awb_no: "", return_mode: "NO_PICKUP" })).rows[0].reasons.join(), /no_pickup/)
+  assert.equal(parseMyntraReturnsReport(fixture("10708", { model: "SYN-UNKNOWN" })).rows[0].status, "review")
+  assert.equal(parseMyntraReturnsReport(fixture("10708", { return_created_date: "2026-10-31" })).rows[0].status, "outside_range")
+  assert.equal(parseMyntraReturnsReport(fixture("10708", { quantity: "0" })).rows[0].status, "quarantine")
+})
+
+test("VB November synthetic cohort reproduces 8238 lines, 5419 Customer and 2819 Courier", () => {
+  const lines = [headers.join(",")]
+  for (let i = 0; i < 8238; i++) {
+    const rto = i >= 5419
+    lines.push(fixture("10708", { type: rto ? "RTO" : "Return", return_id: rto ? "" : `SYN-RET-${i}`,
+      return_awb_no: rto || i < 7 ? "" : `SYN-RET-AWB-${i}`, return_mode: i < 7 ? "NO_PICKUP" : "",
+      return_created_date: rto ? "1970-01-01" : "2026-11-01", order_rto_date: rto ? "2026-11-30" : "",
+      model: i < 897 ? "FBM" : "PPMP" }, String(i)).split("\n")[1])
+  }
+  const p = parseMyntraReturnsReport(lines.join("\n"))
+  assert.equal(p.counts.total, 8238)
+  assert.equal(p.counts.customerReturns, 5419)
+  assert.equal(p.counts.courierReturns, 2819)
+  assert.equal(p.counts.quarantine, 0)
+  assert.equal(p.counts.review, 897)
+  assert.equal(new Set(p.rows.map(r => r.record?.orderId)).size, 8238)
+})
+
+test("empty account scope never queries; hashes are deterministic", async () => {
+  const db = { query: async () => { throw new Error("SYN forbidden query") } }
+  assert.equal((await getReturnTrackingList(db, [], {})).total, 0)
+  assert.equal((await getReturnTrackingSummary(db, [])).totalLines, 0)
+  assert.equal(fileHash("SYN-data"), fileHash(Buffer.from("SYN-data")))
 })

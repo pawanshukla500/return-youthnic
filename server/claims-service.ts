@@ -101,7 +101,12 @@ export type ClaimStatusHistoryRow = {
 
 export type ClaimRow = {
   id: number
-  receiptScanId: number
+  receiptScanId: number | null
+  returnTrackingId?: number | null
+  spfState?: string
+  spfTicketNumber?: string
+  spfDeadline?: string
+  spfCategory?: string
   marketplaceId: number
   marketplace: string
   claimTemplateId: number | null
@@ -697,7 +702,7 @@ export async function listClaims(
   const search = (filters.search || "").trim()
   if (search) {
     params.push(`%${search}%`)
-    conditions.push(`(c.claim_reason ILIKE $${params.length} OR c.claim_title ILIKE $${params.length} OR COALESCE(c.sub_order_id_snapshot, '') ILIKE $${params.length} OR COALESCE(c.packet_id_snapshot, '') ILIKE $${params.length} OR COALESCE(c.awb_snapshot, '') ILIKE $${params.length} OR er.tracking_id ILIKE $${params.length} OR er.order_number ILIKE $${params.length})`)
+    conditions.push(`(c.claim_reason ILIKE $${params.length} OR c.claim_title ILIKE $${params.length} OR COALESCE(c.sub_order_id_snapshot, '') ILIKE $${params.length} OR COALESCE(c.packet_id_snapshot, '') ILIKE $${params.length} OR COALESCE(c.awb_snapshot, '') ILIKE $${params.length} OR COALESCE(er.tracking_id, '') ILIKE $${params.length} OR COALESCE(er.order_number, '') ILIKE $${params.length} OR COALESCE(c.spf_order_id, '') ILIKE $${params.length} OR COALESCE(c.spf_ticket_number, '') ILIKE $${params.length} OR COALESCE(rt.order_id, '') ILIKE $${params.length} OR COALESCE(rt.return_tracking_number, '') ILIKE $${params.length} OR COALESCE(rt.forward_tracking_number, '') ILIKE $${params.length})`)
   }
   if (filters.dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(filters.dateFrom)) {
     params.push(filters.dateFrom)
@@ -711,8 +716,9 @@ export async function listClaims(
   const tabCountResult = await db.query(
     `SELECT c.status, COUNT(*)::int AS count
      FROM claims c
-     JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
-     JOIN expected_returns er ON er.id = rs.expected_return_id
+     LEFT JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
+     LEFT JOIN expected_returns er ON er.id = rs.expected_return_id
+     LEFT JOIN return_tracking_records rt ON rt.id = c.return_tracking_id AND rt.marketplace_id = c.marketplace_id
      WHERE ${conditions.join(" AND ")}
      GROUP BY c.status`,
     params,
@@ -737,8 +743,9 @@ export async function listClaims(
   const countResult = await db.query(
     `SELECT COUNT(*)::int AS total
      FROM claims c
-     JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
-     JOIN expected_returns er ON er.id = rs.expected_return_id
+     LEFT JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
+     LEFT JOIN expected_returns er ON er.id = rs.expected_return_id
+     LEFT JOIN return_tracking_records rt ON rt.id = c.return_tracking_id AND rt.marketplace_id = c.marketplace_id
      WHERE ${where}`,
     params,
   )
@@ -747,11 +754,13 @@ export async function listClaims(
   const offset = (page - 1) * pageSize
   const dataParams = [...params, pageSize, offset]
   const result = await db.query(
-    `SELECT c.id, c.receipt_scan_id, c.marketplace_id, m.name AS marketplace,
+    `SELECT c.id, c.receipt_scan_id, c.return_tracking_id, c.spf_state, c.spf_ticket_number,
+            to_char(c.spf_deadline, 'YYYY-MM-DD') AS spf_deadline, c.spf_category,
+            c.marketplace_id, m.name AS marketplace,
             c.claim_template_id, c.claim_reason, c.claim_title, c.claim_description, c.remarks, c.status,
             u.name AS created_by, c.created_at, c.updated_at,
-            COALESCE(NULLIF(c.awb_snapshot, ''), NULLIF(rs.scanned_tracking, ''), er.tracking_id) AS tracking_id,
-            COALESCE(NULLIF(rs.order_number_snapshot, ''), er.order_number) AS order_number,
+            COALESCE(NULLIF(c.awb_snapshot, ''), NULLIF(rs.scanned_tracking, ''), er.tracking_id, NULLIF(rt.return_tracking_number, ''), rt.forward_tracking_number) AS tracking_id,
+            COALESCE(NULLIF(rs.order_number_snapshot, ''), er.order_number, NULLIF(c.spf_order_id, ''), rt.order_id) AS order_number,
             c.marketplace_issue_code, c.marketplace_issue_label, c.sub_order_id_snapshot,
             c.packet_state_snapshot, c.packet_id_snapshot, c.return_type_snapshot,
             c.received_date, c.claim_due_date, c.missing_item_amount,
@@ -769,8 +778,9 @@ export async function listClaims(
             COALESCE(j.marketplace_claim_id, '') AS marketplace_claim_id
      FROM claims c
      JOIN marketplaces m ON m.id = c.marketplace_id
-     JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
-     JOIN expected_returns er ON er.id = rs.expected_return_id
+     LEFT JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
+     LEFT JOIN expected_returns er ON er.id = rs.expected_return_id
+     LEFT JOIN return_tracking_records rt ON rt.id = c.return_tracking_id AND rt.marketplace_id = c.marketplace_id
      JOIN users u ON u.id = c.created_by
      LEFT JOIN LATERAL (
        SELECT id, attempts, max_attempts, manual_action_reason, failure_reason, marketplace_claim_id
@@ -788,7 +798,12 @@ export async function listClaims(
   return {
     rows: result.rows.map((row: Record<string, unknown>) => ({
       id: Number(row.id),
-      receiptScanId: Number(row.receipt_scan_id),
+      receiptScanId: row.receipt_scan_id ? Number(row.receipt_scan_id) : null,
+      returnTrackingId: row.return_tracking_id ? Number(row.return_tracking_id) : null,
+      spfState: String(row.spf_state || ""),
+      spfTicketNumber: String(row.spf_ticket_number || ""),
+      spfDeadline: String(row.spf_deadline || ""),
+      spfCategory: String(row.spf_category || ""),
       marketplaceId: Number(row.marketplace_id),
       marketplace: String(row.marketplace || ""),
       claimTemplateId: row.claim_template_id ? Number(row.claim_template_id) : null,
@@ -839,11 +854,13 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
   const params: unknown[] = [claimId]
   const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
   const result = await db.query(
-    `SELECT c.id, c.receipt_scan_id, c.marketplace_id, m.name AS marketplace,
+    `SELECT c.id, c.receipt_scan_id, c.return_tracking_id, c.spf_state, c.spf_ticket_number,
+            to_char(c.spf_deadline, 'YYYY-MM-DD') AS spf_deadline, c.spf_category,
+            c.marketplace_id, m.name AS marketplace,
             c.claim_template_id, c.claim_reason, c.claim_title, c.claim_description, c.remarks, c.status,
             u.name AS created_by, c.created_at, c.updated_at,
-            COALESCE(NULLIF(c.awb_snapshot, ''), NULLIF(rs.scanned_tracking, ''), er.tracking_id) AS tracking_id,
-            COALESCE(NULLIF(rs.order_number_snapshot, ''), er.order_number) AS order_number,
+            COALESCE(NULLIF(c.awb_snapshot, ''), NULLIF(rs.scanned_tracking, ''), er.tracking_id, NULLIF(rt.return_tracking_number, ''), rt.forward_tracking_number) AS tracking_id,
+            COALESCE(NULLIF(rs.order_number_snapshot, ''), er.order_number, NULLIF(c.spf_order_id, ''), rt.order_id) AS order_number,
             c.marketplace_issue_code, c.marketplace_issue_label, c.sub_order_id_snapshot,
             c.packet_state_snapshot, c.packet_id_snapshot, c.return_type_snapshot,
             c.received_date, c.claim_due_date, c.missing_item_amount,
@@ -857,8 +874,9 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
                  ELSE c.claim_due_date - (now() AT TIME ZONE 'Asia/Kolkata')::date END AS days_remaining
      FROM claims c
      JOIN marketplaces m ON m.id = c.marketplace_id
-     JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
-     JOIN expected_returns er ON er.id = rs.expected_return_id
+     LEFT JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
+     LEFT JOIN expected_returns er ON er.id = rs.expected_return_id
+     LEFT JOIN return_tracking_records rt ON rt.id = c.return_tracking_id AND rt.marketplace_id = c.marketplace_id
      JOIN users u ON u.id = c.created_by
      WHERE c.id = $1 AND ${scopeCondition}`,
     params,
@@ -912,7 +930,12 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
 
   return {
     id: Number(row.id),
-    receiptScanId: Number(row.receipt_scan_id),
+    receiptScanId: row.receipt_scan_id ? Number(row.receipt_scan_id) : null,
+    returnTrackingId: row.return_tracking_id ? Number(row.return_tracking_id) : null,
+    spfState: String(row.spf_state || ""),
+    spfTicketNumber: String(row.spf_ticket_number || ""),
+    spfDeadline: String(row.spf_deadline || ""),
+    spfCategory: String(row.spf_category || ""),
     marketplaceId: Number(row.marketplace_id),
     marketplace: String(row.marketplace || ""),
     claimTemplateId: row.claim_template_id ? Number(row.claim_template_id) : null,
@@ -1220,7 +1243,7 @@ export async function updateClaimStatus(
     const params: unknown[] = [claimId]
     const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
     const result = await client.query(
-      `SELECT c.id, c.status, c.marketplace_id FROM claims c WHERE c.id = $1 AND ${scopeCondition} FOR UPDATE`,
+      `SELECT c.id, c.status, c.marketplace_id, c.spf_state FROM claims c WHERE c.id = $1 AND ${scopeCondition} FOR UPDATE`,
       params,
     )
     if (!result.rows[0]) throw new ServiceError(404, "Claim not found.")
@@ -1228,6 +1251,10 @@ export async function updateClaimStatus(
     const currentStatus = String(result.rows[0].status)
     if (currentStatus === input.status) throw new ServiceError(400, `The claim is already ${input.status}.`)
     if (!isValidStatus(currentStatus)) throw new ServiceError(409, "The claim has an unsupported current status.")
+    const spfDraft = result.rows[0].spf_state === "draft"
+    if (spfDraft && ["processing", "submitted", "under_review", "approved", "reconciled", "paid", "reclaim"].includes(input.status)) {
+      throw new ServiceError(409, "Record the SPF ticket in Return Tracking to submit this claim.")
+    }
     const transitionError = claimTransitionError(currentStatus, input.status)
     if (transitionError) throw new ServiceError(409, transitionError)
     if (input.status === "ready_for_claim") {
@@ -1675,7 +1702,8 @@ export async function prepareClaimMediaUpload(
   const params: unknown[] = [claimId]
   const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
   const result = await db.query(
-    `SELECT c.id, c.status, c.claim_template_id, m.name AS marketplace, er.order_number,
+    `SELECT c.id, c.status, c.claim_template_id, m.name AS marketplace,
+            COALESCE(NULLIF(rs.order_number_snapshot, ''), er.order_number, NULLIF(c.spf_order_id, ''), rt.order_id) AS order_number,
             f.field_type, f.max_count, f.max_file_size_mb,
             (SELECT COUNT(*)::int FROM claim_media cm
              WHERE cm.claim_id = c.id AND cm.field_key = f.field_key AND cm.is_active = true) AS field_count,
@@ -1684,8 +1712,9 @@ export async function prepareClaimMediaUpload(
              LIMIT 1) AS duplicate_media_id
      FROM claims c
      JOIN marketplaces m ON m.id = c.marketplace_id
-     JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
-     JOIN expected_returns er ON er.id = rs.expected_return_id
+     LEFT JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
+     LEFT JOIN expected_returns er ON er.id = rs.expected_return_id
+     LEFT JOIN return_tracking_records rt ON rt.id = c.return_tracking_id AND rt.marketplace_id = c.marketplace_id
      JOIN claim_template_fields f ON f.template_id = c.claim_template_id
        AND f.field_key = $${params.length + 2} AND f.is_active = true
      WHERE c.id = $1 AND ${scopeCondition}`,

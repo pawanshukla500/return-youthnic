@@ -834,7 +834,12 @@ export type ClaimStatusHistoryRow = {
 
 export type ClaimRow = {
   id: number
-  receiptScanId: number
+  receiptScanId: number | null
+  returnTrackingId?: number | null
+  spfState?: string
+  spfTicketNumber?: string
+  spfDeadline?: string
+  spfCategory?: string
   marketplaceId: number
   marketplace: string
   claimTemplateId: number | null
@@ -1168,17 +1173,11 @@ export type ClaimReturnLookup = {
 }
 
 // ---- Return Tracking & SPF Policy v5.1 Aging (server/return-tracking.ts) ----
-export type ClaimEligibilityStatus =
-  | "transit"
-  | "eligible_rnr"
-  | "expiring_soon"
-  | "expired_unclaimed"
-  | "delayed_rts_eligible"
-  | "delayed_rts_expired"
-  | "delivered_normal"
-  | "claim_filed"
-  | "claim_approved"
-  | "claim_rejected"
+export type ReturnTrackingStatus =
+  | "awaiting_receipt" | "eligible_rnr" | "expired_unclaimed"
+  | "portal_delivered_discrepancy" | "received" | "received_late"
+  | "delayed_rts_eligible" | "delayed_rts_expired" | "needs_verification"
+  | "claim_draft" | "claim_submitted" | "received_after_filing"
 
 export type ReturnTrackingItem = {
   id: number
@@ -1187,51 +1186,66 @@ export type ReturnTrackingItem = {
   sellerId: string
   orderId: string
   orderLineId: string
-  sellerOrderId: string
   returnId: string
-  trackingId: string
-  forwardTrackingNumber: string
+  sellerOrderId: string
+  orderGroupId: string
+  storePacketId: string
+  sellerPacketId: string
   returnTrackingNumber: string
-  returnType: "Return" | "RTO"
-  portalStatus: string
-  portalSubStatus: string
-  returnReason: string
-  orderCreatedDate: string | null
+  forwardTrackingNumber: string
+  returnType: "Courier Return" | "Customer Return"
+  returnCreationDate: string | null
+  effectiveDateSource: string
   returnCreatedDate: string | null
   orderRtoDate: string | null
-  effectiveReturnDate: string
-  portalDeliveryDate: string | null
+  portalStatus: string
+  portalSubStatus: string
+  returnMode: string
+  portalLastModifiedAt: string | null
   sku: string
   myntraSkuCode: string
   quantity: number
   model: string
   warehouseId: string
-  isPhysicallyReceived: boolean
-  physicalScanId: number | null
-  physicalScannedAt: string | null
-  physicalOutcome: string
-  claimEligibilityStatus: ClaimEligibilityStatus
-  claimFilingDeadline: string | null
-  claimId: number | null
-  claimTicketCode: string
-  ageDays: number
+  firstReceiptAt: string | null
+  actualDeliveredAt: string | null
+  actualDeliverySource: string
+  receiptScanId: number | null
+  spfStatus: ReturnTrackingStatus
+  ageDays: number | null
+  deadline: string | null
   daysRemaining: number | null
-  isFalseDelivery: boolean
-  createdAt: string
-  updatedAt: string
+  expiringSoon: boolean
+  deliveryRemark: string
+  operatorNote: string
+  reviewReasons: string[]
+  claimId: number | null
+  claimState: "" | "draft" | "submitted" | "invalidated"
+  ticketNumber: string
+}
+
+export type ReturnTrackingOrderCount = {
+  returnType: ReturnTrackingItem["returnType"]
+  orders: number
+  lines: number
+  units: number
 }
 
 export type ReturnTrackingSummary = {
-  totalTracked: number
-  inTransit: number
-  eligibleRnr: number
+  refDay: string
+  totalLines: number
+  activelyEligible: number
   expiringSoon: number
-  expiredUnclaimed: number
-  delayedRtsEligible: number
-  delayedRtsExpired: number
-  physicallyReceived: number
-  falseDeliveryDiscrepancies: number
-  claimsFiled: number
+  delayedDelivery: number
+  portalDeliveredDiscrepancies: number
+  receivedAfter60: number
+  expired: number
+  needsVerification: number
+  awaitingReceipt: number
+  received: number
+  claimDrafts: number
+  claimsSubmitted: number
+  orders: ReturnTrackingOrderCount[]
 }
 
 export type ReturnTrackingResponse = {
@@ -1239,6 +1253,51 @@ export type ReturnTrackingResponse = {
   total: number
   page: number
   limit: number
+  refDay: string
   summary: ReturnTrackingSummary
+}
+
+export type ReturnTrackingOrderCountsResponse = {
+  groupBy: "day" | "month"
+  rows: (ReturnTrackingOrderCount & { period: string })[]
+}
+
+export type ReturnTrackingPreview = {
+  filename: string
+  fileHash: string
+  marketplaceId: number | null
+  marketplaceName: string | null
+  sellerId: string | null
+  reportFrom: string | null
+  reportTo: string | null
+  cohortMonths: string[]
+  exportAt: string | null
+  exportPrecision: string
+  blocked: boolean
+  fatal: string[]
+  headerMap: { header: string; canonical: string }[]
+  unknownColumns: string[]
+  counts: {
+    accepted: number; review: number; quarantine: number; outside_range: number
+    duplicate: number; total: number; customerReturns: number; courierReturns: number
+  }
+  rows: {
+    lineNo: number; status: string; reasons: string[]; returnType: string
+    returnCreationDate: string | null; dateSource: string; orderId: string; orderLineId: string
+    returnId: string; returnAwb: string; forwardAwb: string; quantity: number | null
+  }[]
+  errorCsv: string
+}
+
+export type ReturnTrackingImportResult = {
+  batchId: number
+  idempotent: boolean
+  marketplaceId: number
+  marketplaceName: string
+  counts: {
+    inserted: number; updated: number; unchanged: number; olderSnapshot: number
+    snapshotConflict: number; duplicate: number; review: number; quarantine: number
+    outsideRange: number; matchedScans: number
+  }
 }
 
