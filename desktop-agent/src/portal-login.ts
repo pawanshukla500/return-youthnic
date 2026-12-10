@@ -817,7 +817,8 @@ export async function signInMarketplace(input: {
     }
     return result
   } finally {
-    if (heldBrowser !== browser) await handle.close()
+    if (heldBrowser === browser) browser.keepRendering?.(false)
+    else await handle.close()
   }
 }
 

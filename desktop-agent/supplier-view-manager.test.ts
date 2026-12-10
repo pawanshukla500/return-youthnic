@@ -2,7 +2,13 @@ import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import {
   activeSupplierTabPanelKey,
+  addSupplierPopupForTests,
+  attachSupplierViewForBackground,
+  dockSupplierTab,
   detachSupplierTab,
+  placeDrivenViews,
+  setDetachedViewHost,
+  setWorkerViewHost,
   ensureSupplierView,
   getBrowserWorkspaceRect,
   hasSupplierView,
@@ -514,6 +520,120 @@ describe("two accounts of one marketplace (Myntra VB and EJ)", () => {
     unregisterSupplierView("syn-pop-vb", toView(vb))
     resetSupplierTabsForTests()
     setBrowserWorkspaceRect(null)
+    setSupplierViewHost(null)
+  })
+
+  it("keeps a job's page in a displayed window wherever the operator is, and leaves nothing behind", async () => {
+    // Real drawing is checked in Electron (npm run desktop:check-views); this pins which window holds the page.
+    resetSupplierTabsForTests()
+    const { host } = fakeHost()
+    const worker = new Set<unknown>()
+    let mainDisplayed = true
+    let detachedDisplayed = true
+    let detachedAttaches = 0
+    const settle = () => new Promise((resolve) => setImmediate(resolve))
+    setWorkerViewHost({ addView: (view) => void worker.add(view), removeView: (view) => void worker.delete(view) })
+    setSupplierViewHost({ ...host, isDisplayed: () => mainDisplayed })
+    setDetachedViewHost({
+      openDetachedWindow() {}, attachDetachedView() { detachedAttaches++ }, detachDetachedView() {}, attachDetachedPopups() {}, detachDetachedPopups() {},
+      closeDetachedWindow() {}, focusDetachedWindow() {}, isDetachedWindowOpen: () => true, destroyDetachedWindow() {}, isDisplayed: () => detachedDisplayed,
+    })
+    setBrowserWorkspaceRect({ x: 240, y: 150, width: 980, height: 520 })
+    const operator = fakeView()
+    registerSupplierView("syn-op", toView(operator))
+    openSupplierTab("syn-op")
+
+    const job = new NativeSupplierBrowser(fakeElectronApi(), { panelKey: "syn-job", profileDir: "/tmp/syn-profile-8", background: true })
+    await job.open()
+    assert.equal(worker.size, 1, "another account's tab is on screen: drawn in the worker window")
+    openSupplierTab("syn-job")
+    await settle()
+    assert.equal(worker.size, 0, "the operator opened the job's tab")
+    mainDisplayed = false
+    placeDrivenViews()
+    assert.equal(worker.size, 1, "the app was minimised or sent to the tray")
+    mainDisplayed = true
+    placeDrivenViews()
+    assert.equal(worker.size, 0, "and shown again")
+    setBrowserWorkspaceRect(null)
+    await settle()
+    assert.equal(worker.size, 1, "the operator left the Browsers page")
+    setBrowserWorkspaceRect({ x: 240, y: 150, width: 980, height: 520 })
+    detachSupplierTab("syn-job")
+    await settle()
+    assert.equal(worker.size, 0, "detached into its own window")
+    detachedDisplayed = false
+    placeDrivenViews()
+    assert.equal(worker.size, 1, "that window was minimised")
+    const attaches = detachedAttaches
+    detachedDisplayed = true
+    placeDrivenViews()
+    assert.equal(worker.size, 0)
+    assert.equal(detachedAttaches, attaches + 1, "and takes its page back when restored")
+    detachedDisplayed = false
+    placeDrivenViews()
+    await job.close()
+    assert.equal(worker.size, 0, "nothing stays in the worker window after the job")
+
+    unregisterSupplierView("syn-op", toView(operator))
+    resetSupplierTabsForTests()
+    setBrowserWorkspaceRect(null)
+    setDetachedViewHost(null)
+    setWorkerViewHost(null)
+    setSupplierViewHost(null)
+  })
+
+  it("a job's page survives docking and a minimised 0x0 window, its popup stays on top, and drawing ends with the job", async () => {
+    resetSupplierTabsForTests()
+    const order: unknown[] = []
+    const worker = new Set<unknown>()
+    let size = { x: 0, y: 0, width: 1600, height: 900 }
+    const settle = () => new Promise((resolve) => setImmediate(resolve))
+    setWorkerViewHost({ addView: (view) => { worker.add(view); view.setBounds({ x: 0, y: 0, width: 1280, height: 800 }) }, removeView: (view) => void worker.delete(view) })
+    setSupplierViewHost({
+      addView: (view) => void order.push(view), removeView: (view) => { order.splice(0, order.length, ...order.filter((v) => v !== view)) },
+      contentBounds: () => size, showWindow() {}, focusWindow() {}, isWindowDestroyed: () => false, isDisplayed: () => size.width > 0,
+    })
+    const rect = { x: 240, y: 150, width: 980, height: 520 }
+    setBrowserWorkspaceRect(rect)
+    const job = new NativeSupplierBrowser(fakeElectronApi(), { panelKey: "syn-job2", profileDir: "/tmp/syn-profile-9" })
+    await job.open()
+    const view = (job as unknown as { view: { bounds?: unknown; setBounds(bounds: unknown): void } }).view
+    let bounds: unknown = null
+    view.setBounds = (next) => { bounds = next }
+    const popup = fakeView()
+    addSupplierPopupForTests("syn-job2", toView(popup))
+    openSupplierTab("syn-job2")
+    await settle()
+
+    size = { x: 0, y: 0, width: 0, height: 0 }
+    placeDrivenViews()
+    notifyWindowGeometryChanged("display-metrics-changed")
+    attachSupplierViewForBackground("syn-job2")
+    assert.equal(worker.size, 1)
+    assert.deepEqual(bounds, { x: 0, y: 0, width: 1280, height: 800 }, "a minimised Windows window (0x0) never sizes the job's page")
+    size = { x: 0, y: 0, width: 1600, height: 900 }
+    placeDrivenViews()
+    assert.deepEqual(order.slice(-2), [view, popup], "restored with its OTP popup still on top")
+
+    detachSupplierTab("syn-job2")
+    await settle()
+    setBrowserWorkspaceRect(null)
+    dockSupplierTab("syn-job2")
+    await settle()
+    assert.equal(worker.size, 1, "docked while the Browsers page reports no workspace: still drawn")
+    assert.equal(supplierViewStatus().find((v) => v.panelKey === "syn-job2")?.visible, false, "and not claimed to be on screen")
+
+    job.keepRendering(false)
+    assert.equal(worker.size, 0, "the job ended but its page stays open: not drawn while unseen")
+    setBrowserWorkspaceRect(rect)
+    setBrowserWorkspaceRect(null)
+    await settle()
+    assert.equal(worker.size, 0)
+    await job.close()
+    resetSupplierTabsForTests()
+    setBrowserWorkspaceRect(null)
+    setWorkerViewHost(null)
     setSupplierViewHost(null)
   })
 

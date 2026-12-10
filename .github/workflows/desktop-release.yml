@@ -96,6 +96,9 @@ jobs:
       - name: Run Automated Tests
         run: npm test
 
+      - name: Check job pages are drawn (real Electron on Windows)
+        run: npm run desktop:check-views
+
       - name: Build Desktop Setup Installer
         run: npm run desktop:dist
 

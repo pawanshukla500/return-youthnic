@@ -133,9 +133,68 @@ export type SupplierViewHost = {
   showWindow(): void
   focusWindow(): void
   isWindowDestroyed(): boolean
+  /** False while the window is minimised or in the tray, when nothing in it is drawn. Absent: displayed. */
+  isDisplayed?(): boolean
 }
 
 let supplierViewHost: SupplierViewHost | null = null
+
+/**
+ * Where a job's page is drawn while nobody sees it (desktop/worker-window.ts). Electron draws a view only inside a
+ * displayed window: left out of every window, or in a minimised or tray-hidden one, a page gets no animation frames
+ * (measured on 44.8.0, 2026-12-10). Meesho's My Tickets then never lists and Myntra's uploaded photo stays blank.
+ */
+export type WorkerViewHost = {
+  addView(view: Electron.CrossProcessExports.WebContentsView): void
+  removeView(view: Electron.CrossProcessExports.WebContentsView): void
+}
+
+let workerViewHost: WorkerViewHost | null = null
+
+/** Register the window for unseen job pages. Called once by the Electron shell. */
+export function setWorkerViewHost(host: WorkerViewHost | null): void {
+  workerViewHost = host
+}
+
+/** The views jobs drive now (open() to close()), by panel, and those of them in the worker window. */
+const drivenViews = new Map<Electron.CrossProcessExports.WebContentsView, string>()
+const parkedViews = new Set<Electron.CrossProcessExports.WebContentsView>()
+
+/**
+ * Keeps every page a job drives drawn: on screen where the operator has it, else in the worker window. Runs after
+ * every attach or detach (setSupplierViewHost) and when a window is minimised, hidden or shown again.
+ */
+export function placeDrivenViews(): void {
+  const bounds = supplierViewBounds()
+  for (const view of new Set([...drivenViews.keys(), ...parkedViews])) {
+    const panelKey = drivenViews.get(view)
+    const entry = [...managedSupplierViews.entries()].find(([, candidate]) => candidate.view === view)
+    const detached = Boolean(entry && detachedTabPanels.has(entry[0]))
+    const drawn = detached
+      ? detachedViewHost?.isDisplayed?.(entry![0]) !== false
+      : Boolean(entry?.[1].visible && bounds && supplierViewHost?.isDisplayed?.() !== false)
+    try {
+      if (panelKey && !drawn) {
+        if (!parkedViews.has(view)) workerViewHost?.addView(view)
+        if (workerViewHost) parkedViews.add(view)
+      } else if (parkedViews.delete(view)) {
+        workerViewHost?.removeView(view)
+        // Adding the page puts it on top, so its OTP/CAPTCHA popups are raised above it again.
+        if (detached) {
+          detachedViewHost?.attachDetachedView(entry![0], view)
+          detachedViewHost?.attachDetachedPopups(entry![0], entry![1].popups)
+        } else if (entry?.[1].visible && bounds) {
+          for (const shown of [view, ...entry[1].popups]) {
+            supplierViewHost?.addView(shown)
+            shown.setBounds(bounds)
+          }
+        }
+      }
+    } catch {
+      // a view or window torn down mid-move
+    }
+  }
+}
 
 /**
  * Dashboard-owned workspace rect (DIPs, relative to the window content area).
@@ -218,7 +277,20 @@ export function notifyWindowGeometryChanged(_event: "resize" | "move" | "maximiz
 
 /** Register (or clear) the main-window host. Called once by the Electron shell. */
 export function setSupplierViewHost(host: SupplierViewHost | null): void {
-  supplierViewHost = host
+  // Every attach and detach passes here: once the caller has updated its state, a job's page that left the screen goes
+  // to the worker window, and one that came back leaves it.
+  supplierViewHost = host && {
+    ...host,
+    addView: (view) => {
+      if (parkedViews.delete(view)) workerViewHost?.removeView(view)
+      host.addView(view)
+      if (drivenViews.has(view)) queueMicrotask(placeDrivenViews)
+    },
+    removeView: (view) => {
+      host.removeView(view)
+      if (drivenViews.has(view)) queueMicrotask(placeDrivenViews)
+    },
+  }
   layoutSupplierViews()
 }
 
@@ -246,6 +318,8 @@ export type DetachedViewHost = {
   focusDetachedWindow(panelKey: string): void
   isDetachedWindowOpen(panelKey: string): boolean
   destroyDetachedWindow(panelKey: string): void
+  /** False while the detached window is minimised or not shown yet. Absent: displayed. */
+  isDisplayed?(panelKey: string): boolean
 }
 
 let detachedViewHost: DetachedViewHost | null = null
@@ -352,11 +426,9 @@ export function dockSupplierTab(tabId: string): SupplierTabState | null {
     // ignore teardown races
   }
   const tab = openSupplierTab(panelKey)
-  // Docking returns the tab to the main window as the visible tab: mark the
-  // restored view visible so the registry reports mode "active" even when the
-  // headless/test shell has no live WebContentsView to attach.
-  const entry = managedSupplierViews.get(panelKey)
-  if (entry) entry.visible = true
+  // Dock Back arrives while the Browsers page reports no workspace, so the page may not be on screen yet: a job's page
+  // goes to the worker window until it is.
+  placeDrivenViews()
   return supplierTabRegistry().find((candidate) => candidate.panelKey === panelKey) || tab
 }
 
@@ -443,7 +515,7 @@ export function attachSupplierViewForBackground(panelKey: string): boolean {
     host.addView(entry.view)
     entry.view.setBounds(bounds)
     entry.visible = true
-  } else {
+  } else if (!parkedViews.has(entry.view)) {
     try {
       entry.view.setBounds(bounds)
     } catch {
@@ -1035,7 +1107,8 @@ export function layoutSupplierViews(): void {
       }
     }
     try {
-      entry.view.setBounds(bounds)
+      // A page in the worker window keeps its size: a minimised Windows window measures 0x0.
+      if (!parkedViews.has(entry.view)) entry.view.setBounds(bounds)
     } catch {
       // A destroyed view is unregistered on close; ignore the race here.
     }
@@ -1248,13 +1321,18 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
    * never fills its list. Throttling is off only while this worker drives the view; close() turns it back on, so idle
    * supplier pages keep the 24/7 CPU budget (AGENTS rule 13).
    */
-  private keepRendering(on: boolean): void {
+  keepRendering(on: boolean): void {
     const contents = this.view?.webContents as { setBackgroundThrottling?: (allowed: boolean) => void } | undefined
     try {
       contents?.setBackgroundThrottling?.(!on)
     } catch {
       // a view torn down mid-call
     }
+    // Unthrottled is not enough: the page must also sit in a displayed window to be drawn.
+    if (!this.view) return
+    if (on) drivenViews.set(this.view, this.options.panelKey)
+    else drivenViews.delete(this.view)
+    placeDrivenViews()
   }
 
   /** Bring the panel on screen so the operator can complete OTP/CAPTCHA by hand. */
@@ -1962,6 +2040,8 @@ export async function ensureSupplierView(panelKey: string, portalUrl: string): P
       headless: false,
       port: 9333,
     })
+    // A tab opened by hand is no job's page: not drawn while unseen. Before navigate, so it never ends a job's run.
+    handle.browser.keepRendering?.(false)
     // Deliberately no handle.close(): it would unregister and destroy the view
     // the adapter just created. The view persists in the tab manager.
     if (portalUrl) await handle.browser.navigate(portalUrl)

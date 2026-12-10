@@ -239,13 +239,17 @@ describe("Myntra form scripts on the live markup", () => {
     assert.equal(page("<p>no box</p>").run(myntraUploadReportScript("Upload photo proof of product & outer packing")), "")
   })
 
-  it("counts an uploaded video once whether Myntra puts its address on the video or on a source, and not a local preview", () => {
-    const videoSection = (media: string) => page(`<div><div class="aui-layout-stack"><div class="aui-text-body"><span>Upload video proof of <b>damaged product or outer packaging.</b></span></div></div>
-      <div class="aui-grid-container"><div class="aui-grid-column"><div class="p-imageVideoProofs-module-css-uploadBox">${media}</div></div></div></div>`)
-    const title = "Upload video proof of damaged product or outer packaging"
-    assert.equal(videoSection('<video src="https://myntrascmuistaticassets.blob.core.windows.net/spf-claims/SYN_v"></video>').run(myntraUploadSectionScript(title, "video")), 1)
-    assert.equal(videoSection('<video controls><source src="https://myntrascmuistaticassets.blob.core.windows.net/spf-claims/SYN_v" type="video/mp4"></video>').run(myntraUploadSectionScript(title, "video")), 1)
-    assert.equal(videoSection('<video src="blob:https://partners.myntrainfo.com/SYN"></video><input hidden type="file" accept="video/*">').run(myntraUploadSectionScript(title, "video")), 0)
+  it("counts an upload once Myntra has the file, photo or video, even while the picture is still a blank placeholder", () => {
+    // Markup read on the live form 2026-12-10; the placeholder is what the desktop saw for claim 824.
+    const section = (box: string) => page(`<div><div class="aui-layout-stack"><div class="aui-text-body"><span>Upload video proof of <b>damaged product or outer packaging.</b></span></div></div>
+      <div class="aui-grid-container"><div class="aui-grid-column"><div class="p-imageVideoProofs-module-css-uploadBox">${box}</div></div></div></div>`)
+      .run(myntraUploadSectionScript("Upload video proof of damaged product or outer packaging", "video"))
+    const done = (media: string) => `<div class="p-imageVideoProofs-module-css-imageBox">${media}<button class="aui-button-container p-imageVideoProofs-module-css-removeButton"></button></div>`
+    const storage = "https://myntrascmuistaticassets.blob.core.windows.net/spf-claims/SYN_v"
+    assert.equal(section('<div class="p-imageVideoProofs-module-css-addMore"><p>Add Video</p><input hidden type="file" accept="video/*"></div>'), 0, "an empty box")
+    assert.equal(section("<div><p>100%</p></div>"), 0, "sent, but not stored yet")
+    assert.equal(section(done('<img class="p-imageVideoProofs-module-css-image aui-image-img" src="data:image/gif;base64,R0lGODlhAQABAIAAAP">')), 1)
+    assert.equal(section(done(`<video class="p-imageVideoProofs-module-css-image"><source src="${storage}"></video>`)), 1)
   })
 
   it("chooses FBM/PPMP/MDirect, never OR/SOR/JIT, then Done (its text is 'Done'; CSS shows it in capitals)", () => {

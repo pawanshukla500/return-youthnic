@@ -5,7 +5,7 @@ import os from "node:os"
 import { spawn } from "node:child_process"
 import { Readable, Transform } from "node:stream"
 import { pipeline } from "node:stream/promises"
-import { app, BrowserWindow, clipboard, Menu, Tray, nativeImage, Notification, ipcMain, powerSaveBlocker, protocol, screen, session, type NativeImage } from "electron"
+import { app, BaseWindow, BrowserWindow, clipboard, Menu, Tray, nativeImage, Notification, ipcMain, powerSaveBlocker, protocol, screen, session, type NativeImage } from "electron"
 import {
   enginePause,
   engineRunOnceNow,
@@ -15,11 +15,12 @@ import {
   startDesktopAppServer,
   stopDesktopAppServer,
 } from "../desktop-agent/src/desktop-app-server.js"
-import { notifyWindowGeometryChanged, setBrowserWorkspaceRect, setDetachedViewHost, setFullscreenSupplierView, setSupplierViewHost, handleDetachedWindowClosed, disposeDetachedSupplierViews, notifyWindowLifecycle, DETACHED_WINDOW_WEB_PREFERENCES, STANDARD_CHROME_USER_AGENT, type WindowLifecycleEvent } from "../desktop-agent/src/native-browser-view.js"
+import { notifyWindowGeometryChanged, setBrowserWorkspaceRect, setDetachedViewHost, setFullscreenSupplierView, setSupplierViewHost, setWorkerViewHost, placeDrivenViews, handleDetachedWindowClosed, disposeDetachedSupplierViews, notifyWindowLifecycle, DETACHED_WINDOW_WEB_PREFERENCES, STANDARD_CHROME_USER_AGENT, type WindowLifecycleEvent } from "../desktop-agent/src/native-browser-view.js"
 import { isInsecureRemoteUrl, isSameOrigin, localEngineUrl, resolveEngineBind, type EngineBind } from "../desktop-agent/src/engine-config.js"
 import { logger } from "../desktop-agent/src/logger.js"
 import { clampWindowBounds, parseSavedBounds } from "./window-bounds.js"
 import { copySecretToClipboard } from "./secret-clipboard.js"
+import { createWorkerViewHost } from "./worker-window.js"
 
 // Hardware efficiency switches for low-spec PCs (4GB RAM, 2-Core CPUs)
 app.commandLine.appendSwitch("js-flags", "--max-old-space-size=256")
@@ -390,6 +391,7 @@ function notifyWindowLifecycleFromShell(event: WindowLifecycleEvent): void {
 
 function registerSupplierViewHost(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return
+  setWorkerViewHost(createWorkerViewHost(BaseWindow))
   setSupplierViewHost({
     addView: (view) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.contentView.addChildView(view)
@@ -418,6 +420,7 @@ function registerSupplierViewHost(): void {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.focus()
     },
     isWindowDestroyed: () => !mainWindow || mainWindow.isDestroyed(),
+    isDisplayed: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible() && !mainWindow.isMinimized()),
   })
 }
 
@@ -497,6 +500,7 @@ function registerDetachedViewHost(): void {
       })
       detachedWindows.set(panelKey, { window: win, view: null, popups: [] })
       win.on("resize", () => fitDetachedView(panelKey))
+      for (const change of ["minimize", "restore", "show", "hide"] as const) win.on(change as "show", () => placeDrivenViews())
       win.once("ready-to-show", () => {
         if (!win.isDestroyed()) win.show()
       })
@@ -582,6 +586,10 @@ function registerDetachedViewHost(): void {
     },
     destroyDetachedWindow: (panelKey) => {
       removeDetachedWindow(panelKey)
+    },
+    isDisplayed: (panelKey) => {
+      const window = detachedWindows.get(panelKey)?.window
+      return Boolean(window && !window.isDestroyed() && window.isVisible() && !window.isMinimized())
     },
   })
 }
@@ -892,6 +900,8 @@ function createMainWindow(target: EngineTarget): void {
   // supplier view bounds after a maximize or tray restore.
   mainWindow.on("minimize", () => notifyWindowLifecycleFromShell("minimize"))
   mainWindow.on("restore", () => notifyWindowLifecycleFromShell("restore"))
+  // A job's page is drawn only in a displayed window: move it out when this one goes, back when it returns.
+  for (const change of ["minimize", "restore", "show", "hide"] as const) mainWindow.on(change as "show", () => placeDrivenViews())
 
   mainWindow.once("ready-to-show", () => {
     if (!startHidden) mainWindow?.show()

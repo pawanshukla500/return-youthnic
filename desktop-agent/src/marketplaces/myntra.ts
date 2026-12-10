@@ -248,8 +248,10 @@ export function myntraSelectScript(step: "open" | "pick" | "value", option = "")
 
 /**
  * Tags the file box under the form heading `title` as `key` and returns how many uploads that section shows (-1: no
- * such section). Each upload goes straight to Myntra's storage and shows with an `spf-claims` src, and its box is
- * replaced by a new one (the first box in the section; none once full), so this runs before every file.
+ * such section). An upload's box reads "0%" to "100%" and becomes an `imageBox` with a remove button only once
+ * Myntra's storage has the file, photo or video (live 2026-12-10). Those boxes are counted, never the picture's
+ * address: a page nobody sees can keep a blank placeholder there. Each upload's box is replaced by a new one (the
+ * first box in the section; none once full), so this runs before every file.
  */
 export function myntraUploadSectionScript(title: string, key: string): string {
   return `/*my:upload-section*/(() => {
@@ -259,7 +261,7 @@ export function myntraUploadSectionScript(title: string, key: string): string {
     if (!section) return -1;
     const box = section.querySelector('input[type="file"]');
     if (box) box.setAttribute('data-return-app-upload', ${JSON.stringify(key)});
-    return Array.from(section.querySelectorAll('img, video')).filter((media) => [media.getAttribute('src') || '', ...Array.from(media.querySelectorAll('source')).map((s) => s.getAttribute('src') || '')].some((src) => src.includes('spf-claims'))).length;
+    return section.querySelectorAll('[class*="module-css-imageBox"]').length;
   })()`
 }
 

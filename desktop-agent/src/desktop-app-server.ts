@@ -671,7 +671,8 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
         await client.cleanClaimEvidenceFiles(bundle.claimId, result.screenshotPath ? [result.screenshotPath] : [])
       }
     } finally {
-      if (!keepBrowserOpen) await supplierBrowser.close()
+      if (keepBrowserOpen) supplierBrowser.browser.keepRendering?.(false)
+      else await supplierBrowser.close()
       // The tab keeps its session either way; worker ownership ends when the
       // job settles so a manual close no longer needs the pause-first guard.
       setSupplierTabWorkerState(panelKey, { workerOwned: false })
