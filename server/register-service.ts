@@ -1225,15 +1225,7 @@ export async function recordScan(
     })
     // Return tracking is secondary: an error there must never lose the scan, its items or its audit row.
     await runSecondaryWrite(client, "[Return Tracking Sync Warning] Non-fatal tracking sync error:", () =>
-      syncScanToReturnTracking(
-        client,
-        Number(shipment.marketplace_id),
-        scanId,
-        storedTracking,
-        String(shipment.order_number),
-        actor.id,
-        hasIssue ? "issue" : "clear",
-      ),
+      syncScanToReturnTracking(client, Number(shipment.marketplace_id), scanId),
     )
     await client.query("COMMIT")
     open = false

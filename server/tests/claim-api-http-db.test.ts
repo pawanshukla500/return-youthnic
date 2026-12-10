@@ -13,6 +13,8 @@
 //    in another account is never found, scoped or not.
 //  - POST /api/claims/unified-create with the body the app builds (ClaimPayload.build) files the claim on the saved
 //    scan, and the same call again updates that claim; a scan in another account is refused and nothing is written.
+//  - A claim re-sent through unified-create after it was filed or closed keeps its register ticket and queues no job; a
+//    reclaim is queued and keeps the old ticket until it is filed again; an unfiled claim has its CLM-<id> Draft ticket.
 //  - GET /api/automation/agents shows a supervisor scoped to Meesho only the Meesho panel of a desktop's heartbeat.
 //  - GET /api/automation/jobs/:id/media/:mediaId answers only the agent that leased the job, for its own claim's files.
 //  - POST /api/claims/:id/packet-state records Intact or Tampered on a Meesho claim in scope, audited, and nothing else.
@@ -303,6 +305,95 @@ describe("http: the phone's claim calls", () => {
     )
     return Number(claim.rows[0].id)
   }
+
+  test("http: a re-sent claim that was ever filed keeps its register ticket; only a reclaim is queued again", { skip: skip || false }, async () => {
+    const register = async (claimId: number) => (await pool.query(
+      `SELECT t.ticket_code AS code, t.status,
+              (SELECT COUNT(*)::int FROM claim_ticket_history h WHERE h.claim_ticket_id = t.id) AS changes
+       FROM claim_tickets t JOIN claims c ON c.receipt_scan_id = t.receipt_scan_id WHERE c.id = $1`,
+      [claimId],
+    )).rows
+    const jobs = async (claimId: number) =>
+      (await pool.query(`SELECT stage FROM claim_automation_jobs WHERE claim_id = $1 ORDER BY id`, [claimId])).rows.map((row) => row.stage)
+    const resend = async (claimId: number) => {
+      const scan = await pool.query(`SELECT receipt_scan_id FROM claims WHERE id = $1`, [claimId])
+      const res = await call("/api/claims/unified-create", { method: "POST", token: supervisorToken, body: { receiptScanId: Number(scan.rows[0].receipt_scan_id) } })
+      assert.equal(res.status, 201, `re-send of claim ${claimId} answered ${res.status}: ${await res.clone().text()}`)
+      return (await res.json()) as { jobId: number | null; ticketCode: string; requeued: boolean; updated: boolean }
+    }
+    const claims: number[] = []
+    const claimAt = async (status: string, ticket: string, ticketStatus: string) => {
+      const claimId = await claimFor(`RESEND-${claims.length}`, meeshoId, "Tampered")
+      claims.push(claimId)
+      await pool.query(`UPDATE claims SET status = $2, claim_title = 'SYN re-send', claim_description = 'SYN re-send' WHERE id = $1`, [claimId, status])
+      if (ticket) {
+        await pool.query(
+          `INSERT INTO claim_tickets (receipt_scan_id, ticket_code, status, rejection_reason)
+           SELECT receipt_scan_id, $2, $3, CASE WHEN $3 = 'Rejected' THEN 'SYN' ELSE '' END FROM claims WHERE id = $1`,
+          [claimId, ticket, ticketStatus],
+        )
+      }
+      return claimId
+    }
+
+    try {
+      // Filed or closed, with no job of its own (filed by hand or imported): nothing changes and nothing is queued.
+      for (const [status, ticketStatus] of [
+        ["submitted", "Raised"], ["under_review", "Review"], ["escalated", "Raised"], ["approved", "Approved"],
+        ["rejected", "Rejected"], ["reconciled", "Approved"], ["paid", "Approved"],
+      ]) {
+        const ticket = `SYN-${run}-TICKET-${status}`
+        const claimId = await claimAt(status, ticket, ticketStatus)
+        const answer = await resend(claimId)
+        assert.deepEqual(await register(claimId), [{ code: ticket, status: ticketStatus, changes: 0 }], status)
+        assert.deepEqual(await jobs(claimId), [], `${status}: no job is queued`)
+        assert.deepEqual([answer.jobId, answer.requeued, answer.updated, answer.ticketCode], [null, false, true, ticket], status)
+      }
+
+      // Refused by the marketplace (1.3.73): closed with its placeholder ticket Rejected, and no new job.
+      const refused = await claimAt("rejected", "", "")
+      await pool.query(
+        `INSERT INTO claim_tickets (receipt_scan_id, ticket_code, status, rejection_reason)
+         SELECT receipt_scan_id, 'CLM-' || id, 'Rejected', 'SYN packaging policy' FROM claims WHERE id = $1`,
+        [refused],
+      )
+      await pool.query(
+        `INSERT INTO claim_automation_jobs (claim_id, stage, checkpoint) VALUES ($1, 'not_eligible', 'refused_by_policy')`,
+        [refused],
+      )
+      await resend(refused)
+      assert.deepEqual(await register(refused), [{ code: `CLM-${refused}`, status: "Rejected", changes: 0 }])
+      const reason = await pool.query(
+        `SELECT t.rejection_reason FROM claim_tickets t JOIN claims c ON c.receipt_scan_id = t.receipt_scan_id WHERE c.id = $1`,
+        [refused],
+      )
+      assert.equal(reason.rows[0].rejection_reason, "SYN packaging policy")
+      assert.deepEqual(await jobs(refused), ["not_eligible"])
+
+      // A reclaim is filed again, and so is one the desktop has started on ("processing"). The register keeps the first
+      // ticket until the new one replaces it.
+      for (const status of ["reclaim", "processing"]) {
+        const ticket = `SYN-${run}-TICKET-${status}`
+        const claimId = await claimAt(status, ticket, "Rejected")
+        const answer = await resend(claimId)
+        assert.deepEqual(await register(claimId), [{ code: ticket, status: "Rejected", changes: 0 }], status)
+        assert.deepEqual(await jobs(claimId), ["queued"], `${status}: the claim is queued`)
+        assert.equal(answer.ticketCode, ticket)
+      }
+
+      // Never filed: the placeholder is written once and a second re-send leaves it alone.
+      const unfiled = await claimAt("manual_action_required", "", "")
+      for (let i = 0; i < 2; i++) {
+        const answer = await resend(unfiled)
+        assert.equal(answer.ticketCode, `CLM-${unfiled}`)
+        assert.deepEqual(await register(unfiled), [{ code: `CLM-${unfiled}`, status: "Draft", changes: 1 }])
+        assert.deepEqual(await jobs(unfiled), ["queued"])
+      }
+    } finally {
+      // Not left behind as leasable jobs for the next test files.
+      await pool.query(`UPDATE claims SET status = 'rejected' WHERE id = ANY($1::int[])`, [claims])
+    }
+  })
 
   test("http: a supervisor scoped to Meesho sees only the Meesho panel of a desktop, and no Flipkart job", { skip: skip || false }, async () => {
     const uuid = `SYN-${run}-AGENT-PANELS`

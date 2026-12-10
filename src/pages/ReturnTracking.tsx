@@ -1,851 +1,354 @@
-import { useEffect, useState, useTransition } from "react"
+import { useEffect, useState } from "react"
 import { api, downloadFile } from "../api"
 import { DateField } from "../date-field"
 import { Loading, PageError } from "../shell"
 import type {
-  AccountOption,
-  ClaimEligibilityStatus,
-  ReturnTrackingItem,
-  ReturnTrackingResponse,
-  ReturnTrackingSummary,
+  AccountOption, ReturnTrackingItem, ReturnTrackingResponse, ReturnTrackingSummary,
+  ReturnTrackingOrderCountsResponse, ReturnTrackingPreview, ReturnTrackingImportResult, ReturnTrackingStatus,
 } from "../types"
 import { Badge, Icon, MarketplaceBadge, Modal } from "../ui"
 
-const STATUS_TABS: { key: string; label: string; icon?: string; badgeKey?: keyof ReturnTrackingSummary }[] = [
-  { key: "all", label: "All Returns" },
-  { key: "eligible_rnr", label: "Claim Eligible (60–120d)", badgeKey: "eligibleRnr" },
-  { key: "expiring_soon", label: "Expiring Soon (<20d)", badgeKey: "expiringSoon" },
-  { key: "delayed_rts_eligible", label: "Delayed RTS (>120d)", badgeKey: "delayedRtsEligible" },
-  { key: "transit", label: "In Transit (<60d)", badgeKey: "inTransit" },
-  { key: "false_delivery", label: "False Delivery", badgeKey: "falseDeliveryDiscrepancies" },
-  { key: "physically_received", label: "Physically Received", badgeKey: "physicallyReceived" },
-  { key: "expired_unclaimed", label: "Window Expired", badgeKey: "expiredUnclaimed" },
+const STATUS_LABELS: Record<ReturnTrackingStatus, string> = {
+  awaiting_receipt: "Awaiting receipt", eligible_rnr: "Eligible RNR", expired_unclaimed: "Expired unclaimed",
+  portal_delivered_discrepancy: "Portal-delivered discrepancy", received: "Received", received_late: "Received after 60 days",
+  delayed_rts_eligible: "Delayed RTS eligible", delayed_rts_expired: "Delayed RTS expired",
+  needs_verification: "Needs verification", claim_draft: "Claim draft", claim_submitted: "Claim submitted",
+  received_after_filing: "Received after filing",
+}
+const CARDS: { label: string; count: keyof ReturnTrackingSummary; status?: string; receiptState?: string }[] = [
+  { label: "Actively eligible", count: "activelyEligible", status: "eligible" },
+  { label: "Expiring soon", count: "expiringSoon", status: "expiring_soon" },
+  { label: "Delayed delivery", count: "delayedDelivery", status: "delayed" },
+  { label: "Portal-delivered discrepancies", count: "portalDeliveredDiscrepancies", receiptState: "discrepancy" },
+  { label: "Received after 60 days", count: "receivedAfter60", status: "received_late" },
+  { label: "Expired", count: "expired", status: "expired_unclaimed" },
+  { label: "Needs verification", count: "needsVerification", status: "needs_verification" },
 ]
+const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed."
+const eligible = (row: ReturnTrackingItem) => row.spfStatus === "eligible_rnr" || row.spfStatus === "delayed_rts_eligible"
 
 export function ReturnTracking() {
-  const [, startTransition] = useTransition()
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState<string | null>(null)
   const [accounts, setAccounts] = useState<AccountOption[]>([])
-  const [selectedAccountId, setSelectedAccountId] = useState<string>("all")
-  const [statusTab, setStatusTab] = useState<string>("all")
-  const [returnTypeFilter, setReturnTypeFilter] = useState<string>("all")
-  const [searchQuery, setSearchQuery] = useState<string>("")
-  const [dateFrom, setDateFrom] = useState<string>("")
-  const [dateTo, setDateTo] = useState<string>("")
-  const [page, setPage] = useState<number>(1)
+  const [accountError, setAccountError] = useState("")
+  const [filters, setFilters] = useState({
+    marketplaceId: "", reportMonth: "", returnType: "", warehouse: "", model: "",
+    receiptState: "", status: "", dateFrom: "", dateTo: "", search: "",
+  })
+  const [search, setSearch] = useState("")
+  const [page, setPage] = useState(1)
+  const [refresh, setRefresh] = useState(0)
   const [data, setData] = useState<ReturnTrackingResponse | null>(null)
-
-  // Upload modal state
-  const [uploadModalOpen, setUploadModalOpen] = useState(false)
-  const [uploadFile, setUploadFile] = useState<File | null>(null)
-  const [uploadAccountId, setUploadAccountId] = useState<string>("auto")
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState("")
+  const [groupBy, setGroupBy] = useState<"day" | "month">("day")
+  const [counts, setCounts] = useState<ReturnTrackingOrderCountsResponse | null>(null)
+  const [countsLoading, setCountsLoading] = useState(true)
+  const [countsError, setCountsError] = useState("")
+  const [exporting, setExporting] = useState(false)
+  const [actionError, setActionError] = useState("")
+  const [action, setAction] = useState<{ kind: "prepare" | "ticket" | "note"; row: ReturnTrackingItem } | null>(null)
+  const [actionValue, setActionValue] = useState("")
+  const [saving, setSaving] = useState(false)
+  const [uploadOpen, setUploadOpen] = useState(false)
+  const [file, setFile] = useState<File | null>(null)
+  const [uploadAccount, setUploadAccount] = useState("auto")
+  const [exportDate, setExportDate] = useState("")
+  const [exportTime, setExportTime] = useState("")
+  const [slashConfirmed, setSlashConfirmed] = useState(false)
+  const [preview, setPreview] = useState<ReturnTrackingPreview | null>(null)
+  const [importResult, setImportResult] = useState<ReturnTrackingImportResult | null>(null)
+  const [uploadError, setUploadError] = useState("")
   const [uploading, setUploading] = useState(false)
-  const [uploadError, setUploadError] = useState<string | null>(null)
-  const [uploadSuccess, setUploadSuccess] = useState<any | null>(null)
 
-  // 1-Click Claim Modal
-  const [claimModalRecord, setClaimModalRecord] = useState<ReturnTrackingItem | null>(null)
-  const [filingClaim, setFilingClaim] = useState(false)
-  const [copiedId, setCopiedId] = useState<string | null>(null)
-
-  // Load available marketplace accounts
-  useEffect(() => {
-    api<{ accounts: AccountOption[] }>("/api/accounts")
-      .then((res) => setAccounts(res.accounts || []))
-      .catch((err) => console.error("Failed to load accounts", err))
-  }, [])
-
-  // Load tracking data
-  const loadTrackingData = async () => {
-    setLoading(true)
-    setError(null)
-    try {
-      const params = new URLSearchParams()
-      if (selectedAccountId !== "all") params.set("marketplaceId", selectedAccountId)
-      if (statusTab !== "all") params.set("status", statusTab)
-      if (returnTypeFilter !== "all") params.set("returnType", returnTypeFilter)
-      if (searchQuery.trim()) params.set("search", searchQuery.trim())
-      if (dateFrom) params.set("dateFrom", dateFrom)
-      if (dateTo) params.set("dateTo", dateTo)
-      params.set("page", String(page))
-      params.set("limit", "50")
-
-      const res = await api<ReturnTrackingResponse>(`/api/returns/tracking?${params.toString()}`)
-      startTransition(() => {
-        setData(res)
-      })
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load return tracking records")
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  useEffect(() => {
-    void loadTrackingData()
-  }, [selectedAccountId, statusTab, returnTypeFilter, dateFrom, dateTo, page])
-
-  const handleSearchSubmit = (e: React.FormEvent) => {
-    e.preventDefault()
+  const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value)).toString()
+  const changeFilter = (key: keyof typeof filters, value: string) => {
+    setFilters((previous) => ({ ...previous, [key]: value }))
     setPage(1)
-    void loadTrackingData()
   }
+  useEffect(() => {
+    let active = true
+    api<{ accounts: AccountOption[] }>("/api/accounts")
+      .then((res) => { if (active) setAccounts(res.accounts) })
+      .catch((err) => { if (active) setAccountError(messageOf(err)) })
+    return () => { active = false }
+  }, [])
+  useEffect(() => {
+    let active = true
+    setLoading(true)
+    setError("")
+    api<ReturnTrackingResponse>(`/api/returns/tracking?${query}&page=${page}&limit=50`)
+      .then((res) => { if (active) setData(res) })
+      .catch((err) => { if (active) setError(messageOf(err)) })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [query, page, refresh])
+  useEffect(() => {
+    let active = true
+    setCountsLoading(true)
+    setCountsError("")
+    api<ReturnTrackingOrderCountsResponse>(`/api/returns/tracking/order-counts?${query}&groupBy=${groupBy}`)
+      .then((res) => { if (active) setCounts(res) })
+      .catch((err) => { if (active) setCountsError(messageOf(err)) })
+      .finally(() => { if (active) setCountsLoading(false) })
+    return () => { active = false }
+  }, [query, groupBy, refresh])
 
-  const copyToClipboard = (text: string, id: string) => {
-    navigator.clipboard.writeText(text).then(() => {
-      setCopiedId(id)
-      setTimeout(() => setCopiedId(null), 2000)
-    })
+  const openAction = (kind: "prepare" | "ticket" | "note", row: ReturnTrackingItem) => {
+    setAction({ kind, row })
+    setActionValue(kind === "note" ? row.operatorNote : "")
+    setActionError("")
   }
-
-  // Handle Return Report CSV Upload
-  const handleUploadSubmit = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!uploadFile) {
-      setUploadError("Please choose a CSV file to upload.")
-      return
-    }
-
+  const saveAction = async () => {
+    if (!action) return
+    setSaving(true)
+    setActionError("")
+    try {
+      const { kind, row } = action
+      const path = kind === "note" ? `/api/returns/tracking/${row.id}/note`
+        : kind === "ticket" ? `/api/returns/tracking/claims/${row.claimId}/submit` : "/api/returns/tracking/claim"
+      const result = await api<{ created?: boolean; claimId?: number }>(path, {
+        method: kind === "note" ? "PATCH" : "POST",
+        body: JSON.stringify(kind === "note" ? { note: actionValue } : kind === "ticket"
+          ? { ticketNumber: actionValue.trim() } : { trackingRecordId: row.id }),
+      })
+      if (kind === "prepare" && result?.created === false) {
+        setActionError(`This order already has claim #${result.claimId}; no new draft was made.`)
+        setRefresh((value) => value + 1)
+        return
+      }
+      setAction(null)
+      setRefresh((value) => value + 1)
+    } catch (err) { setActionError(messageOf(err)) }
+    finally { setSaving(false) }
+  }
+  const resetPreview = () => { setPreview(null); setImportResult(null); setUploadError("") }
+  const upload = async (commit: boolean) => {
+    if (!file || (commit && (!preview || preview.blocked))) return
     setUploading(true)
-    setUploadError(null)
-    setUploadSuccess(null)
-
+    setUploadError("")
     try {
-      const formData = new FormData()
-      formData.append("file", uploadFile)
-      formData.append("marketplaceId", uploadAccountId)
-
-      const res = await api<{
-        success: boolean
-        marketplaceName: string
-        detectedSellerId: string
-        totalRowsParsed: number
-        inserted: number
-        matchedScans: number
-        summary: ReturnTrackingSummary
-        warnings: string[]
-      }>("/api/returns/tracking/upload", {
-        method: "POST",
-        body: formData,
-      })
-
-      setUploadSuccess(res)
-      setUploadFile(null)
-      void loadTrackingData()
-    } catch (err) {
-      setUploadError(err instanceof Error ? err.message : "Failed to upload return report.")
-    } finally {
-      setUploading(false)
-    }
+      const body = new FormData()
+      body.append("file", file)
+      body.append("marketplaceId", uploadAccount)
+      if (slashConfirmed) body.append("slashFormat", "mdy")
+      if (exportDate) body.append("exportAt", exportTime ? `${exportDate}T${exportTime}` : exportDate)
+      if (commit) {
+        body.append("fileHash", preview!.fileHash)
+        setImportResult(await api<ReturnTrackingImportResult>("/api/returns/tracking/upload/commit", { method: "POST", body }))
+        setRefresh((value) => value + 1)
+      } else {
+        setPreview(await api<ReturnTrackingPreview>("/api/returns/tracking/upload/preview", { method: "POST", body }))
+      }
+    } catch (err) { setUploadError(messageOf(err)) }
+    finally { setUploading(false) }
   }
-
-  // Handle 1-Click File SPF Claim
-  const handleConfirmFileClaim = async () => {
-    if (!claimModalRecord) return
-    setFilingClaim(true)
-    try {
-      await api("/api/returns/tracking/claim", {
-        method: "POST",
-        body: JSON.stringify({
-          trackingRecordId: claimModalRecord.id,
-        }),
-      })
-      setClaimModalRecord(null)
-      void loadTrackingData()
-    } catch (err) {
-      alert(err instanceof Error ? err.message : "Failed to file SPF claim.")
-    } finally {
-      setFilingClaim(false)
-    }
+  const downloadErrors = () => {
+    if (!preview) return
+    const url = URL.createObjectURL(new Blob([preview.errorCsv], { type: "text/csv;charset=utf-8" }))
+    const link = document.createElement("a")
+    link.href = url
+    link.download = "return-tracking-errors.csv"
+    link.click()
+    URL.revokeObjectURL(url)
   }
-
-  // Handle CSV Export
-  const handleExport = () => {
-    const params = new URLSearchParams()
-    if (selectedAccountId !== "all") params.set("marketplaceId", selectedAccountId)
-    if (statusTab !== "all") params.set("status", statusTab)
-    if (returnTypeFilter !== "all") params.set("returnType", returnTypeFilter)
-    if (searchQuery.trim()) params.set("search", searchQuery.trim())
-    if (dateFrom) params.set("dateFrom", dateFrom)
-    if (dateTo) params.set("dateTo", dateTo)
-
-    downloadFile(`/api/returns/tracking/export?${params.toString()}`, `return-tracking-${new Date().toISOString().slice(0, 10)}.csv`)
-  }
-
-  const summary = data?.summary || {
-    totalTracked: 0,
-    inTransit: 0,
-    eligibleRnr: 0,
-    expiringSoon: 0,
-    expiredUnclaimed: 0,
-    delayedRtsEligible: 0,
-    delayedRtsExpired: 0,
-    physicallyReceived: 0,
-    falseDeliveryDiscrepancies: 0,
-    claimsFiled: 0,
-  }
+  const summary = data?.summary
+  const actionDisabled = saving || (action?.kind === "ticket" && (!action.row.claimId || !/^\d{7,8}$/.test(actionValue.trim())))
+  const disabledReason = saving ? "Saving, please wait." : "Enter the 7–8 digit SPF ticket number."
 
   return (
     <div className="page-content tracking-page">
-      {/* Top Header & Actions */}
       <div className="tracking-header-row">
         <div>
           <h2>Return Tracking & SPF Claim Aging</h2>
-          <p className="subtitle">
-            Ingest monthly created returns (Myntra EJ & VB, Flipkart), reconcile against warehouse scan receipts, and monitor Annexure 1 SPF policy claim deadlines.
-          </p>
+          <p className="subtitle">Reconcile Myntra EJ & VB return reports with verified warehouse receipts and monitor SPF deadlines.</p>
         </div>
         <div className="tracking-header-actions">
-          <button className="btn secondary" onClick={handleExport} title="Export filtered records to CSV">
-            <Icon name="file" />
-            <span>Export CSV</span>
-          </button>
-          <button className="btn primary" onClick={() => setUploadModalOpen(true)}>
-            <Icon name="upload" />
-            <span>Upload Returns Report</span>
-          </button>
+          <button className="btn secondary" disabled={exporting} title={exporting ? "Export in progress." : "Export filtered records to CSV"}
+            onClick={async () => {
+              setExporting(true); setActionError("")
+              try { await downloadFile(`/api/returns/tracking/export?${query}`, "return-tracking.csv") }
+              catch (err) { setActionError(messageOf(err)) }
+              finally { setExporting(false) }
+            }}><Icon name="file" />Export CSV</button>
+          <button className="btn primary" onClick={() => { resetPreview(); setFile(null); setUploadOpen(true) }}><Icon name="upload" />Upload Returns Report</button>
         </div>
       </div>
-
-      {/* Summary Stat Cards */}
+      {accountError && <PageError message={`Account list: ${accountError}`} />}
+      {actionError && !action && <PageError message={actionError} />}
       <div className="stats-grid tracking-kpi-grid">
-        <div className="stat-card" onClick={() => setStatusTab("all")} style={{ cursor: "pointer" }}>
-          <div className="stat-card-top">
-            <span className="stat-label">Total Tracked Returns</span>
-            <Icon name="box" />
-          </div>
-          <div className="stat-value">{summary.totalTracked.toLocaleString()}</div>
-          <div className="stat-subtext">All uploaded return & RTO records</div>
-        </div>
-
-        <div
-          className={`stat-card kpi-highlight-amber ${statusTab === "eligible_rnr" ? "active-kpi" : ""}`}
-          onClick={() => setStatusTab("eligible_rnr")}
-          style={{ cursor: "pointer" }}
-        >
-          <div className="stat-card-top">
-            <span className="stat-label">Claim Eligible (60–120d)</span>
-            <span className="kpi-chip kpi-chip-amber">Action Needed</span>
-          </div>
-          <div className="stat-value">{summary.eligibleRnr.toLocaleString()}</div>
-          <div className="stat-subtext">Undelivered RNR window open</div>
-        </div>
-
-        <div
-          className={`stat-card kpi-highlight-red ${statusTab === "expiring_soon" ? "active-kpi" : ""}`}
-          onClick={() => setStatusTab("expiring_soon")}
-          style={{ cursor: "pointer" }}
-        >
-          <div className="stat-card-top">
-            <span className="stat-label">Expiring Soon (&lt;20d)</span>
-            <span className="kpi-chip kpi-chip-red">Urgent</span>
-          </div>
-          <div className="stat-value">{summary.expiringSoon.toLocaleString()}</div>
-          <div className="stat-subtext">Approaching 120-day SLA cutoff</div>
-        </div>
-
-        <div
-          className={`stat-card kpi-highlight-blue ${statusTab === "delayed_rts_eligible" ? "active-kpi" : ""}`}
-          onClick={() => setStatusTab("delayed_rts_eligible")}
-          style={{ cursor: "pointer" }}
-        >
-          <div className="stat-card-top">
-            <span className="stat-label">Delayed RTS (&gt;120d)</span>
-            <span className="kpi-chip kpi-chip-blue">7-day Window</span>
-          </div>
-          <div className="stat-value">{summary.delayedRtsEligible.toLocaleString()}</div>
-          <div className="stat-subtext">Delivered late (&gt;120d from return)</div>
-        </div>
-
-        <div
-          className={`stat-card ${statusTab === "false_delivery" ? "active-kpi" : ""}`}
-          onClick={() => setStatusTab("false_delivery")}
-          style={{ cursor: "pointer" }}
-        >
-          <div className="stat-card-top">
-            <span className="stat-label">False Delivery Alert</span>
-            <span className="kpi-chip kpi-chip-warn">Discrepancy</span>
-          </div>
-          <div className="stat-value">{summary.falseDeliveryDiscrepancies.toLocaleString()}</div>
-          <div className="stat-subtext">Portal says Delivered, Not Received</div>
-        </div>
-
-        <div
-          className={`stat-card ${statusTab === "transit" ? "active-kpi" : ""}`}
-          onClick={() => setStatusTab("transit")}
-          style={{ cursor: "pointer" }}
-        >
-          <div className="stat-card-top">
-            <span className="stat-label">In Transit (&lt;60d)</span>
-            <Icon name="arrow" />
-          </div>
-          <div className="stat-value">{summary.inTransit.toLocaleString()}</div>
-          <div className="stat-subtext">Normal courier transit SLA</div>
-        </div>
-
-        <div
-          className={`stat-card ${statusTab === "physically_received" ? "active-kpi" : ""}`}
-          onClick={() => setStatusTab("physically_received")}
-          style={{ cursor: "pointer" }}
-        >
-          <div className="stat-card-top">
-            <span className="stat-label">Physically Received</span>
-            <Icon name="check" />
-          </div>
-          <div className="stat-value">{summary.physicallyReceived.toLocaleString()}</div>
-          <div className="stat-subtext">
-            {summary.totalTracked > 0
-              ? `${Math.round((summary.physicallyReceived / summary.totalTracked) * 100)}% verified at scan bench`
-              : "0%"}
-          </div>
-        </div>
-      </div>
-
-      {/* Account Selector Filter Bar */}
-      <div className="tracking-account-bar">
-        <span className="account-bar-label">Marketplace:</span>
-        <button
-          className={`account-pill ${selectedAccountId === "all" ? "active" : ""}`}
-          onClick={() => {
-            setSelectedAccountId("all")
-            setPage(1)
-          }}
-        >
-          All Accounts
-        </button>
-        {accounts.map((acc) => (
-          <button
-            key={acc.id}
-            className={`account-pill ${selectedAccountId === String(acc.id) ? "active" : ""}`}
-            onClick={() => {
-              setSelectedAccountId(String(acc.id))
-              setPage(1)
-            }}
-          >
-            {acc.name}
+        {CARDS.map((card) => (
+          <button type="button" key={card.count} className={`stat-card ${(card.status ? filters.status === card.status : filters.receiptState === card.receiptState) ? "active-kpi" : ""}`}
+            onClick={() => { setFilters((old) => ({ ...old, status: card.status || "", receiptState: card.receiptState || "" })); setPage(1) }}>
+            <span className="stat-label">{card.label}</span>
+            <div className="stat-value">{loading ? "—" : String(summary?.[card.count] ?? 0)}</div>
           </button>
         ))}
       </div>
-
-      {/* Status Filter Tab Pills */}
+      <p className="muted-text">Expiring soon is part of Actively eligible (plus prepared drafts), with ≤20 days left. Counts are return lines, not distinct orders.</p>
+      <div className="tracking-account-bar">
+        <span className="account-bar-label">Account:</span>
+        <button className={`account-pill ${!filters.marketplaceId ? "active" : ""}`} onClick={() => changeFilter("marketplaceId", "")}>All Accounts</button>
+        {accounts.map((account) => <button key={account.id} className={`account-pill ${filters.marketplaceId === String(account.id) ? "active" : ""}`}
+          onClick={() => changeFilter("marketplaceId", String(account.id))}>{account.name}</button>)}
+      </div>
       <div className="tracking-status-tabs">
-        {STATUS_TABS.map((tab) => {
-          const count = tab.badgeKey ? summary[tab.badgeKey] : null
-          return (
-            <button
-              key={tab.key}
-              className={`status-tab-btn ${statusTab === tab.key ? "active" : ""}`}
-              onClick={() => {
-                setStatusTab(tab.key)
-                setPage(1)
-              }}
-            >
-              <span>{tab.label}</span>
-              {count !== null && count > 0 && <span className="tab-count-badge">{count}</span>}
-            </button>
-          )
-        })}
+        {[["", "All Returns"], ["eligible", "Actively eligible"], ["expiring_soon", "Expiring soon"], ["delayed", "Delayed delivery"],
+          ["awaiting_receipt", "Awaiting receipt"], ["claim_draft", "Drafts"], ["claim_submitted", "Submitted"]].map(([key, label]) => (
+          <button key={key} className={`status-tab-btn ${filters.status === key ? "active" : ""}`} onClick={() => {
+            setFilters((old) => ({ ...old, status: key, receiptState: "" })); setPage(1)
+          }}>{label}</button>
+        ))}
       </div>
-
-      {/* Filter Row: Search, Type, Dates */}
       <div className="filters-card tracking-filter-box">
-        <form onSubmit={handleSearchSubmit} className="tracking-search-form">
-          <div className="search-input-wrap">
-            <Icon name="search" />
-            <input
-              type="text"
-              placeholder="Search by Tracking AWB, Forward AWB, Order ID, or SKU…"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                className="btn-clear-search"
-                onClick={() => {
-                  setSearchQuery("")
-                  setPage(1)
-                }}
-              >
-                ✕
-              </button>
-            )}
+        <form className="tracking-search-form" onSubmit={(event) => { event.preventDefault(); changeFilter("search", search.trim()) }}>
+          <div className="search-input-wrap"><Icon name="search" />
+            <input aria-label="Search returns" placeholder="AWB, Return ID, Order ID, Order Line ID or SKU" value={search} onChange={(event) => setSearch(event.target.value)} />
           </div>
-          <button type="submit" className="btn secondary">
-            Search
-          </button>
+          <button className="btn secondary" type="submit">Search</button>
         </form>
-
         <div className="tracking-secondary-filters">
-          <div className="filter-group">
-            <label>Return Type:</label>
-            <select
-              value={returnTypeFilter}
-              onChange={(e) => {
-                setReturnTypeFilter(e.target.value)
-                setPage(1)
-              }}
-            >
-              <option value="all">All Types (Customer + RTO)</option>
-              <option value="Return">Customer Return</option>
-              <option value="RTO">Courier RTO</option>
-            </select>
-          </div>
-
-          <div className="filter-group">
-            <label>Effective Date From:</label>
-            <DateField label="Effective date from" value={dateFrom} onChange={(val) => { setDateFrom(val); setPage(1) }} />
-          </div>
-
-          <div className="filter-group">
-            <label>Effective Date To:</label>
-            <DateField label="Effective date to" value={dateTo} onChange={(val) => { setDateTo(val); setPage(1) }} />
-          </div>
-
-          {(dateFrom || dateTo || searchQuery || returnTypeFilter !== "all") && (
-            <button
-              className="btn-reset-filters"
-              onClick={() => {
-                setDateFrom("")
-                setDateTo("")
-                setSearchQuery("")
-                setReturnTypeFilter("all")
-                setPage(1)
-              }}
-            >
-              Reset Filters
-            </button>
-          )}
+          <label className="filter-group">Report month<input type="month" value={filters.reportMonth} onChange={(event) => changeFilter("reportMonth", event.target.value)} /></label>
+          <label className="filter-group">Return type<select value={filters.returnType} onChange={(event) => changeFilter("returnType", event.target.value)}>
+            <option value="">All</option><option>Courier Return</option><option>Customer Return</option>
+          </select></label>
+          <label className="filter-group">Warehouse<input value={filters.warehouse} onChange={(event) => changeFilter("warehouse", event.target.value)} /></label>
+          <label className="filter-group">Model<input value={filters.model} onChange={(event) => changeFilter("model", event.target.value)} /></label>
+          <label className="filter-group">Receipt state<select value={filters.receiptState} onChange={(event) => changeFilter("receiptState", event.target.value)}>
+            <option value="">All</option><option value="received">Received</option><option value="not_received">Not received</option>
+            <option value="late">Late</option><option value="discrepancy">Discrepancy</option>
+          </select></label>
+          <label className="filter-group">SPF status<select value={filters.status} onChange={(event) => changeFilter("status", event.target.value)}>
+            <option value="">All</option><option value="eligible">Actively eligible</option><option value="expiring_soon">Expiring soon</option><option value="delayed">Delayed delivery</option>
+            {Object.entries(STATUS_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+          </select></label>
+          <div className="filter-group">Creation date from<DateField label="Creation date from" value={filters.dateFrom} onChange={(value) => changeFilter("dateFrom", value)} /></div>
+          <div className="filter-group">Creation date to<DateField label="Creation date to" value={filters.dateTo} onChange={(value) => changeFilter("dateTo", value)} /></div>
+          <button className="btn-reset-filters" onClick={() => {
+            setFilters({ marketplaceId: "", reportMonth: "", returnType: "", warehouse: "", model: "", receiptState: "", status: "", dateFrom: "", dateTo: "", search: "" })
+            setSearch(""); setPage(1)
+          }}>Reset Filters</button>
         </div>
       </div>
-
-      {/* Content Area */}
-      {loading ? (
-        <Loading label="Loading return tracking & SPF policy records…" />
-      ) : error ? (
-        <PageError message={error} />
-      ) : !data || data.records.length === 0 ? (
-        <div className="empty-state tracking-empty-box">
-          <Icon name="box" />
-          <h3>No Return Tracking Records Found</h3>
-          <p>
-            {searchQuery || statusTab !== "all" || selectedAccountId !== "all"
-              ? "No returns matched the selected filters. Try broadening your criteria."
-              : "No return tracking records uploaded yet. Click 'Upload Returns Report' to ingest monthly return created data for Myntra EJ or VB."}
-          </p>
-          <button className="btn primary" onClick={() => setUploadModalOpen(true)}>
-            <Icon name="upload" />
-            <span>Upload Returns Report Now</span>
-          </button>
-        </div>
-      ) : (
-        <div className="table-container tracking-table-wrapper">
+      {!loading && !error && summary && <div className="table-container">
+        <h3>Distinct order counts by return type</h3>
+        <table className="data-table"><thead><tr><th>Return type</th><th>Orders (distinct)</th><th>Return lines</th><th>Units</th></tr></thead>
+          <tbody>{summary.orders.map((row) => <tr key={row.returnType}><td>{row.returnType}</td><td>{row.orders}</td><td>{row.lines}</td><td>{row.units}</td></tr>)}</tbody></table>
+        <p className="muted-text">Reference day: {summary.refDay}</p>
+      </div>}
+      <div className="table-container">
+        <h3>Orders by {groupBy === "day" ? "day" : "month"}</h3>
+        <div className="tracking-status-tabs">{([["day", "Daily"], ["month", "Monthly"]] as const).map(([key, label]) => (
+          <button key={key} className={`status-tab-btn ${groupBy === key ? "active" : ""}`} aria-pressed={groupBy === key} onClick={() => setGroupBy(key)}>{label}</button>
+        ))}</div>
+        {countsLoading ? <Loading label="Loading order counts…" /> : countsError ? <PageError message={countsError} /> :
+          <table className="data-table"><thead><tr><th>Period</th><th>Return type</th><th>Orders (distinct)</th><th>Return lines</th><th>Units</th></tr></thead>
+            <tbody>{counts?.rows.map((row) => <tr key={`${row.period}-${row.returnType}`}><td>{row.period}</td><td>{row.returnType}</td><td>{row.orders}</td><td>{row.lines}</td><td>{row.units}</td></tr>)}</tbody></table>}
+      </div>
+      {loading ? <Loading label="Loading return tracking records…" /> : error ? <PageError message={error} /> : !data?.records.length ?
+        <div className="empty-state tracking-empty-box"><Icon name="box" /><h3>No Return Tracking Records Found</h3><p>Try broadening the filters or upload a returns report.</p></div> :
+        <div className="table-container tracking-table-wrapper" style={{ overflowX: "auto" }}>
           <table className="data-table tracking-table">
-            <thead>
-              <tr>
-                <th>Effective Date</th>
-                <th>Type</th>
-                <th>Tracking AWB</th>
-                <th>Order Details</th>
-                <th>Item / SKU</th>
-                <th>Portal Status</th>
-                <th>Physical Verification</th>
-                <th>Claim Eligibility & Deadline</th>
-                <th style={{ textAlign: "right" }}>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.records.map((r) => {
-                const isRto = r.returnType === "RTO"
-                return (
-                  <tr key={r.id} className={r.isFalseDelivery ? "row-false-delivery" : undefined}>
-                    {/* Date & Aging */}
-                    <td>
-                      <div className="date-cell">
-                        <strong>{r.effectiveReturnDate}</strong>
-                        <span className={`age-pill ${r.ageDays >= 60 && r.ageDays <= 120 ? "age-eligible" : r.ageDays > 120 ? "age-expired" : "age-transit"}`}>
-                          {r.ageDays}d old
-                        </span>
-                      </div>
-                    </td>
-
-                    {/* Return Type */}
-                    <td>
-                      <span className={`return-type-badge ${isRto ? "badge-rto" : "badge-return"}`}>
-                        {r.returnType}
-                      </span>
-                    </td>
-
-                    {/* Tracking AWB */}
-                    <td>
-                      <div className="tracking-cell">
-                        <div className="copy-row">
-                          <code className="awb-code">{r.trackingId}</code>
-                          <button
-                            className="btn-icon-copy"
-                            title="Copy AWB"
-                            onClick={() => copyToClipboard(r.trackingId, `trk-${r.id}`)}
-                          >
-                            {copiedId === `trk-${r.id}` ? "✓" : "📋"}
-                          </button>
-                        </div>
-                        {r.forwardTrackingNumber && r.forwardTrackingNumber !== r.trackingId && (
-                          <small className="fwd-tag" title="Forward Dispatch AWB">
-                            Fwd: {r.forwardTrackingNumber}
-                          </small>
-                        )}
-                      </div>
-                    </td>
-
-                    {/* Order Details */}
-                    <td>
-                      <div className="order-cell">
-                        <div className="copy-row">
-                          <span>{r.orderId}</span>
-                          <button
-                            className="btn-icon-copy"
-                            title="Copy Order ID"
-                            onClick={() => copyToClipboard(r.orderId, `ord-${r.id}`)}
-                          >
-                            {copiedId === `ord-${r.id}` ? "✓" : "📋"}
-                          </button>
-                        </div>
-                        <MarketplaceBadge name={r.marketplaceName} />
-                      </div>
-                    </td>
-
-                    {/* SKU */}
-                    <td>
-                      <div className="sku-cell">
-                        <strong>{r.sku || "—"}</strong>
-                        {r.myntraSkuCode && <small className="muted-text">Myntra: {r.myntraSkuCode}</small>}
-                      </div>
-                    </td>
-
-                    {/* Portal Status */}
-                    <td>
-                      <div className="portal-cell">
-                        <span className="portal-status-badge">{r.portalStatus || "—"}</span>
-                        {r.portalSubStatus && <small className="sub-status-tag">{r.portalSubStatus}</small>}
-                        {r.portalDeliveryDate && (
-                          <small className="muted-text">Delivered: {r.portalDeliveryDate}</small>
-                        )}
-                      </div>
-                    </td>
-
-                    {/* Physical Verification */}
-                    <td>
-                      {r.isPhysicallyReceived ? (
-                        <div className="received-chip verified-chip">
-                          <span className="chip-icon">✓</span>
-                          <span>Scanned at Warehouse</span>
-                          {r.physicalOutcome && (
-                            <small className="outcome-pill">{r.physicalOutcome}</small>
-                          )}
-                        </div>
-                      ) : r.isFalseDelivery ? (
-                        <div className="false-delivery-badge" title="Portal marked Delivered, but package was never physically received!">
-                          <span className="alert-dot">●</span>
-                          <span>Portal Delivered, Not Received</span>
-                        </div>
-                      ) : (
-                        <div className="received-chip unreceived-chip">
-                          <span>Unreceived</span>
-                        </div>
-                      )}
-                    </td>
-
-                    {/* Claim Eligibility & Aging */}
-                    <td>
-                      <EligibilityBadge item={r} />
-                    </td>
-
-                    {/* Action */}
-                    <td style={{ textAlign: "right" }}>
-                      {r.claimId ? (
-                        <span className="claim-ticket-label">Claim #{r.claimId}</span>
-                      ) : r.claimEligibilityStatus === "eligible_rnr" ||
-                        r.claimEligibilityStatus === "expiring_soon" ||
-                        r.claimEligibilityStatus === "delayed_rts_eligible" ? (
-                        <button
-                          className="btn-action-claim"
-                          onClick={() => setClaimModalRecord(r)}
-                          title="1-Click prepare SPF claim under Policy v5.1"
-                        >
-                          File SPF Claim
-                        </button>
-                      ) : (
-                        <span className="muted-text">—</span>
-                      )}
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
+            <thead><tr>{["Account", "Return type", "Return Creation Date", "Date source", "Order ID", "Order Line ID", "Return ID", "Return AWB", "Forward AWB", "SKU", "Qty",
+              "Portal status / Last modified", "First verified receipt", "Delivery remark", "SPF status / Deadline", "Review reasons", "Operator note", "Action"].map((label) => <th key={label}>{label}</th>)}</tr></thead>
+            <tbody>{data.records.map((row) => <tr key={row.id} className={row.spfStatus === "portal_delivered_discrepancy" ? "row-false-delivery" : undefined}>
+              <td><MarketplaceBadge name={row.marketplaceName} /></td>
+              <td><span className={`return-type-badge ${row.returnType === "Courier Return" ? "badge-rto" : "badge-return"}`}>{row.returnType}</span></td>
+              <td style={{ whiteSpace: "nowrap" }}>{row.returnCreationDate || "—"}</td><td>{row.effectiveDateSource || "—"}</td>
+              {[row.orderId, row.orderLineId, row.returnId, row.returnTrackingNumber, row.forwardTrackingNumber].map((value, index) => <td key={index} style={{ whiteSpace: "nowrap" }}>{value || "—"}</td>)}
+              <td><strong>{row.sku || "—"}</strong>{row.myntraSkuCode && <small className="muted-text">Myntra: {row.myntraSkuCode}</small>}</td><td>{row.quantity}</td>
+              <td><span className="portal-status-badge">{row.portalStatus || "—"}</span><small>{row.portalSubStatus}</small><small className="muted-text">{row.portalLastModifiedAt || "—"}</small></td>
+              <td>{row.firstReceiptAt || "Not received"}</td><td>{row.deliveryRemark || "—"}</td>
+              <td><Badge>{STATUS_LABELS[row.spfStatus]}</Badge><div>{row.deadline || "—"}</div>{row.daysRemaining !== null && <small>{row.daysRemaining} days remaining</small>}</td>
+              <td><small>{row.reviewReasons.join("; ") || "—"}</small></td>
+              <td><small>{row.operatorNote || "—"}</small><button className="btn secondary" onClick={() => openAction("note", row)}>Edit note</button></td>
+              <td>{row.claimState === "submitted" ? <span className="claim-ticket-label">SPF ticket: {row.ticketNumber}</span>
+                : row.claimState === "draft" ? <button className="btn-action-claim" disabled={!row.claimId} title={!row.claimId ? "Draft claim ID is missing." : "Record the ticket filed in Myntra SPF."} onClick={() => openAction("ticket", row)}>Record SPF ticket</button>
+                : <button className="btn-action-claim" disabled={!eligible(row)} title={eligible(row) ? "Save a local SPF draft; this does not file it." : `Not eligible for preparation: ${STATUS_LABELS[row.spfStatus]}.`}
+                  onClick={() => openAction("prepare", row)}>Prepare SPF claim</button>}</td>
+            </tr>)}</tbody>
           </table>
-
-          {/* Pagination Controls */}
-          {data.total > data.limit && (
-            <div className="table-pagination">
-              <span className="pagination-info">
-                Showing {((data.page - 1) * data.limit) + 1}–{Math.min(data.page * data.limit, data.total)} of {data.total.toLocaleString()} records
-              </span>
-              <div className="pagination-buttons">
-                <button
-                  className="btn secondary"
-                  disabled={data.page <= 1}
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                >
-                  Previous
-                </button>
-                <span className="page-current">Page {data.page}</span>
-                <button
-                  className="btn secondary"
-                  disabled={data.page * data.limit >= data.total}
-                  onClick={() => setPage((p) => p + 1)}
-                >
-                  Next
-                </button>
-              </div>
-            </div>
-          )}
+          <div className="table-pagination"><span>{data.total} return lines · Page {data.page}</span><div className="pagination-buttons">
+            <button className="btn secondary" disabled={page <= 1} title={page <= 1 ? "Already on the first page." : "Previous page"} onClick={() => setPage((value) => value - 1)}>Previous</button>
+            <button className="btn secondary" disabled={page * data.limit >= data.total} title={page * data.limit >= data.total ? "Already on the last page." : "Next page"} onClick={() => setPage((value) => value + 1)}>Next</button>
+          </div></div>
+        </div>}
+      {action && <Modal onClose={() => { if (!saving) setAction(null) }}>
+        <div className="claim-confirm-modal">
+          <h3>{action.kind === "note" ? "Edit operator note" : action.kind === "ticket" ? "Record SPF ticket" : "Prepare SPF claim"}</h3>
+          <div className="claim-item-summary">
+            <div><strong>Account:</strong> {action.row.marketplaceName}</div>
+            {[["Order ID", action.row.orderId], ["Order Line ID", action.row.orderLineId], ["Return ID", action.row.returnId],
+              ["Return AWB", action.row.returnTrackingNumber], ["Forward AWB", action.row.forwardTrackingNumber], ["Deadline", action.row.deadline]].map(([label, value]) => <div key={label}><strong>{label}:</strong> {value || "—"}</div>)}
+          </div>
+          {action.kind === "prepare" && <>
+            <p>Category: {action.row.spfStatus === "delayed_rts_eligible" ? "Delayed RTS/RTO" : "Undelivered/RNR"}</p>
+            <p className="policy-reminder">Forward QC video in Myntra VMS required for RNR.</p>
+            <p>This saves a local <strong>Draft</strong>. It does not file or submit a claim to Myntra.</p>
+          </>}
+          {action.kind === "ticket" && <label className="form-field">SPF ticket number
+            <p>Use the 7–8 digit number from Myntra Partner Portal → Seller Protection Fund, after filing there.</p>
+            <input inputMode="numeric" value={actionValue} onChange={(event) => setActionValue(event.target.value)} disabled={saving} title={saving ? "Saving, please wait." : undefined} />
+          </label>}
+          {action.kind === "note" && <label className="form-field">Operator note<textarea maxLength={2000} value={actionValue} onChange={(event) => setActionValue(event.target.value)} disabled={saving} title={saving ? "Saving, please wait." : undefined} /></label>}
+          {actionError && <div className="form-error" role="alert">{actionError}</div>}
+          <div className="modal-actions">
+            <button className="btn secondary" disabled={saving} title={saving ? "Saving, please wait." : undefined} onClick={() => setAction(null)}>Cancel</button>
+            <button className="btn primary" disabled={Boolean(actionDisabled)} title={actionDisabled ? disabledReason : undefined} onClick={() => void saveAction()}>
+              {saving ? "Saving…" : action.kind === "prepare" ? "Save Draft" : action.kind === "ticket" ? "Save SPF ticket" : "Save note"}
+            </button>
+          </div>
         </div>
-      )}
-
-      {/* Upload Modal */}
-      {uploadModalOpen && (
-        <Modal
-          onClose={() => {
-            if (!uploading) {
-              setUploadModalOpen(false)
-              setUploadError(null)
-              setUploadSuccess(null)
-            }
-          }}
-        >
-          <div className="tracking-upload-modal-content">
-            <h3>Upload Returns Report (Myntra EJ & VB, Flipkart)</h3>
-            <div className="policy-note-banner">
-              <strong>Myntra Seller Protection Fund (SPF) Policy v5.1 Notice:</strong>
-              <p>
-                Upload your monthly or period <code>Seller_Returns_Report_*.csv</code>. The system automatically
-                maps return creation dates, reconciles with warehouse scan receipts, and alerts you when shipments
-                enter the <strong>60 to 120-day claim window</strong> for Return Not Received (RNR), or the
-                <strong>7-day window</strong> for Delayed RTS deliveries (&gt;120d).
-              </p>
+      </Modal>}
+      {uploadOpen && <Modal wide onClose={() => { if (!uploading) setUploadOpen(false) }}>
+        <div className="tracking-upload-modal-content">
+          <h3>Upload Returns Report</h3>
+          <p className="policy-note-banner">Preview the report before importing. Confirm the source format before accepting slash dates. Changing any upload setting requires a new preview.</p>
+          {uploadError && <div className="form-error" role="alert">{uploadError}</div>}
+          {importResult ? <div className="upload-success-panel" role="status">
+            <h4>{importResult.idempotent ? "Already imported — this re-upload made no changes." : "Import complete"}</h4>
+            <p>{importResult.marketplaceName} · Batch {importResult.batchId}</p>
+            <dl className="success-details-grid">{Object.entries(importResult.counts).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
+            <button className="btn primary" onClick={() => setUploadOpen(false)}>View records</button>
+          </div> : <>
+            <div className="upload-form">
+              <label className="form-field">Account<select value={uploadAccount} disabled={uploading} title={uploading ? "Upload in progress." : undefined} onChange={(event) => { setUploadAccount(event.target.value); resetPreview() }}>
+                <option value="auto">Auto-detect from seller ID</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
+              </select></label>
+              <label className="form-field">Returns report CSV<input type="file" accept=".csv" disabled={uploading} title={uploading ? "Upload in progress." : undefined} onChange={(event) => { setFile(event.target.files?.[0] || null); resetPreview() }} /></label>
+              <label className="form-field"><input type="checkbox" checked={slashConfirmed} disabled={uploading}
+                title={uploading ? "Upload in progress." : undefined}
+                onChange={event => { setSlashConfirmed(event.target.checked); resetPreview() }} />Source profile confirmed as M/D/YYYY</label>
+              <fieldset className="form-field" disabled={uploading} title={uploading ? "Upload in progress." : undefined} style={{ border: 0, padding: 0, margin: 0 }}>
+                <legend>Export date (optional)</legend><DateField label="Report export date" value={exportDate} onChange={(value) => { setExportDate(value); resetPreview() }} />
+              </fieldset>
+              <label className="form-field">Export time (optional, IST)<input type="time" value={exportTime} disabled={uploading || !exportDate} title={uploading ? "Upload in progress." : !exportDate ? "Choose an export date first." : undefined}
+                onChange={(event) => { setExportTime(event.target.value); resetPreview() }} /></label>
+              <button className="btn secondary" disabled={uploading || !file} title={uploading ? "Upload in progress." : !file ? "Choose a CSV file first." : undefined} onClick={() => void upload(false)}>{uploading ? "Processing…" : "Preview"}</button>
             </div>
-
-            {uploadError && <div className="form-error">{uploadError}</div>}
-
-            {uploadSuccess ? (
-              <div className="upload-success-panel">
-                <div className="success-header">
-                  <Icon name="check" />
-                  <h4>Returns Ingested Successfully!</h4>
-                </div>
-                <div className="success-details-grid">
-                  <div>
-                    <label>Account:</label> <strong>{uploadSuccess.marketplaceName}</strong>
-                  </div>
-                  <div>
-                    <label>Seller Code:</label> <code>{uploadSuccess.detectedSellerId || "Auto"}</code>
-                  </div>
-                  <div>
-                    <label>Rows Processed:</label> <strong>{uploadSuccess.totalRowsParsed.toLocaleString()}</strong>
-                  </div>
-                  <div>
-                    <label>Matched Physical Scans:</label> <strong>{uploadSuccess.matchedScans.toLocaleString()}</strong>
-                  </div>
-                </div>
-
-                <div className="success-summary-bar">
-                  <span className="tag-summary-item amber">
-                    Claim Eligible (60-120d): {uploadSuccess.summary.eligibleRnr}
-                  </span>
-                  <span className="tag-summary-item red">
-                    Expiring Soon: {uploadSuccess.summary.expiringSoon}
-                  </span>
-                  <span className="tag-summary-item blue">
-                    Delayed RTS: {uploadSuccess.summary.delayedRtsEligible}
-                  </span>
-                </div>
-
-                <button
-                  className="btn primary"
-                  onClick={() => {
-                    setUploadModalOpen(false)
-                    setUploadSuccess(null)
-                  }}
-                >
-                  View Ingested Records
-                </button>
-              </div>
-            ) : (
-              <form onSubmit={handleUploadSubmit} className="upload-form">
-                <div className="form-field">
-                  <label>Marketplace Account:</label>
-                  <select
-                    value={uploadAccountId}
-                    onChange={(e) => setUploadAccountId(e.target.value)}
-                    disabled={uploading}
-                  >
-                    <option value="auto">Auto-detect from Seller ID (45833 = EJ, 10708 = VB)</option>
-                    {accounts.map((acc) => (
-                      <option key={acc.id} value={acc.id}>
-                        {acc.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="form-field">
-                  <label>Select Returns Report CSV:</label>
-                  <input
-                    type="file"
-                    accept=".csv"
-                    onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
-                    disabled={uploading}
-                  />
-                  {uploadFile && (
-                    <div className="selected-file-info">
-                      <span>📄 {uploadFile.name}</span>
-                      <small>({(uploadFile.size / 1024 / 1024).toFixed(2)} MB)</small>
-                    </div>
-                  )}
-                </div>
-
-                <div className="modal-actions">
-                  <button
-                    type="button"
-                    className="btn secondary"
-                    onClick={() => setUploadModalOpen(false)}
-                    disabled={uploading}
-                  >
-                    Cancel
-                  </button>
-                  <button type="submit" className="btn primary" disabled={uploading || !uploadFile}>
-                    {uploading ? "Ingesting & Reconciling…" : "Start Ingestion"}
-                  </button>
-                </div>
-              </form>
-            )}
-          </div>
-        </Modal>
-      )}
-
-      {/* 1-Click File Claim Confirmation Modal */}
-      {claimModalRecord && (
-        <Modal onClose={() => setClaimModalRecord(null)}>
-          <div className="claim-confirm-modal">
-            <h3>File SPF Compensation Claim</h3>
-            <p>
-              Are you sure you want to raise a Seller Protection Fund (SPF) claim under Myntra Policy v5.1 for this return?
-            </p>
-
-            <div className="claim-item-summary">
-              <div><strong>Order ID:</strong> {claimModalRecord.orderId}</div>
-              <div><strong>Tracking AWB:</strong> {claimModalRecord.trackingId}</div>
-              <div><strong>SKU:</strong> {claimModalRecord.sku || claimModalRecord.myntraSkuCode}</div>
-              <div><strong>Effective Date:</strong> {claimModalRecord.effectiveReturnDate} ({claimModalRecord.ageDays} days ago)</div>
-              <div>
-                <strong>Claim Category:</strong>{" "}
-                <span className="badge-highlight">
-                  {claimModalRecord.claimEligibilityStatus === "delayed_rts_eligible"
-                    ? "Annexure 1 Item 2: Delayed RTS/RTO Delivery (>120 days)"
-                    : "Annexure 1 Item 8: Undelivered Shipment / Return Not Received (RNR)"}
-                </span>
-              </div>
-            </div>
-
-            <p className="policy-reminder">
-              This action prepares the claim in the system and links it for the automated desktop claim filing agent.
-            </p>
-
+            {preview && <div>
+              <h4>Preview: {preview.filename}</h4>
+              <p>Account: {preview.marketplaceName || "Not detected"} · Seller: {preview.sellerId || "Not detected"}</p>
+              <p>Cohort months: {preview.cohortMonths.join(", ") || "—"} · Range: {preview.reportFrom || "—"} to {preview.reportTo || "—"}</p>
+              <p>Export time: {preview.exportAt || "Not supplied"} · Precision: {preview.exportPrecision}</p>
+              <dl className="success-details-grid">{Object.entries(preview.counts).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
+              {preview.fatal.length > 0 && <div className="form-error" role="alert"><strong>Import blocked</strong><ul>{preview.fatal.map((reason, index) => <li key={index}>{reason}</li>)}</ul></div>}
+              <p>Unknown columns: {preview.unknownColumns.join(", ") || "None"}</p>
+              <details><summary>Header mapping</summary><table className="data-table"><thead><tr><th>Header</th><th>Canonical field</th></tr></thead>
+                <tbody>{preview.headerMap.map((entry, index) => <tr key={index}><td>{entry.header}</td><td>{entry.canonical || "Unmapped"}</td></tr>)}</tbody></table></details>
+              <button className="btn secondary" disabled={!preview.errorCsv} title={!preview.errorCsv ? "No error list available." : undefined} onClick={downloadErrors}>Download error list</button>
+              <p className="muted-text">First {preview.rows.length} rows (up to 200).</p>
+              <div className="table-container"><table className="data-table"><thead><tr>{["Line", "Status", "Reasons", "Return type", "Creation date", "Date source", "Order ID", "Order Line ID", "Return ID", "Return AWB", "Forward AWB", "Qty"].map((label) => <th key={label}>{label}</th>)}</tr></thead>
+                <tbody>{preview.rows.map((row) => <tr key={row.lineNo}><td>{row.lineNo}</td><td>{row.status}</td><td>{row.reasons.join("; ")}</td><td>{row.returnType}</td><td>{row.returnCreationDate || "—"}</td><td>{row.dateSource}</td>
+                  <td>{row.orderId}</td><td>{row.orderLineId}</td><td>{row.returnId}</td><td>{row.returnAwb}</td><td>{row.forwardAwb}</td><td>{row.quantity ?? "—"}</td></tr>)}</tbody></table></div>
+            </div>}
             <div className="modal-actions">
-              <button
-                type="button"
-                className="btn secondary"
-                onClick={() => setClaimModalRecord(null)}
-                disabled={filingClaim}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={handleConfirmFileClaim}
-                disabled={filingClaim}
-              >
-                {filingClaim ? "Filing Claim…" : "Confirm & File Claim"}
-              </button>
+              <button className="btn secondary" disabled={uploading} title={uploading ? "Upload in progress." : undefined} onClick={() => setUploadOpen(false)}>Cancel</button>
+              <button className="btn primary" disabled={uploading || !preview || preview.blocked} title={uploading ? "Upload in progress." : !preview ? "Preview a file first." : preview.blocked ? preview.fatal.join("; ") || "Resolve fatal errors before importing." : undefined}
+                onClick={() => void upload(true)}>Confirm import</button>
             </div>
-          </div>
-        </Modal>
-      )}
+          </>}
+        </div>
+      </Modal>}
     </div>
   )
-}
-
-function EligibilityBadge({ item }: { item: ReturnTrackingItem }) {
-  switch (item.claimEligibilityStatus) {
-    case "eligible_rnr":
-      return (
-        <div className="eligibility-badge badge-eligible-rnr">
-          <span className="badge-title">Eligible (RNR 60–120d)</span>
-          <span className="badge-timer">{item.daysRemaining !== null ? `${item.daysRemaining}d left` : "Active"}</span>
-        </div>
-      )
-    case "expiring_soon":
-      return (
-        <div className="eligibility-badge badge-expiring-soon">
-          <span className="badge-title">⚠️ Expiring Soon</span>
-          <span className="badge-timer">{item.daysRemaining !== null ? `${item.daysRemaining}d left` : "Urgent"}</span>
-        </div>
-      )
-    case "delayed_rts_eligible":
-      return (
-        <div className="eligibility-badge badge-delayed-rts">
-          <span className="badge-title">Delayed RTS (&gt;120d)</span>
-          <span className="badge-timer">{item.daysRemaining !== null ? `${item.daysRemaining}d left` : "7d window"}</span>
-        </div>
-      )
-    case "delayed_rts_expired":
-      return (
-        <div className="eligibility-badge badge-muted">
-          <span className="badge-title">Delayed RTS Expired</span>
-          <span className="badge-timer">&gt;7d from delivery</span>
-        </div>
-      )
-    case "transit":
-      return (
-        <div className="eligibility-badge badge-transit">
-          <span className="badge-title">In Transit (&lt;60d)</span>
-          <span className="badge-timer">{item.daysRemaining !== null ? `${item.daysRemaining}d to eligible` : "Waiting"}</span>
-        </div>
-      )
-    case "expired_unclaimed":
-      return (
-        <div className="eligibility-badge badge-muted">
-          <span className="badge-title">120d SLA Expired</span>
-          <span className="badge-timer">Unclaimed</span>
-        </div>
-      )
-    case "delivered_normal":
-      return (
-        <div className="eligibility-badge badge-delivered">
-          <span className="badge-title">Delivered in SLA</span>
-          <span className="badge-timer">Normal</span>
-        </div>
-      )
-    case "claim_filed":
-      return (
-        <div className="eligibility-badge badge-claim-filed">
-          <span className="badge-title">Claim Filed</span>
-          <span className="badge-timer">{item.claimTicketCode || "Pending"}</span>
-        </div>
-      )
-    default:
-      return <span className="muted-text">—</span>
-  }
 }

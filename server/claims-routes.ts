@@ -139,11 +139,11 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
         throw new ServiceError(413, "This export exceeds 50,000 claims. Narrow the date or marketplace filters and try again.")
       }
       const headers = [
-        "Claim ID", "Marketplace", "Created", "AWB", "Order ID", "Reason", "Status",
+        "Claim ID", "Marketplace", "Created", "AWB", "Order ID", "SPF Ticket Number", "Reason", "Status",
         "Claim Amount", "Approved Amount", "Paid Amount", "Payout Reference", "Payout Date",
       ]
       const rows = result.rows.map((row) => [
-        row.id, row.marketplace, row.createdAt, row.trackingId, row.orderId, row.claimReason, row.status,
+        row.id, row.marketplace, row.createdAt, row.trackingId, row.orderId, row.spfTicketNumber || "", row.claimReason, row.status,
         row.claimAmount, row.approvedAmount, row.paidAmount, row.payoutReference, row.payoutDate,
       ].map(safeSheetValue))
       if (format === "xlsx") {

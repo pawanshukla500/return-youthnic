@@ -1406,6 +1406,9 @@ export function mapToReceiptIssueCategory(codeOrReason?: string): { code: string
   return { code: "wrong_product", label: "Wrong product" }
 }
 
+/** The register's placeholder ticket (CLM-<claim id>) before a claim is filed. */
+export const PLACEHOLDER_TICKET = /^CLM-[0-9-]+$/i
+
 export async function syncClaimTicketToRegister(
   dbOrClient: pg.Pool | pg.PoolClient,
   params: {
@@ -1434,10 +1437,12 @@ export async function syncClaimTicketToRegister(
   let ticketId: number
   if (existingTicket.rows[0]) {
     ticketId = Number(existingTicket.rows[0].id)
-    const oldCode = String(existingTicket.rows[0].ticket_code)
+    const oldCode = String(existingTicket.rows[0].ticket_code ?? "")
     const oldStatus = String(existingTicket.rows[0].status)
+    // A placeholder never replaces a marketplace ticket: a reclaimed claim keeps the old one until it is filed again.
+    const keepsTicket = oldCode !== "" && !PLACEHOLDER_TICKET.test(oldCode) && PLACEHOLDER_TICKET.test(ticketCode)
 
-    if (ticketCode !== oldCode || status !== oldStatus) {
+    if (!keepsTicket && (ticketCode !== oldCode || status !== oldStatus)) {
       let safeCode = ticketCode
       let attempts = 0
       while (true) {
@@ -2804,9 +2809,11 @@ export async function lookupReturnForClaim(
   }
 }
 
+// Escalated is here too: its ticket may have been filed by hand with no job of its own. One with no ticket needs Reclaim.
 const POST_SUBMISSION_CLAIM_STATUSES = new Set([
   "submitted",
   "under_review",
+  "escalated",
   "approved",
   "rejected",
   "reconciled",
@@ -2826,7 +2833,8 @@ const LEASED_JOB_STAGES = new Set([
  * updated claim is queued cleanly for submission once required evidence is complete.
  *
  * Refuses with 409 if a desktop worker holds an active portal-submission lease or if a real marketplace
- * ticket has already been submitted on the portal (requiring explicit Reclaim instead).
+ * ticket has already been submitted on the portal (requiring explicit Reclaim instead). A filed or closed claim sent
+ * again unchanged comes back as `alreadyFiled`: its ticket stays and nothing is queued.
  */
 export async function updateExistingClaimForSubmission(
   db: pg.Pool,
@@ -2849,7 +2857,7 @@ export async function updateExistingClaimForSubmission(
     sku?: string
     missingAmount?: number
   },
-): Promise<{ claim: Awaited<ReturnType<typeof getClaim>>; updatedIssue: boolean; requeued: boolean }> {
+): Promise<{ claim: Awaited<ReturnType<typeof getClaim>>; updatedIssue: boolean; requeued: boolean; alreadyFiled: boolean }> {
   const client = await db.connect()
   let updatedIssue = false
   let requeued = false
@@ -2953,7 +2961,7 @@ export async function updateExistingClaimForSubmission(
         ],
       )
       await client.query("COMMIT")
-      return { claim: await getClaim(db, scope, claimId), updatedIssue: false, requeued: false }
+      return { claim: await getClaim(db, scope, claimId), updatedIssue: false, requeued: false, alreadyFiled: true }
     }
 
     if (LEASED_JOB_STAGES.has(jobStage) && leaseValid && issueFieldsChanged) {
@@ -3167,5 +3175,6 @@ export async function updateExistingClaimForSubmission(
     claim: await getClaim(db, scope, claimId),
     updatedIssue,
     requeued,
+    alreadyFiled: false,
   }
 }

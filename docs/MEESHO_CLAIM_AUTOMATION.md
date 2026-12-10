@@ -95,6 +95,7 @@ Located in [`server/claim-automation-service.ts`](../server/claim-automation-ser
 
 1. **On Mobile Claim Creation (`POST /api/claims/unified-create`)**:
    - Creates a pending claim ticket with initial code `CLM-<claimId>`.
+   - The same claim sent again after it was filed or closed keeps its ticket and status, and queues no job. A claim in Reclaim is queued and keeps its old ticket until the new one is filed: a `CLM-` placeholder never replaces a marketplace ticket.
    - Links `receipt_scan_issues.claim_ticket_id` to `claim_tickets.id`.
    - Marks the return scan in the Return Register with status `Draft`.
    - Attaches to the saved bench scan only: it never creates a scan and never invents a received line (a scan with no line keeps just its ticket).

@@ -34,6 +34,8 @@ import {
   evidencePurgeDue,
   EVIDENCE_PURGE_FILED_FROM,
   listClaims,
+  getClaim,
+  prepareClaimMediaUpload,
 } from "../claims-service.js"
 import { meeshoClaimDescription, meeshoClaimDueDate, normalizeMeeshoPacketState } from "../meesho-claims.js"
 import fs from "node:fs"
@@ -444,5 +446,88 @@ test("claim queue tabs: the tab narrows the list, and the tab counts ignore the 
   queries.length = 0
   await listClaims(pool, { all: true }, { tab: "SYN-unknown" })
   assert.ok(!queries.some((q) => q.sql.includes("ANY(")))
+})
+
+test("claim list, counts and detail include scoped tracking claims without a receipt scan", async () => {
+  const queries: { sql: string; params: unknown[] }[] = []
+  const trackingRow = {
+    id: 901, receipt_scan_id: null, return_tracking_id: "902", marketplace_id: 3,
+    marketplace: "SYN-MARKETPLACE", tracking_id: "SYN-RETURN-AWB", order_number: "SYN-ORDER",
+    spf_state: "draft", spf_ticket_number: "SYN-SPF-TICKET", spf_deadline: "2026-12-20",
+    spf_category: "SYN-CATEGORY", status: "pending_evidence",
+  }
+  const pool = {
+    query: async (sql: string, params: unknown[] = []) => {
+      queries.push({ sql, params: structuredClone(params) })
+      if (sql.includes("GROUP BY c.status")) return { rows: [{ status: "pending_evidence", count: 2 }] }
+      if (sql.includes("COUNT(*)::int AS total")) return { rows: [{ total: 2 }] }
+      if (sql.includes("FROM claims c")) {
+        return { rows: sql.includes("LIMIT $") ? [trackingRow, { id: 903, receipt_scan_id: "904" }] : [trackingRow] }
+      }
+      return { rows: [] }
+    },
+  } as unknown as pg.Pool
+  const scope = { all: false as const, marketplaceIds: [3] }
+  const result = await listClaims(pool, scope, { search: "SYN-SPF-TICKET" })
+  const detail = await getClaim(pool, scope, 901)
+  assert.equal(result.total, 2)
+  assert.equal(result.tabCounts.open, 2)
+  for (const row of [result.rows[0], detail]) {
+    assert.equal(row.receiptScanId, null)
+    assert.equal(row.returnTrackingId, 902)
+    assert.equal(row.spfState, "draft")
+    assert.equal(row.spfTicketNumber, "SYN-SPF-TICKET")
+    assert.equal(row.spfDeadline, "2026-12-20")
+    assert.equal(row.spfCategory, "SYN-CATEGORY")
+    assert.equal(row.trackingId, "SYN-RETURN-AWB")
+    assert.equal(row.orderId, "SYN-ORDER")
+  }
+  assert.equal(result.rows[1].receiptScanId, 904)
+  assert.equal(result.rows[1].returnTrackingId, null)
+  assert.equal(result.rows[1].spfState, "")
+  assert.equal(result.rows[1].spfDeadline, "")
+  const claimQueries = queries.filter(({ sql }) => sql.includes("FROM claims c"))
+  assert.equal(claimQueries.length, 4)
+  for (const { sql, params } of claimQueries) {
+    assert.match(sql, /LEFT JOIN receipt_scans rs ON rs.id = c.receipt_scan_id/)
+    assert.match(sql, /LEFT JOIN expected_returns er ON er.id = rs.expected_return_id/)
+    assert.match(sql, /LEFT JOIN return_tracking_records rt ON rt.id = c.return_tracking_id AND rt.marketplace_id = c.marketplace_id/)
+    assert.match(sql, /c.marketplace_id = ANY\(\$\d+::integer\[\]\)/)
+    assert.ok(params.some((value) => Array.isArray(value) && value[0] === 3))
+    if (sql.includes("ILIKE")) {
+      for (const field of ["er.tracking_id", "er.order_number", "c.spf_order_id", "c.spf_ticket_number", "rt.order_id", "rt.return_tracking_number", "rt.forward_tracking_number"]) {
+        assert.ok(sql.includes(`COALESCE(${field}, '') ILIKE $2`), `search includes ${field}`)
+      }
+      assert.equal(params[1], "%SYN-SPF-TICKET%")
+    }
+    if (sql.includes("AS tracking_id")) {
+      assert.ok(sql.includes("COALESCE(NULLIF(c.awb_snapshot, ''), NULLIF(rs.scanned_tracking, ''), er.tracking_id, NULLIF(rt.return_tracking_number, ''), rt.forward_tracking_number) AS tracking_id"))
+      assert.ok(sql.includes("COALESCE(NULLIF(rs.order_number_snapshot, ''), er.order_number, NULLIF(c.spf_order_id, ''), rt.order_id) AS order_number"))
+      assert.ok(sql.includes("to_char(c.spf_deadline, 'YYYY-MM-DD') AS spf_deadline"))
+    }
+  }
+})
+
+test("tracking claims can prepare evidence uploads without a receipt scan", async () => {
+  const pool = {
+    query: async (sql: string, params: unknown[]) => {
+      assert.match(sql, /LEFT JOIN receipt_scans/)
+      assert.match(sql, /LEFT JOIN expected_returns/)
+      assert.match(sql, /LEFT JOIN return_tracking_records rt ON rt.id = c.return_tracking_id AND rt.marketplace_id = c.marketplace_id/)
+      assert.ok(sql.includes("COALESCE(NULLIF(rs.order_number_snapshot, ''), er.order_number, NULLIF(c.spf_order_id, ''), rt.order_id) AS order_number"))
+      assert.match(sql, /c.marketplace_id = ANY\(\$2::integer\[\]\)/)
+      assert.deepEqual(params, [901, [3], "SYN-HASH", "SYN-EVIDENCE"])
+      return { rows: [{
+        marketplace: "SYN-MARKETPLACE", order_number: "SYN-ORDER", field_type: "image",
+        max_count: 2, field_count: 0, max_file_size_mb: 5, duplicate_media_id: null,
+      }] }
+    },
+  } as unknown as pg.Pool
+  const target = await prepareClaimMediaUpload(pool, { all: false, marketplaceIds: [3] }, 901, {
+    fieldKey: "SYN-EVIDENCE", contentHash: "SYN-HASH", mimeType: "image/jpeg", extension: ".jpg", sizeBytes: 100,
+  })
+  assert.equal(target.objectPath, "claim-evidence/SYN-MARKETPLACE/SYN-ORDER/claim-901/SYN-EVIDENCE-SYN-HASH.jpg")
+  assert.equal(target.fieldType, "image")
+  assert.equal(target.duplicateMediaId, null)
 })
 

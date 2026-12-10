@@ -2,7 +2,7 @@ import type pg from "pg"
 import { accountCondition, NO_ACCOUNTS, type AccountScope } from "./access.js"
 import { auditClaimChange, claimTransitionError, isValidStatus, updateClaimStatus, type ClaimStatus } from "./claims-service.js"
 import { ServiceError, type Actor } from "./register-service.js"
-import { isActiveFilingAgent, syncClaimTicketToRegister } from "./claim-automation-service.js"
+import { isActiveFilingAgent, PLACEHOLDER_TICKET, syncClaimTicketToRegister } from "./claim-automation-service.js"
 import { nextEligibleCheckAt } from "./nightly-window.js"
 import { createTask } from "./operator-tasks.js"
 
@@ -640,8 +640,7 @@ export async function applyFlipkartIncidentId(
   if (!/flipkart/i.test(String(row.marketplace))) throw new ServiceError(409, "An Incident ID is recorded for Flipkart claims only.")
   const marketplaceId = Number(row.marketplace_id)
   const stored = String(row.ticket || "")
-  // CLM-<id> is the register's placeholder before a claim is filed (unified-create, syncClaimTicketToRegister).
-  const from = /^CLM-[0-9-]+$/i.test(stored) ? "" : stored
+  const from = PLACEHOLDER_TICKET.test(stored) ? "" : stored
   const receiptScanId = Number(row.receipt_scan_id || 0)
   // The register row is read again under a lock: its ticket guards the correction and its status is kept as it is now,
   // so a status a person changes meanwhile is never reverted.
@@ -653,7 +652,7 @@ export async function applyFlipkartIncidentId(
     : undefined
   const registerTicket = String(register?.ticket_code || "").trim().toUpperCase()
   // Any other ticket on the Return Register (another Incident ID, another Claim ID, a typed value) is kept and flagged.
-  if (registerTicket && !/^CLM-[0-9-]+$/.test(registerTicket) && registerTicket !== to && registerTicket !== from.toUpperCase()) {
+  if (registerTicket && !PLACEHOLDER_TICKET.test(registerTicket) && registerTicket !== to && registerTicket !== from.toUpperCase()) {
     return { result: "mismatch", from: registerTicket, to, marketplaceId }
   }
   if (from.toUpperCase() === to) return { result: "unchanged", from, to, marketplaceId }

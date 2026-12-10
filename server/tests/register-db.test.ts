@@ -467,19 +467,22 @@ test("the register lists item rows with their issues, and the export matches the
 })
 
 // A return tracking row for one account, in a state the scan sync would change.
-async function trackingRow(marketplace: string, tracking: string, order: string): Promise<number> {
+async function trackingRow(marketplace: string, tracking: string, order: string, line: string): Promise<number> {
   const result = await pool.query(
-    `INSERT INTO return_tracking_records (marketplace_id, order_id, tracking_id, effective_return_date, claim_eligibility_status)
-     SELECT id, $2, $3, current_date, 'eligible_rnr' FROM marketplaces WHERE name = $1
-     RETURNING id`,
-    [marketplace, order, tracking],
+    `INSERT INTO return_tracking_records (marketplace_id, order_id, tracking_id, return_tracking_number,
+       order_line_id, return_id, identity_key, return_type_normalized, effective_return_date, claim_eligibility_status)
+     SELECT id, $2, $3, $3, $4, $2, 'R|' || $2 || '|' || $4, 'Customer Return', current_date, 'eligible_rnr'
+     FROM marketplaces WHERE name = $1 RETURNING id, marketplace_id`,
+    [marketplace, order, tracking, line],
   )
+  await pool.query(`INSERT INTO return_tracking_awb_aliases (marketplace_id,alias_kind,raw_value,normalized,tracking_record_id)
+    VALUES ($1,'return',$2,$2,$3)`, [result.rows[0].marketplace_id, tracking, result.rows[0].id])
   return Number(result.rows[0].id)
 }
 
 async function trackingState(id: number): Promise<Record<string, unknown>> {
   const result = await pool.query(
-    `SELECT is_physically_received, physical_scan_id, physical_scanned_by, physical_outcome, claim_eligibility_status, updated_at
+    `SELECT is_physically_received, physical_scan_id, physical_scanned_by, physical_outcome, first_receipt_at, updated_at
      FROM return_tracking_records WHERE id = $1`,
     [id],
   )
@@ -493,7 +496,7 @@ test("a return tracking sync error rolls back only the sync: the scan, its items
     [row({ trackingId: tracking, orderId: `SYN-${run}-ORD-SP`, marketplace: "Myntra EJ", channelListingId: "SYN-EJ-SP", sku: "SYN-EJ-SP", orderLineId: "SYN-EJ-LSP" })],
     "EJ-SAVEPOINT",
   )
-  const trackingId = await trackingRow("Myntra EJ", tracking, `SYN-${run}-ORD-SP`)
+  const trackingId = await trackingRow("Myntra EJ", tracking, `SYN-${run}-ORD-SP`, "SYN-EJ-LSP")
   const shipment = await found(tracking, "Myntra EJ")
   const items = shipment.items.map((item) => ({ itemId: item.itemId, receivedQty: item.expectedQty, verified: true, issues: [] }))
 
@@ -546,8 +549,8 @@ test("one AWB in Myntra EJ and Myntra VB: a scan in one account leaves the other
     [row({ trackingId: tracking, orderId: order, marketplace: "Myntra VB", channelListingId: "SYN-VB-TW", sku: "SYN-VB-TW", orderLineId: "SYN-VB-LTW" })],
     "VB-TWIN",
   )
-  const ejTracking = await trackingRow("Myntra EJ", tracking, order)
-  const vbTracking = await trackingRow("Myntra VB", tracking, order)
+  const ejTracking = await trackingRow("Myntra EJ", tracking, order, "SYN-EJ-LTW")
+  const vbTracking = await trackingRow("Myntra VB", tracking, order, "SYN-VB-LTW")
   const vbBefore = await trackingState(vbTracking)
 
   const shipment = await found(tracking, "Myntra EJ")
@@ -557,7 +560,7 @@ test("one AWB in Myntra EJ and Myntra VB: a scan in one account leaves the other
   const ej = await trackingState(ejTracking)
   assert.equal(ej.is_physically_received, true, "the scanned account's tracking row is reconciled")
   assert.equal(Number(ej.physical_scan_id), receipt.scan.id)
-  assert.equal(ej.claim_eligibility_status, "delivered_normal")
+  assert.ok(ej.first_receipt_at, "the verified receipt is retained")
   assert.deepEqual(await trackingState(vbTracking), vbBefore, "the other account's row with the same AWB and order is unchanged")
 })
 
