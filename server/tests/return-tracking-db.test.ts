@@ -26,7 +26,7 @@ function csv(seller: string, suffix: string, overrides: Record<string, string> =
 async function commit(account: number, content: string, at = "2026-12-01T00:00:00Z", refDay?: string) {
   const parsed = parseMyntraReturnsReport(content, { exportAt: at, refDay })
   return commitTrackingReport(pool, { marketplaceId: account, filename: `${run}-${++seq}.csv`,
-    fileHash: fileHash(content + at), parsed, userId: actor, userName: run })
+    fileHash: fileHash(content + at), parsed, userId: actor })
 }
 async function recordId(account: number, suffix: string) {
   return Number((await pool.query("SELECT id FROM return_tracking_records WHERE marketplace_id=$1 AND order_line_id=$2",
@@ -350,6 +350,106 @@ test("the generic claim status route cannot submit an SPF draft", { skip }, asyn
   for (const status of ["processing", "submitted"]) {
     await assert.rejects(updateClaimStatus(pool, who, { all: true } as any, draft.claimId, { status, reason: "SYN-move" }), /SPF ticket/)
   }
+})
+
+test("an import is saved and its account lock released before saved scans are matched, so the bench never waits for it", { skip }, async () => {
+  await scan(vb, `${run}-AWB-bench`, "bench")
+  const blocker = await pool.connect()
+  let importing: ReturnType<typeof commit> | undefined
+  try {
+    // Another save holds this order, so matching its scan has to wait. The report must be in place meanwhile.
+    await blocker.query("BEGIN")
+    await blocker.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`myntra-claim-order:${vb}:${run}-ORDER-bench`])
+    importing = commit(vb, csv("10708", "bench"))
+    const saved = async () => (await pool.query("SELECT 1 FROM return_tracking_records WHERE marketplace_id=$1 AND order_line_id=$2", [vb, `${run}-LINE-bench`])).rows.length
+    for (let i = 0; i < 100 && !(await saved()); i++) await new Promise((resolve) => setTimeout(resolve, 50))
+    assert.equal(await saved(), 1, "the report is committed while a scan is still being matched")
+    const free = await pool.query("SELECT pg_try_advisory_xact_lock_shared(hashtext($1)) AS ok", [`myntra-claim-acct:${vb}`])
+    assert.equal(free.rows[0].ok, true, "a bench scan can take the account lock")
+  } finally {
+    await blocker.query("ROLLBACK")
+    blocker.release()
+  }
+  assert.equal((await importing!).counts.matchedScans, 1)
+})
+
+test("a later report links only what is missing: a linked scan is left alone, a parcel's new line is added", { skip }, async () => {
+  const parcel = await scan(vb, `${run}-AWB-pair`, "pair-1")
+  await pool.query(`INSERT INTO receipt_scan_items (receipt_scan_id,line_no,order_item_id,order_line_id,product_sku_source,expected_qty,received_qty,verified)
+    VALUES ($1,2,$2,$2,'unresolved',1,1,true)`, [parcel, `${run}-LINE-pair-2`])
+  const line = (n: number, extra = {}) => csv("10708", `pair-${n}`, { order_id: `${run}-ORDER-pair-1`, return_id: `${run}-RETURN-pair`, return_tracking_number: `${run}-AWB-pair`, ...extra })
+  const links = async () => Number((await pool.query("SELECT COUNT(*) AS n FROM return_tracking_scan_links WHERE receipt_scan_id=$1", [parcel])).rows[0].n)
+  assert.equal((await commit(vb, line(1))).counts.matchedScans, 1)
+  assert.equal(await links(), 1)
+  assert.equal((await commit(vb, line(1, { status: "SYN-moved" }), "2026-12-02T00:00:00Z")).counts.matchedScans, 0, "nothing is missing")
+  assert.equal((await commit(vb, `${line(1)}\n${line(2).split("\n")[1]}`, "2026-12-03T00:00:00Z")).counts.matchedScans, 1)
+  assert.equal(await links(), 2)
+})
+
+test("a newer report is never lost: unknown stored time, and the same file uploaded again with its export time", { skip }, async () => {
+  const status = async (suffix: string) => (await pool.query("SELECT portal_status, portal_snapshot_conflict AS conflict FROM return_tracking_records WHERE order_line_id=$1", [`${run}-LINE-${suffix}`])).rows[0]
+  const first = await commit(vb, csv("10708", "notime"), "")
+  // A report without a time is as new as its upload at most, so one dated before that upload is not known to be newer.
+  assert.equal((await commit(vb, csv("10708", "notime", { status: "SYN-older" }), "2026-12-01T00:00:00Z")).counts.snapshotConflict, 1)
+  assert.equal((await status("notime")).portal_status, "In Transit")
+  await pool.query("UPDATE upload_batches SET created_at='2026-12-01T12:00:00Z' WHERE id=ANY($1::int[])", [[first.batchId, first.batchId + 1]])
+  assert.equal((await commit(vb, csv("10708", "notime", { status: "SYN-newer" }), "2026-12-02T00:00:00Z")).counts.updated, 1)
+  assert.deepEqual(await status("notime"), { portal_status: "SYN-newer", conflict: false })
+
+  // The same bytes: first with an order nobody can tell, then with the export time a person typed after the warning.
+  const changed = csv("10708", "notime", { status: "SYN-newest" })
+  const upload = (exportAt: string) => commitTrackingReport(pool, { marketplaceId: vb, filename: `${run}-same.csv`, fileHash: fileHash(changed),
+    parsed: parseMyntraReturnsReport(changed, { exportAt }), userId: actor })
+  assert.equal((await upload("2026-12-02T00:00:00Z")).counts.snapshotConflict, 1)
+  const again = await upload("2026-12-03T00:00:00Z")
+  assert.deepEqual([again.idempotent, again.counts.updated], [false, 1])
+  assert.deepEqual(await status("notime"), { portal_status: "SYN-newest", conflict: false })
+  assert.equal((await upload("2026-12-03T00:00:00Z")).idempotent, true)
+  // An older file uploaded again changes nothing.
+  assert.equal((await commit(vb, csv("10708", "notime", { status: "SYN-newer" }), "2026-12-02T00:00:00Z")).idempotent, true)
+  assert.equal((await status("notime")).portal_status, "SYN-newest")
+})
+
+test("the same file with its real export time applies an RTO date correction; a retry that is still not newer says so", { skip }, async () => {
+  const rto = { type: "RTO", return_id: "", return_tracking_number: "", return_created_date: "1970-01-01" }
+  const corrected = csv("45833", "retry", { ...rto, order_rto_date: "2026-11-25", status: "SYN-delivered" })
+  const upload = (exportAt: string) => commitTrackingReport(pool, { marketplaceId: ej, filename: `${run}-retry.csv`, fileHash: fileHash(corrected),
+    parsed: parseMyntraReturnsReport(corrected, { exportAt }), userId: actor })
+  const date = async () => (await getReturnTrackingList(pool, [ej], { search: `${run}-LINE-retry` })).records.map((r) => r.returnCreationDate)
+  await commit(ej, csv("45833", "retry", { ...rto, order_rto_date: "2026-11-20" }), "2026-12-08T04:30:00Z")
+  assert.equal((await upload("2026-12-07T18:30:00Z")).counts.olderSnapshot, 1)
+  const retry = await upload("2026-12-07T18:30:00Z")
+  assert.deepEqual([retry.idempotent, retry.counts.olderSnapshot], [true, 1], "the screen can still warn")
+  assert.deepEqual(await date(), ["2026-11-20"])
+  assert.equal((await upload("2026-12-09T12:30:00Z")).counts.updated, 1)
+  assert.deepEqual(await date(), ["2026-11-25"])
+})
+
+test("every import links the account's scans that an interrupted one left out", { skip }, async () => {
+  await commit(vb, csv("10708", "cut"))
+  await scan(vb, `${run}-AWB-cut`, "cut")
+  assert.equal((await commit(vb, csv("10708", "cut-next"))).counts.matchedScans, 1)
+  assert.ok((await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-cut` })).records.find((r) => r.orderLineId === `${run}-LINE-cut`)!.firstReceiptAt)
+})
+
+test("two lines in one forward parcel: the received one is linked once, and the same file again changes nothing", { skip }, async () => {
+  const rs = await scan(ej, `${run}-AWB-fwd-1`, "fwd-1")
+  await pool.query("UPDATE receipt_scans SET forward_tracking_snapshot=$2 WHERE id=$1", [rs, `${run}-FWD-shared`])
+  const both = `${csv("45833", "fwd-1", { forward_tracking_number: `${run}-FWD-shared` })}\n${csv("45833", "fwd-2", { forward_tracking_number: `${run}-FWD-shared` }).split("\n")[1]}`
+  assert.equal((await commit(ej, both)).counts.matchedScans, 1)
+  const again = await commit(ej, both)
+  assert.deepEqual([again.idempotent, again.counts.matchedScans], [true, 1])
+})
+
+test("a return date that arrives after the receipt still raises the late-delivery task", { skip }, async () => {
+  const undated = csv("10708", "undated", { return_created_date: "1970-01-01" })
+  await scan(vb, `${run}-AWB-undated`, "undated", "2027-01-05")
+  assert.equal((await commit(vb, undated)).counts.matchedScans, 1)
+  const id = await recordId(vb, "undated")
+  const tasks = async () => (await pool.query("SELECT count(*)::int n FROM operator_tasks WHERE task_key=$1", [`late_receipt:${id}`])).rows[0].n
+  assert.equal(await tasks(), 0)
+  await commit(vb, csv("10708", "undated"), "2026-12-05T00:00:00Z")
+  assert.equal(await tasks(), 1)
 })
 
 test("an 8238-line single-account import commits in one transaction", { skip }, async () => {

@@ -179,7 +179,7 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
       if (!r.parsed.rows.some(row => row.record)) return res.status(400).json({ error: "No trackable rows. Resolve the file errors before committing." })
       const user = userOf(req)
       const result = await commitTrackingReport(getPool(), {
-        marketplaceId: r.marketplaceId, filename: req.file!.originalname, fileHash: r.hash, parsed: r.parsed, userId: user.id, userName: user.name,
+        marketplaceId: r.marketplaceId, filename: req.file!.originalname, fileHash: r.hash, parsed: r.parsed, userId: user.id,
       })
       publishChange({ kind: "upload.activated", marketplaceId: r.marketplaceId })
       res.json({ ...result, marketplaceId: r.marketplaceId, marketplaceName: r.parsed.marketplaceName })

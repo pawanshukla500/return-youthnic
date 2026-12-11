@@ -727,35 +727,35 @@ app.get("/api/admin/accounts", requireUser, requireAdmin, async (_req, res, next
         (
           SELECT b.uploaded_label
           FROM upload_batches b
-          WHERE b.marketplace_id = m.id
+          WHERE b.marketplace_id = m.id AND b.report_kind = ''
           ORDER BY b.created_at DESC
           LIMIT 1
         ) AS last_upload_label,
         (
           SELECT b.status
           FROM upload_batches b
-          WHERE b.marketplace_id = m.id
+          WHERE b.marketplace_id = m.id AND b.report_kind = ''
           ORDER BY b.created_at DESC
           LIMIT 1
         ) AS last_upload_status,
         (
           SELECT b.pending_row_count
           FROM upload_batches b
-          WHERE b.marketplace_id = m.id
+          WHERE b.marketplace_id = m.id AND b.report_kind = ''
           ORDER BY b.created_at DESC
           LIMIT 1
         ) AS last_pending_count,
         (
           SELECT b.rejected_row_count
           FROM upload_batches b
-          WHERE b.marketplace_id = m.id
+          WHERE b.marketplace_id = m.id AND b.report_kind = ''
           ORDER BY b.created_at DESC
           LIMIT 1
         ) AS last_rejected_count,
         (
           SELECT b.created_at
           FROM upload_batches b
-          WHERE b.marketplace_id = m.id
+          WHERE b.marketplace_id = m.id AND b.report_kind = ''
           ORDER BY b.created_at DESC
           LIMIT 1
         ) AS last_upload_time

@@ -585,10 +585,11 @@ test("[synthetic] the tracking sync is limited to the scan's own account, bound 
   }
   const updated = await syncScanToReturnTracking(db, 42, 7)
   assert.equal(updated, 0)
-  assert.equal(calls.length, 1)
-  const sql = calls[0].text.replace(/\s+/g, " ")
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[0].values, ["myntra-claim-acct:42"], "it waits for a report being saved in its own account only")
+  const sql = calls[1].text.replace(/\s+/g, " ")
   assert.match(sql, /er.marketplace_id = \$2/)
-  assert.deepEqual(calls[0].values, [7, 42])
+  assert.deepEqual(calls[1].values, [7, 42])
 })
 
 // ---- Flipkart Open Box Delivery remarks (synthetic remark texts) ----

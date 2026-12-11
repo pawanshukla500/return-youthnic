@@ -7,6 +7,7 @@
 import { createHash } from "node:crypto"
 import type pg from "pg"
 import { istDay } from "./dates.js"
+import { formatUploadLabel } from "./format.js"
 import { importProfiles } from "./import-profiles.js"
 
 export type Queryable = {
@@ -211,9 +212,16 @@ export function parsePortalDate(raw: string | null | undefined, opts: { slashFor
   return { value: null, status: "invalid" }
 }
 
-// Portal timestamps such as lmdo_last_modified_on. A value without a zone is read as IST.
-export function parsePortalTimestamp(raw: string | null | undefined): string | null {
-  const s = String(raw ?? "").trim()
+// Portal timestamps such as lmdo_last_modified_on. A value without a zone is read as IST. Slash dates follow the same
+// rule as parsePortalDate: read only when the source profile was confirmed as M/D/YYYY.
+export function parsePortalTimestamp(raw: string | null | undefined, opts: { slashFormat?: "mdy" } = {}): string | null {
+  let s = String(raw ?? "").trim()
+  const slash = opts.slashFormat === "mdy" && s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:\s+(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*([AP])M)?)?$/i)
+  if (slash) {
+    const [, month, day, year, hour = "0", minute = "00", second = "00", half = ""] = slash
+    const hours = half ? (Number(hour) % 12) + (half.toUpperCase() === "P" ? 12 : 0) : Number(hour)
+    s = `${year}-${pad(Number(month))}-${pad(Number(day))} ${pad(hours)}:${minute}:${second}`
+  }
   const m = s.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?)?\s*(Z|[+-]\d{2}:?\d{2})?$/)
   if (!m || (m[1] === "1970" && m[2] === "01" && m[3] === "01")) return null
   if (!isCalendarDate(Number(m[1]), Number(m[2]), Number(m[3]))) return null
@@ -462,7 +470,9 @@ export function parseMyntraReturnsReport(
       continue
     }
     const seller = normalizeIdentifier(get(rec.cells, "seller_id")).value
-    sellers.set(seller, [...(sellers.get(seller) || []), rec.line])
+    const sellerLines = sellers.get(seller)
+    if (sellerLines) sellerLines.push(rec.line)
+    else sellers.set(seller, [rec.line])
     const rawType = get(rec.cells, "type")
     const typeKey = rawType.toUpperCase()
     const returnType = typeKey === "RTO" ? "RTO" : typeKey === "RETURN" ? "Return" : null
@@ -522,7 +532,7 @@ export function parseMyntraReturnsReport(
     }
     seen.add(identityKey)
     const lmdoRaw = get(rec.cells, "lmdo_last_modified_on")
-    const parsedLmdo = parsePortalTimestamp(lmdoRaw)
+    const parsedLmdo = parsePortalTimestamp(lmdoRaw, dateOpts)
     // A future LMDO cannot be a delivery; the raw value stays in upload history.
     const lmdo = parsedLmdo && toIstDay(parsedLmdo)! > refDay ? null : parsedLmdo
     if (lmdoRaw && !parsedLmdo) review.push("invalid_lmdo_timestamp")
@@ -584,8 +594,16 @@ export function parseMyntraReturnsReport(
   } else if (!fatal.length) fatal.push("No data rows with a seller_id.")
   for (const r of rows) counts[r.status]++
   counts.total = rows.length
+  const unread = rows.flatMap((r) => r.reasons).find((reason) => reason.startsWith("ambiguous_date"))
+  if (unread) fatal.push(`Some dates can be read two ways (${unread.replace("ambiguous_date: ", "")}). If this report writes the month first, tick "Source profile confirmed as M/D/YYYY" and preview again.`)
   const dates = rows.map((r) => r.record?.effectiveReturnDate).filter((d): d is string => Boolean(d)).sort()
-  const supplied = opts.exportAt ? parsePortalTimestamp(opts.exportAt) : null
+  const typed = opts.exportAt ? parsePortalTimestamp(opts.exportAt) : null
+  // A time that has not happened yet would make every later report look older than this one.
+  if (typed && Date.parse(typed) > (opts.refDay ? Date.parse(`${addDaysIso(opts.refDay, 1)}T00:00:00+05:30`) : Date.now())) {
+    fatal.push("The export time is in the future. Enter when the report was downloaded from Myntra.")
+  }
+  // A report is never older than the newest delivery in it: a date typed without its time reads as midnight.
+  const supplied = typed && maxLmdo && maxLmdo > typed ? maxLmdo : typed
   return {
     fatal,
     headerMap,
@@ -622,15 +640,37 @@ export function reviewErrorCsv(rows: ParsedTrackingRow[]): string {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Commit (one transaction per upload)
+// Commit (one transaction per upload, then one small transaction per saved scan)
 // ---------------------------------------------------------------------------------------------------------------
 
-export type CommitCounts = { inserted: number; updated: number; unchanged: number; olderSnapshot: number; snapshotConflict: number; duplicate: number; review: number; quarantine: number; outsideRange: number; matchedScans: number }
+export type CommitCounts = { inserted: number; updated: number; unchanged: number; olderSnapshot: number; snapshotConflict: number; duplicate: number; review: number; quarantine: number; outsideRange: number; matchedScans: number; failedScans: number }
 
-export async function commitTrackingReport(
-  pool: pg.Pool,
-  input: { marketplaceId: number; filename: string; fileHash: string; parsed: ParsedTrackingReport; userId: number; userName: string },
-): Promise<{ batchId: number; idempotent: boolean; counts: CommitCounts }> {
+type CommitInput = { marketplaceId: number; filename: string; fileHash: string; parsed: ParsedTrackingReport; userId: number }
+type CommitResult = { batchId: number; idempotent: boolean; counts: CommitCounts }
+
+export async function commitTrackingReport(pool: pg.Pool, input: CommitInput): Promise<CommitResult> {
+  const saved = await saveReport(pool, input)
+  // Upload-after-scan, only after the commit: a bench scan waits for the report at most, never for this list. All of the
+  // account's unlinked scans, not only this report's, so whatever a restart or a failure left out is linked by the next one.
+  const { linked, failed } = await linkScans(pool, input.marketplaceId, await unlinkedScans(pool, input.marketplaceId))
+  const counts = { ...saved.counts, matchedScans: saved.counts.matchedScans + linked, failedScans: failed }
+  if (!linked) return { ...saved, counts }
+  await pool.query("UPDATE upload_batches SET result_counts = $2::jsonb WHERE id = $1", [saved.batchId, JSON.stringify(counts)])
+  return { ...saved, idempotent: false, counts }
+}
+
+/**
+ * Whether a report exported at `exportMs` is newer than what a row stores. A row whose own report time was never known is
+ * at most as new as the upload that brought it. Equal or unknown times are never guessed.
+ */
+function reportOrder(stored: { at: number | null; savedAt: number | null }, exportMs: number | null): "newer" | "older" | "unknown" {
+  const storedMs = stored.at ?? stored.savedAt
+  if (exportMs === null) return "unknown"
+  if (storedMs === null || exportMs > storedMs) return "newer"
+  return stored.at !== null && exportMs < stored.at ? "older" : "unknown"
+}
+
+async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResult> {
   const { marketplaceId, parsed } = input
   if (parsed.fatal.length) throw new Error(parsed.fatal[0])
   const client = await pool.connect()
@@ -639,11 +679,14 @@ export async function commitTrackingReport(
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`return-tracking-upload:${marketplaceId}`])
     // One exclusive account lock excludes drafts, submits and receipts (they take it shared) without one lock per order.
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`myntra-claim-acct:${marketplaceId}`])
+    // The same file, read the same way and with the same export time, says nothing new.
+    const headerMap = JSON.stringify(parsed.headerMap.mapping)
     const prior = await client.query(
       `SELECT id, result_counts FROM upload_batches
        WHERE marketplace_id = $1 AND report_kind = $2 AND file_hash = $3 AND status = 'tracking_committed'
-       ORDER BY id LIMIT 1`,
-      [marketplaceId, REPORT_KIND, input.fileHash],
+         AND export_at IS NOT DISTINCT FROM $4::timestamptz AND header_map = $5::jsonb
+       ORDER BY id DESC LIMIT 1`,
+      [marketplaceId, REPORT_KIND, input.fileHash, parsed.exportAt, headerMap],
     )
     if (prior.rows[0]) {
       const priorRecords = await client.query(
@@ -652,18 +695,6 @@ export async function commitTrackingReport(
         [marketplaceId, prior.rows[0].id],
       )
       const repaired = await applyLmdoDelivery(client, marketplaceId, priorRecords.rows.map((r: any) => Number(r.id)), input.userId)
-      if (parsed.exportPrecision === "supplied" && parsed.exportAt) {
-        await client.query(
-          `UPDATE return_tracking_records r SET portal_snapshot_at = $3::timestamptz
-           FROM jsonb_to_recordset($4::jsonb) s(identity_key text, snapshot_hash text)
-           WHERE r.marketplace_id = $1 AND r.id IN (
-             SELECT return_tracking_id FROM upload_rows WHERE marketplace_id = $1 AND upload_batch_id = $2
-           ) AND r.identity_key = s.identity_key AND r.snapshot_hash = s.snapshot_hash
-             AND (r.portal_snapshot_at IS NULL OR r.portal_snapshot_at < $3::timestamptz)`,
-          [marketplaceId, prior.rows[0].id, parsed.exportAt, JSON.stringify(parsed.rows.flatMap(r =>
-            r.record ? [{ identity_key: r.record.identityKey, snapshot_hash: snapshotHash(r.record) }] : []))],
-        )
-      }
       await client.query("COMMIT")
       return { batchId: Number(prior.rows[0].id), idempotent: repaired === 0, counts: prior.rows[0].result_counts as CommitCounts }
     }
@@ -673,36 +704,40 @@ export async function commitTrackingReport(
        VALUES ($1, $2, $3, 'tracking_committed', $4, 'myntra-seller-returns', $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
        RETURNING id`,
       [
-        input.filename, marketplaceId, parsed.rows.length, input.userName, REPORT_KIND, input.fileHash,
+        input.filename, marketplaceId, parsed.rows.length, formatUploadLabel(), REPORT_KIND, input.fileHash,
         parsed.reportFrom, parsed.reportTo, parsed.exportAt, parsed.exportPrecision, HEADER_MAP_VERSION,
-        JSON.stringify(parsed.headerMap.mapping), input.userId,
+        headerMap, input.userId,
       ],
     )
     const batchId = Number(batch.rows[0].id)
     const counts: CommitCounts = {
       inserted: 0, updated: 0, unchanged: 0, olderSnapshot: 0, snapshotConflict: 0, duplicate: parsed.counts.duplicate, review: parsed.counts.review,
-      quarantine: parsed.counts.quarantine, outsideRange: parsed.counts.outside_range, matchedScans: 0,
+      quarantine: parsed.counts.quarantine, outsideRange: parsed.counts.outside_range, matchedScans: 0, failedScans: 0,
     }
     const records = parsed.rows.map((r) => r.record).filter((r): r is TrackingRecordInput => Boolean(r))
     const fileKeys = new Set(records.map((r) => r.identityKey))
     const ids = new Map<string, number>()
+    const exportMs = parsed.exportAt ? Date.parse(parsed.exportAt) : null
+    const ms = (v: unknown) => (v ? new Date(v as string).getTime() : null)
+    const storedOf = (r: any) => ({
+      id: Number(r.id), hash: String(r.snapshot_hash), at: ms(r.portal_snapshot_at), savedAt: ms(r.saved_at),
+      date: toIsoDate(r.effective_return_date), back: Boolean(r.first_receipt_at || r.actual_delivered_at),
+    })
+    const STORED_SQL = `SELECT r.*, b.created_at AS saved_at FROM return_tracking_records r LEFT JOIN upload_batches b ON b.id = r.upload_batch_id
+       WHERE r.marketplace_id = $1 AND`
+    // Received or delivered returns whose creation date this report gives or corrects: their age, so their task, changes.
+    const redated = new Set<number>()
     for (let c = 0; c < records.length; c += 500) {
       const chunk = records.slice(c, c + 500)
       const keys = chunk.map((r) => r.identityKey)
-      const existing = await client.query(
-        "SELECT identity_key, snapshot_hash, portal_snapshot_at FROM return_tracking_records WHERE marketplace_id = $1 AND identity_key = ANY($2::text[])",
-        [marketplaceId, keys],
-      )
-      const priorHash = new Map(existing.rows.map((r: any) => [String(r.identity_key), String(r.snapshot_hash)]))
-      const priorAt = new Map(existing.rows.map((r: any) => [String(r.identity_key), r.portal_snapshot_at ? new Date(r.portal_snapshot_at).getTime() : null]))
-      const exportMs = parsed.exportAt ? Date.parse(parsed.exportAt) : null
+      const existing = await client.query(`${STORED_SQL} r.identity_key = ANY($2::text[])`, [marketplaceId, keys])
+      const stored = new Map(existing.rows.map((r: any) => [String(r.identity_key), storedOf(r)]))
       // An RTO line whose date changed is a correction when the old event is absent from this export and the
       // order and forward AWB agree; the established record (and its scan and claim links) is re-keyed.
-      const newRto = chunk.filter((r) => r.returnType === "RTO" && !priorHash.has(r.identityKey))
+      const newRto = chunk.filter((r) => r.returnType === "RTO" && !stored.has(r.identityKey))
       if (newRto.length) {
         const cands = await client.query(
-          `SELECT id, identity_key, order_line_id, order_id, forward_tracking_number, portal_snapshot_at FROM return_tracking_records
-           WHERE marketplace_id = $1 AND upper(return_type) = 'RTO' AND order_line_id = ANY($2::text[])`,
+          `${STORED_SQL} upper(r.return_type) = 'RTO' AND r.order_line_id = ANY($2::text[])`,
           [marketplaceId, newRto.map((r) => r.orderLineId)],
         )
         const claimed = new Map<number, TrackingRecordInput[]>()
@@ -719,33 +754,31 @@ export async function commitTrackingReport(
             (x: any) => x.order_line_id === r.orderLineId && x.identity_key !== r.identityKey && !fileKeys.has(x.identity_key) &&
               x.order_id === r.orderId && x.forward_tracking_number === r.forwardTrackingNumber,
           )
-          if (match.length === 1 && exportMs !== null && match[0].portal_snapshot_at &&
-              exportMs > new Date(match[0].portal_snapshot_at).getTime()) {
+          const event = match.length === 1 ? storedOf(match[0]) : null
+          if (event && reportOrder(event, exportMs) === "newer") {
             await client.query(
               `UPDATE return_tracking_records SET identity_key = $3, review_reasons = array_append(review_reasons, 'rto_date_corrected')
                WHERE id = $1 AND marketplace_id = $2`,
               [match[0].id, marketplaceId, r.identityKey],
             )
-            priorHash.set(r.identityKey, "corrected")
-            priorAt.set(r.identityKey, new Date(match[0].portal_snapshot_at).getTime())
-          } else if (match.length === 1) {
+            stored.set(r.identityKey, event)
+          } else if (event) {
             r.identityKey = String(match[0].identity_key)
-            priorHash.set(r.identityKey, "date_correction_pending")
-            priorAt.set(r.identityKey, match[0].portal_snapshot_at ? new Date(match[0].portal_snapshot_at).getTime() : null)
+            stored.set(r.identityKey, { ...event, hash: "date_correction_pending" })
           } else if (match.length > 1) r.reviewReasons = [...r.reviewReasons, "rto_date_changed_review"]
         }
       }
       const payload = chunk.map((r) => {
         const hash = snapshotHash(r)
-        if (!priorHash.has(r.identityKey)) counts.inserted++
-        else if (priorHash.get(r.identityKey) === hash) counts.unchanged++
-        else {
-          const at = priorAt.get(r.identityKey) ?? null
-          if (exportMs === null || at === null) counts.snapshotConflict++
-          else if (exportMs < at) counts.olderSnapshot++
-          else if (exportMs === at) counts.snapshotConflict++
-          else counts.updated++
-        }
+        const was = stored.get(r.identityKey)
+        const order = was && reportOrder(was, exportMs)
+        const step = !was ? "insert" : was.hash === hash ? (order === "newer" ? "confirm" : "same") : order === "newer" ? "apply" : order === "older" ? "keep" : "conflict"
+        if (step === "insert") counts.inserted++
+        else if (step === "confirm" || step === "same") counts.unchanged++
+        else if (step === "apply") counts.updated++
+        else if (step === "keep") counts.olderSnapshot++
+        else counts.snapshotConflict++
+        if (step === "apply" && was!.back && was!.date !== r.effectiveReturnDate) redated.add(was!.id)
         return {
           identity_key: r.identityKey, seller_id: r.sellerId, order_id: r.orderId, order_line_id: r.orderLineId,
           seller_order_id: r.sellerOrderId, return_id: r.returnId, order_group_id: r.orderGroupId, exchange_id: r.exchangeId,
@@ -758,7 +791,7 @@ export async function commitTrackingReport(
           effective_return_date: r.effectiveReturnDate, effective_date_source: r.effectiveDateSource,
           portal_last_modified_at: r.portalLastModifiedAt, sku: r.sku, myntra_sku_code: r.myntraSkuCode, quantity: r.quantity,
           model: r.model, warehouse_id: r.warehouseId, partner_warehouse_code: r.partnerWarehouseCode, brand: r.brand,
-          review_reasons: r.reviewReasons, snapshot_hash: hash,
+          review_reasons: r.reviewReasons, snapshot_hash: hash, step,
         }
       })
 const srcSql = `src AS (
@@ -769,7 +802,7 @@ const srcSql = `src AS (
              return_type_normalized text, portal_status text, portal_sub_status text, return_mode text, return_reason text,
              order_created_date date, return_created_date date, order_rto_date date, effective_return_date date,
              effective_date_source text, portal_last_modified_at timestamptz, sku text, myntra_sku_code text, quantity int,
-             model text, warehouse_id text, partner_warehouse_code text, brand text, review_reasons text[], snapshot_hash text)
+             model text, warehouse_id text, partner_warehouse_code text, brand text, review_reasons text[], snapshot_hash text, step text)
          )`
       const cols = `seller_id, order_id, order_line_id, seller_order_id, return_id, order_group_id, exchange_id, store_packet_id,
            seller_packet_id, tracking_id, forward_tracking_number, return_tracking_number, return_type, raw_type,
@@ -785,8 +818,8 @@ const srcSql = `src AS (
          ON CONFLICT (marketplace_id, identity_key) DO NOTHING`,
         args,
       )
-      // Existing events: the newest verified export wins; an older export keeps the prior portal state; an export
-      // whose order is unknown flags the conflict instead of overwriting.
+      // Existing events: the newest verified export wins; an older one keeps the prior portal state; one whose order is
+      // unknown flags the conflict instead of overwriting (reportOrder).
       await client.query(
         `WITH ${srcSql}
          UPDATE return_tracking_records r SET (${cols}) = (${cols.split(",").map((c) => `s.${c.trim()}`).join(", ")}),
@@ -794,25 +827,21 @@ const srcSql = `src AS (
              SELECT y FROM unnest(r.review_reasons) y WHERE y IN ('rto_date_corrected', 'identity_duplicate'))) x),
            snapshot_hash = s.snapshot_hash, portal_snapshot_at = $4::timestamptz, portal_snapshot_conflict = false, updated_at = now()
          FROM src s
-         WHERE r.marketplace_id = $1 AND r.identity_key = s.identity_key AND r.first_batch_id IS DISTINCT FROM $3
-           AND r.snapshot_hash <> s.snapshot_hash
-           AND $4::timestamptz IS NOT NULL AND r.portal_snapshot_at IS NOT NULL AND $4::timestamptz > r.portal_snapshot_at`,
+         WHERE r.marketplace_id = $1 AND r.identity_key = s.identity_key AND s.step = 'apply' AND $3::int IS NOT NULL`,
         args,
       )
       const up = await client.query(
         `WITH ${srcSql}
          UPDATE return_tracking_records r SET upload_batch_id = $3,
-           portal_snapshot_conflict = r.portal_snapshot_conflict OR (r.snapshot_hash <> s.snapshot_hash
-             AND ($4::timestamptz IS NULL OR r.portal_snapshot_at IS NULL OR $4::timestamptz = r.portal_snapshot_at))
+           portal_snapshot_conflict = r.portal_snapshot_conflict OR s.step = 'conflict'
          FROM src s WHERE r.marketplace_id = $1 AND r.identity_key = s.identity_key
          RETURNING r.id, r.identity_key`,
-        args,
+        args.slice(0, 3),
       )
       await client.query(
         `WITH ${srcSql}
          UPDATE return_tracking_records r SET portal_snapshot_at = $3::timestamptz, portal_snapshot_conflict = false
-         FROM src s WHERE r.marketplace_id = $1 AND r.identity_key = s.identity_key
-           AND r.snapshot_hash = s.snapshot_hash AND $3::timestamptz > r.portal_snapshot_at`,
+         FROM src s WHERE r.marketplace_id = $1 AND r.identity_key = s.identity_key AND s.step = 'confirm'`,
         [marketplaceId, JSON.stringify(payload), parsed.exportAt],
       )
       for (const row of up.rows) ids.set(String(row.identity_key), Number(row.id))
@@ -855,24 +884,12 @@ const srcSql = `src AS (
       )
     }
     await applyLmdoDelivery(client, marketplaceId, [...ids.values()], input.userId)
-    // Upload-after-scan: reconcile scans already saved for this account.
-    const scans = await client.query(
-      `SELECT DISTINCT rs.id FROM receipt_scans rs
-       JOIN expected_returns er ON er.id = rs.expected_return_id
-       WHERE er.marketplace_id = $1
-         AND (upper(rs.scanned_tracking) = ANY($2::text[]) OR upper(COALESCE(rs.tracking_id_snapshot, '')) = ANY($2::text[])
-              OR upper(rs.forward_tracking_snapshot) = ANY($2::text[]) OR upper(er.tracking_id) = ANY($2::text[]))`,
-      [marketplaceId, [...new Set(aliases.map((a) => a.value))]],
-    )
-    for (const s of scans.rows) {
-      const result = await reconcileScan(client, marketplaceId, Number(s.id))
-      if (result.status === "linked") counts.matchedScans++
-    }
+    if (redated.size) await applyReceiptEffects(client, marketplaceId, [...redated], input.userId)
     await client.query("UPDATE upload_batches SET result_counts = $2::jsonb WHERE id = $1", [batchId, JSON.stringify(counts)])
     await client.query(
       `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
        VALUES ($1, 'return_tracking.upload_committed', 'upload_batch', $2, $3::jsonb)`,
-      [input.userId, String(batchId), JSON.stringify({ marketplaceId, filename: input.filename, fileHash: input.fileHash, counts })],
+      [input.userId, String(batchId), JSON.stringify({ marketplaceId, filename: input.filename, fileHash: input.fileHash, counts: { ...counts, matchedScans: undefined } })],
     )
     await client.query("COMMIT")
     return { batchId, idempotent: false, counts }
@@ -888,7 +905,7 @@ const srcSql = `src AS (
 // Scan reconciliation (same code path for scan save, upload and backfill)
 // ---------------------------------------------------------------------------------------------------------------
 
-export type ReconcileResult = { status: "linked" | "review" | "no_tracking" | "not_found"; recordIds: number[]; reason?: string }
+export type ReconcileResult = { status: "linked" | "review" | "no_tracking" | "not_found"; recordIds: number[]; reason?: string; added?: number }
 
 async function recordIntakeReview(db: Queryable, marketplaceId: number, scan: any, value: string, reason: string, candidates: number[]) {
   await db.query(
@@ -901,6 +918,8 @@ async function recordIntakeReview(db: Queryable, marketplaceId: number, scan: an
 }
 
 export async function reconcileScan(db: Queryable, marketplaceId: number, scanId: number): Promise<ReconcileResult> {
+  // Wait for a report being saved, so its lines are seen. Taken by lockOrder as well, which would be too late for them.
+  await db.query("SELECT pg_advisory_xact_lock_shared(hashtext($1))", [`myntra-claim-acct:${marketplaceId}`])
   const scanRes = await db.query(
     `SELECT rs.id, rs.scanned_at, rs.scanned_by, rs.outcome, rs.scanned_tracking, rs.tracking_id_snapshot,
             rs.forward_tracking_snapshot, rs.order_number_snapshot, er.tracking_id, er.order_number
@@ -969,10 +988,11 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
   for (const orderId of [...new Set(lines.map((l: any) => String(l.order_id)))].sort()) {
     await lockOrder(db, marketplaceId, orderId)
   }
+  let added = 0
   for (const id of recordIds) {
     const line = lines.find((l: any) => Number(l.id) === id)
     const item = items.rows.find((i: any) => i.order_line_id === line.order_line_id || i.order_item_id === line.order_line_id)
-    await db.query(
+    const link = await db.query(
       `INSERT INTO return_tracking_scan_links (marketplace_id, tracking_record_id, receipt_scan_id, receipt_scan_item_id, method,
          matched_value, actor_id, received_at, confirmed_quantity, evidence)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
@@ -980,6 +1000,7 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
       [marketplaceId, id, scanId, item?.id ?? null, `${line.alias_kind}_awb`, line.normalized, scan.scanned_by, scan.scanned_at,
         item ? Number(item.received_qty) : null, JSON.stringify({ outcome: scan.outcome })],
     )
+    added += link.rowCount || 0
   }
   await db.query(
     `UPDATE return_tracking_records r SET
@@ -998,7 +1019,7 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
     [scanId],
   )
   await applyReceiptEffects(db, marketplaceId, recordIds, Number(scan.scanned_by))
-  return { status: "linked", recordIds }
+  return { status: "linked", recordIds, added }
 }
 
 async function applyLmdoDelivery(db: Queryable, marketplaceId: number, recordIds: number[], actorId: number): Promise<number> {
@@ -1075,35 +1096,58 @@ export async function syncScanToReturnTracking(db: Queryable, marketplaceId: num
   return result.recordIds.length
 }
 
-// Backfill: reconcile every saved scan of one account that shares a barcode with its tracking aliases.
-export async function backfillScanLinks(pool: pg.Pool, marketplaceId: number): Promise<{ scans: number; linked: number; review: number }> {
+// Saved scans that share a barcode with the account's tracking records and have no receipt link to one of them yet. A
+// parcel already linked comes back when a later report adds another of its lines, but not for a customer return it only
+// shares the forward AWB with: that is never a receipt.
+async function unlinkedScans(db: Queryable, marketplaceId: number): Promise<number[]> {
+  const res = await db.query(
+    `WITH barcodes AS (
+       SELECT rs.id, upper(regexp_replace(v.value, '\\s+', '', 'g')) AS normalized
+       FROM receipt_scans rs JOIN expected_returns er ON er.id = rs.expected_return_id
+       CROSS JOIN LATERAL unnest(ARRAY[rs.scanned_tracking, rs.tracking_id_snapshot, rs.forward_tracking_snapshot, er.tracking_id]) v(value)
+       WHERE er.marketplace_id = $1 AND v.value <> ''
+     )
+     SELECT DISTINCT b.id FROM barcodes b
+     JOIN return_tracking_awb_aliases a ON a.marketplace_id = $1 AND a.normalized = b.normalized
+     JOIN return_tracking_records r ON r.id = a.tracking_record_id
+     WHERE NOT EXISTS (SELECT 1 FROM return_tracking_scan_links l WHERE l.receipt_scan_id = b.id AND l.tracking_record_id = r.id)
+       AND (a.alias_kind = 'return' OR upper(r.return_type) = 'RTO'
+         OR NOT EXISTS (SELECT 1 FROM return_tracking_scan_links l WHERE l.receipt_scan_id = b.id))
+     ORDER BY b.id`,
+    [marketplaceId],
+  )
+  return res.rows.map((r: any) => Number(r.id))
+}
+
+// One small transaction per scan. One scan that fails is logged and left for the next run; it never stops the others.
+async function linkScans(pool: pg.Pool, marketplaceId: number, scanIds: number[]): Promise<{ linked: number; review: number; failed: number }> {
+  const out = { linked: 0, review: 0, failed: 0 }
+  if (!scanIds.length) return out
   const client = await pool.connect()
   try {
-    const scans = await client.query(
-      `SELECT DISTINCT rs.id FROM receipt_scans rs
-       JOIN expected_returns er ON er.id = rs.expected_return_id
-       JOIN return_tracking_awb_aliases a ON a.marketplace_id = er.marketplace_id
-         AND a.normalized IN (upper(rs.scanned_tracking), upper(COALESCE(rs.tracking_id_snapshot, '')), upper(rs.forward_tracking_snapshot), upper(er.tracking_id))
-       WHERE er.marketplace_id = $1 ORDER BY rs.id`,
-      [marketplaceId],
-    )
-    const out = { scans: scans.rows.length, linked: 0, review: 0 }
-    for (const s of scans.rows) {
+    for (const id of scanIds) {
       await client.query("BEGIN")
       try {
-        const r = await reconcileScan(client, marketplaceId, Number(s.id))
+        const r = await reconcileScan(client, marketplaceId, id)
         await client.query("COMMIT")
-        if (r.status === "linked") out.linked++
+        if (r.status === "linked") out.linked += r.added ? 1 : 0
         else if (r.status === "review") out.review++
       } catch (error) {
         await client.query("ROLLBACK")
-        throw error
+        out.failed++
+        console.warn(`[return-tracking] scan ${id} could not be matched:`, error instanceof Error ? error.message : error)
       }
     }
     return out
   } finally {
     client.release()
   }
+}
+
+// Admin: match every saved scan of one account that has no link yet.
+export async function backfillScanLinks(pool: pg.Pool, marketplaceId: number): Promise<{ scans: number; linked: number; review: number; failed: number }> {
+  const scans = await unlinkedScans(pool, marketplaceId)
+  return { scans: scans.length, ...(await linkScans(pool, marketplaceId, scans)) }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
