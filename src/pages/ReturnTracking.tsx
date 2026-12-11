@@ -25,6 +25,7 @@ const CARDS: { label: string; count: keyof ReturnTrackingSummary; status?: strin
   { label: "Needs verification", count: "needsVerification", status: "needs_verification" },
 ]
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed."
+const istDate = (value: string) => new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "Asia/Kolkata" }).format(new Date(value))
 const eligible = (row: ReturnTrackingItem) => row.spfStatus === "eligible_rnr" || row.spfStatus === "delayed_rts_eligible"
 
 export function ReturnTracking() {
@@ -185,6 +186,7 @@ export function ReturnTracking() {
         ))}
       </div>
       <p className="muted-text">Expiring soon is part of Actively eligible (plus prepared drafts), with ≤20 days left. Counts are return lines, not distinct orders.</p>
+      <p className="policy-note-banner">A date in lmdo_last_modified_on means Myntra delivery for both PPMP and FBM. Warehouse receipt is recorded separately.</p>
       <div className="tracking-account-bar">
         <span className="account-bar-label">Account:</span>
         <button className={`account-pill ${!filters.marketplaceId ? "active" : ""}`} onClick={() => changeFilter("marketplaceId", "")}>All Accounts</button>
@@ -213,8 +215,8 @@ export function ReturnTracking() {
           </select></label>
           <label className="filter-group">Warehouse<input value={filters.warehouse} onChange={(event) => changeFilter("warehouse", event.target.value)} /></label>
           <label className="filter-group">Model<input value={filters.model} onChange={(event) => changeFilter("model", event.target.value)} /></label>
-          <label className="filter-group">Receipt state<select value={filters.receiptState} onChange={(event) => changeFilter("receiptState", event.target.value)}>
-            <option value="">All</option><option value="received">Received</option><option value="not_received">Not received</option>
+          <label className="filter-group">Delivery / receipt state<select value={filters.receiptState} onChange={(event) => changeFilter("receiptState", event.target.value)}>
+            <option value="">All</option><option value="received">Delivered or received</option><option value="not_received">Not delivered or received</option>
             <option value="late">Late</option><option value="discrepancy">Discrepancy</option>
           </select></label>
           <label className="filter-group">SPF status<select value={filters.status} onChange={(event) => changeFilter("status", event.target.value)}>
@@ -249,7 +251,7 @@ export function ReturnTracking() {
         <div className="table-container tracking-table-wrapper" style={{ overflowX: "auto" }}>
           <table className="data-table tracking-table">
             <thead><tr>{["Account", "Return type", "Return Creation Date", "Date source", "Order ID", "Order Line ID", "Return ID", "Return AWB", "Forward AWB", "SKU", "Qty",
-              "Portal status / Last modified", "First verified receipt", "Delivery remark", "SPF status / Deadline", "Review reasons", "Operator note", "Action"].map((label) => <th key={label}>{label}</th>)}</tr></thead>
+              "Portal status / Last modified", "Delivery date (IST) / source", "First verified receipt", "Delivery remark", "SPF status / Deadline", "Review reasons", "Operator note", "Action"].map((label) => <th key={label}>{label}</th>)}</tr></thead>
             <tbody>{data.records.map((row) => <tr key={row.id} className={row.spfStatus === "portal_delivered_discrepancy" ? "row-false-delivery" : undefined}>
               <td><MarketplaceBadge name={row.marketplaceName} /></td>
               <td><span className={`return-type-badge ${row.returnType === "Courier Return" ? "badge-rto" : "badge-return"}`}>{row.returnType}</span></td>
@@ -257,6 +259,7 @@ export function ReturnTracking() {
               {[row.orderId, row.orderLineId, row.returnId, row.returnTrackingNumber, row.forwardTrackingNumber].map((value, index) => <td key={index} style={{ whiteSpace: "nowrap" }}>{value || "—"}</td>)}
               <td><strong>{row.sku || "—"}</strong>{row.myntraSkuCode && <small className="muted-text">Myntra: {row.myntraSkuCode}</small>}</td><td>{row.quantity}</td>
               <td><span className="portal-status-badge">{row.portalStatus || "—"}</span><small>{row.portalSubStatus}</small><small className="muted-text">{row.portalLastModifiedAt || "—"}</small></td>
+              <td>{row.actualDeliveredAt ? <>{istDate(row.actualDeliveredAt)}<small>{row.actualDeliverySource === "lmdo_last_modified_on" ? "Myntra LMDO" : row.actualDeliverySource || "Source not recorded"}</small></> : "—"}</td>
               <td>{row.firstReceiptAt || "Not received"}</td><td>{row.deliveryRemark || "—"}</td>
               <td><Badge>{STATUS_LABELS[row.spfStatus]}</Badge><div>{row.deadline || "—"}</div>{row.daysRemaining !== null && <small>{row.daysRemaining} days remaining</small>}</td>
               <td><small>{row.reviewReasons.join("; ") || "—"}</small></td>
@@ -302,7 +305,7 @@ export function ReturnTracking() {
       {uploadOpen && <Modal wide onClose={() => { if (!uploading) setUploadOpen(false) }}>
         <div className="tracking-upload-modal-content">
           <h3>Upload Returns Report</h3>
-          <p className="policy-note-banner">Preview the report before importing. Confirm the source format before accepting slash dates. Changing any upload setting requires a new preview.</p>
+          <p className="policy-note-banner">Preview the report before importing. Dated LMDO values become delivery dates for PPMP and FBM, not warehouse receipts. Confirm the source format before accepting slash dates. Changing any upload setting requires a new preview.</p>
           {uploadError && <div className="form-error" role="alert">{uploadError}</div>}
           {importResult ? <div className="upload-success-panel" role="status">
             <h4>{importResult.idempotent ? "Already imported — this re-upload made no changes." : "Import complete"}</h4>

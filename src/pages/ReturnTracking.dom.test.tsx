@@ -93,7 +93,7 @@ describe("Return tracking", () => {
     await mount()
     fireEvent.change(screen.getByLabelText("Report month"), { target: { value: "2026-11" } })
     fireEvent.change(screen.getByLabelText("Return type"), { target: { value: "Courier Return" } })
-    fireEvent.change(screen.getByLabelText("Receipt state"), { target: { value: "received" } })
+    fireEvent.change(screen.getByLabelText("Delivery / receipt state"), { target: { value: "received" } })
     fireEvent.change(screen.getByLabelText("Search returns"), { target: { value: "SYN-LINE" } })
     fireEvent.click(screen.getByRole("button", { name: "Search" }))
     await waitFor(() => assert.ok(calls.some((call) => call.path.endsWith("/tracking") && call.query.get("search") === "SYN-LINE")))
@@ -116,6 +116,17 @@ describe("Return tracking", () => {
     fireEvent.click(screen.getByRole("button", { name: "Save Draft" }))
     await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/returns/tracking/claim" && call.method === "POST")))
     assert.deepEqual(JSON.parse(String(calls.find((call) => call.path === "/api/returns/tracking/claim")?.body)), { trackingRecordId: 1 })
+  })
+
+  it("shows the LMDO delivery date and source separately from physical receipt", async () => {
+    rows = [row({ actualDeliveredAt: "2026-11-16T12:04:30.000Z", actualDeliverySource: "lmdo_last_modified_on",
+      spfStatus: "received", deliveryRemark: "Myntra LMDO delivery · day 15" })]
+    await mount()
+    assert.ok(screen.getByRole("columnheader", { name: "Delivery date (IST) / source" }))
+    assert.ok(screen.getByText("16 Nov 2026"))
+    assert.ok(screen.getByText("Myntra LMDO"))
+    assert.ok(screen.getByText("Not received"))
+    assert.equal((screen.getByRole("button", { name: "Prepare SPF claim" }) as HTMLButtonElement).disabled, true)
   })
 
   it("validates the SPF ticket and saves an operator note through the new routes", async () => {

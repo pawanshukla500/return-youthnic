@@ -327,7 +327,8 @@ export function computeSpfAging(input: SpfAgingInput, refDay: string): SpfAging 
   return { status, ageDays, deliveryDay, deliveryAgeDays, deadline, daysRemaining, expiringSoon }
 }
 
-export function deliveryRemark(a: SpfAging, ticket = ""): string {
+export function deliveryRemark(a: SpfAging, ticket = "", source = ""): string {
+  const delivery = source === "lmdo_last_modified_on" ? "Myntra LMDO delivery" : "Warehouse receipt"
   switch (a.status) {
     case "awaiting_receipt":
       return `Awaiting warehouse receipt · day ${a.ageDays}`
@@ -336,12 +337,12 @@ export function deliveryRemark(a: SpfAging, ticket = ""): string {
     case "portal_delivered_discrepancy":
       return "Portal delivered · verify POD, handover, and warehouse scans"
     case "received":
-      return `Received at warehouse · day ${a.deliveryAgeDays}`
+      return `${delivery} · day ${a.deliveryAgeDays}`
     case "received_late":
-      return `Received after 60 days · day ${a.deliveryAgeDays}`
+      return `${delivery} after 60 days · day ${a.deliveryAgeDays}`
     case "delayed_rts_eligible":
     case "delayed_rts_expired":
-      return `Delayed RTS/RTO · delivered on day ${a.deliveryAgeDays} · file by ${a.deadline}`
+      return `Delayed RTS/RTO · ${delivery} on day ${a.deliveryAgeDays} · file by ${a.deadline}`
     case "expired_unclaimed":
       return "No verified receipt · undelivered claim window expired"
     case "received_after_filing":
@@ -520,7 +521,9 @@ export function parseMyntraReturnsReport(
       continue
     }
     seen.add(identityKey)
-    const lmdo = parsePortalTimestamp(get(rec.cells, "lmdo_last_modified_on"))
+    const lmdoRaw = get(rec.cells, "lmdo_last_modified_on")
+    const lmdo = parsePortalTimestamp(lmdoRaw)
+    if (lmdoRaw && !lmdo) review.push("invalid_lmdo_timestamp")
     if (lmdo && (!maxLmdo || lmdo > maxLmdo)) maxLmdo = lmdo
     const record: TrackingRecordInput = {
       identityKey,
@@ -640,6 +643,12 @@ export async function commitTrackingReport(
       [marketplaceId, REPORT_KIND, input.fileHash],
     )
     if (prior.rows[0]) {
+      const priorRecords = await client.query(
+        `SELECT DISTINCT return_tracking_id AS id FROM upload_rows
+         WHERE marketplace_id = $1 AND upload_batch_id = $2 AND return_tracking_id IS NOT NULL`,
+        [marketplaceId, prior.rows[0].id],
+      )
+      await applyLmdoDelivery(client, marketplaceId, priorRecords.rows.map((r: any) => Number(r.id)), input.userId)
       if (parsed.exportPrecision === "supplied" && parsed.exportAt) {
         await client.query(
           `UPDATE return_tracking_records r SET portal_snapshot_at = $3::timestamptz
@@ -842,6 +851,7 @@ const srcSql = `src AS (
         [marketplaceId, batchId, JSON.stringify(aliases.slice(c, c + 2000))],
       )
     }
+    await applyLmdoDelivery(client, marketplaceId, [...ids.values()], input.userId)
     // Upload-after-scan: reconcile scans already saved for this account.
     const scans = await client.query(
       `SELECT DISTINCT rs.id FROM receipt_scans rs
@@ -988,9 +998,24 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
   return { status: "linked", recordIds }
 }
 
+async function applyLmdoDelivery(db: Queryable, marketplaceId: number, recordIds: number[], actorId: number) {
+  if (!recordIds.length) return
+  // Use the accepted snapshot so older/conflicting exports cannot replace delivery evidence.
+  const changed = await db.query(
+    `UPDATE return_tracking_records SET actual_delivered_at = portal_last_modified_at,
+       actual_delivery_source = 'lmdo_last_modified_on', updated_at = now()
+     WHERE marketplace_id = $1 AND id = ANY($2::int[]) AND portal_last_modified_at IS NOT NULL
+       AND (actual_delivered_at IS NULL OR actual_delivery_source = 'lmdo_last_modified_on')
+       AND (actual_delivered_at IS DISTINCT FROM portal_last_modified_at OR actual_delivery_source <> 'lmdo_last_modified_on')
+     RETURNING id`,
+    [marketplaceId, recordIds],
+  )
+  if (changed.rows.length) await applyReceiptEffects(db, marketplaceId, changed.rows.map((r: any) => Number(r.id)), actorId)
+}
+
 async function applyReceiptEffects(db: Queryable, marketplaceId: number, recordIds: number[], actorId: number) {
   const res = await db.query(
-    `SELECT r.id, r.order_id, r.effective_return_date, r.first_receipt_at, r.actual_delivered_at, m.name AS marketplace,
+    `SELECT r.id, r.order_id, r.effective_return_date, r.first_receipt_at, r.actual_delivered_at, r.actual_delivery_source, m.name AS marketplace,
             c.id AS claim_id, c.status AS claim_status, c.spf_state, c.spf_category
      FROM return_tracking_records r JOIN marketplaces m ON m.id = r.marketplace_id
      LEFT JOIN claims c ON c.id = r.claim_id AND c.marketplace_id = r.marketplace_id
@@ -1001,13 +1026,14 @@ async function applyReceiptEffects(db: Queryable, marketplaceId: number, recordI
     const eff = r.effective_return_date ? toIsoDate(r.effective_return_date) : null
     const day = toIstDay(r.actual_delivered_at) || toIstDay(r.first_receipt_at)
     const age = eff && day ? daysBetween(eff, day) : null
+    const delivery = r.actual_delivery_source === "lmdo_last_modified_on" ? "Myntra LMDO delivery" : "Warehouse receipt"
     if (age !== null && age >= 61 && age <= 120) {
       await db.query(
         `INSERT INTO operator_tasks (marketplace_id, marketplace, kind, title, note, source, task_key, return_tracking_id, history)
          VALUES ($1, $2, 'operator_action', $3, $4, 'worker', $5, $6, '[]'::jsonb)
          ON CONFLICT (task_key) WHERE task_key <> '' DO NOTHING`,
-        [marketplaceId, r.marketplace, `Late receipt · order ${r.order_id}`,
-          `Received on day ${age} (after 60 days). Close any unsubmitted RNR candidate and record a logistics ticket if the Partner Portal offers one.`,
+        [marketplaceId, r.marketplace, `Late delivery / receipt · order ${r.order_id}`,
+          `${delivery} on day ${age} (after 60 days). Close any unsubmitted RNR candidate and record a logistics ticket if the Partner Portal offers one.`,
           `late_receipt:${r.id}`, r.id],
       )
     }
@@ -1018,15 +1044,15 @@ async function applyReceiptEffects(db: Queryable, marketplaceId: number, recordI
       )
       await db.query(
         "INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by) VALUES ($1, $2, 'manual_action_required', $3, $4)",
-        [r.claim_id, r.claim_status, "Warehouse receipt recorded before SPF submission; draft invalidated for re-evaluation.", actorId],
+        [r.claim_id, r.claim_status, `${delivery} recorded before SPF submission; draft invalidated for re-evaluation.`, actorId],
       )
     } else if (r.claim_id && r.spf_state === "submitted") {
       const task = await db.query(
         `INSERT INTO operator_tasks (claim_id, marketplace_id, marketplace, kind, title, note, source, task_key, return_tracking_id, history)
          VALUES ($1, $2, $3, 'operator_action', $4, $5, 'worker', $6, $7, '[]'::jsonb)
          ON CONFLICT (task_key) WHERE task_key <> '' DO NOTHING RETURNING id`,
-        [r.claim_id, marketplaceId, r.marketplace, `Received after SPF filing · order ${r.order_id}`,
-          r.claim_status === "paid" ? "Claim already paid: review potential clawback with the Myntra ticket." : "Update the existing Myntra SPF ticket with the receipt.",
+        [r.claim_id, marketplaceId, r.marketplace, `Delivery / receipt after SPF filing · order ${r.order_id}`,
+          r.claim_status === "paid" ? "Claim already paid: review potential clawback with the Myntra ticket." : `Update the existing Myntra SPF ticket with the ${delivery.toLowerCase()}.`,
           `received_after_filing:${r.claim_id}`, r.id],
       )
       if (task.rows.length) {
@@ -1153,8 +1179,8 @@ function buildWhere(filters: ReturnTrackingFilters, params: unknown[], withStatu
   if (type) add("e.return_type_normalized = ?", type)
   if (filters.warehouse && filters.warehouse !== "all") add("e.warehouse_id = ?", filters.warehouse)
   if (filters.model && filters.model !== "all") add("e.model = ?", filters.model.toUpperCase())
-  if (filters.receiptState === "received") where.push("e.first_receipt_at IS NOT NULL")
-  else if (filters.receiptState === "not_received") where.push("e.first_receipt_at IS NULL")
+  if (filters.receiptState === "received") where.push("(e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL)")
+  else if (filters.receiptState === "not_received") where.push("e.first_receipt_at IS NULL AND e.actual_delivered_at IS NULL")
   else if (filters.receiptState === "late") where.push("e.spf_status IN ('received_late', 'delayed_rts_eligible', 'delayed_rts_expired')")
   else if (filters.receiptState === "discrepancy") where.push("e.spf_status = 'portal_delivered_discrepancy'")
   if (filters.search && filters.search.trim()) {
@@ -1235,7 +1261,7 @@ function mapRow(row: any, refDay: string) {
     deadline: aging.deadline,
     daysRemaining: aging.daysRemaining,
     expiringSoon: aging.expiringSoon,
-    deliveryRemark: deliveryRemark(aging, String(row.spf_ticket || "")),
+    deliveryRemark: deliveryRemark(aging, String(row.spf_ticket || ""), String(row.actual_delivery_source || "")),
     operatorNote: String(row.operator_note || ""),
     reviewReasons,
     claimId: row.claim_id ? Number(row.claim_id) : null,
@@ -1303,7 +1329,7 @@ export async function getReturnTrackingSummary(db: Queryable, allowedIds: number
        COUNT(*) FILTER (WHERE e.spf_status = 'expired_unclaimed')::int AS expired,
        COUNT(*) FILTER (WHERE e.spf_status = 'needs_verification')::int AS review,
        COUNT(*) FILTER (WHERE e.spf_status = 'awaiting_receipt')::int AS awaiting,
-       COUNT(*) FILTER (WHERE e.first_receipt_at IS NOT NULL)::int AS received,
+       COUNT(*) FILTER (WHERE e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL)::int AS received,
        COUNT(*) FILTER (WHERE e.spf_status = 'claim_draft')::int AS drafts,
        COUNT(*) FILTER (WHERE e.spf_status IN ('claim_submitted', 'received_after_filing'))::int AS submitted
      FROM (${EVALUATED}) e ${whereSql}`,
@@ -1357,7 +1383,7 @@ export function trackingCsv(rows: ReturnTrackingRow[]): string {
   const headers = [
     "Account", "Seller ID", "Return Type", "Return Creation Date", "Date Source", "Order ID", "Order Line ID", "Return ID",
     "Return AWB", "Forward AWB", "Seller SKU", "Myntra SKU", "Quantity", "Model", "Warehouse", "Portal Status",
-    "Portal Last Modified", "First Verified Receipt", "Verified Delivery", "Match Source", "SPF Status", "Age (days)",
+    "Portal Last Modified", "First Verified Receipt", "Delivery Date", "Delivery Source", "Match Source", "SPF Status", "Age (days)",
     "Deadline", "Days Remaining", "Delivery Remark", "Operator Note", "Review Reasons", "Claim State", "Ticket Number",
   ]
   // Identifiers are quoted text; a leading formula character is neutralised.
@@ -1370,7 +1396,7 @@ export function trackingCsv(rows: ReturnTrackingRow[]): string {
     out.push([
       r.marketplaceName, r.sellerId, r.returnType, r.returnCreationDate ?? "", r.effectiveDateSource, r.orderId, r.orderLineId,
       r.returnId, r.returnTrackingNumber, r.forwardTrackingNumber, r.sku, r.myntraSkuCode, r.quantity, r.model, r.warehouseId,
-      r.portalStatus, r.portalLastModifiedAt ?? "", r.firstReceiptAt ?? "", r.actualDeliveredAt ?? "",
+      r.portalStatus, r.portalLastModifiedAt ?? "", r.firstReceiptAt ?? "", r.actualDeliveredAt ?? "", r.actualDeliverySource,
       r.receiptScanId ? `scan ${r.receiptScanId}` : "", r.spfStatus, r.ageDays ?? "", r.deadline ?? "", r.daysRemaining ?? "",
       r.deliveryRemark, r.operatorNote, r.reviewReasons.join("; "), r.claimState, r.ticketNumber,
     ].map(cell).join(","))

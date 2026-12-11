@@ -10,7 +10,9 @@ Customer returns use `return_created_date`; Courier Returns (RTO) use `order_rto
 
 Customer identity is account + return ID + order line ID. RTO identity is account + order line ID + RTO date. AWBs are aliases, not identity keys. Fully represented scientific notation expands to text; rounded notation requires review. A verified newer RTO correction keeps the established record and links.
 
-Supply the actual report export timestamp where available. Newer snapshots win; older snapshots do not overwrite. Unknown or equal ordering with different content is flagged. `lmdo_last_modified_on` is portal last-modified information, never proof of delivery.
+Supply the actual report export timestamp where available. Newer snapshots win; older snapshots do not overwrite. Unknown or equal ordering with different content is flagged.
+
+A dated `lmdo_last_modified_on` is the Myntra delivery date, for both PPMP and FBM, Customer Returns and RTO (owner, 2026-12-11). On import the accepted snapshot's LMDO becomes `actual_delivered_at` with `actual_delivery_source = 'lmdo_last_modified_on'`. It drives SPF aging, late-delivery tasks, RNR draft invalidation and delayed RTS. It is not a warehouse receipt: `first_receipt_at` stays separate. A blank LMDO never creates a delivery. A later snapshot with a blank LMDO does not erase an earlier delivery date, and an LMDO never replaces delivery evidence from another source. An LMDO value that cannot be parsed sends the row to review (`invalid_lmdo_timestamp`). Portal status Delivered without an LMDO date is still a portal-delivered discrepancy.
 
 ## Receipts and coverage
 
@@ -38,4 +40,4 @@ Tracking-backed claims remain visible in Claims list, detail and export without 
 
 ## Validation boundary
 
-Fixtures are synthetic. The original EJ/VB report files were not present locally, so no original-file dry run was performed. The synthetic VB cohort has 8,238 lines: 5,419 Customer Returns and 2,819 Courier Returns. Warehouse policy coverage and live Partner Portal filing require operational confirmation.
+Fixtures are synthetic. On 2026-12-11 the real VB November report (seller 10708) was imported into a local test database only: 8,238 rows, 7,334 accepted, 904 review, 0 fatal. 7,581 rows received an LMDO delivery date, which equals the number of dated LMDO cells in the file, all with status Delivered or Ret Delivered. No EJ original file was tested. The synthetic VB cohort has 8,238 lines: 5,419 Customer Returns and 2,819 Courier Returns. Warehouse policy coverage and live Partner Portal filing require operational confirmation.
