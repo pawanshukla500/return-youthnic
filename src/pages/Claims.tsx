@@ -875,7 +875,7 @@ function ClaimDetailModal({
           )}
 
           {/* Filed by hand: the ticket ID moves the claim to Claim Submitted and starts tracking it */}
-          {canEnterManualTicket(claim.status) && (
+          {canEnterManualTicket(claim.status, Boolean(claim.spfState)) && (
             <div className="claim-manual-ticket">
               <div>
                 <strong>🎫 Filed this claim on the marketplace portal yourself?</strong>

@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import type { ReturnTrackingItem, ReturnTrackingPreview, ReturnTrackingSummary } from "../types"
 import { ReturnTracking } from "./ReturnTracking"
+import { WorkspaceContext, type WorkspaceValue } from "../workspace"
 
 const realFetch = globalThis.fetch
 let calls: { path: string; method: string; query: URLSearchParams; body: RequestInit["body"] }[] = []
@@ -11,6 +12,10 @@ let rows: ReturnTrackingItem[] = []
 let blocked = false
 let notApplied = 0
 let failedScans = 0
+let role = "Admin"
+let total: number | null = null
+let scopes: { active: boolean | null; model?: string }[] = []
+let refusal = ""
 
 function row(extra: Partial<ReturnTrackingItem> = {}): ReturnTrackingItem {
   return {
@@ -25,7 +30,8 @@ function row(extra: Partial<ReturnTrackingItem> = {}): ReturnTrackingItem {
     firstReceiptAt: null, actualDeliveredAt: null, actualDeliverySource: "", receiptScanId: null,
     spfStatus: "awaiting_receipt", ageDays: 30, deadline: null, daysRemaining: null,
     expiringSoon: false, deliveryRemark: "SYN-Waiting", operatorNote: "", reviewReasons: [],
-    claimId: null, claimState: "", ticketNumber: "", ...extra,
+    claimId: null, claimState: "", ticketNumber: "", claimsOff: false, benchSeenAt: null,
+    portalSnapshotAt: "2026-12-01T06:00:00Z", otherClaimId: null, ...extra,
   }
 }
 
@@ -57,6 +63,10 @@ beforeEach(() => {
   blocked = false
   notApplied = 0
   failedScans = 0
+  role = "Admin"
+  total = null
+  scopes = [{ active: null }]
+  refusal = ""
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost")
     const method = init?.method || "GET"
@@ -68,16 +78,30 @@ beforeEach(() => {
       batchId: 1, idempotent: true, marketplaceId: 1, marketplaceName: "SYN-Myntra VB",
       counts: { inserted: 0, updated: 0, unchanged: 1, olderSnapshot: 0, snapshotConflict: notApplied, duplicate: 0, review: 0, quarantine: 0, outsideRange: 0, matchedScans: 0, failedScans },
     })
+    if (url.pathname.endsWith("/policy-scopes")) {
+      if (method === "POST") scopes = [{ active: JSON.parse(String(init?.body)).active }]
+      return json({ scopes: scopes.map((scope) => ({ marketplaceId: 1, marketplace: "SYN-Myntra VB", model: "PPMP", warehouseId: "SYN-W", lines: 5, open: 2, ...scope })) })
+    }
+    if (refusal && url.pathname.endsWith("/claim") && !JSON.parse(String(init?.body)).confirmed) {
+      return new Response(JSON.stringify({ error: refusal, confirmable: true }), { status: 409, headers: { "Content-Type": "application/json" } })
+    }
     if (method !== "GET") return json({ success: true, ok: true, claimId: 2, created: true, recordIds: [1] })
-    if (url.pathname === "/api/returns/tracking") return json({ records: rows, total: rows.length, page: 1, limit: 50, refDay: summary.refDay, summary })
+    if (url.pathname === "/api/returns/tracking") return json({
+      records: rows, total: total ?? rows.length, page: 1, limit: 50, refDay: summary.refDay, summary,
+      reports: [{ marketplaceId: 1, marketplaceName: "SYN-Myntra VB", reportAt: "2026-11-20T06:00:00Z" }],
+    })
     throw new Error(`Unexpected request: ${url.pathname}`)
   }) as typeof fetch
 })
 afterEach(() => cleanup())
 after(() => { globalThis.fetch = realFetch })
 
+function open() {
+  const workspace = { user: { id: 1, name: "SYN", role }, claimsBadge: "", headerDate: "", openPage: () => {}, setClaimsBadge: () => {} } as unknown as WorkspaceValue
+  render(<WorkspaceContext.Provider value={workspace}><ReturnTracking /></WorkspaceContext.Provider>)
+}
 async function mount() {
-  render(<ReturnTracking />)
+  open()
   await waitFor(() => assert.ok(screen.getByText("SYN-123456789012")))
 }
 
@@ -154,7 +178,7 @@ describe("Return tracking", () => {
     rows = []
     Object.assign(summary, { claimDemand: 3, claimDueSoon: 1, inTransit: 1204, deliveredRecords: 7581 })
     try {
-      render(<ReturnTracking />)
+      open()
       await waitFor(() => assert.ok(screen.getByText("No return needs an SPF claim right now")))
       assert.ok(screen.getByRole("button", { name: /^Claim now 3/ }))
       assert.ok(screen.getByRole("button", { name: /^Delivered records\s*7581/ }))
@@ -177,6 +201,78 @@ describe("Return tracking", () => {
     assert.match(screen.getByText(/delivered returns stay in Delivered records/).textContent!, /^SYN-Myntra VB:/)
   })
 
+  it("records a claim already filed on Myntra with its filing day, and blocks an order that has another claim", async () => {
+    rows = [row({ spfStatus: "expired_unclaimed", ageDays: 125 }), row({ id: 2, orderId: "SYN-OTHER-ORDER", spfStatus: "eligible_rnr", ageDays: 70, otherClaimId: 77 })]
+    await mount()
+    const prepare = within(screen.getByText("SYN-OTHER-ORDER").closest("tr")!).getByRole("button", { name: "Prepare SPF claim" }) as HTMLButtonElement
+    assert.deepEqual([prepare.disabled, prepare.title], [true, "Myntra pays one claim per order, and this one already has claim #77."])
+    assert.ok(screen.getByText("Order already has claim #77"))
+    fireEvent.click(screen.getAllByRole("button", { name: "Details" })[0])
+    fireEvent.click(screen.getByRole("button", { name: "Record its ticket" }))
+    fireEvent.change(screen.getByLabelText(/SPF ticket number/), { target: { value: "12345678" } })
+    const save = screen.getByRole("button", { name: "Save SPF ticket" }) as HTMLButtonElement
+    fireEvent.change(screen.getByLabelText("Day the claim was filed on Myntra"), { target: { value: "" } })
+    assert.deepEqual([save.disabled, save.title], [true, "Enter the day you filed the claim on Myntra."])
+    fireEvent.change(screen.getByLabelText("Day the claim was filed on Myntra"), { target: { value: "2026-11-28" } })
+    refusal = "SYN-This return was received."
+    fireEvent.click(save)
+    const confirmed = await screen.findByRole("button", { name: "Myntra gave me this ticket" })
+    assert.match(screen.getByRole("alert").textContent!, /SYN-This return was received\. Did Myntra give you this ticket/)
+    fireEvent.click(confirmed)
+    await waitFor(() => assert.ok(!screen.queryByRole("button", { name: "Save SPF ticket" })))
+    const sent = calls.filter((call) => call.path === "/api/returns/tracking/claim").map((call) => JSON.parse(String(call.body)))
+    const ticket = { ticketNumber: "12345678", filedOn: "2026-11-28", trackingRecordId: 1 }
+    assert.deepEqual(sent, [ticket, { ...ticket, confirmed: true }])
+  })
+
+  it("warns that returns wait for a coverage decision, and lets only an administrator decide", async () => {
+    Object.assign(summary, { claimBlocked: 2 })
+    rows = []
+    try {
+      open()
+      await screen.findByText("No return can be claimed until its coverage is decided")
+      assert.ok(screen.getByText(/2 returns are in a claim window/))
+      fireEvent.click(screen.getByRole("button", { name: "Set claim coverage" }))
+      const choice = within(await screen.findByRole("group", { name: "SPF claims for SYN-Myntra VB PPMP SYN-W" }))
+      assert.ok(choice.getByText("Not decided"))
+      fireEvent.click(choice.getByRole("button", { name: "Claim" }))
+      await waitFor(() => assert.equal(screen.getByRole("button", { name: "Claim" }).getAttribute("aria-pressed"), "true"))
+      assert.deepEqual(JSON.parse(String(calls.find((call) => call.path.endsWith("/policy-scopes") && call.method === "POST")!.body)), { marketplaceId: 1, model: "PPMP", warehouseId: "SYN-W", active: true })
+      cleanup()
+      scopes = [{ active: null, model: "" }]
+      open()
+      fireEvent.click(await screen.findByRole("button", { name: "Set claim coverage" }))
+      const unknown = await screen.findByRole("button", { name: "Track only" }) as HTMLButtonElement
+      assert.deepEqual([unknown.disabled, /no model or warehouse/.test(unknown.title)], [true, true])
+      cleanup()
+      role = "Scanner"
+      open()
+      await screen.findByText(/Ask an administrator to set the claim coverage/)
+      assert.ok(!screen.queryByRole("button", { name: "Claim coverage" }) && !screen.queryByRole("button", { name: "Set claim coverage" }))
+    } finally {
+      Object.assign(summary, { claimBlocked: undefined })
+    }
+  })
+
+  it("shows the age of the Myntra report, what a switched-off or bench-scanned return is, and leaves an emptied last page", async () => {
+    const confirm = globalThis.confirm
+    globalThis.confirm = window.confirm = () => true
+    try {
+      rows = [row({ spfStatus: "needs_verification", claimsOff: true }), row({ id: 2, orderId: "SYN-BENCH-ORDER", spfStatus: "needs_verification", benchSeenAt: "2026-11-25T06:00:00Z" })]
+      total = 51
+      await mount()
+      assert.match(screen.getByText(/SYN-Myntra VB report of 20 Nov 2026/).textContent!, /Upload a newer report before you file/)
+      assert.ok(screen.getByText("Tracked only"))
+      fireEvent.click(screen.getAllByRole("button", { name: "Details" })[1])
+      fireEvent.click(screen.getByRole("button", { name: "It is not this return" }))
+      await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/returns/tracking/2/not-at-bench" && call.method === "POST")))
+      rows = []
+      total = 50
+      fireEvent.click(await screen.findByRole("button", { name: "Next" }))
+      await waitFor(() => assert.deepEqual(calls.filter((call) => call.path === "/api/returns/tracking").slice(-2).map((call) => call.query.get("page")), ["2", "1"]))
+    } finally { globalThis.confirm = window.confirm = confirm }
+  })
+
   it("validates the SPF ticket and saves an operator note through the new routes", async () => {
     rows = [row({ spfStatus: "claim_draft", claimState: "draft", claimId: 2 })]
     await mount()
@@ -189,7 +285,7 @@ describe("Return tracking", () => {
     assert.equal(save.disabled, false)
     fireEvent.click(save)
     await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/returns/tracking/claims/2/submit")))
-    assert.deepEqual(JSON.parse(String(calls.find((call) => call.path.endsWith("/2/submit"))?.body)), { ticketNumber: "12345678" })
+    assert.deepEqual(JSON.parse(String(calls.find((call) => call.path.endsWith("/2/submit"))?.body)), { ticketNumber: "12345678", filedOn: "2026-12-01" })
     fireEvent.click(await screen.findByRole("button", { name: "Details" }))
     await waitFor(() => assert.ok(screen.getByRole("button", { name: "Edit note" })))
     fireEvent.click(screen.getByRole("button", { name: "Edit note" }))

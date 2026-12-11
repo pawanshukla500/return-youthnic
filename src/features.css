@@ -592,6 +592,10 @@ button.iron-stat:hover { border-color: #94a3b8; }
 .spf-window-marker.closed { background: #b91c1c; box-shadow: 0 0 0 1px #b91c1c; }
 .spf-claim-chip { display: inline-flex; font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: #f1f5f9; color: #475569; }
 .spf-claim-chip.demand { background: #fef3c7; color: #92400e; }
+.tracking-page .tracking-report-old { color: #b45309; font-weight: 600; }
+.tracking-blocked-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.tracking-blocked-banner > span { flex: 1 1 320px; }
+.tracking-coverage-choice { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .file-by-urgent { color: #b91c1c; }
 .tracking-row-actions { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
 .tracking-table td small { overflow-wrap: anywhere; }
@@ -675,7 +679,8 @@ button.iron-stat:hover { border-color: #94a3b8; }
   transition: all 0.15s ease;
   white-space: nowrap;
 }
-.btn-action-claim:hover {
+.btn-action-claim:disabled { opacity: 0.45; cursor: not-allowed; box-shadow: none; }
+.btn-action-claim:hover:not(:disabled) {
   background: linear-gradient(135deg, #d97706 0%, #b45309 100%);
   box-shadow: 0 2px 6px rgba(217, 119, 6, 0.4);
   transform: translateY(-1px);
@@ -716,7 +721,9 @@ button.iron-stat:hover { border-color: #94a3b8; }
 .tag-summary-item.red { background: #fee2e2; color: #b91c1c; }
 .tag-summary-item.blue { background: #e0f2fe; color: #0369a1; }
 
-.claim-confirm-modal { display: flex; flex-direction: column; gap: 14px; min-width: min(500px, 90vw); }
+.claim-confirm-modal { display: flex; flex-direction: column; gap: 14px; }
+.claim-confirm-modal .form-field { display: flex; flex-direction: column; gap: 6px; }
+.claim-confirm-modal .form-field > input, .claim-confirm-modal .form-field > textarea { border: 1px solid #cbd5e1; border-radius: 8px; padding: 9px 12px; font: inherit; width: 100%; }
 .claim-item-summary { display: grid; gap: 6px; padding: 12px 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px; }
 .badge-highlight { font-weight: 700; color: #d97706; }
 .policy-reminder { font-size: 12px; color: #64748b; margin: 0; }

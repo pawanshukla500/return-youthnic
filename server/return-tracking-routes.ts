@@ -16,9 +16,13 @@ import {
   fileHash,
   getReturnTrackingList,
   getReturnTrackingOrderCounts,
+  istToday,
   getReturnTrackingSummary,
+  listPolicyScopes,
   parseMyntraReturnsReport,
   prepareSpfClaimDraft,
+  recordFiledSpfClaim,
+  releaseBenchScan,
   reviewErrorCsv,
   setOperatorNote,
   submitSpfClaim,
@@ -202,16 +206,37 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
     }
   })
 
+  // The bench scanned a parcel that might be this return; a person checked that it is not, so its claim is open again.
+  app.post("/api/returns/tracking/:id/not-at-bench", requireUser, async (req, res, next) => {
+    try {
+      if (!(await releaseBenchScan(getPool(), await allowedIds(req), Number(req.params.id), userOf(req).id))) {
+        return res.status(404).json({ error: "No unconfirmed bench scan was found for this return." })
+      }
+      res.json({ ok: true })
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  const ticketOf = (req: Request) => ({
+    ticketNumber: String(req.body?.ticketNumber || "").trim(), filedOn: String(req.body?.filedOn || "") || undefined,
+    confirmed: req.body?.confirmed === true, today: istToday(),
+  })
   const claimError = (error: unknown, res: Parameters<RequestHandler>[1], next: Parameters<RequestHandler>[2]) => {
-    if (error instanceof TrackingClaimError) return res.status(error.status).json({ error: error.message })
+    if (error instanceof TrackingClaimError) return res.status(error.status).json({ error: error.message, confirmable: error.confirmable })
     next(error)
   }
 
+  // Saves a draft. With `ticketNumber` (and `filedOn`) it records a claim already filed on Myntra, draft and ticket together.
   app.post("/api/returns/tracking/claim", requireUser, async (req, res, next) => {
     try {
       const recordId = Number(req.body?.trackingRecordId)
       if (!Number.isInteger(recordId) || recordId <= 0) return res.status(400).json({ error: "Invalid trackingRecordId" })
-      const result = await prepareSpfClaimDraft(getPool(), await allowedIds(req), recordId, userOf(req).id)
+      const ids = await allowedIds(req)
+      const input = ticketOf(req)
+      const result = input.ticketNumber
+        ? await recordFiledSpfClaim(getPool(), ids, recordId, input, userOf(req).id)
+        : await prepareSpfClaimDraft(getPool(), ids, recordId, userOf(req).id)
       publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: userOf(req).id })
       res.json({ success: true, ...result })
     } catch (error) {
@@ -221,7 +246,7 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
 
   app.post("/api/returns/tracking/claims/:id/submit", requireUser, async (req, res, next) => {
     try {
-      const result = await submitSpfClaim(getPool(), await allowedIds(req), Number(req.params.id), String(req.body?.ticketNumber || ""), userOf(req).id)
+      const result = await submitSpfClaim(getPool(), await allowedIds(req), Number(req.params.id), ticketOf(req), userOf(req).id)
       publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: userOf(req).id })
       res.json({ success: true, ...result })
     } catch (error) {
@@ -231,13 +256,7 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
 
   app.get("/api/returns/tracking/policy-scopes", requireUser, requireAdmin, async (req, res, next) => {
     try {
-      const r = await getPool().query(
-        `SELECT ps.id, ps.marketplace_id, m.name AS marketplace, ps.model, ps.warehouse_id, ps.receiving_site, ps.active, ps.note, ps.updated_at
-         FROM return_tracking_policy_scopes ps JOIN marketplaces m ON m.id = ps.marketplace_id
-         WHERE ps.marketplace_id = ANY($1::int[]) ORDER BY m.name, ps.model, ps.warehouse_id`,
-        [await allowedIds(req)],
-      )
-      res.json({ scopes: r.rows })
+      res.json({ scopes: await listPolicyScopes(getPool(), await allowedIds(req)) })
     } catch (error) {
       next(error)
     }
@@ -250,21 +269,23 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
       const model = String(req.body?.model || "").trim().toUpperCase()
       const warehouseId = String(req.body?.warehouseId || "").trim()
       if (!marketplaceId || !model || !warehouseId) return res.status(400).json({ error: "Account, model and warehouse ID are required." })
+      if (typeof (req.body?.active ?? true) !== "boolean") return res.status(400).json({ error: "Switch claims on or off." })
       if (!allowsAccount(scopeOf(req), marketplaceId)) return res.status(403).json({ error: NO_ACCESS_MESSAGE })
       const user = userOf(req)
       const r = await getPool().query(
         `INSERT INTO return_tracking_policy_scopes (marketplace_id, model, warehouse_id, receiving_site, active, note, updated_by)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)
-         ON CONFLICT (marketplace_id, model, warehouse_id) DO UPDATE SET receiving_site = EXCLUDED.receiving_site,
-           active = EXCLUDED.active, note = EXCLUDED.note, updated_by = EXCLUDED.updated_by, updated_at = now()
+         VALUES ($1, $2, $3, COALESCE($4::text, ''), $5, COALESCE($6::text, ''), $7)
+         ON CONFLICT (marketplace_id, model, warehouse_id) DO UPDATE SET active = EXCLUDED.active,
+           receiving_site = COALESCE($4, return_tracking_policy_scopes.receiving_site), note = COALESCE($6, return_tracking_policy_scopes.note), updated_by = EXCLUDED.updated_by, updated_at = now()
          RETURNING id`,
-        [marketplaceId, model, warehouseId, String(req.body?.receivingSite || ""), req.body?.active !== false, String(req.body?.note || ""), user.id],
+        [marketplaceId, model, warehouseId, req.body?.receivingSite ?? null, req.body?.active !== false, req.body?.note ?? null, user.id],
       )
       await getPool().query(
         `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
          VALUES ($1, 'return_tracking.policy_scope', 'return_tracking_policy_scope', $2, $3::jsonb)`,
         [user.id, String(r.rows[0].id), JSON.stringify(req.body || {})],
       )
+      publishChange({ kind: "claim.updated", marketplaceId, actorId: user.id })
       res.json({ id: Number(r.rows[0].id) })
     } catch (error) {
       next(error)

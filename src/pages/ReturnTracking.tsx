@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState } from "react"
-import { api, downloadFile } from "../api"
+import { api, ApiError, downloadFile } from "../api"
 import { DateField } from "../date-field"
 import { Loading, PageError } from "../shell"
 import type {
@@ -7,6 +7,9 @@ import type {
   ReturnTrackingOrderCountsResponse, ReturnTrackingPreview, ReturnTrackingImportResult, ReturnTrackingStatus,
 } from "../types"
 import { Icon, MarketplaceBadge, Modal } from "../ui"
+import { isAdminUser } from "../access"
+import { useWorkspace } from "../workspace"
+import { ReturnTrackingCoverage } from "./ReturnTrackingCoverage"
 
 const STATUS_LABELS: Record<ReturnTrackingStatus, string> = {
   awaiting_receipt: "Awaiting receipt", eligible_rnr: "Eligible RNR", expired_unclaimed: "Expired unclaimed",
@@ -18,7 +21,7 @@ const STATUS_LABELS: Record<ReturnTrackingStatus, string> = {
 const CLAIM_LABELS: Partial<Record<ReturnTrackingStatus, string>> = {
   eligible_rnr: "Undelivered / RNR", delayed_rts_eligible: "Delayed RTS/RTO >120 days", claim_draft: "Draft saved",
 }
-type Summary = ReturnTrackingSummary & { claimDemand?: number; claimDueSoon?: number; inTransit?: number; deliveredRecords?: number }
+type Summary = ReturnTrackingSummary & { claimDemand?: number; claimDueSoon?: number; claimBlocked?: number; inTransit?: number; deliveredRecords?: number }
 const KPIS: { label: string; count: keyof Summary; status: string; note: string }[] = [
   { label: "Claim now", count: "claimDemand", status: "claimable", note: "return lines in an SPF claim window" },
   { label: "Due in 7 days", count: "claimDueSoon", status: "claim_due_soon", note: "file before the window closes" },
@@ -45,6 +48,7 @@ const DEFAULT_FILTERS = {
 }
 const SPF_WINDOW_OPENS = 60
 const SPF_WINDOW_CLOSES = 120
+const REPORT_OLD_DAYS = 3
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed."
 const istDate = (value: string) => new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "Asia/Kolkata" }).format(new Date(value))
 const isoDay = (value: string, addDays = 0) => {
@@ -52,6 +56,10 @@ const isoDay = (value: string, addDays = 0) => {
   date.setUTCDate(date.getUTCDate() + addDays)
   return new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" }).format(date)
 }
+// Days from an imported report to the reference day, both as India dates.
+const reportAge = (reportAt: string, refDay: string) =>
+  Math.round((Date.parse(refDay) - Date.parse(new Date(reportAt).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }))) / 86_400_000)
+const reportIsOld = (reportAt: string | null, refDay: string) => !reportAt || reportAge(reportAt, refDay) > REPORT_OLD_DAYS
 const eligible = (row: ReturnTrackingItem) => row.spfStatus === "eligible_rnr" || row.spfStatus === "delayed_rts_eligible"
 const claimDemand = (row: ReturnTrackingItem & { spfClaimDemand?: boolean }) => row.spfClaimDemand ?? (eligible(row) || (row.spfStatus === "claim_draft" &&
   row.ageDays !== null && row.ageDays >= 60 && row.ageDays <= 120 && !row.actualDeliveredAt && !row.firstReceiptAt &&
@@ -82,7 +90,10 @@ function FileBy({ row }: { row: ReturnTrackingItem }) {
     <small>{row.daysRemaining} days left</small></div>
 }
 
+type Action = "prepare" | "ticket" | "filed" | "note"
+
 export function ReturnTracking() {
+  const { user } = useWorkspace()
   const [accounts, setAccounts] = useState<AccountOption[]>([])
   const [accountError, setAccountError] = useState("")
   const [filters, setFilters] = useState(DEFAULT_FILTERS)
@@ -98,8 +109,11 @@ export function ReturnTracking() {
   const [countsError, setCountsError] = useState("")
   const [exporting, setExporting] = useState(false)
   const [actionError, setActionError] = useState("")
-  const [action, setAction] = useState<{ kind: "prepare" | "ticket" | "note"; row: ReturnTrackingItem } | null>(null)
+  const [action, setAction] = useState<{ kind: Action; row: ReturnTrackingItem } | null>(null)
   const [actionValue, setActionValue] = useState("")
+  const [filedOn, setFiledOn] = useState("")
+  const [confirmable, setConfirmable] = useState(false)
+  const [coverageOpen, setCoverageOpen] = useState(false)
   const [saving, setSaving] = useState(false)
   const [openRow, setOpenRow] = useState<number | null>(null)
   const [uploadOpen, setUploadOpen] = useState(false)
@@ -130,7 +144,12 @@ export function ReturnTracking() {
     setLoading(true)
     setError("")
     api<ReturnTrackingResponse>(`/api/returns/tracking?${query}&page=${page}&limit=50`)
-      .then((res) => { if (active) setData(res) })
+      .then((res) => {
+        if (!active) return
+        setData(res)
+        // The last row of the last page was filed or moved: show the page that is now the last one.
+        if (!res.records.length && page > 1) setPage(Math.max(1, Math.ceil(res.total / res.limit)))
+      })
       .catch((err) => { if (active) setError(messageOf(err)) })
       .finally(() => { if (active) setLoading(false) })
     return () => { active = false }
@@ -146,12 +165,14 @@ export function ReturnTracking() {
     return () => { active = false }
   }, [query, groupBy, refresh])
 
-  const openAction = (kind: "prepare" | "ticket" | "note", row: ReturnTrackingItem) => {
+  const openAction = (kind: Action, row: ReturnTrackingItem) => {
     setAction({ kind, row })
+    setFiledOn(data?.refDay || "")
+    setConfirmable(false)
     setActionValue(kind === "note" ? row.operatorNote : "")
     setActionError("")
   }
-  const saveAction = async () => {
+  const saveAction = async (confirmed = false) => {
     if (!action) return
     setSaving(true)
     setActionError("")
@@ -161,8 +182,8 @@ export function ReturnTracking() {
         : kind === "ticket" ? `/api/returns/tracking/claims/${row.claimId}/submit` : "/api/returns/tracking/claim"
       const result = await api<{ created?: boolean; claimId?: number }>(path, {
         method: kind === "note" ? "PATCH" : "POST",
-        body: JSON.stringify(kind === "note" ? { note: actionValue } : kind === "ticket"
-          ? { ticketNumber: actionValue.trim() } : { trackingRecordId: row.id }),
+        body: JSON.stringify(kind === "note" ? { note: actionValue } : kind === "prepare" ? { trackingRecordId: row.id }
+          : { ticketNumber: actionValue.trim(), filedOn, ...(confirmed && { confirmed }), ...(kind === "filed" && { trackingRecordId: row.id }) }),
       })
       if (kind === "prepare" && result?.created === false) {
         setActionError(`This order already has claim #${result.claimId}; no new draft was made.`)
@@ -171,8 +192,18 @@ export function ReturnTracking() {
       }
       setAction(null)
       setRefresh((value) => value + 1)
+    } catch (err) {
+      setActionError(messageOf(err))
+      setConfirmable(err instanceof ApiError && err.body.confirmable === true)
+    } finally { setSaving(false) }
+  }
+  const releaseBenchScan = async (row: ReturnTrackingItem) => {
+    if (!window.confirm(`Did you check that the parcel scanned on ${istDate(row.benchSeenAt!)} is not return ${row.returnId || row.orderId}? It can then be claimed as not received.`)) return
+    setActionError("")
+    try {
+      await api(`/api/returns/tracking/${row.id}/not-at-bench`, { method: "POST" })
+      setRefresh((value) => value + 1)
     } catch (err) { setActionError(messageOf(err)) }
-    finally { setSaving(false) }
   }
   const resetPreview = () => { setPreview(null); setImportResult(null); setUploadError("") }
   const upload = async (commit: boolean) => {
@@ -205,13 +236,18 @@ export function ReturnTracking() {
     URL.revokeObjectURL(url)
   }
   const notApplied = importResult ? importResult.counts.olderSnapshot + importResult.counts.snapshotConflict : 0
-  const failedScans = (importResult?.counts as { failedScans?: number } | undefined)?.failedScans || 0
+  const failedScans = importResult?.counts.failedScans || 0
   const summary = data?.summary as Summary | undefined
   const myntraAccounts = accounts.filter((account) => /myntra/i.test(account.name))
   const combinedAccountName = myntraAccounts.map((account) => account.name).join(" & ") || "Accessible Myntra accounts"
   const accountName = myntraAccounts.find((account) => String(account.id) === filters.marketplaceId)?.name || combinedAccountName
-  const actionDisabled = saving || (action?.kind === "ticket" && (!action.row.claimId || !/^\d{7,8}$/.test(actionValue.trim())))
-  const disabledReason = saving ? "Saving, please wait." : "Enter the 7–8 digit SPF ticket number."
+  const recordsTicket = action?.kind === "ticket" || action?.kind === "filed"
+  const badTicket = recordsTicket && !/^\d{7,8}$/.test(actionValue.trim())
+  const actionDisabled = saving || badTicket || (recordsTicket && !filedOn)
+  const disabledReason = saving ? "Saving, please wait." : badTicket ? "Enter the 7–8 digit SPF ticket number." : "Enter the day you filed the claim on Myntra."
+  const reports = (data?.reports || []).filter((report) => report.reportAt)
+  const oldReports = data ? reports.filter((report) => reportIsOld(report.reportAt, data.refDay)) : []
+  const claimBlocked = (!loading && summary?.claimBlocked) || 0
   const countOf = (key: keyof Summary) => loading || !summary ? "—" : String(summary[key] ?? 0)
   const setView = (status: string, receiptState = "") => { setFilters((old) => ({ ...old, status, receiptState })); setPage(1) }
   const extraFilters = [filters.reportMonth, filters.returnType, filters.warehouse, filters.model, filters.receiptState, filters.dateFrom, filters.dateTo].filter(Boolean).length
@@ -222,6 +258,10 @@ export function ReturnTracking() {
         <div>
           <h2>Return tracking</h2>
           <p className="subtitle">{accountName} · SPF v5.1 · Reference day {summary?.refDay || "—"} (IST)</p>
+          {reports.length > 0 && <p className={`subtitle ${oldReports.length ? "tracking-report-old" : ""}`}>
+            {reports.map((report) => `${report.marketplaceName} report of ${istDate(report.reportAt!)}`).join(" · ")}
+            {oldReports.length > 0 && ". Upload a newer report before you file a claim: later deliveries are not known here."}
+          </p>}
         </div>
         <div className="tracking-header-actions">
           <div className="tracking-account-bar" role="group" aria-label="Myntra account">
@@ -229,6 +269,7 @@ export function ReturnTracking() {
             {myntraAccounts.map((account) => <button key={account.id} aria-label={account.name} aria-pressed={filters.marketplaceId === String(account.id)} className={`account-pill ${filters.marketplaceId === String(account.id) ? "active" : ""}`}
               onClick={() => changeFilter("marketplaceId", String(account.id))}><MarketplaceBadge name={account.name} /></button>)}
           </div>
+          {isAdminUser(user) && <button className="btn secondary" onClick={() => setCoverageOpen(true)}>Claim coverage</button>}
           <button className="btn secondary" onClick={() => { resetPreview(); setFile(null); setUploadOpen(true) }}><Icon name="upload" />Upload Returns Report</button>
           <button className="btn secondary" disabled={exporting} title={exporting ? "Export in progress." : "Export filtered records to CSV"}
             onClick={async () => {
@@ -261,6 +302,11 @@ export function ReturnTracking() {
         ))}
       </div>
       <p className="policy-note-banner">{accountName}: delivered returns stay in Delivered records and are never highlighted. Claim now lists undelivered returns on days 60–120 (Forward QC video on VMS for NPR) and RTS/RTO delivered after day 120, within 7 days of delivery. A dated LMDO proves Myntra delivery for PPMP and FBM, not warehouse receipt.</p>
+      {claimBlocked > 0 && <div className="form-error tracking-blocked-banner" role="alert">
+        <span><strong>{claimBlocked} {claimBlocked === 1 ? "return is" : "returns are"} in a claim window, but nobody has decided whether {claimBlocked === 1 ? "its" : "their"} warehouse is claimed.</strong> {isAdminUser(user) ? "Set the claim coverage to release them." : "Ask an administrator to set the claim coverage."}</span>
+        <button className="btn secondary" onClick={() => setView("claim_blocked")}>Show them</button>
+        {isAdminUser(user) && <button className="btn primary" onClick={() => setCoverageOpen(true)}>Set claim coverage</button>}
+      </div>}
       <div className="tracking-queue-card">
         <div className="tracking-status-tabs" role="group" aria-label="Record view">
           {TABS.map(([key, label, count]) => (
@@ -294,6 +340,7 @@ export function ReturnTracking() {
                 <option value="claimable">SPF claim demand</option><option value="claim_due_soon">Claim due in 7 days</option><option value="tracking">Tracking queue</option>
                 <option value="delivered">Delivered records</option><option value="submitted">Submitted (any)</option><option value="">All records</option>
                 <option value="eligible">Actively eligible</option><option value="expiring_soon">Expiring soon</option><option value="delayed">Delayed delivery</option>
+                <option value="claim_blocked">Claim coverage not decided</option>
                 {Object.entries(STATUS_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
               </select></label>
               <div className="filter-group">Creation date from<DateField label="Creation date from" value={filters.dateFrom} onChange={(value) => changeFilter("dateFrom", value)} /></div>
@@ -312,7 +359,7 @@ export function ReturnTracking() {
         {loading ? <Loading label="Loading return tracking records…" /> : error ? <PageError message={error} /> : !data?.records.length ?
           <div className="empty-state tracking-empty-box"><Icon name="box" />
             {filters.status === "claimable" && !filters.receiptState ? <>
-              <h3>No return needs an SPF claim right now</h3>
+              <h3>{claimBlocked > 0 ? "No return can be claimed until its coverage is decided" : "No return needs an SPF claim right now"}</h3>
               <p>A return enters Claim demand on day 60 without delivery, or when an RTS/RTO is delivered after day 120.</p>
               <button className="btn secondary" onClick={() => setView("tracking")}>Open tracking queue</button>
             </> : <><h3>No Return Tracking Records Found</h3><p>Try broadening the filters or upload a returns report.</p></>}
@@ -323,6 +370,8 @@ export function ReturnTracking() {
               <tbody>{data.records.map((row) => {
                 const demand = claimDemand(row)
                 const open = openRow === row.id
+                const ready = eligible(row) && !row.otherClaimId
+                const trackedOnly = row.claimsOff && row.spfStatus === "needs_verification"
                 return <Fragment key={row.id}>
                   <tr className={demand ? "row-spf-demand" : undefined}>
                     <td><strong className="tracking-order-id">{row.orderId || "—"}</strong>
@@ -332,12 +381,15 @@ export function ReturnTracking() {
                     <td><SpfWindow row={row} /></td>
                     <td>{row.claimState === "submitted" ? <span className="claim-ticket-label">SPF ticket: {row.ticketNumber}</span>
                       : <>{demand && <strong className="spf-demand-label">SPF claim demand</strong>}
-                        <span className={`spf-claim-chip ${demand ? "demand" : ""}`}>{(demand && CLAIM_LABELS[row.spfStatus]) || STATUS_LABELS[row.spfStatus]}</span></>}</td>
+                        <span className={`spf-claim-chip ${demand ? "demand" : ""}`}>{(demand && CLAIM_LABELS[row.spfStatus]) || (trackedOnly ? "Tracked only" : STATUS_LABELS[row.spfStatus])}</span>
+                        {row.otherClaimId && <small>Order already has claim #{row.otherClaimId}</small>}
+                        {demand && reportIsOld(row.portalSnapshotAt, data.refDay) && <small className="tracking-report-old">{row.portalSnapshotAt ? `Last in the Myntra report of ${istDate(row.portalSnapshotAt)}` : "Myntra report date not known"}</small>}</>}</td>
                     <td><FileBy row={row} /></td>
                     <td><div className="tracking-row-actions">
                       {row.claimState === "submitted" ? null
-                        : row.claimState === "draft" ? <button className="btn-action-claim secondary" disabled={!row.claimId} title={!row.claimId ? "Draft claim ID is missing." : "Record the ticket filed in Myntra SPF."} onClick={() => openAction("ticket", row)}>Record SPF ticket</button>
-                        : <button className="btn-action-claim" disabled={!eligible(row)} title={eligible(row) ? "Save a local SPF draft; this does not file it." : `Not eligible for preparation: ${STATUS_LABELS[row.spfStatus]}.`}
+                        : row.claimId && (row.claimState === "draft" || (row.claimState === "invalidated" && !ready)) ? <button className="btn-action-claim secondary"
+                          title={row.claimState === "draft" ? "Record the ticket filed in Myntra SPF." : "The return came back after this draft was saved. Record the ticket if the claim was already filed on Myntra."} onClick={() => openAction("ticket", row)}>Record SPF ticket</button>
+                        : <button className="btn-action-claim" disabled={!ready} title={ready ? "Save a local SPF draft; this does not file it." : row.otherClaimId ? `Myntra pays one claim per order, and this one already has claim #${row.otherClaimId}.` : `Not eligible for preparation: ${STATUS_LABELS[row.spfStatus]}.`}
                           onClick={() => openAction("prepare", row)}>Prepare SPF claim</button>}
                       <button className="btn-row-details" aria-expanded={open} aria-controls={`tracking-detail-${row.id}`} onClick={() => setOpenRow(open ? null : row.id)}>{open ? "Hide details" : "Details"}</button>
                     </div></td>
@@ -347,9 +399,13 @@ export function ReturnTracking() {
                       {[["Order Line ID", row.orderLineId], ["Forward AWB", row.forwardTrackingNumber], ["SKU", row.myntraSkuCode ? `${row.sku} (Myntra: ${row.myntraSkuCode})` : row.sku],
                         ["Qty", String(row.quantity)], ["Model / warehouse", `${row.model || "—"} · ${row.warehouseId || "—"}`], ["Date source", row.effectiveDateSource],
                         ["Portal status", [row.portalStatus, row.portalSubStatus].filter(Boolean).join(" · ")], ["Portal last modified", row.portalLastModifiedAt ? istDate(row.portalLastModifiedAt) : ""],
+                        ["Last in Myntra report of", row.portalSnapshotAt ? istDate(row.portalSnapshotAt) : "Not recorded"],
                         ["First verified receipt", row.firstReceiptAt ? istDate(row.firstReceiptAt) : "Not received"], ["SPF status", STATUS_LABELS[row.spfStatus]],
                         ["Delivery remark", row.deliveryRemark], ["Review reasons", row.reviewReasons.join("; ")]].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value || "—"}</dd></div>)}
                       <div className="tracking-detail-note"><dt>Operator note</dt><dd>{row.operatorNote || "—"} <button className="btn secondary" onClick={() => openAction("note", row)}>Edit note</button></dd></div>
+                      {row.benchSeenAt && <div className="tracking-detail-note"><dt>Bench scan</dt><dd>A parcel scanned on {istDate(row.benchSeenAt)} may be this return, so it is not offered for a claim. <button className="btn secondary" onClick={() => void releaseBenchScan(row)}>It is not this return</button></dd></div>}
+                      {row.claimState !== "submitted" && row.claimState !== "draft" && <div className="tracking-detail-note"><dt>Already filed on Myntra?</dt>
+                        <dd><button className="btn secondary" onClick={() => openAction("filed", row)}>Record its ticket</button></dd></div>}
                     </dl>
                   </td></tr>}
                 </Fragment>
@@ -381,7 +437,7 @@ export function ReturnTracking() {
       </details>
       {action && <Modal onClose={() => { if (!saving) setAction(null) }}>
         <div className="claim-confirm-modal">
-          <h3>{action.kind === "note" ? "Edit operator note" : action.kind === "ticket" ? "Record SPF ticket" : "Prepare SPF claim"}</h3>
+          <h3>{action.kind === "note" ? "Edit operator note" : recordsTicket ? "Record SPF ticket" : "Prepare SPF claim"}</h3>
           <div className="claim-item-summary">
             <div><strong>Account:</strong> {action.row.marketplaceName}</div>
             {[["Order ID", action.row.orderId], ["Order Line ID", action.row.orderLineId], ["Return ID", action.row.returnId],
@@ -392,20 +448,25 @@ export function ReturnTracking() {
             <p className="policy-reminder">Forward QC video in Myntra VMS required for RNR.</p>
             <p>This saves a local <strong>Draft</strong>. It does not file or submit a claim to Myntra.</p>
           </>}
-          {action.kind === "ticket" && <label className="form-field">SPF ticket number
+          {recordsTicket && <><label className="form-field">SPF ticket number
             <p>Use the 7–8 digit number from Myntra Partner Portal → Seller Protection Fund, after filing there.</p>
             <input inputMode="numeric" value={actionValue} onChange={(event) => setActionValue(event.target.value)} disabled={saving} title={saving ? "Saving, please wait." : undefined} />
-          </label>}
+          </label>
+          <fieldset className="form-field" disabled={saving} title={saving ? "Saving, please wait." : undefined} style={{ border: 0, padding: 0, margin: 0 }}>
+            <legend>Filed on Myntra on</legend><DateField label="Day the claim was filed on Myntra" value={filedOn} max={data?.refDay} onChange={setFiledOn} />
+          </fieldset></>}
           {action.kind === "note" && <label className="form-field">Operator note<textarea maxLength={2000} value={actionValue} onChange={(event) => setActionValue(event.target.value)} disabled={saving} title={saving ? "Saving, please wait." : undefined} /></label>}
-          {actionError && <div className="form-error" role="alert">{actionError}</div>}
+          {actionError && <div className="form-error" role="alert">{actionError}{confirmable && " Did Myntra give you this ticket for this order? Then save it anyway."}</div>}
           <div className="modal-actions">
+            {confirmable && <button className="btn secondary" disabled={Boolean(actionDisabled)} title={actionDisabled ? disabledReason : undefined} onClick={() => void saveAction(true)}>Myntra gave me this ticket</button>}
             <button className="btn secondary" disabled={saving} title={saving ? "Saving, please wait." : undefined} onClick={() => setAction(null)}>Cancel</button>
             <button className="btn primary" disabled={Boolean(actionDisabled)} title={actionDisabled ? disabledReason : undefined} onClick={() => void saveAction()}>
-              {saving ? "Saving…" : action.kind === "prepare" ? "Save Draft" : action.kind === "ticket" ? "Save SPF ticket" : "Save note"}
+              {saving ? "Saving…" : action.kind === "prepare" ? "Save Draft" : recordsTicket ? "Save SPF ticket" : "Save note"}
             </button>
           </div>
         </div>
       </Modal>}
+      {coverageOpen && <ReturnTrackingCoverage onClose={() => setCoverageOpen(false)} onSaved={() => setRefresh((value) => value + 1)} />}
       {uploadOpen && <Modal wide onClose={() => { if (!uploading) setUploadOpen(false) }}>
         <div className="tracking-upload-modal-content">
           <h3>Upload Returns Report</h3>

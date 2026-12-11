@@ -108,6 +108,8 @@ export function statusesForQueueTab(tab: ClaimQueueTab): string[] {
 
 /** Unfiled claims a supervisor can file by hand: entering the marketplace ticket ID marks them submitted. Not while the
  * bot is filing it (processing), or the marketplace would get the claim twice. */
-export function canEnterManualTicket(status: string): boolean {
+export function canEnterManualTicket(status: string, spf = false): boolean {
+  // A person files an SPF claim again after Reclaim; the desktop files the others.
+  if (spf && status === "reclaim") return true
   return status !== "processing" && CLAIM_QUEUE_TABS[0].statuses.includes(status)
 }

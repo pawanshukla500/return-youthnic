@@ -1,16 +1,23 @@
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
+import express from "express"
 import pg from "pg"
-import { applySchema, connectionSettingsFor } from "../db.js"
+import { applySchema, connectionSettingsFor, getPool } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
 import { scopeFor } from "../access.js"
 import { getClaim, listClaims, updateClaimStatus } from "../claims-service.js"
+import { createOrQueueAutomationJob, resolveManualClaim } from "../claim-automation-service.js"
+import { enrollUntrackedClaims } from "../claim-follow-up-service.js"
 import { addDaysIso, commitTrackingReport, computeSpfAging, fileHash, getReturnTrackingList, getReturnTrackingSummary,
-  getReturnTrackingOrderCounts, parseMyntraReturnsReport, prepareSpfClaimDraft, reconcileScan,
-  setOperatorNote, submitSpfClaim, trackingCsv, spfClaimCsv } from "../return-tracking.js"
+  getReturnTrackingOrderCounts, listPolicyScopes, parseMyntraReturnsReport, prepareSpfClaimDraft, reconcileScan,
+  recordFiledSpfClaim, releaseBenchScan, setOperatorNote, submitSpfClaim, trackingCsv, spfClaimCsv } from "../return-tracking.js"
+
+import { mountReturnTrackingRoutes } from "../return-tracking-routes.js"
 
 const url = process.env.TEST_DATABASE_URL || ""
 const skip = !url || !/test/i.test(new URL(url).pathname) ? "Requires a dedicated TEST_DATABASE_URL" : false
+// The routes reach the database through getPool(), which reads DATABASE_URL on its first call.
+if (!skip) process.env.DATABASE_URL = url
 const run = `SYN-RT-${Date.now()}`
 let pool: pg.Pool
 let vb: number, ej: number, actor: number, courier: number
@@ -60,7 +67,7 @@ before(async () => {
   for (const account of [vb, ej]) await pool.query(`INSERT INTO return_tracking_policy_scopes (marketplace_id,model,warehouse_id)
     VALUES ($1,'PPMP',$2) ON CONFLICT DO NOTHING`, [account, run])
 })
-after(async () => { if (pool) await pool.end() })
+after(async () => { if (pool) { await getPool().end(); await pool.end() } })
 
 test("tracking queue hides delivered records while claim demand includes timely delayed deliveries and drafts only", { skip }, async () => {
   const prefix = "spf-views"
@@ -127,8 +134,12 @@ test("PostgreSQL SPF status agrees with the acceptance boundaries in IST", { ski
     for (const receiptAge of [null, 60, 61, 120, 121]) {
       const receivedAt = receiptAge === null ? null : `${addDaysIso("2026-11-01", receiptAge)}T10:00:00+05:30`
       const ref = addDaysIso("2026-11-01", age)
-      const sql = await pool.query("SELECT return_tracking_spf_status($1,$2,NULL,false,'',false,$3) AS status", ["2026-11-01", receivedAt, ref])
-      assert.equal(sql.rows[0].status, computeSpfAging({ effectiveDate: "2026-11-01", receivedAt }, ref).status)
+      // With a Myntra delivery as well, the earlier of the two is the day the return came back.
+      for (const deliveryAge of [null, 59, 118, 125]) {
+        const deliveredAt = deliveryAge === null ? null : `${addDaysIso("2026-11-01", deliveryAge)}T10:00:00+05:30`
+        const sql = await pool.query("SELECT return_tracking_spf_status($1,$2,$3,false,'',false,$4) AS status", ["2026-11-01", receivedAt, deliveredAt, ref])
+        assert.equal(sql.rows[0].status, computeSpfAging({ effectiveDate: "2026-11-01", receivedAt, deliveredAt }, ref).status, `${age}/${receiptAge}/${deliveryAge}`)
+      }
     }
   }
 })
@@ -163,8 +174,8 @@ test("SPF draft/submit without a receipt is visible in scoped claims and require
   assert.equal((await getClaim(pool, scope(vb), draft.claimId)).receiptScanId, null)
   assert.equal((await listClaims(pool, scope(vb), { search: `${run}-ORDER-claim` })).total, 1)
   assert.equal((await listClaims(pool, scope(ej), { search: `${run}-ORDER-claim` })).total, 0)
-  await assert.rejects(submitSpfClaim(pool, [vb], draft.claimId, "", actor, "2026-12-31"), /ticket number/)
-  await submitSpfClaim(pool, [vb], draft.claimId, "12345678", actor, "2026-12-31")
+  await assert.rejects(submitSpfClaim(pool, [vb], draft.claimId, { ticketNumber: "", filedOn: "2026-12-31" }, actor), /ticket number/)
+  await submitSpfClaim(pool, [vb], draft.claimId, { ticketNumber: "12345678", filedOn: "2026-12-31" }, actor)
   const rs = await scan(vb, `${run}-AWB-claim`, "claim")
   assert.equal((await reconcileScan(pool, ej, rs)).status, "not_found")
   assert.equal((await reconcileScan(pool, vb, rs)).status, "linked")
@@ -234,7 +245,7 @@ test("upload-after-scan, customer forward-only review, draft invalidation and la
   const rs = await scan(vb, `${run}-AWB-late`, "late")
   await reconcileScan(pool, vb, rs)
   assert.equal((await pool.query("SELECT spf_state FROM claims WHERE id=$1", [draft.claimId])).rows[0].spf_state, "invalidated")
-  await assert.rejects(submitSpfClaim(pool, [vb], draft.claimId, "12345678", actor, "2027-01-02"), /invalidated/)
+  await assert.rejects(submitSpfClaim(pool, [vb], draft.claimId, { ticketNumber: "12345679", filedOn: "2027-01-03" }, actor), /could not be claimed on 2027-01-03: Warehouse receipt/)
   assert.equal((await pool.query("SELECT count(*)::int n FROM operator_tasks WHERE task_key=$1", [`late_receipt:${await recordId(vb, "late")}`])).rows[0].n, 1)
 })
 
@@ -292,7 +303,7 @@ test("one draft per order under concurrent preparation; day 121 delivery files b
   const draft = await prepareSpfClaimDraft(pool, [ej], lateId, actor, "2027-03-09")
   await reconcileScan(pool, ej, rs)
   assert.equal((await pool.query("SELECT spf_state FROM claims WHERE id=$1", [draft.claimId])).rows[0].spf_state, "draft")
-  await submitSpfClaim(pool, [ej], draft.claimId, "1234567", actor, "2027-03-09")
+  await submitSpfClaim(pool, [ej], draft.claimId, { ticketNumber: "1234567", filedOn: "2027-03-09" }, actor)
 })
 
 test("unchanged newer exports advance the watermark before an intermediate changed export", { skip }, async () => {
@@ -325,7 +336,9 @@ test("a partial receipt goes to review and the line stays unreceived", { skip },
   await commit(vb, csv("10708", "partial", { quantity: "2" }))
   const rs = await scan(vb, `${run}-AWB-partial`, "partial", "2027-01-02", 1)
   assert.equal((await reconcileScan(pool, vb, rs)).reason, "partial_receipt")
-  assert.equal((await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-partial` })).records[0].firstReceiptAt, null)
+  const row = (await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-partial`, refDay: "2027-01-02" })).records[0]
+  assert.equal(row.firstReceiptAt, null)
+  assert.equal(row.spfStatus, "needs_verification", "part of it is in hand, so it is not claimed as missing")
 })
 
 test("two new RTO dates competing for one old event both go to review", { skip }, async () => {
@@ -484,6 +497,298 @@ test("a return date that arrives after the receipt still raises the late-deliver
   assert.equal(await tasks(), 1)
 })
 
+const who = () => ({ id: actor, name: run, role: "Admin" }) as any
+const all = { all: true } as any
+const one = async (account: number, suffix: string, refDay: string) => (await getReturnTrackingList(pool, [account], { search: `${run}-LINE-${suffix}`, refDay })).records[0]
+const decide = (account: number, model: string, warehouse: string, active: boolean) => pool.query(
+  `INSERT INTO return_tracking_policy_scopes (marketplace_id,model,warehouse_id,active) VALUES ($1,$2,$3,$4)
+   ON CONFLICT (marketplace_id,model,warehouse_id) DO UPDATE SET active=EXCLUDED.active`, [account, model, warehouse, active])
+
+test("claims wait for a coverage decision, and a switched-off warehouse is tracked but never claimed", { skip }, async () => {
+  const warehouse = `${run}-W2`
+  await commit(vb, csv("10708", "cover", { warehouse_id: warehouse }))
+  const filters = { search: `${run}-LINE-cover`, refDay: "2026-12-31" }
+  const counts = async () => { const c = await getReturnTrackingSummary(pool, [vb], filters); return [c.claimDemand, c.claimBlocked, c.needsVerification] }
+  const decision = async () => (await listPolicyScopes(pool, [vb])).find((r) => r.warehouseId === warehouse)!.active
+  assert.deepEqual([await counts(), await decision()], [[0, 1, 1], null])
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, status: "claim_blocked" })).total, 1)
+  assert.deepEqual((await one(vb, "cover", "2026-12-31")).reviewReasons, [`coverage_undecided: PPMP warehouse ${warehouse}`])
+  await decide(vb, "PPMP", warehouse, true)
+  assert.deepEqual([await counts(), await decision()], [[1, 0, 0], true])
+  await decide(vb, "PPMP", warehouse, false)
+  assert.deepEqual([await counts(), await decision()], [[0, 0, 0], false])
+  const off = await one(vb, "cover", "2026-12-31")
+  assert.equal(off.claimsOff, true)
+  assert.match(off.deliveryRemark, /^Tracked only/)
+  await assert.rejects(prepareSpfClaimDraft(pool, [vb], off.id, actor, "2026-12-31"), /switched off/)
+  assert.equal((await listPolicyScopes(pool, [ej])).some((r) => r.marketplaceId === vb), false)
+})
+
+test("an order with any other live claim is not offered again, and the row names that claim", { skip }, async () => {
+  await commit(vb, csv("10708", "other"))
+  const rs = await scan(vb, `${run}-UNRELATED`, "other")
+  const claim = Number((await pool.query(`INSERT INTO claims (marketplace_id,receipt_scan_id,claim_reason,status,created_by) VALUES ($1,$2,'SYN-damaged','ready_for_claim',$3) RETURNING id`, [vb, rs, actor])).rows[0].id)
+  const row = await one(vb, "other", "2026-12-31")
+  assert.deepEqual([row.spfStatus, row.spfClaimDemand, row.otherClaimId], ["eligible_rnr", false, claim])
+  assert.equal((await getReturnTrackingSummary(pool, [vb], { search: `${run}-LINE-other`, refDay: "2026-12-31" })).claimDemand, 0)
+  await assert.rejects(recordFiledSpfClaim(pool, [vb], row.id, { ticketNumber: "12345678", filedOn: "2026-12-31" }, actor), new RegExp(`claim #${claim}`))
+  await pool.query("UPDATE claims SET spf_state='invalidated' WHERE id=$1", [claim])
+  assert.equal((await one(vb, "other", "2026-12-31")).spfClaimDemand, true)
+})
+
+test("a ticket saved on the Claims page marks the return filed, and every filed ticket is followed up", { skip }, async () => {
+  await commit(vb, csv("10708", "page"))
+  const id = await recordId(vb, "page")
+  const { claimId } = await prepareSpfClaimDraft(pool, [vb], id, actor, "2026-12-31")
+  await assert.rejects(resolveManualClaim(pool, who(), all, claimId, { marketplaceClaimId: "SYN-1" }), /7–8 digit/)
+  await resolveManualClaim(pool, who(), all, claimId, { marketplaceClaimId: "23456789" })
+  const row = await one(vb, "page", "2026-12-31")
+  assert.deepEqual([row.spfStatus, row.ticketNumber, row.claimState], ["claim_submitted", "23456789", "submitted"])
+  assert.equal((await pool.query("SELECT claim_ticket_code FROM return_tracking_records WHERE id=$1", [id])).rows[0].claim_ticket_code, "23456789")
+  await assert.rejects(resolveManualClaim(pool, who(), all, claimId, { marketplaceClaimId: "23456780" }), /ticket 23456789/)
+
+  await commit(vb, csv("10708", "followed"))
+  const second = await prepareSpfClaimDraft(pool, [vb], await recordId(vb, "followed"), actor, "2026-12-31")
+  await submitSpfClaim(pool, [vb], second.claimId, { ticketNumber: "34567890", filedOn: "2026-12-31" }, actor)
+  const followUp = async () => (await pool.query("SELECT marketplace_claim_id, is_active FROM claim_automation_follow_ups WHERE claim_id=$1", [second.claimId])).rows
+  assert.deepEqual(await followUp(), [{ marketplace_claim_id: "34567890", is_active: true }])
+  // A claim filed before tickets were followed up is picked up at server start.
+  await pool.query("DELETE FROM claim_automation_follow_ups WHERE claim_id=$1", [second.claimId])
+  await enrollUntrackedClaims(pool)
+  assert.equal((await followUp())[0].marketplace_claim_id, "34567890")
+})
+
+test("a ticket recorded days later is judged by the day the claim was filed", { skip }, async () => {
+  const today = "2027-03-10"
+  await commit(vb, csv("10708", "latebook"))
+  const id = await recordId(vb, "latebook")
+  const { claimId } = await prepareSpfClaimDraft(pool, [vb], id, actor, "2027-01-10")
+  await reconcileScan(pool, vb, await scan(vb, `${run}-AWB-latebook`, "latebook", "2027-01-15"))
+  assert.equal((await one(vb, "latebook", today)).claimState, "invalidated", "the parcel came back before the ticket was recorded")
+  const save = (filedOn: string) => submitSpfClaim(pool, [vb], claimId, { ticketNumber: "45678901", filedOn: filedOn, today }, actor)
+  await assert.rejects(save("2027-03-11"), /future/)
+  await assert.rejects(save("2027-02-30"), /as a date/)
+  await assert.rejects(save("2026-12-30"), /window opened on 2026-12-31/)
+  await assert.rejects(save("2027-01-16"), /could not be claimed on 2027-01-16.*Warehouse receipt/)
+  await save("2027-01-12")
+  const row = await one(vb, "latebook", today)
+  assert.deepEqual([row.spfStatus, row.ticketNumber], ["received_after_filing", "45678901"])
+  assert.equal((await pool.query("SELECT to_char(spf_submitted_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS day FROM claims WHERE id=$1", [claimId])).rows[0].day <= "2027-01-12", true)
+  assert.equal((await pool.query("SELECT count(*)::int n FROM operator_tasks WHERE task_key=$1", [`received_after_filing:${claimId}`])).rows[0].n, 1)
+
+  // Filed from the claim file, with no draft here: saved in one step, also after the window closed, or not at all.
+  await commit(ej, csv("45833", "direct"))
+  const direct = await recordId(ej, "direct")
+  await assert.rejects(recordFiledSpfClaim(pool, [ej], direct, { ticketNumber: "1", filedOn: "2027-02-20", today }, actor), /7–8 digit/)
+  assert.equal((await one(ej, "direct", today)).claimId, null, "no draft is left behind")
+  await assert.rejects(recordFiledSpfClaim(pool, [ej], direct, { ticketNumber: "56789012", filedOn: "2027-03-05", today }, actor), /not SPF-eligible on 2027-03-05/)
+  await recordFiledSpfClaim(pool, [ej], direct, { ticketNumber: "56789012", filedOn: "2027-02-20", today }, actor)
+  assert.deepEqual([(await one(ej, "direct", today)).spfStatus, (await one(ej, "direct", today)).ticketNumber], ["claim_submitted", "56789012"])
+})
+
+test("a parcel the bench could not confirm is not claimed until someone checks it, and the next report keeps that answer", { skip }, async () => {
+  await commit(vb, csv("10708", "bench-fwd"))
+  const id = await recordId(vb, "bench-fwd")
+  await reconcileScan(pool, vb, await scan(vb, `${run}-FWD-bench-fwd`, "bench-fwd", "2026-12-20"))
+  const seen = await one(vb, "bench-fwd", "2026-12-31")
+  assert.deepEqual([seen.spfStatus, seen.reviewReasons], ["needs_verification", ["scanned_at_bench_unconfirmed: 2026-12-20"]])
+  await assert.rejects(prepareSpfClaimDraft(pool, [vb], id, actor, "2026-12-31"), /not SPF-eligible/)
+  assert.equal(await releaseBenchScan(pool, [ej], id, actor), false, "another account's user cannot release it")
+  assert.equal(await releaseBenchScan(pool, [vb], id, actor), true)
+  await commit(vb, csv("10708", "bench-fwd", { status: "SYN-moved" }), "2026-12-05T00:00:00Z")
+  const row = await one(vb, "bench-fwd", "2026-12-31")
+  assert.deepEqual([row.portalStatus, row.spfStatus, row.benchSeenAt], ["SYN-moved", "eligible_rnr", null])
+})
+
+test("a scan by Order ID is a receipt when the chosen lookup row carries the return AWB, never a forward AWB", { skip }, async () => {
+  await commit(ej, `${csv("45833", "typed")}\n${csv("45833", "typed-fwd").split("\n")[1]}`)
+  const typed = async (suffix: string, lookupAwb: string) => {
+    const id = await scan(ej, `${run}-ORDER-${suffix}`, suffix)
+    await pool.query("UPDATE receipt_scans SET matched_tracking_field='order_number', tracking_id_snapshot=$2 WHERE id=$1", [id, lookupAwb])
+    return reconcileScan(pool, ej, id)
+  }
+  assert.equal((await typed("typed", `${run}-AWB-typed`)).status, "linked")
+  assert.equal((await typed("typed-fwd", `${run}-FWD-typed-fwd`)).reason, "forward_awb_on_customer_return")
+})
+
+const benchClaim = async (account: number, suffix: string, status = "ready_for_claim") => Number((await pool.query(
+  "INSERT INTO claims (marketplace_id,receipt_scan_id,claim_reason,status,created_by) VALUES ($1,$2,'SYN-damaged',$3,$4) RETURNING id",
+  [account, await scan(account, `${run}-BENCH-${++seq}`, suffix, "2027-01-15"), status, actor])).rows[0].id)
+const taskFor = async (claimId: number) => Number((await pool.query("SELECT count(*)::int n FROM operator_tasks WHERE task_key=$1", [`received_after_filing:${claimId}`])).rows[0].n)
+
+test("a ticket Myntra really gave can always be saved once the person confirms it", { skip }, async () => {
+  const today = "2027-01-20"
+  const filed = (account: number, id: number, ticketNumber: string, confirmed = false, filedOn = "2027-01-02") =>
+    recordFiledSpfClaim(pool, [account], id, { ticketNumber, filedOn, confirmed, today }, actor)
+  // Filed from the claim file on 2 January; later reports show it was already delivered, or say Delivered without a date.
+  const late = { "fact-lmdo": { lmdo_last_modified_on: "2027-01-01 10:00:00" }, "fact-portal": { status: "Delivered" }, "fact-review": { lmdo_last_modified_on: "SYN-unreadable" } }
+  let ticket = 71000000
+  for (const [suffix, extra] of Object.entries(late)) {
+    await commit(vb, csv("10708", suffix))
+    await commit(vb, csv("10708", suffix, extra), "2027-01-05T06:00:00Z", "2027-01-05")
+    const id = await recordId(vb, suffix)
+    await assert.rejects(filed(vb, id, String(++ticket)), (error: any) => error.status === 409 && error.confirmable === true, suffix)
+    const { claimId } = await filed(vb, id, String(ticket), true)
+    const row = await one(vb, suffix, today)
+    assert.deepEqual([row.claimId, row.claimState, row.ticketNumber], [claimId, "submitted", String(ticket)], suffix)
+    assert.equal(await taskFor(claimId), suffix === "fact-lmdo" ? 1 : 0, suffix)
+    const history = (await pool.query("SELECT reason FROM claim_status_history WHERE claim_id=$1 AND to_status='submitted'", [claimId])).rows
+    assert.match(history[0].reason, /confirmed that Myntra gave this ticket/)
+  }
+  // The parcel then came back damaged and the bench made its own claim: the SPF ticket gets its own claim, not that one.
+  await commit(vb, csv("10708", "fact-bench"))
+  const bench = await benchClaim(vb, "fact-bench")
+  const id = await recordId(vb, "fact-bench")
+  await assert.rejects(filed(vb, id, "71000010"), (error: any) => error.confirmable === true && error.message.includes(`#${bench}`))
+  const own = await filed(vb, id, "71000010", true)
+  assert.notEqual(own.claimId, bench)
+  assert.equal((await pool.query("SELECT status FROM claims WHERE id=$1", [bench])).rows[0].status, "ready_for_claim")
+  // A ticket number belongs to one claim, and confirming does not change that.
+  await commit(vb, csv("10708", "fact-twice"))
+  await assert.rejects(filed(vb, await recordId(vb, "fact-twice"), "71000010", true), new RegExp(`already saved on claim #${own.claimId}`))
+  assert.equal((await one(vb, "fact-twice", "2027-01-02")).claimId, null)
+})
+
+test("a claim is saved as what the return was on the filing day, not as what the draft was prepared for", { skip }, async () => {
+  const today = "2027-03-12"
+  const saved = async (claimId: number) => (await pool.query("SELECT spf_category FROM claims WHERE id=$1", [claimId])).rows[0].spf_category
+  // Filed as undelivered on day 119; the delivery of day 121 was imported before anyone prepared the draft.
+  await commit(ej, csv("45833", "category-1"))
+  await commit(ej, csv("45833", "category-1", { lmdo_last_modified_on: "2027-03-02 10:00:00" }), "2027-03-03T06:00:00Z", "2027-03-03")
+  const first = await prepareSpfClaimDraft(pool, [ej], await recordId(ej, "category-1"), actor, "2027-03-04")
+  assert.equal(await saved(first.claimId), "delayed_rts_rto")
+  await submitSpfClaim(pool, [ej], first.claimId, { ticketNumber: "75000001", filedOn: "2027-02-28", today }, actor)
+  assert.deepEqual([await saved(first.claimId), await taskFor(first.claimId)], ["undelivered_rnr", 1])
+  // Prepared as undelivered, cancelled by the same delivery, then filed as a delayed return.
+  await commit(ej, csv("45833", "category-2"))
+  const second = await prepareSpfClaimDraft(pool, [ej], await recordId(ej, "category-2"), actor, "2027-02-20")
+  await commit(ej, csv("45833", "category-2", { lmdo_last_modified_on: "2027-03-02 10:00:00" }), "2027-03-03T06:00:00Z", "2027-03-03")
+  await submitSpfClaim(pool, [ej], second.claimId, { ticketNumber: "75000002", filedOn: "2027-03-05", today }, actor)
+  assert.deepEqual([await saved(second.claimId), await taskFor(second.claimId)], ["delayed_rts_rto", 0])
+})
+
+test("after Reclaim the new ticket of an SPF claim replaces the rejected one, each time", { skip }, async () => {
+  await commit(vb, csv("10708", "again"))
+  const { claimId } = await prepareSpfClaimDraft(pool, [vb], await recordId(vb, "again"), actor, "2026-12-31")
+  const move = (status: string) => updateClaimStatus(pool, who(), all, claimId, { status, reason: "SYN-move" })
+  await resolveManualClaim(pool, who(), all, claimId, { marketplaceClaimId: "76000001" })
+  for (const ticket of ["76000002", "76000003"]) {
+    await move("rejected")
+    await assert.rejects(resolveManualClaim(pool, who(), all, claimId, { marketplaceClaimId: ticket }), /already submitted with ticket/)
+    await move("reclaim")
+    await resolveManualClaim(pool, who(), all, claimId, { marketplaceClaimId: ticket })
+    const row = await one(vb, "again", "2026-12-31")
+    assert.deepEqual([row.ticketNumber, row.spfStatus], [ticket, "claim_submitted"])
+    assert.equal((await pool.query("SELECT marketplace_claim_id FROM claim_automation_follow_ups WHERE claim_id=$1", [claimId])).rows[0].marketplace_claim_id, ticket)
+  }
+})
+
+test("a rejected bench claim frees its order; a rejected SPF claim keeps it", { skip }, async () => {
+  const order = { order_id: `${run}-ORDER-free-1` }
+  await commit(vb, `${csv("10708", "free-1")}\n${csv("10708", "free-2", order).split("\n")[1]}`)
+  const bench = await benchClaim(vb, "free-1")
+  const offered = async () => { const row = await one(vb, "free-2", "2026-12-31"); return [row.spfClaimDemand, row.otherClaimId] }
+  assert.deepEqual(await offered(), [false, bench])
+  await pool.query("UPDATE claims SET status='rejected' WHERE id=$1", [bench])
+  assert.deepEqual(await offered(), [true, null])
+  const draft = await prepareSpfClaimDraft(pool, [vb], await recordId(vb, "free-2"), actor, "2026-12-31")
+  assert.equal(draft.created, true)
+  await submitSpfClaim(pool, [vb], draft.claimId, { ticketNumber: "77000001", filedOn: "2026-12-31" }, actor)
+  await pool.query("UPDATE claims SET status='rejected' WHERE id=$1", [draft.claimId])
+  await commit(vb, csv("10708", "free-3", order), "2026-12-02T00:00:00Z")
+  assert.equal((await one(vb, "free-3", "2026-12-31")).otherClaimId, draft.claimId)
+  // A claim the first tracking page made on the row itself is named as well, and the row is not offered again.
+  await commit(vb, csv("10708", "free-old"))
+  const old = await recordId(vb, "free-old")
+  const claim = Number((await pool.query("INSERT INTO claims (marketplace_id,return_tracking_id,claim_reason,status,created_by) VALUES ($1,$2,'SYN-old','submitted',$3) RETURNING id", [vb, old, actor])).rows[0].id)
+  await pool.query("UPDATE return_tracking_records SET claim_id=$2 WHERE id=$1", [old, claim])
+  const row = await one(vb, "free-old", "2026-12-31")
+  assert.deepEqual([row.spfClaimDemand, row.otherClaimId], [false, claim])
+})
+
+test("a line missing from a parcel the bench opened is not an undelivered return, also when its report comes later", { skip }, async () => {
+  const pair = (suffix: string) => ({ order_id: `${run}-ORDER-${suffix}-1`, return_id: `${run}-RETURN-${suffix}`, return_tracking_number: `${run}-AWB-${suffix}` })
+  for (const reportFirst of [true, false]) {
+    const suffix = `short-${reportFirst}`
+    const parcel = await scan(vb, `${run}-AWB-${suffix}`, `${suffix}-1`, "2026-12-20")
+    await pool.query(`INSERT INTO receipt_scan_items (receipt_scan_id,line_no,order_item_id,order_line_id,product_sku_source,expected_qty,received_qty,verified)
+      VALUES ($1,2,$2,$2,'unresolved',1,0,true)`, [parcel, `${run}-LINE-${suffix}-2`])
+    const [one1, two] = [csv("10708", `${suffix}-1`, pair(suffix)), csv("10708", `${suffix}-2`, pair(suffix)).split("\n")[1]]
+    if (reportFirst) await commit(vb, `${one1}\n${two}`)
+    else { await commit(vb, one1); await commit(vb, `${one1}\n${two}`, "2026-12-02T00:00:00Z") }
+    assert.ok((await one(vb, `${suffix}-1`, "2026-12-31")).firstReceiptAt)
+    const missing = await one(vb, `${suffix}-2`, "2026-12-31")
+    assert.deepEqual([missing.spfStatus, missing.reviewReasons], ["needs_verification", ["scanned_at_bench_unconfirmed: 2026-12-20"]], suffix)
+  }
+})
+
+test("a tracked order line scanned under an AWB the report does not know waits for a check, in either order", { skip }, async () => {
+  for (const reportFirst of [true, false]) {
+    const suffix = `unknown-${reportFirst}`
+    if (reportFirst) await commit(ej, csv("45833", suffix))
+    const rs = await scan(ej, `${run}-OLD-${suffix}`, suffix, "2026-12-20")
+    if (reportFirst) assert.equal((await reconcileScan(pool, ej, rs)).reason, "order_line_under_unknown_awb")
+    else { await reconcileScan(pool, ej, rs); await commit(ej, csv("45833", suffix)) }
+    const row = await one(ej, suffix, "2026-12-31")
+    assert.deepEqual([row.spfStatus, row.firstReceiptAt], ["needs_verification", null], suffix)
+  }
+})
+
+test("coverage is an administrator's, keeps its note when switched, and a refused ticket says it can be confirmed", { skip }, async () => {
+  const app = express()
+  app.use(express.json())
+  let role = "Scanner"
+  mountReturnTrackingRoutes(app, ((req: any, _res: any, next: any) => { req.user = { id: actor, name: run, role, scope: { all: false, marketplaceIds: [vb] } }; next() }) as any)
+  const server = app.listen(0)
+  const call = async (path: string, body?: unknown) => {
+    const res = await fetch(`http://127.0.0.1:${(server.address() as any).port}/api/returns/tracking${path}`, { method: body ? "POST" : "GET", headers: { "Content-Type": "application/json" }, body: body ? JSON.stringify(body) : undefined })
+    return { status: res.status, body: await res.json() as any }
+  }
+  try {
+    const pair = { marketplaceId: vb, model: "PPMP", warehouseId: `${run}-ROUTE` }
+    assert.equal((await call("/policy-scopes", pair)).status, 403)
+    role = "Admin"
+    assert.equal((await call("/policy-scopes", { ...pair, note: "SYN-approved", receivingSite: "SYN-site" })).status, 200)
+    assert.equal((await call("/policy-scopes", { ...pair, active: false })).status, 200)
+    assert.equal((await call("/policy-scopes", { ...pair, marketplaceId: ej })).status, 403)
+    assert.deepEqual((await pool.query("SELECT active, note, receiving_site FROM return_tracking_policy_scopes WHERE warehouse_id=$1", [pair.warehouseId])).rows, [{ active: false, note: "SYN-approved", receiving_site: "SYN-site" }])
+    await commit(vb, csv("10708", "route", { return_created_date: "2026-12-01" }))
+    const filed = { trackingRecordId: await recordId(vb, "route"), ticketNumber: "78000001" }
+    const refused = await call("/claim", filed)
+    assert.deepEqual([refused.status, refused.body.confirmable], [409, true])
+    assert.equal((await call("/claim", { ...filed, confirmed: true })).status, 200)
+  } finally { server.close() }
+})
+
+test("the desktop never files an undelivered-return claim, nor a second claim for an order already claimed that way", { skip }, async () => {
+  const before = process.env.CLAIM_AUTOMATION_MARKETPLACES
+  process.env.CLAIM_AUTOMATION_MARKETPLACES = "myntra vb"
+  try {
+    await commit(vb, csv("10708", "dup"))
+    const draft = await prepareSpfClaimDraft(pool, [vb], await recordId(vb, "dup"), actor, "2026-12-31")
+    assert.equal(await createOrQueueAutomationJob(pool, draft.claimId), null)
+    await submitSpfClaim(pool, [vb], draft.claimId, { ticketNumber: "67890123", filedOn: "2026-12-31" }, actor)
+    const rs = await scan(vb, `${run}-DUP-PARCEL`, "dup")
+    const bench = Number((await pool.query(`INSERT INTO claims (marketplace_id,receipt_scan_id,claim_reason,status,created_by) VALUES ($1,$2,'SYN-damaged','ready_for_claim',$3) RETURNING id`, [vb, rs, actor])).rows[0].id)
+    assert.equal(await createOrQueueAutomationJob(pool, bench), null)
+    const after = (await pool.query("SELECT status, remarks FROM claims WHERE id=$1", [bench])).rows[0]
+    assert.equal(after.status, "manual_action_required")
+    assert.match(after.remarks, /existing ticket 67890123/)
+  } finally {
+    if (before === undefined) delete process.env.CLAIM_AUTOMATION_MARKETPLACES
+    else process.env.CLAIM_AUTOMATION_MARKETPLACES = before
+  }
+})
+
+test("the list says how old each account's Myntra report is, and the claim file names the report it relies on", { skip }, async () => {
+  await commit(vb, csv("10708", "dated"), "2026-12-20T06:00:00Z", "2026-12-20")
+  const list = await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-dated`, refDay: "2026-12-31" })
+  assert.deepEqual(list.reports.map((r) => r.marketplaceId), [vb])
+  assert.ok(list.reports[0].reportAt! >= "2026-12-20T06:00:00.000Z")
+  assert.equal(list.records[0].portalSnapshotAt, "2026-12-20T06:00:00.000Z")
+  assert.match(spfClaimCsv(list.records), /recorded as of day 60 \(Myntra report of 2026-12-20\)/)
+})
+
 test("an 8238-line single-account import commits in one transaction", { skip }, async () => {
   const lines = [csv("10708", "bulk-0").split("\n")[0]]
   for (let i = 0; i < 8238; i++) lines.push(csv("10708", `bulk-${i}`).split("\n")[1])
@@ -491,4 +796,9 @@ test("an 8238-line single-account import commits in one transaction", { skip }, 
   const result = await commit(vb, lines.join("\n"))
   assert.equal(result.counts.inserted, 8238)
   assert.ok(Date.now() - started < 60_000, `import took ${Date.now() - started} ms`)
+  // The page opens on claim demand: one lookup per order, never one per line.
+  await pool.query("ANALYZE return_tracking_records")
+  const opened = Date.now()
+  await getReturnTrackingList(pool, [vb], { refDay: "2026-12-31", status: "claimable" })
+  assert.ok(Date.now() - opened < 3_000, `claim demand took ${Date.now() - opened} ms`)
 })

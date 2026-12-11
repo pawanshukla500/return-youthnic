@@ -1251,8 +1251,9 @@ export async function updateClaimStatus(
     const currentStatus = String(result.rows[0].status)
     if (currentStatus === input.status) throw new ServiceError(400, `The claim is already ${input.status}.`)
     if (!isValidStatus(currentStatus)) throw new ServiceError(409, "The claim has an unsupported current status.")
-    const spfDraft = result.rows[0].spf_state === "draft"
-    if (spfDraft && ["processing", "submitted", "under_review", "approved", "reconciled", "paid", "reclaim"].includes(input.status)) {
+    // An invalidated draft has no ticket either. A filed one carries on like any other claim.
+    const spfUnfiled = ["draft", "invalidated"].includes(String(result.rows[0].spf_state))
+    if (spfUnfiled && ["processing", "submitted", "under_review", "approved", "reconciled", "paid", "reclaim"].includes(input.status)) {
       throw new ServiceError(409, "Record the SPF ticket in Return Tracking to submit this claim.")
     }
     const transitionError = claimTransitionError(currentStatus, input.status)

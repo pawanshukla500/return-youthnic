@@ -26,6 +26,7 @@ import {
   prepareMeeshoClaim,
 } from "./meesho-claims.js"
 import { loadPartialReturn, type PartialReturn } from "./partial-return.js"
+import { claimWithTicket, isMyntraTicket, lockOrder, MYNTRA_TICKET_ERROR, saveSpfTicket } from "./return-tracking.js"
 import { OBD_ISSUE_FAMILIES } from "./register-rules.js"
 
 // AES-256-GCM encryption for marketplace portal credentials. Production must provide a unique key; there is no
@@ -564,12 +565,14 @@ export async function createOrQueueAutomationJob(
   options: { browserMode?: string; requeueReopened?: boolean } = {},
 ): Promise<number | null> {
   const marketplace = await db.query(
-    `SELECT m.name, c.status
+    `SELECT m.name, c.status, c.spf_order_id
      FROM claims c
      JOIN marketplaces m ON m.id = c.marketplace_id
      WHERE c.id = $1`,
     [claimId],
   )
+  // A claim for a return that never arrived (Return tracking) is filed by a person: the desktop files bench claims only.
+  if (marketplace.rows[0]?.spf_order_id) return null
   if (!automationMarketplaces().includes(String(marketplace.rows[0]?.name || "").trim().toLowerCase())) {
     return null
   }
@@ -620,6 +623,14 @@ export async function createOrQueueAutomationJob(
              AND UPPER(BTRIM(other_er.order_number)) = UPPER(BTRIM(er.order_number))
            )
          )
+       UNION ALL
+       SELECT spf.spf_ticket_number
+       FROM claims c
+       JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
+       JOIN expected_returns er ON er.id = rs.expected_return_id
+       JOIN claims spf ON spf.marketplace_id = c.marketplace_id AND spf.id <> c.id AND spf.spf_state = 'submitted' AND spf.status <> 'rejected'
+         AND UPPER(BTRIM(spf.spf_order_id)) = UPPER(BTRIM(er.order_number))
+       WHERE c.id = $1 AND c.status <> 'reclaim' AND BTRIM(er.order_number) <> ''
        LIMIT 1`,
       [claimId],
     )
@@ -905,6 +916,11 @@ export async function pollNextAutomationJob(
                  AND UPPER(BTRIM(other_er.order_number)) = UPPER(BTRIM($4::text))
                )
              )
+           UNION ALL
+           SELECT spf.spf_ticket_number
+           FROM claims spf
+           WHERE spf.marketplace_id = $1 AND spf.id <> $2 AND spf.spf_state = 'submitted' AND spf.status <> 'rejected'
+             AND BTRIM($4::text) <> '' AND UPPER(BTRIM(spf.spf_order_id)) = UPPER(BTRIM($4::text))
            LIMIT 1`,
           [
             Number(candidate.marketplace_id || 0),
@@ -1940,8 +1956,11 @@ export async function resolveManualClaim(
     await client.query("BEGIN")
     const claimParams: unknown[] = [claimId]
     const claimScope = accountCondition(scope, "c.marketplace_id", claimParams)
+    // An SPF claim takes the order lock before its row, the order Return tracking takes them in.
+    const spf = await client.query(`SELECT c.marketplace_id, c.spf_order_id FROM claims c WHERE c.id = $1 AND c.spf_order_id <> '' AND ${claimScope}`, claimParams)
+    if (spf.rows[0]) await lockOrder(client, Number(spf.rows[0].marketplace_id), String(spf.rows[0].spf_order_id))
     const claimRes = await client.query(
-      `SELECT c.id, c.marketplace_id, c.status, c.receipt_scan_id, c.claim_reason,
+      `SELECT c.id, c.marketplace_id, c.status, c.receipt_scan_id, c.claim_reason, c.spf_state, c.spf_order_id, c.spf_ticket_number,
               c.marketplace_issue_code, c.marketplace_issue_label, COALESCE(m.name, '') AS marketplace
        FROM claims c
        LEFT JOIN marketplaces m ON m.id = c.marketplace_id
@@ -1957,6 +1976,19 @@ export async function resolveManualClaim(
     const claimStatus = String(claim.status || "")
     if (["approved", "reconciled", "paid"].includes(claimStatus)) {
       throw new ServiceError(409, `Claim already has settled outcome ${claimStatus}.`)
+    }
+    if (claim.spf_order_id) {
+      if (!isMyntraTicket(ticket)) throw new ServiceError(400, MYNTRA_TICKET_ERROR)
+      if (claim.spf_state === "submitted" && claim.spf_ticket_number !== ticket && claimStatus !== "reclaim") {
+        throw new ServiceError(409, `Claim already submitted with ticket ${claim.spf_ticket_number}.`)
+      }
+      const owner = await claimWithTicket(client, marketplaceId, ticket, claimId)
+      if (owner) throw new ServiceError(409, `Ticket ${ticket} is already saved on claim #${owner}. Check the number.`)
+      const other = await client.query(
+        `SELECT id FROM claims WHERE marketplace_id = $1 AND spf_order_id = $2 AND spf_state IN ('draft', 'submitted') AND id <> $3 LIMIT 1`,
+        [marketplaceId, claim.spf_order_id, claimId],
+      )
+      if (other.rows[0]) throw new ServiceError(409, `This order already has claim #${other.rows[0].id}. Save the ticket there.`)
     }
 
     const jobRes = await client.query(
@@ -1983,7 +2015,9 @@ export async function resolveManualClaim(
         await client.query("ROLLBACK")
         return { claimId, marketplaceId, marketplaceClaimId: ticket }
       }
-      if (String(jobRes.rows[0].stage) === "completed" && prevTicket && prevTicket !== ticket) {
+      // The desktop never files an SPF claim again, so after Reclaim the person's new ticket replaces the old one here.
+      const spfReclaim = Boolean(claim.spf_order_id) && claimStatus === "reclaim"
+      if (String(jobRes.rows[0].stage) === "completed" && prevTicket && prevTicket !== ticket && !spfReclaim) {
         throw new ServiceError(409, `Claim already completed with ticket ${prevTicket}.`)
       }
       await client.query(
@@ -2027,6 +2061,7 @@ export async function resolveManualClaim(
        WHERE id = $1`,
       [claimId, ticket],
     )
+    if (claim.spf_order_id) await saveSpfTicket(client, marketplaceId, claimId, ticket, actor.id)
     await client.query(
       `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
        VALUES ($1, 'claim.manual_resolve', 'claim', $2, $3::jsonb)`,

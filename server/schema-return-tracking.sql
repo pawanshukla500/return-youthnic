@@ -193,6 +193,9 @@ CREATE TABLE IF NOT EXISTS return_tracking_intake_reviews (
   resolved_at timestamptz
 );
 
+-- Candidates a person checked and ruled out. Kept apart from candidate_ids, which every later report writes again.
+ALTER TABLE return_tracking_intake_reviews ADD COLUMN IF NOT EXISTS released_ids integer[] NOT NULL DEFAULT '{}';
+
 -- Which account/model/warehouse combinations return parcels to our bench and use the SPF policy. Admin-managed,
 -- switched off rather than deleted. Anything not listed stays in review.
 CREATE TABLE IF NOT EXISTS return_tracking_policy_scopes (
@@ -228,21 +231,21 @@ CREATE UNIQUE INDEX IF NOT EXISTS operator_tasks_task_key_uidx ON operator_tasks
 
 -- SPF v5.1 status, in IST calendar days with the creation (or delivery) date as day 0. Single source for list,
 -- counters, export and draft validation; server/return-tracking.ts computeSpfAging mirrors it and a DB test
--- compares the two.
+-- compares the two. A return came back on the earlier of Myntra's delivery and the bench receipt (LEAST skips NULLs).
 CREATE OR REPLACE FUNCTION return_tracking_spf_status(
   effective date, received_at timestamptz, delivered_at timestamptz, portal_delivered boolean,
   spf_state text, blocked boolean, ref date
 ) RETURNS text LANGUAGE sql IMMUTABLE AS $fn$
   SELECT CASE
-    WHEN spf_state = 'submitted' AND COALESCE(delivered_at, received_at) IS NOT NULL THEN 'received_after_filing'
+    WHEN spf_state = 'submitted' AND LEAST(delivered_at, received_at) IS NOT NULL THEN 'received_after_filing'
     WHEN spf_state = 'submitted' THEN 'claim_submitted'
-    WHEN COALESCE(delivered_at, received_at) IS NOT NULL AND effective IS NOT NULL THEN
+    WHEN LEAST(delivered_at, received_at) IS NOT NULL AND effective IS NOT NULL THEN
       CASE
-        WHEN (COALESCE(delivered_at, received_at) AT TIME ZONE 'Asia/Kolkata')::date - effective > 120 THEN
+        WHEN (LEAST(delivered_at, received_at) AT TIME ZONE 'Asia/Kolkata')::date - effective > 120 THEN
           CASE WHEN blocked THEN 'needs_verification'
-               WHEN ref <= (COALESCE(delivered_at, received_at) AT TIME ZONE 'Asia/Kolkata')::date + 7
+               WHEN ref <= (LEAST(delivered_at, received_at) AT TIME ZONE 'Asia/Kolkata')::date + 7
                THEN 'delayed_rts_eligible' ELSE 'delayed_rts_expired' END
-        WHEN (COALESCE(delivered_at, received_at) AT TIME ZONE 'Asia/Kolkata')::date - effective >= 61 THEN 'received_late'
+        WHEN (LEAST(delivered_at, received_at) AT TIME ZONE 'Asia/Kolkata')::date - effective >= 61 THEN 'received_late'
         ELSE 'received'
       END
     WHEN effective IS NULL OR blocked OR effective > ref THEN 'needs_verification'

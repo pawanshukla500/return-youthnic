@@ -1222,6 +1222,20 @@ export type ReturnTrackingItem = {
   claimId: number | null
   claimState: "" | "draft" | "submitted" | "invalidated"
   ticketNumber: string
+  claimsOff: boolean
+  benchSeenAt: string | null
+  portalSnapshotAt: string | null
+  otherClaimId: number | null
+}
+
+export type ReturnTrackingScope = {
+  marketplaceId: number
+  marketplace: string
+  model: string
+  warehouseId: string
+  lines: number
+  open: number
+  active: boolean | null
 }
 
 export type ReturnTrackingOrderCount = {
@@ -1254,6 +1268,7 @@ export type ReturnTrackingResponse = {
   page: number
   limit: number
   refDay: string
+  reports: { marketplaceId: number; marketplaceName: string; reportAt: string | null }[]
   summary: ReturnTrackingSummary
 }
 
@@ -1297,7 +1312,7 @@ export type ReturnTrackingImportResult = {
   counts: {
     inserted: number; updated: number; unchanged: number; olderSnapshot: number
     snapshotConflict: number; duplicate: number; review: number; quarantine: number
-    outsideRange: number; matchedScans: number
+    outsideRange: number; matchedScans: number; failedScans?: number
   }
 }
 

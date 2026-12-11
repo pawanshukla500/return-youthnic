@@ -252,6 +252,20 @@ test("db: two workers racing for one job — the second gets nothing", { skip: s
   assert.equal(Number(row.agent_id), agent1, "the lease stays with the first worker")
 })
 
+test("db: a bench claim is not leased once its order was claimed as undelivered under SPF", { skip: skip || false }, async () => {
+  const claimId = await makeClaim("SPFDUP")
+  const jobId = await makeJob(claimId, await makeCredential("SPFDUP", true), "queued")
+  await pool.query(
+    `INSERT INTO claims (marketplace_id, claim_reason, created_by, status, spf_state, spf_order_id, spf_ticket_number)
+     VALUES ($1, 'SYN undelivered', $2, 'submitted', 'submitted', $3, '12345678')`,
+    [meeshoId, supervisor.id, `SYN-${run}-SPFDUP-ORD`],
+  )
+  assert.notEqual((await pollNextAutomationJob(pool, agentUuid1, scope))?.jobId, jobId)
+  const job = (await pool.query("SELECT stage, failure_reason FROM claim_automation_jobs WHERE id = $1", [jobId])).rows[0]
+  assert.equal(job.stage, "manual_intervention_required")
+  assert.match(job.failure_reason, /already filed with Ticket ID 12345678/)
+})
+
 test("db: an expired lease cannot complete; the next poll parks the job", { skip: skip || false }, async () => {
   const claimId = await makeClaim("EXPIRE")
   const credId = await makeCredential("EXPIRE-APPR", true)
