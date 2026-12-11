@@ -97,7 +97,7 @@ describe("Return tracking", () => {
     fireEvent.change(screen.getByLabelText("Search returns"), { target: { value: "SYN-LINE" } })
     fireEvent.click(screen.getByRole("button", { name: "Search" }))
     await waitFor(() => assert.ok(calls.some((call) => call.path.endsWith("/tracking") && call.query.get("search") === "SYN-LINE")))
-    fireEvent.click(screen.getByRole("button", { name: /Actively eligible 0/ }))
+    fireEvent.click(await screen.findByRole("button", { name: /Actively eligible 0/ }))
     fireEvent.click(screen.getByText("Return volume by type, day and month (all statuses)"))
     fireEvent.click(screen.getByRole("button", { name: "Monthly" }))
     await waitFor(() => assert.ok(calls.some((call) => call.path.endsWith("/order-counts") && call.query.get("groupBy") === "month" && call.query.get("status") === "eligible")))
