@@ -356,6 +356,28 @@ test("db: an auto-submit account completes from a live prepare lease", { skip: s
   assert.equal(String(row.marketplace_claim_id), ticket)
 })
 
+test("db: retrying a prepared claim prepares it again instead of leaving it behind its own approval", { skip: skip || false }, async () => {
+  const claimId = await makeClaim("REPREPARE")
+  const credId = await makeCredential("REPREPARE-APPR", true)
+  const jobId = await makeJob(claimId, credId, "queued")
+  assert.equal((await pollNextAutomationJob(pool, agentUuid1, scope))?.jobId, jobId)
+  await updateJobProgress(pool, jobId, { stage: "prepared", checkpoint: "prepared_for_approval", logMessage: "SYN-prepared" }, agent1)
+  assert.equal((await claimRow(claimId)).status, "waiting_for_approval")
+
+  await retryAutomationJob(pool, supervisor, scope, jobId)
+  assert.deepEqual((await statusHistory(claimId)).at(-1), { from_status: "waiting_for_approval", to_status: "ready_for_claim", reason: "Job retried by operator" })
+  const leased = await pollNextAutomationJob(pool, agentUuid1, scope)
+  assert.equal(leased?.jobId, jobId)
+  assert.equal(leased?.stage, "downloading_media", "prepared again, never submitted: the approval is still a person's")
+
+  // A claim reopened with a new job: retrying the old one would take the claim from under the new job's approval.
+  await updateJobProgress(pool, jobId, { stage: "prepared", logMessage: "SYN-prepared" }, agent1)
+  const newer = await makeJob(claimId, credId, "prepared")
+  assert.equal(await errCode(retryAutomationJob(pool, supervisor, scope, jobId)), 409)
+  assert.equal((await claimRow(claimId)).status, "waiting_for_approval", "the refused retry changes nothing")
+  assert.notEqual(newer, jobId)
+})
+
 test("db: retry cannot re-arm a submitting job", { skip: skip || false }, async () => {
   const claimId = await makeClaim("RETRY")
   const credId = await makeCredential("RETRY-APPR", true)

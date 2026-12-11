@@ -141,7 +141,7 @@ Sign-in and mutating routes are login- and IP-rate-limited (`server/rate-limit.t
 | GET | `/api/automation/jobs` | Yes | Automation jobs in the user's account scope (dashboard queue), each with `claimStatus` and `leaseExpiresAt`. `?claimId=` returns only that claim's jobs; `search` matches order, AWB, title and ticket ID, never the claim id. |
 | GET | `/api/automation/jobs/:id/media/:mediaId` | Agent key | Streams one evidence file of a job this agent leased; the file must belong to the job's claim. |
 | POST | `/api/automation/jobs/:id/approve` | Supervisor/Admin | Approves a prepared job for submission (records the submitting authorization) and gives it fresh attempts. |
-| POST | `/api/automation/jobs/:id/retry` | Supervisor/Admin | Re-queues a failed or parked job within its attempt budget. |
+| POST | `/api/automation/jobs/:id/retry` | Supervisor/Admin | Re-queues a failed, parked or prepared job with fresh attempts, and makes its claim ready again; a prepared claim is prepared again and still needs approval. 409 when the claim was already filed, the job is submitting or completed, or the claim has a newer job. |
 | POST | `/api/automation/jobs/:id/manual-resolve` | Supervisor/Admin | Operator override path, separate from automatic submission. |
 | GET | `/api/automation/credentials` | Yes | Marketplace credentials for the user's accounts (usernames masked). |
 | GET | `/api/automation/portal-login-secret` | Admin | Decrypts one stored portal login (`?account=`) for the setup flow and for the desktop's Show saved login dialog (engine `GET /api/portal-logins/secret`, which calls it with the operator's own sign-in). 404 when none is saved. |

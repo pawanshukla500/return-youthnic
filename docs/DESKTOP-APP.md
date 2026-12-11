@@ -636,6 +636,11 @@ Full server setup, health checks, systemd and Docker are in
 - **1.3.70 – 1.3.71** — Myntra's Confirm Submission box is pressed once, and a
   Partial Return carries its Disputed Amount.
 - **1.3.72** — Myntra's claim box is typed again when it empties itself.
+- **1.3.74** — a claim Meesho refuses under its packaging policy is Rejected with
+  Meesho's words.
+- **1.3.76** — a panel waiting for an approval takes work again as soon as that
+  claim is retried, edited or filed by hand. Before, every queued claim on it was
+  skipped until **Rejoin rotation** or an app restart.
 
 ## 11. Honestly not yet done
 
