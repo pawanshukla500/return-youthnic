@@ -392,7 +392,8 @@ test("a newer report is never lost: unknown stored time, and the same file uploa
   // A report without a time is as new as its upload at most, so one dated before that upload is not known to be newer.
   assert.equal((await commit(vb, csv("10708", "notime", { status: "SYN-older" }), "2026-12-01T00:00:00Z")).counts.snapshotConflict, 1)
   assert.equal((await status("notime")).portal_status, "In Transit")
-  await pool.query("UPDATE upload_batches SET created_at='2026-12-01T12:00:00Z' WHERE id=ANY($1::int[])", [[first.batchId, first.batchId + 1]])
+  // The refused report does not move that moment, so the next report is still compared with the one whose content is stored.
+  await pool.query("UPDATE upload_batches SET created_at='2026-12-01T12:00:00Z' WHERE id=$1", [first.batchId])
   assert.equal((await commit(vb, csv("10708", "notime", { status: "SYN-newer" }), "2026-12-02T00:00:00Z")).counts.updated, 1)
   assert.deepEqual(await status("notime"), { portal_status: "SYN-newer", conflict: false })
 
@@ -423,6 +424,37 @@ test("the same file with its real export time applies an RTO date correction; a 
   assert.deepEqual(await date(), ["2026-11-20"])
   assert.equal((await upload("2026-12-09T12:30:00Z")).counts.updated, 1)
   assert.deepEqual(await date(), ["2026-11-25"])
+})
+
+test("a time read from the deliveries, or a date without its time, is only the earliest a report can be", { skip }, async () => {
+  const lmdo = { lmdo_last_modified_on: "2026-11-09 20:00:00" }
+  const status = async (suffix: string) => (await pool.query("SELECT portal_status AS status, portal_snapshot_conflict AS conflict FROM return_tracking_records WHERE order_line_id=$1", [`${run}-LINE-${suffix}`])).rows[0]
+  for (const [suffix, exportAt] of [["bound-lmdo", ""], ["bound-date", "2026-12-03"]] as const) {
+    // The evening report is stored first, without its download time.
+    const evening = await commit(vb, csv("10708", suffix, { ...lmdo, status: "SYN-evening" }), exportAt)
+    await pool.query("UPDATE upload_batches SET created_at='2026-12-03T13:00:00Z' WHERE id=$1", [evening.batchId])
+    const morning = await commit(vb, csv("10708", suffix, { ...lmdo, status: "SYN-morning" }), "2026-12-03T03:30:00Z")
+    assert.equal(morning.counts.snapshotConflict, 1, suffix)
+    assert.deepEqual(await status(suffix), { status: "SYN-evening", conflict: true })
+    assert.equal((await commit(vb, csv("10708", suffix, { ...lmdo, status: "SYN-next" }), "2026-12-04T03:30:00Z")).counts.updated, 1)
+    assert.deepEqual(await status(suffix), { status: "SYN-next", conflict: false })
+  }
+  // A refused newer report goes in once the stored one is given its own time, with the same time typed as before.
+  const stored = csv("10708", "bound-order")
+  const late = csv("10708", "bound-order", { status: "SYN-late" })
+  await commit(vb, stored, "")
+  const refused = (exportAt: string, content: string) => commitTrackingReport(pool, { marketplaceId: vb, filename: `${run}-order.csv`, fileHash: fileHash(content),
+    parsed: parseMyntraReturnsReport(content, { exportAt }), userId: actor })
+  assert.equal((await refused("2026-12-04T04:30:00Z", late)).counts.snapshotConflict, 1)
+  assert.equal((await refused("2026-12-03T04:30:00Z", stored)).counts.unchanged, 1)
+  assert.equal((await refused("2026-12-04T04:30:00Z", late)).counts.updated, 1)
+  assert.deepEqual(await status("bound-order"), { status: "SYN-late", conflict: false })
+  // The same file again with its real time records that time, so an older report is then known to be older.
+  const same = csv("10708", "bound-dated")
+  await commit(vb, same, "")
+  assert.equal((await commit(vb, same, "2026-12-03T04:30:00Z")).counts.unchanged, 1)
+  assert.equal((await commit(vb, csv("10708", "bound-dated", { status: "SYN-older" }), "2026-12-01T04:30:00Z")).counts.olderSnapshot, 1)
+  assert.deepEqual(await status("bound-dated"), { status: "In Transit", conflict: false })
 })
 
 test("every import links the account's scans that an interrupted one left out", { skip }, async () => {

@@ -423,7 +423,8 @@ export type ParsedTrackingReport = {
   reportFrom: string | null
   reportTo: string | null
   exportAt: string | null
-  exportPrecision: "supplied" | "inferred_from_lmdo" | "unknown"
+  /** supplied: the download time. at_least: a date without its time, so the report is from then or later. */
+  exportPrecision: "supplied" | "at_least" | "inferred_from_lmdo" | "unknown"
   counts: Record<TrackingRowStatus, number> & { total: number; customerReturns: number; courierReturns: number }
 }
 
@@ -535,7 +536,9 @@ export function parseMyntraReturnsReport(
     const parsedLmdo = parsePortalTimestamp(lmdoRaw, dateOpts)
     // A future LMDO cannot be a delivery; the raw value stays in upload history.
     const lmdo = parsedLmdo && toIstDay(parsedLmdo)! > refDay ? null : parsedLmdo
-    if (lmdoRaw && !parsedLmdo) review.push("invalid_lmdo_timestamp")
+    if (lmdoRaw && !parsedLmdo) {
+      review.push(parsePortalDate(lmdoRaw, dateOpts).status === "ambiguous" ? `ambiguous_date: lmdo_last_modified_on "${lmdoRaw}"` : "invalid_lmdo_timestamp")
+    }
     if (parsedLmdo && !lmdo) review.push(`future_lmdo_timestamp: ${lmdoRaw}`)
     if (lmdo && (!maxLmdo || lmdo > maxLmdo)) maxLmdo = lmdo
     const record: TrackingRecordInput = {
@@ -598,12 +601,14 @@ export function parseMyntraReturnsReport(
   if (unread) fatal.push(`Some dates can be read two ways (${unread.replace("ambiguous_date: ", "")}). If this report writes the month first, tick "Source profile confirmed as M/D/YYYY" and preview again.`)
   const dates = rows.map((r) => r.record?.effectiveReturnDate).filter((d): d is string => Boolean(d)).sort()
   const typed = opts.exportAt ? parsePortalTimestamp(opts.exportAt) : null
+  if (opts.exportAt && !typed) fatal.push("The export time could not be read. Enter the date, and the time if you know it, when the report was downloaded from Myntra.")
   // A time that has not happened yet would make every later report look older than this one.
   if (typed && Date.parse(typed) > (opts.refDay ? Date.parse(`${addDaysIso(opts.refDay, 1)}T00:00:00+05:30`) : Date.now())) {
     fatal.push("The export time is in the future. Enter when the report was downloaded from Myntra.")
   }
   // A report is never older than the newest delivery in it: a date typed without its time reads as midnight.
   const supplied = typed && maxLmdo && maxLmdo > typed ? maxLmdo : typed
+  const exact = supplied === typed && !ISO_DAY.test(String(opts.exportAt).trim())
   return {
     fatal,
     headerMap,
@@ -613,7 +618,7 @@ export function parseMyntraReturnsReport(
     reportFrom: dates[0] || null,
     reportTo: dates[dates.length - 1] || null,
     exportAt: supplied || maxLmdo,
-    exportPrecision: supplied ? "supplied" : maxLmdo ? "inferred_from_lmdo" : "unknown",
+    exportPrecision: supplied ? (exact ? "supplied" : "at_least") : maxLmdo ? "inferred_from_lmdo" : "unknown",
     counts,
   }
 }
@@ -659,15 +664,30 @@ export async function commitTrackingReport(pool: pg.Pool, input: CommitInput): P
   return { ...saved, idempotent: false, counts }
 }
 
+type StoredReport = { at: number | null; precision: string; savedAt: number | null }
+type ReportTime = { at: number | null; precision: string }
+
 /**
- * Whether a report exported at `exportMs` is newer than what a row stores. A row whose own report time was never known is
- * at most as new as the upload that brought it. Equal or unknown times are never guessed.
+ * Whether a report is newer than the one a row's content came from. Only a typed download time is exact. Every other one
+ * is the earliest it can be, so that content may be as new as its upload: a report must be later than that to win. Two
+ * times both read from LMDO values are compared as they are. Equal or unknown order is never guessed.
  */
-function reportOrder(stored: { at: number | null; savedAt: number | null }, exportMs: number | null): "newer" | "older" | "unknown" {
-  const storedMs = stored.at ?? stored.savedAt
-  if (exportMs === null) return "unknown"
-  if (storedMs === null || exportMs > storedMs) return "newer"
-  return stored.at !== null && exportMs < stored.at ? "older" : "unknown"
+function reportOrder(stored: StoredReport, report: ReportTime): "newer" | "older" | "unknown" {
+  if (report.at === null) return "unknown"
+  const comparable = stored.precision === "supplied" || (stored.precision === "inferred_from_lmdo" && report.precision === "inferred_from_lmdo")
+  const latest = comparable && stored.at !== null ? stored.at : stored.savedAt ?? stored.at
+  if (latest === null || report.at > latest) return "newer"
+  return stored.at !== null && report.at < stored.at ? "older" : "unknown"
+}
+
+/** What one line of a report does to the row it describes. */
+function rowStep(was: (StoredReport & { hash: string }) | undefined, hash: string, report: ReportTime) {
+  if (!was) return "insert"
+  const order = reportOrder(was, report)
+  if (was.hash !== hash) return order === "newer" ? "apply" : order === "older" ? "keep" : "conflict"
+  if (order === "newer") return "confirm"
+  // The same content, now with its exact time.
+  return order === "unknown" && report.precision === "supplied" && was.precision !== "supplied" ? "dated" : "same"
 }
 
 async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResult> {
@@ -679,14 +699,16 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`return-tracking-upload:${marketplaceId}`])
     // One exclusive account lock excludes drafts, submits and receipts (they take it shared) without one lock per order.
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`myntra-claim-acct:${marketplaceId}`])
-    // The same file, read the same way and with the same export time, says nothing new.
+    // The same file, read the same way and with the same export time, says nothing new, unless lines of it were refused
+    // because the stored report's time was not known: that time may have been given since.
     const headerMap = JSON.stringify(parsed.headerMap.mapping)
     const prior = await client.query(
       `SELECT id, result_counts FROM upload_batches
        WHERE marketplace_id = $1 AND report_kind = $2 AND file_hash = $3 AND status = 'tracking_committed'
-         AND export_at IS NOT DISTINCT FROM $4::timestamptz AND header_map = $5::jsonb
+         AND export_at IS NOT DISTINCT FROM $4::timestamptz AND export_precision = $5 AND header_map = $6::jsonb
+         AND COALESCE((result_counts->>'snapshotConflict')::int, 0) = 0
        ORDER BY id DESC LIMIT 1`,
-      [marketplaceId, REPORT_KIND, input.fileHash, parsed.exportAt, headerMap],
+      [marketplaceId, REPORT_KIND, input.fileHash, parsed.exportAt, parsed.exportPrecision, headerMap],
     )
     if (prior.rows[0]) {
       const priorRecords = await client.query(
@@ -717,13 +739,15 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
     const records = parsed.rows.map((r) => r.record).filter((r): r is TrackingRecordInput => Boolean(r))
     const fileKeys = new Set(records.map((r) => r.identityKey))
     const ids = new Map<string, number>()
-    const exportMs = parsed.exportAt ? Date.parse(parsed.exportAt) : null
+    const report: ReportTime = { at: parsed.exportAt ? Date.parse(parsed.exportAt) : null, precision: parsed.exportPrecision }
     const ms = (v: unknown) => (v ? new Date(v as string).getTime() : null)
     const storedOf = (r: any) => ({
-      id: Number(r.id), hash: String(r.snapshot_hash), at: ms(r.portal_snapshot_at), savedAt: ms(r.saved_at),
+      id: Number(r.id), hash: String(r.snapshot_hash), at: ms(r.portal_snapshot_at), precision: String(r.export_precision || ""), savedAt: ms(r.saved_at),
       date: toIsoDate(r.effective_return_date), back: Boolean(r.first_receipt_at || r.actual_delivered_at),
     })
-    const STORED_SQL = `SELECT r.*, b.created_at AS saved_at FROM return_tracking_records r LEFT JOIN upload_batches b ON b.id = r.upload_batch_id
+    // A stored time is as exact as its batch says only when it is that batch's time (older imports moved the batch alone).
+    const STORED_SQL = `SELECT r.*, b.created_at AS saved_at,
+         CASE WHEN b.export_at = r.portal_snapshot_at THEN b.export_precision ELSE '' END AS export_precision FROM return_tracking_records r LEFT JOIN upload_batches b ON b.id = r.upload_batch_id
        WHERE r.marketplace_id = $1 AND`
     // Received or delivered returns whose creation date this report gives or corrects: their age, so their task, changes.
     const redated = new Set<number>()
@@ -755,7 +779,7 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
               x.order_id === r.orderId && x.forward_tracking_number === r.forwardTrackingNumber,
           )
           const event = match.length === 1 ? storedOf(match[0]) : null
-          if (event && reportOrder(event, exportMs) === "newer") {
+          if (event && reportOrder(event, report) === "newer") {
             await client.query(
               `UPDATE return_tracking_records SET identity_key = $3, review_reasons = array_append(review_reasons, 'rto_date_corrected')
                WHERE id = $1 AND marketplace_id = $2`,
@@ -771,13 +795,12 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
       const payload = chunk.map((r) => {
         const hash = snapshotHash(r)
         const was = stored.get(r.identityKey)
-        const order = was && reportOrder(was, exportMs)
-        const step = !was ? "insert" : was.hash === hash ? (order === "newer" ? "confirm" : "same") : order === "newer" ? "apply" : order === "older" ? "keep" : "conflict"
+        const step = rowStep(was, hash, report)
         if (step === "insert") counts.inserted++
-        else if (step === "confirm" || step === "same") counts.unchanged++
         else if (step === "apply") counts.updated++
         else if (step === "keep") counts.olderSnapshot++
-        else counts.snapshotConflict++
+        else if (step === "conflict") counts.snapshotConflict++
+        else counts.unchanged++
         if (step === "apply" && was!.back && was!.date !== r.effectiveReturnDate) redated.add(was!.id)
         return {
           identity_key: r.identityKey, seller_id: r.sellerId, order_id: r.orderId, order_line_id: r.orderLineId,
@@ -830,9 +853,11 @@ const srcSql = `src AS (
          WHERE r.marketplace_id = $1 AND r.identity_key = s.identity_key AND s.step = 'apply' AND $3::int IS NOT NULL`,
         args,
       )
+      // upload_batch_id stays the report the content came from: its upload time says how new that content can be.
       const up = await client.query(
         `WITH ${srcSql}
-         UPDATE return_tracking_records r SET upload_batch_id = $3,
+         UPDATE return_tracking_records r SET
+           upload_batch_id = CASE WHEN s.step IN ('keep', 'conflict', 'same') THEN r.upload_batch_id ELSE $3 END,
            portal_snapshot_conflict = r.portal_snapshot_conflict OR s.step = 'conflict'
          FROM src s WHERE r.marketplace_id = $1 AND r.identity_key = s.identity_key
          RETURNING r.id, r.identity_key`,
@@ -840,8 +865,9 @@ const srcSql = `src AS (
       )
       await client.query(
         `WITH ${srcSql}
-         UPDATE return_tracking_records r SET portal_snapshot_at = $3::timestamptz, portal_snapshot_conflict = false
-         FROM src s WHERE r.marketplace_id = $1 AND r.identity_key = s.identity_key AND s.step = 'confirm'`,
+         UPDATE return_tracking_records r SET portal_snapshot_at = $3::timestamptz,
+           portal_snapshot_conflict = r.portal_snapshot_conflict AND s.step <> 'confirm'
+         FROM src s WHERE r.marketplace_id = $1 AND r.identity_key = s.identity_key AND s.step IN ('confirm', 'dated')`,
         [marketplaceId, JSON.stringify(payload), parsed.exportAt],
       )
       for (const row of up.rows) ids.set(String(row.identity_key), Number(row.id))
