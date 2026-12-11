@@ -59,6 +59,27 @@ test("1970 sentinel timestamp forms, calendar validation and explicit slash prof
   assert.equal(parsePortalTimestamp("2026-11-01 10:00:00"), "2026-11-01T04:30:00.000Z")
 })
 
+test("LMDO timestamps are parsed for both models and return types; blank and invalid values do not invent delivery", () => {
+  for (const model of ["PPMP", "FBM"]) for (const type of ["Return", "RTO"]) {
+    const overrides = { model, type, order_rto_date: "2026-11-01", status: "In Transit",
+      lmdo_last_modified_on: "2027-03-02 10:00:00" }
+    const r = parseMyntraReturnsReport(fixture("10708", overrides), { refDay: "2027-03-09" }).rows[0].record!
+    assert.equal(r.portalLastModifiedAt, "2027-03-02T04:30:00.000Z")
+    const aging = computeSpfAging({ effectiveDate: r.effectiveReturnDate, deliveredAt: r.portalLastModifiedAt }, "2027-03-09")
+    assert.equal(aging.status, "delayed_rts_eligible")
+    assert.equal(aging.deadline, "2027-03-09")
+    assert.equal(parseMyntraReturnsReport(fixture("10708", { ...overrides, lmdo_last_modified_on: "" })).rows[0].record!.portalLastModifiedAt, null)
+  }
+  const invalid = parseMyntraReturnsReport(fixture("10708", { lmdo_last_modified_on: "SYN-invalid" })).rows[0]
+  assert.equal(invalid.record!.portalLastModifiedAt, null)
+  assert.ok(invalid.reasons.includes("invalid_lmdo_timestamp"))
+  const future = parseMyntraReturnsReport(fixture("10708", { lmdo_last_modified_on: "2027-03-10 10:00:00" }), { refDay: "2027-03-09" })
+  assert.equal(future.rows[0].status, "review")
+  assert.equal(future.rows[0].record!.portalLastModifiedAt, null)
+  assert.match(future.rows[0].reasons.join(), /future_lmdo_timestamp/)
+  assert.equal(future.exportAt, null)
+})
+
 test("identifiers remain full-digit text and only fully represented scientific notation expands", () => {
   assert.equal(normalizeIdentifier("12345678901234567890").value, "12345678901234567890")
   assert.deepEqual(normalizeIdentifier("1.23456789012E+11"), { value: "123456789012", status: "sci_expanded" })
