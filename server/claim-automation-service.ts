@@ -1846,7 +1846,8 @@ export async function retryAutomationJob(
     const guardParams: unknown[] = [jobId]
     const guardScope = accountCondition(scope, "c.marketplace_id", guardParams)
     const current = await client.query(
-      `SELECT j.id, j.claim_id, j.stage, c.status AS claim_status, c.marketplace_id, m.name AS marketplace
+      `SELECT j.id, j.claim_id, j.stage, c.status AS claim_status, c.marketplace_id, m.name AS marketplace,
+              EXISTS (SELECT 1 FROM claim_automation_jobs newer WHERE newer.claim_id = j.claim_id AND newer.id > j.id) AS superseded
        FROM claim_automation_jobs j
        JOIN claims c ON c.id = j.claim_id
        JOIN marketplaces m ON m.id = c.marketplace_id
@@ -1862,6 +1863,8 @@ export async function retryAutomationJob(
     const jobStage = String(current.rows[0].stage || "")
     const claimId = Number(current.rows[0].claim_id)
     const claimStatus = String(current.rows[0].claim_status || "")
+    // A reopened claim has a newer job: running the old one would take the claim from under that job's approval.
+    if (current.rows[0].superseded) throw new ServiceError(409, "This claim has a newer automation job. Retry that one.")
     // A finished or mid-flight submission must never be re-armed by retry.
     if (jobStage === "completed" || jobStage === "submitting") {
       throw new ServiceError(409, `Job in stage ${jobStage} cannot be retried; file a new claim or use manual-resolve.`)
@@ -1870,8 +1873,9 @@ export async function retryAutomationJob(
     if (["submitted", "under_review", "approved", "reconciled", "paid"].includes(claimStatus)) {
       throw new ServiceError(409, `Claim already has recorded outcome ${claimStatus}; retry would re-file it.`)
     }
-    // Re-arm operator-held claims so the re-queued job can actually lease.
-    if (["manual_action_required", "failed", "rejected"].includes(claimStatus)) {
+    // Re-arm operator-held claims so the re-queued job can actually lease. A prepared claim waits for approval, which the
+    // queue never leases: retried without this it stood still (claim 1075, 2026-12-10).
+    if (["manual_action_required", "failed", "rejected", "waiting_for_approval"].includes(claimStatus)) {
       await client.query(
         `UPDATE claims SET status = 'ready_for_claim', updated_at = now() WHERE id = $1`,
         [claimId],
