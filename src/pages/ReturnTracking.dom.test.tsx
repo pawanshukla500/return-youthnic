@@ -254,23 +254,27 @@ describe("Return tracking", () => {
     }
   })
 
-  it("shows the age of the Myntra report, what a switched-off or bench-scanned return is, and leaves an emptied last page", async () => {
+  it("shows the age of the Myntra report, and what a switched-off or bench-scanned return is", async () => {
     const confirm = globalThis.confirm
     globalThis.confirm = window.confirm = () => true
     try {
       rows = [row({ spfStatus: "needs_verification", claimsOff: true }), row({ id: 2, orderId: "SYN-BENCH-ORDER", spfStatus: "needs_verification", benchSeenAt: "2026-11-25T06:00:00Z" })]
-      total = 51
       await mount()
       assert.match(screen.getByText(/SYN-Myntra VB report of 20 Nov 2026/).textContent!, /Upload a newer report before you file/)
       assert.ok(screen.getByText("Tracked only"))
       fireEvent.click(screen.getAllByRole("button", { name: "Details" })[1])
       fireEvent.click(screen.getByRole("button", { name: "It is not this return" }))
       await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/returns/tracking/2/not-at-bench" && call.method === "POST")))
-      rows = []
-      total = 50
-      fireEvent.click(await screen.findByRole("button", { name: "Next" }))
-      await waitFor(() => assert.deepEqual(calls.filter((call) => call.path === "/api/returns/tracking").slice(-2).map((call) => call.query.get("page")), ["2", "1"]))
     } finally { globalThis.confirm = window.confirm = confirm }
+  })
+
+  it("goes back to the page that is now the last one when the last page is empty", async () => {
+    total = 51
+    await mount()
+    rows = []
+    total = 50
+    fireEvent.click(screen.getByRole("button", { name: "Next" }))
+    await waitFor(() => assert.deepEqual(calls.filter((call) => call.path === "/api/returns/tracking").map((call) => call.query.get("page")), ["1", "2", "1"]))
   })
 
   it("validates the SPF ticket and saves an operator note through the new routes", async () => {
