@@ -1781,9 +1781,9 @@ export const prepareSpfClaimDraft = (pool: pg.Pool, allowedIds: number[], record
 /** `filedOn`: the day the claim was filed on Myntra, today when absent. `confirmed`: Myntra gave this ticket, whatever the data says. */
 type TicketInput = { ticketNumber: string; filedOn?: string; confirmed?: boolean; today?: string }
 
-/** Records the ticket of a draft. */
+/** Records the ticket of a draft, or corrects the number of a filed claim once the person confirms it. */
 export const submitSpfClaim = (pool: pg.Pool, allowedIds: number[], claimId: number, input: TicketInput, actorId: number): Promise<Filed> =>
-  inTransaction(pool, (client) => recordTicket(client, allowedIds, claimId, input, actorId, filingDay(input)))
+  inTransaction(pool, (client) => recordTicket(client, allowedIds, claimId, input, actorId, filingDay(input), true))
 
 /** A claim filed on Myntra straight from the claim file: the draft and its ticket are saved together, or neither is. */
 export const recordFiledSpfClaim = (pool: pg.Pool, allowedIds: number[], recordId: number, input: TicketInput, actorId: number): Promise<Filed> =>
@@ -1805,7 +1805,11 @@ const SPF_REASONS = {
   delayed_rts_rto: "Myntra SPF · Delayed RTS/RTO delivery (Annexure 1 item 2)",
   undelivered_rnr: "Myntra SPF · Undelivered shipment / Return Not Received (Annexure 1 item 8)",
 }
-const spfCategory = (status: SpfStatus): keyof typeof SPF_REASONS => status.startsWith("delayed_rts") ? "delayed_rts_rto" : "undelivered_rnr"
+// From the dates, not the status: a blocked row has no delayed status, but came back after day 120 all the same.
+function spfCategory(view: ReturnTrackingRow): keyof typeof SPF_REASONS {
+  const back = arrivalDay(view.actualDeliveredAt, view.firstReceiptAt)
+  return back && view.returnCreationDate && daysBetween(view.returnCreationDate, back) > 120 ? "delayed_rts_rto" : "undelivered_rnr"
+}
 
 async function prepareDraft(client: pg.PoolClient, allowedIds: number[], recordId: number, actorId: number, refDay: string, filed: boolean, confirmed = false): Promise<Draft> {
   const rec = await client.query(
@@ -1827,7 +1831,7 @@ async function prepareDraft(client: pg.PoolClient, allowedIds: number[], recordI
   if (!fits(target) && !confirmed) {
     throw new TrackingClaimError(409, `This return ${filed ? `was not SPF-eligible on ${refDay}` : "is not SPF-eligible today"} (${target.view.spfStatus}): ${target.view.deliveryRemark}.`, filed)
   }
-  const category = spfCategory(target.view.spfStatus)
+  const category = spfCategory(target.view)
   const deadline = eligible.map((l) => l.view.deadline).filter(Boolean).sort()[0] ?? null
   const ins = await client.query(
     `INSERT INTO claims (marketplace_id, return_tracking_id, claim_reason, claim_title, status, created_by, spf_state, spf_category,
@@ -1857,25 +1861,44 @@ async function prepareDraft(client: pg.PoolClient, allowedIds: number[], recordI
   return { claimId, created: true, recordIds, marketplaceId }
 }
 
-async function recordTicket(client: pg.PoolClient, allowedIds: number[], claimId: number, input: TicketInput, actorId: number, filedOn: string): Promise<Filed> {
+async function recordTicket(client: pg.PoolClient, allowedIds: number[], claimId: number, input: TicketInput, actorId: number, filedOn: string, mayCorrect = false): Promise<Filed> {
   const ticket = String(input.ticketNumber || "").trim()
   if (!isMyntraTicket(ticket)) throw new TrackingClaimError(400, MYNTRA_TICKET_ERROR)
   // Myntra's ticket is a fact, also when this data says the claim should not have been filed. The person confirms it once.
   const refuse = (message: string) => { if (!input.confirmed) throw new TrackingClaimError(409, message, true) }
-  const CLAIM_SQL = `SELECT id, marketplace_id, status, return_tracking_id, spf_state, spf_order_id, spf_ticket_number, spf_category
-    FROM claims WHERE id = $1 AND marketplace_id = ANY($2::int[])`
+  const CLAIM_SQL = `SELECT id, marketplace_id, status, return_tracking_id, spf_state, spf_order_id, spf_ticket_number FROM claims WHERE id = $1 AND marketplace_id = ANY($2::int[])`
   let claim = (await client.query(CLAIM_SQL, [claimId, allowedIds])).rows[0]
   if (!claim) throw new TrackingClaimError(404, "SPF claim not found.")
   if (!claim.spf_order_id) throw new TrackingClaimError(409, `This order already has claim #${claimId}.`, true)
   const marketplaceId = Number(claim.marketplace_id)
   await lockOrder(client, marketplaceId, claim.spf_order_id)
   claim = (await client.query(`${CLAIM_SQL} FOR UPDATE`, [claimId, allowedIds])).rows[0]
-  if (claim.spf_state === "submitted") {
+  const correcting = claim.spf_state === "submitted"
+  if (correcting) {
     if (claim.spf_ticket_number === ticket) return { claimId, ticketNumber: ticket, marketplaceId }
-    throw new TrackingClaimError(409, `Claim #${claimId} of this order is already submitted with ticket ${claim.spf_ticket_number}.`)
+    const held = `Claim #${claimId} of this order is already submitted with ticket ${claim.spf_ticket_number}.`
+    // A decided claim keeps its number; a rejected one is filed again through Reclaim.
+    if (!mayCorrect || !["submitted", "under_review", "escalated"].includes(claim.status)) throw new TrackingClaimError(409, held)
+    refuse(`${held} Saving replaces that number.`)
   }
   const owner = await claimWithTicket(client, marketplaceId, ticket, claimId)
-  if (owner) throw new TrackingClaimError(409, `Ticket ${ticket} is already saved on claim #${owner}. Check the number.`)
+  if (owner) {
+    const held = `Ticket ${ticket} is already saved on claim #${owner.claimId}.`
+    // On a bench claim it may have been typed in the wrong place. On another SPF claim, that claim is corrected first.
+    if (owner.spf) throw new TrackingClaimError(409, `${held} Check the number, or correct it on that claim first.`)
+    refuse(held)
+  }
+  if (correcting) {
+    await client.query("UPDATE claims SET status = 'submitted', spf_ticket_number = $3, updated_at = now() WHERE id = $1 AND marketplace_id = $2", [claimId, marketplaceId, ticket])
+    await client.query("UPDATE return_tracking_records SET claim_ticket_code = $3, updated_at = now() WHERE claim_id = $1 AND marketplace_id = $2", [claimId, marketplaceId, ticket])
+    await client.query("UPDATE claim_automation_jobs SET marketplace_claim_id = $3, updated_at = now() WHERE claim_id = $1 AND marketplace_claim_id = $2", [claimId, claim.spf_ticket_number, ticket])
+    await client.query(
+      "INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by) VALUES ($1, $2, 'submitted', $3, $4)",
+      [claimId, claim.status, `Myntra SPF ticket corrected from ${claim.spf_ticket_number} to ${ticket}.`, actorId],
+    )
+    await startFollowUp(client, claimId, ticket)
+    return { claimId, ticketNumber: ticket, marketplaceId }
+  }
   const clash = (await claimsForOrder(client, marketplaceId, claim.spf_order_id)).filter((c: any) => Number(c.id) !== claimId)
   const spfClash = clash.find((c: any) => c.spf_order_id)
   if (spfClash) throw new TrackingClaimError(409, `Another SPF claim (#${spfClash.id}) already exists for this order.`)
@@ -1889,9 +1912,11 @@ async function recordTicket(client: pg.PoolClient, allowedIds: number[], claimId
   if (late) refuse(`The SPF deadline ${late.view.deadline} was before that filing date.`)
   // What was claimed is what the return was on the filing day, which may not be what the draft was prepared for.
   const own = lines.find((l) => l.view.id === Number(claim.return_tracking_id)) ?? lines[0]
-  const category = own ? spfCategory(own.view.spfStatus) : claim.spf_category
-  await client.query("UPDATE claims SET status = 'submitted', spf_category = $3, claim_reason = COALESCE($4, claim_reason), updated_at = now() WHERE id = $1 AND marketplace_id = $2",
-    [claimId, marketplaceId, category, SPF_REASONS[category as keyof typeof SPF_REASONS] ?? null])
+  const category = own && spfCategory(own.view)
+  await client.query(
+    "UPDATE claims SET status = 'submitted', spf_category = COALESCE($3, spf_category), claim_reason = COALESCE($4, claim_reason), updated_at = now() WHERE id = $1 AND marketplace_id = $2",
+    [claimId, marketplaceId, category ?? null, category ? SPF_REASONS[category] : null],
+  )
   await client.query(
     "INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by) VALUES ($1, $2, 'submitted', $3, $4)",
     [claimId, claim.status, `Myntra SPF ticket ${ticket} recorded, filed on ${filedOn}${input.confirmed ? "; the person confirmed that Myntra gave this ticket" : ""}.`, actorId],
@@ -1901,18 +1926,21 @@ async function recordTicket(client: pg.PoolClient, allowedIds: number[], claimId
   return { claimId, ticketNumber: ticket, marketplaceId }
 }
 
-/** The other claim of the account that already holds this ticket, if any. Every saved ticket has a follow-up row. */
-export async function claimWithTicket(db: Queryable, marketplaceId: number, ticket: string, claimId: number): Promise<number | null> {
+/** The other claim of the account that already holds this ticket. Every saved ticket has a follow-up row; two saves at once wait here. */
+export async function claimWithTicket(db: Queryable, marketplaceId: number, ticket: string, claimId: number): Promise<{ claimId: number; spf: boolean } | null> {
+  await db.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`myntra-ticket:${marketplaceId}:${ticket}`])
   const res = await db.query(
-    "SELECT claim_id FROM claim_automation_follow_ups WHERE marketplace_id = $1 AND marketplace_claim_id = $2 AND claim_id <> $3 LIMIT 1",
+    `SELECT f.claim_id, c.spf_order_id <> '' AS spf FROM claim_automation_follow_ups f JOIN claims c ON c.id = f.claim_id
+     WHERE f.marketplace_id = $1 AND f.marketplace_claim_id = $2 AND f.claim_id <> $3 ORDER BY 2 DESC LIMIT 1`,
     [marketplaceId, ticket, claimId],
   )
-  return res.rows[0] ? Number(res.rows[0].claim_id) : null
+  return res.rows[0] ? { claimId: Number(res.rows[0].claim_id), spf: Boolean(res.rows[0].spf) } : null
 }
 
 /**
  * Marks an SPF claim and its tracking rows as filed under `ticket`. The caller has locked the claim and checked the
- * ticket. Both ways a person enters one use it: Return tracking, and Claims (resolveManualClaim).
+ * ticket. Both ways a person enters one use it: Return tracking, and Claims (resolveManualClaim), which does not ask for
+ * the filing day and so leaves the category alone: a wrong one would hide the received-after-filing task.
  */
 export async function saveSpfTicket(db: Queryable, marketplaceId: number, claimId: number, ticket: string, actorId: number, filedOn: string = istToday()): Promise<void> {
   await db.query(

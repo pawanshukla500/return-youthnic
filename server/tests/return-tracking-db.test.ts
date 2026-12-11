@@ -61,6 +61,8 @@ before(async () => {
   const ids = await pool.query("SELECT id,name FROM marketplaces WHERE name = ANY($1::text[])", [["Myntra VB", "Myntra EJ"]])
   vb = Number(ids.rows.find(r => r.name === "Myntra VB").id)
   ej = Number(ids.rows.find(r => r.name === "Myntra EJ").id)
+  // A ticket belongs to one claim, so the numbers of an earlier run on this database are put out of the way.
+  await pool.query("UPDATE claim_automation_follow_ups SET marketplace_claim_id='SYN-' || id WHERE marketplace_id = ANY($1::int[])", [[vb, ej]])
   actor = Number((await pool.query(`INSERT INTO users (initials,name,email,password_hash,role,sidebar_label,has_all_marketplaces)
     VALUES ('SY',$1,$2,'SYN-HASH','Admin','SYN',true) RETURNING id`, [run, `${run}@example.test`])).rows[0].id)
   courier = Number((await pool.query("INSERT INTO couriers (name) VALUES ($1) RETURNING id", [run])).rows[0].id)
@@ -667,6 +669,56 @@ test("a claim is saved as what the return was on the filing day, not as what the
   assert.deepEqual([await saved(second.claimId), await taskFor(second.claimId)], ["delayed_rts_rto", 0])
 })
 
+test("a delayed return keeps its category on a blocked row; a ticket entered in Claims never hides a clawback", { skip }, async () => {
+  const late = { lmdo_last_modified_on: "2027-03-06 10:00:00" }
+  const category = async (claimId: number) => (await pool.query("SELECT spf_category FROM claims WHERE id=$1", [claimId])).rows[0].spf_category
+  await commit(vb, csv("10708", "late-undecided", { ...late, warehouse_id: `${run}-UNDECIDED` }), "2027-03-07T06:00:00Z", "2027-03-07")
+  const { claimId } = await recordFiledSpfClaim(pool, [vb], await recordId(vb, "late-undecided"), { ticketNumber: "75000003", filedOn: "2027-03-08", confirmed: true }, actor)
+  assert.deepEqual([await category(claimId), await taskFor(claimId)], ["delayed_rts_rto", 0])
+  await commit(vb, csv("10708", "late-claims"))
+  const draft = await prepareSpfClaimDraft(pool, [vb], await recordId(vb, "late-claims"), actor, "2027-02-20")
+  await commit(vb, csv("10708", "late-claims", late), "2027-03-07T06:00:00Z", "2027-03-07")
+  // The Claims page does not ask for the filing day, so this may have been filed before the parcel came back.
+  await resolveManualClaim(pool, who(), all, draft.claimId, { marketplaceClaimId: "75000004" })
+  assert.deepEqual([await category(draft.claimId), await taskFor(draft.claimId)], ["undelivered_rnr", 1])
+})
+
+test("a ticket typed on the wrong order can be corrected, which frees it for the right one", { skip }, async () => {
+  const filedOn = "2026-12-31"
+  for (const suffix of ["swap-a", "swap-b"]) await commit(vb, csv("10708", suffix))
+  const [a, b] = [await recordId(vb, "swap-a"), await recordId(vb, "swap-b")]
+  const { claimId } = await recordFiledSpfClaim(pool, [vb], a, { ticketNumber: "79000002", filedOn }, actor)
+  const right = { ticketNumber: "79000002", filedOn }
+  await assert.rejects(recordFiledSpfClaim(pool, [vb], b, { ...right, confirmed: true }, actor), new RegExp(`already saved on claim #${claimId}.*correct it`))
+  const fix = (confirmed: boolean) => submitSpfClaim(pool, [vb], claimId, { ticketNumber: "79000001", filedOn, confirmed }, actor)
+  await assert.rejects(fix(false), (error: any) => error.confirmable === true && /ticket 79000002\. Saving replaces/.test(error.message))
+  // Only the claim's own correction replaces a number; recording another ticket for the order never does.
+  await assert.rejects(recordFiledSpfClaim(pool, [vb], a, { ticketNumber: "79000001", filedOn, confirmed: true }, actor), (error: any) => error.confirmable === false)
+  await fix(true)
+  await recordFiledSpfClaim(pool, [vb], b, right, actor)
+  assert.deepEqual([(await one(vb, "swap-a", filedOn)).ticketNumber, (await one(vb, "swap-b", filedOn)).ticketNumber], ["79000001", "79000002"])
+  assert.equal((await pool.query("SELECT marketplace_claim_id FROM claim_automation_follow_ups WHERE claim_id=$1", [claimId])).rows[0].marketplace_claim_id, "79000001")
+  assert.match((await pool.query("SELECT reason FROM claim_status_history WHERE claim_id=$1 ORDER BY id DESC LIMIT 1", [claimId])).rows[0].reason, /corrected from 79000002 to 79000001/)
+  await pool.query("UPDATE claims SET status='approved' WHERE id=$1", [claimId])
+  await assert.rejects(submitSpfClaim(pool, [vb], claimId, { ticketNumber: "79000009", filedOn, confirmed: true }, actor), (error: any) => error.confirmable === false)
+})
+
+test("one ticket per claim holds for bench claims and for two saves at the same moment", { skip }, async () => {
+  const filedOn = "2026-12-31"
+  for (const suffix of ["race-a", "race-b", "race-c"]) await commit(vb, csv("10708", suffix))
+  const save = async (suffix: string) => recordFiledSpfClaim(pool, [vb], await recordId(vb, suffix), { ticketNumber: "79100001", filedOn }, actor)
+  const both = await Promise.allSettled([save("race-a"), save("race-b")])
+  assert.equal(both.filter((r) => r.status === "fulfilled").length, 1)
+  const bench = await benchClaim(vb, "race-c", "manual_action_required")
+  await assert.rejects(resolveManualClaim(pool, who(), all, bench, { marketplaceClaimId: "79100001" }), /already saved on claim/)
+  // Typed on a bench claim by mistake: the order it belongs to can still take it, once confirmed.
+  await resolveManualClaim(pool, who(), all, bench, { marketplaceClaimId: "79100002" })
+  await commit(vb, csv("10708", "race-d"))
+  const own = { ticketNumber: "79100002", filedOn }
+  await assert.rejects(recordFiledSpfClaim(pool, [vb], await recordId(vb, "race-d"), own, actor), (error: any) => error.confirmable === true)
+  await recordFiledSpfClaim(pool, [vb], await recordId(vb, "race-d"), { ...own, confirmed: true }, actor)
+})
+
 test("after Reclaim the new ticket of an SPF claim replaces the rejected one, each time", { skip }, async () => {
   await commit(vb, csv("10708", "again"))
   const { claimId } = await prepareSpfClaimDraft(pool, [vb], await recordId(vb, "again"), actor, "2026-12-31")
@@ -732,6 +784,10 @@ test("a tracked order line scanned under an AWB the report does not know waits f
     const row = await one(ej, suffix, "2026-12-31")
     assert.deepEqual([row.spfStatus, row.firstReceiptAt], ["needs_verification", null], suffix)
   }
+  // Also when the scan is a day older than the return: Myntra moves RTO dates, and a wrong claim costs a clawback.
+  await commit(ej, csv("45833", "unknown-old"))
+  await reconcileScan(pool, ej, await scan(ej, `${run}-OLD-unknown-old`, "unknown-old", "2026-10-31"))
+  assert.equal((await one(ej, "unknown-old", "2026-12-31")).spfStatus, "needs_verification")
 })
 
 test("coverage is an administrator's, keeps its note when switched, and a refused ticket says it can be confirmed", { skip }, async () => {
@@ -774,6 +830,15 @@ test("the desktop never files an undelivered-return claim, nor a second claim fo
     const after = (await pool.query("SELECT status, remarks FROM claims WHERE id=$1", [bench])).rows[0]
     assert.equal(after.status, "manual_action_required")
     assert.match(after.remarks, /existing ticket 67890123/)
+    // Reclaim of a rejected bench claim does not get past it either, until Myntra rejects the SPF claim as well.
+    const reclaim = async () => {
+      await pool.query("UPDATE claims SET status='reclaim' WHERE id=$1", [bench])
+      return createOrQueueAutomationJob(pool, bench, { requeueReopened: true })
+    }
+    assert.equal(await reclaim(), null)
+    await pool.query("UPDATE claims SET status='rejected' WHERE id=$1", [draft.claimId])
+    assert.ok(await reclaim())
+    await pool.query("DELETE FROM claim_automation_jobs WHERE claim_id=$1", [bench])
   } finally {
     if (before === undefined) delete process.env.CLAIM_AUTOMATION_MARKETPLACES
     else process.env.CLAIM_AUTOMATION_MARKETPLACES = before

@@ -225,6 +225,18 @@ describe("Return tracking", () => {
     assert.deepEqual(sent, [ticket, { ...ticket, confirmed: true }])
   })
 
+  it("corrects a wrong ticket number on a filed claim without asking for its filing day again", async () => {
+    rows = [row({ spfStatus: "claim_submitted", claimState: "submitted", claimId: 9, ticketNumber: "12345678" })]
+    await mount()
+    fireEvent.click(screen.getByRole("button", { name: "Details" }))
+    fireEvent.click(screen.getByRole("button", { name: "Correct it" }))
+    assert.ok(screen.getByRole("dialog", { name: "Correct SPF ticket" }))
+    assert.ok(!screen.queryByLabelText("Day the claim was filed on Myntra"))
+    fireEvent.change(screen.getByLabelText(/SPF ticket number/), { target: { value: "12345679" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save SPF ticket" }))
+    await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/returns/tracking/claims/9/submit")))
+  })
+
   it("warns that returns wait for a coverage decision, and lets only an administrator decide", async () => {
     Object.assign(summary, { claimBlocked: 2 })
     rows = []

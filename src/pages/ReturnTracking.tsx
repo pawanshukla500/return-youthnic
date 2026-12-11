@@ -242,8 +242,10 @@ export function ReturnTracking() {
   const combinedAccountName = myntraAccounts.map((account) => account.name).join(" & ") || "Accessible Myntra accounts"
   const accountName = myntraAccounts.find((account) => String(account.id) === filters.marketplaceId)?.name || combinedAccountName
   const recordsTicket = action?.kind === "ticket" || action?.kind === "filed"
+  const corrects = recordsTicket && action?.row.claimState === "submitted"
   const badTicket = recordsTicket && !/^\d{7,8}$/.test(actionValue.trim())
   const actionDisabled = saving || badTicket || (recordsTicket && !filedOn)
+  const actionTitle = action?.kind === "note" ? "Edit operator note" : corrects ? "Correct SPF ticket" : recordsTicket ? "Record SPF ticket" : "Prepare SPF claim"
   const disabledReason = saving ? "Saving, please wait." : badTicket ? "Enter the 7–8 digit SPF ticket number." : "Enter the day you filed the claim on Myntra."
   const reports = (data?.reports || []).filter((report) => report.reportAt)
   const oldReports = data ? reports.filter((report) => reportIsOld(report.reportAt, data.refDay)) : []
@@ -406,6 +408,8 @@ export function ReturnTracking() {
                       {row.benchSeenAt && <div className="tracking-detail-note"><dt>Bench scan</dt><dd>A parcel scanned on {istDate(row.benchSeenAt)} may be this return, so it is not offered for a claim. <button className="btn secondary" onClick={() => void releaseBenchScan(row)}>It is not this return</button></dd></div>}
                       {row.claimState !== "submitted" && row.claimState !== "draft" && <div className="tracking-detail-note"><dt>Already filed on Myntra?</dt>
                         <dd><button className="btn secondary" onClick={() => openAction("filed", row)}>Record its ticket</button></dd></div>}
+                      {row.claimState === "submitted" && row.claimId && <div className="tracking-detail-note"><dt>Ticket number wrong?</dt>
+                        <dd><button className="btn secondary" onClick={() => openAction("ticket", row)}>Correct it</button></dd></div>}
                     </dl>
                   </td></tr>}
                 </Fragment>
@@ -435,9 +439,9 @@ export function ReturnTracking() {
             <tbody>{counts?.rows.map((row) => <tr key={`${row.period}-${row.returnType}`}><td>{row.period}</td><td>{row.returnType}</td><td>{row.orders}</td><td>{row.lines}</td><td>{row.units}</td></tr>)}</tbody></table>}
       </div>
       </details>
-      {action && <Modal label={action.kind === "note" ? "Edit operator note" : recordsTicket ? "Record SPF ticket" : "Prepare SPF claim"} onClose={() => { if (!saving) setAction(null) }}>
+      {action && <Modal label={actionTitle} onClose={() => { if (!saving) setAction(null) }}>
         <div className="claim-confirm-modal">
-          <h3>{action.kind === "note" ? "Edit operator note" : recordsTicket ? "Record SPF ticket" : "Prepare SPF claim"}</h3>
+          <h3>{actionTitle}</h3>
           <div className="claim-item-summary">
             <div><strong>Account:</strong> {action.row.marketplaceName}</div>
             {[["Order ID", action.row.orderId], ["Order Line ID", action.row.orderLineId], ["Return ID", action.row.returnId],
@@ -452,9 +456,9 @@ export function ReturnTracking() {
             <p>Use the 7–8 digit number from Myntra Partner Portal → Seller Protection Fund, after filing there.</p>
             <input inputMode="numeric" value={actionValue} onChange={(event) => setActionValue(event.target.value)} disabled={saving} title={saving ? "Saving, please wait." : undefined} />
           </label>
-          <fieldset className="form-field" disabled={saving} title={saving ? "Saving, please wait." : undefined} style={{ border: 0, padding: 0, margin: 0 }}>
+          {!corrects && <fieldset className="form-field" disabled={saving} title={saving ? "Saving, please wait." : undefined} style={{ border: 0, padding: 0, margin: 0 }}>
             <legend>Filed on Myntra on</legend><DateField label="Day the claim was filed on Myntra" value={filedOn} max={data?.refDay} onChange={setFiledOn} />
-          </fieldset></>}
+          </fieldset>}</>}
           {action.kind === "note" && <label className="form-field">Operator note<textarea maxLength={2000} value={actionValue} onChange={(event) => setActionValue(event.target.value)} disabled={saving} title={saving ? "Saving, please wait." : undefined} /></label>}
           {actionError && <div className="form-error" role="alert">{actionError}{confirmable && " Did Myntra give you this ticket for this order? Then save it anyway."}</div>}
           <div className="modal-actions">
