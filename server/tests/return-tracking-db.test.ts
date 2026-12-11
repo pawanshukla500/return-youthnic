@@ -7,7 +7,7 @@ import { scopeFor } from "../access.js"
 import { getClaim, listClaims, updateClaimStatus } from "../claims-service.js"
 import { addDaysIso, commitTrackingReport, computeSpfAging, fileHash, getReturnTrackingList, getReturnTrackingSummary,
   getReturnTrackingOrderCounts, parseMyntraReturnsReport, prepareSpfClaimDraft, reconcileScan,
-  setOperatorNote, submitSpfClaim, trackingCsv } from "../return-tracking.js"
+  setOperatorNote, submitSpfClaim, trackingCsv, spfClaimCsv } from "../return-tracking.js"
 
 const url = process.env.TEST_DATABASE_URL || ""
 const skip = !url || !/test/i.test(new URL(url).pathname) ? "Requires a dedicated TEST_DATABASE_URL" : false
@@ -61,6 +61,60 @@ before(async () => {
     VALUES ($1,'PPMP',$2) ON CONFLICT DO NOTHING`, [account, run])
 })
 after(async () => { if (pool) await pool.end() })
+
+test("tracking queue hides delivered records while claim demand includes timely delayed deliveries and drafts only", { skip }, async () => {
+  const prefix = "spf-views"
+  await commit(vb, csv("10708", `${prefix}-open`))
+  await commit(vb, csv("10708", `${prefix}-delivered`, { lmdo_last_modified_on: "2026-11-20 10:00:00" }))
+  await commit(vb, csv("10708", `${prefix}-portal`, { status: "Delivered" }))
+  await commit(ej, csv("45833", `${prefix}-other`))
+  const filters = { search: `${run}-LINE-${prefix}`, refDay: "2026-12-31" }
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, status: "tracking" })).total, 1)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, status: "delivered" })).total, 2)
+  const candidates = await getReturnTrackingList(pool, [vb], { ...filters, status: "claimable" })
+  assert.equal(candidates.total, 1)
+  assert.equal(candidates.records[0].spfStatus, "eligible_rnr")
+  assert.equal(candidates.records[0].spfClaimDemand, true)
+  assert.match(spfClaimCsv(candidates.records), /Forward QC video on Myntra VMS mandatory/)
+  assert.match(spfClaimCsv(candidates.records), /"2026-12-31"/)
+  assert.ok(!spfClaimCsv(candidates.records).includes(`${prefix}-delivered`))
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, marketplaceId: ej, status: "claimable" })).total, 0)
+  await prepareSpfClaimDraft(pool, [vb], candidates.records[0].id, actor, filters.refDay)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, status: "claimable" })).total, 1)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, refDay: "2027-03-02", status: "claimable" })).total, 0)
+  await commit(ej, csv("45833", `${prefix}-delayed`, { lmdo_last_modified_on: "2027-03-02 10:00:00" }), "2027-03-02T12:00:00Z", "2027-03-02")
+  const delayed = await getReturnTrackingList(pool, [ej], { search: `${run}-LINE-${prefix}-delayed`, refDay: "2027-03-09", status: "claimable" })
+  assert.equal(delayed.total, 1)
+  assert.match(spfClaimCsv(delayed.records), /Delayed RTS \/ RTO Deliveries/)
+  assert.equal((await getReturnTrackingList(pool, [ej], { search: `${run}-LINE-${prefix}-delayed`, refDay: "2027-03-10", status: "claimable" })).total, 0)
+  const file = spfClaimCsv([candidates.records[0], { ...candidates.records[0], id: -1, orderLineId: "SYN-SECOND-LINE", quantity: 2 }])
+  assert.equal(file.split("\r\n").length, 2)
+  assert.match(file, /SYN-SECOND-LINE/)
+  const grouped = spfClaimCsv([candidates.records[0], { ...delayed.records[0], marketplaceId: vb, orderId: candidates.records[0].orderId,
+    deadline: "2027-02-01", actualDeliveredAt: "2027-01-25T10:00:00+05:30" }])
+  assert.match(grouped, /Delayed RTS \/ RTO Deliveries/)
+  assert.match(grouped, /"2027-02-01"/)
+  assert.match(grouped, /"2027-01-25"/)
+  assert.equal(candidates.records[0].quantity, 1)
+  const draft = candidates.records[0].claimId || (await getReturnTrackingList(pool, [vb], { ...filters, status: "claimable" })).records[0].claimId!
+  await pool.query("UPDATE claims SET spf_state='submitted', spf_ticket_number='12345678' WHERE id=$1 AND marketplace_id=$2", [draft, vb])
+  await commit(vb, csv("10708", `${prefix}-sibling`, { order_id: candidates.records[0].orderId }))
+  const sibling = (await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-${prefix}-sibling`, refDay: filters.refDay })).records[0]
+  assert.equal(sibling.spfStatus, "eligible_rnr")
+  assert.equal(sibling.spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-${prefix}-sibling`, refDay: filters.refDay, status: "claimable" })).total, 0)
+  await pool.query("UPDATE claims SET spf_order_id='' WHERE id=$1 AND marketplace_id=$2", [draft, vb])
+  const siblingFilters = { search: `${run}-LINE-${prefix}-sibling`, refDay: filters.refDay }
+  assert.equal((await getReturnTrackingList(pool, [vb], siblingFilters)).records[0].spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...siblingFilters, status: "claimable" })).total, 0)
+  const receipt = await scan(vb, `${run}-UNMATCHED-CLAIM`, `${prefix}-open`)
+  await pool.query("UPDATE claims SET return_tracking_id=NULL, receipt_scan_id=$3 WHERE id=$1 AND marketplace_id=$2", [draft, vb, receipt])
+  assert.equal((await getReturnTrackingList(pool, [vb], siblingFilters)).records[0].spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...siblingFilters, status: "claimable" })).total, 0)
+  await pool.query("UPDATE receipt_scans SET order_number_snapshot='' WHERE id=$1", [receipt])
+  assert.equal((await getReturnTrackingList(pool, [vb], siblingFilters)).records[0].spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...siblingFilters, status: "claimable" })).total, 0)
+})
 
 test("PostgreSQL SPF status agrees with the acceptance boundaries in IST", { skip }, async () => {
   for (const age of [0, 59, 60, 61, 100, 120, 121]) {

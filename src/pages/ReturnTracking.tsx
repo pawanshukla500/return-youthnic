@@ -10,7 +10,7 @@ import { Badge, Icon, MarketplaceBadge, Modal } from "../ui"
 
 const STATUS_LABELS: Record<ReturnTrackingStatus, string> = {
   awaiting_receipt: "Awaiting receipt", eligible_rnr: "Eligible RNR", expired_unclaimed: "Expired unclaimed",
-  portal_delivered_discrepancy: "Portal-delivered discrepancy", received: "Received", received_late: "Received after 60 days",
+  portal_delivered_discrepancy: "Portal delivered, verify date", received: "Delivered", received_late: "Delivered after 60 days",
   delayed_rts_eligible: "Delayed RTS eligible", delayed_rts_expired: "Delayed RTS expired",
   needs_verification: "Needs verification", claim_draft: "Claim draft", claim_submitted: "Claim submitted",
   received_after_filing: "Received after filing",
@@ -27,13 +27,16 @@ const CARDS: { label: string; count: keyof ReturnTrackingSummary; status?: strin
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed."
 const istDate = (value: string) => new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "Asia/Kolkata" }).format(new Date(value))
 const eligible = (row: ReturnTrackingItem) => row.spfStatus === "eligible_rnr" || row.spfStatus === "delayed_rts_eligible"
+const claimDemand = (row: ReturnTrackingItem & { spfClaimDemand?: boolean }) => row.spfClaimDemand ?? (eligible(row) || (row.spfStatus === "claim_draft" &&
+  row.ageDays !== null && row.ageDays >= 60 && row.ageDays <= 120 && !row.actualDeliveredAt && !row.firstReceiptAt &&
+  !["delivered", "ret delivered", "return delivered", "dls"].includes(row.portalStatus.trim().toLowerCase())))
 
 export function ReturnTracking() {
   const [accounts, setAccounts] = useState<AccountOption[]>([])
   const [accountError, setAccountError] = useState("")
   const [filters, setFilters] = useState({
     marketplaceId: "", reportMonth: "", returnType: "", warehouse: "", model: "",
-    receiptState: "", status: "", dateFrom: "", dateTo: "", search: "",
+    receiptState: "", status: "tracking", dateFrom: "", dateTo: "", search: "",
   })
   const [search, setSearch] = useState("")
   const [page, setPage] = useState(1)
@@ -153,6 +156,9 @@ export function ReturnTracking() {
     URL.revokeObjectURL(url)
   }
   const summary = data?.summary
+  const myntraAccounts = accounts.filter((account) => /myntra/i.test(account.name))
+  const combinedAccountName = myntraAccounts.map((account) => account.name).join(" & ") || "Accessible Myntra accounts"
+  const accountName = myntraAccounts.find((account) => String(account.id) === filters.marketplaceId)?.name || combinedAccountName
   const actionDisabled = saving || (action?.kind === "ticket" && (!action.row.claimId || !/^\d{7,8}$/.test(actionValue.trim())))
   const disabledReason = saving ? "Saving, please wait." : "Enter the 7–8 digit SPF ticket number."
 
@@ -161,9 +167,17 @@ export function ReturnTracking() {
       <div className="tracking-header-row">
         <div>
           <h2>Return Tracking & SPF Claim Aging</h2>
-          <p className="subtitle">Reconcile Myntra EJ & VB return reports with verified warehouse receipts and monitor SPF deadlines.</p>
+          <p className="subtitle">Reconcile {accountName} return reports with verified warehouse receipts and monitor SPF deadlines.</p>
         </div>
         <div className="tracking-header-actions">
+          <button className="btn primary" disabled={exporting}
+            title={exporting ? "Export in progress." : "Download SPF candidates for the selected account, dates and search, regardless of record view. Review evidence before filing; an empty file means no candidates."}
+            onClick={async () => {
+              setExporting(true); setActionError("")
+              try { await downloadFile(`/api/returns/tracking/export?${query}&format=spf`, "myntra-spf-claims.csv") }
+              catch (err) { setActionError(messageOf(err)) }
+              finally { setExporting(false) }
+            }}><Icon name="file" />Download SPF claim file</button>
           <button className="btn secondary" disabled={exporting} title={exporting ? "Export in progress." : "Export filtered records to CSV"}
             onClick={async () => {
               setExporting(true); setActionError("")
@@ -186,17 +200,17 @@ export function ReturnTracking() {
         ))}
       </div>
       <p className="muted-text">Expiring soon is part of Actively eligible (plus prepared drafts), with ≤20 days left. Counts are return lines, not distinct orders.</p>
-      <p className="policy-note-banner">A date in lmdo_last_modified_on means Myntra delivery for both PPMP and FBM. Warehouse receipt is recorded separately.</p>
+      <p className="policy-note-banner">{accountName}: delivered returns stay in Delivered records, not the default tracking queue. Only SPF claim candidates are highlighted. Undelivered: days 60–120; delayed RTS/RTO beyond 120 days: file within 7 days of delivery. A dated LMDO proves Myntra delivery for PPMP and FBM, not warehouse receipt.</p>
       <div className="tracking-account-bar">
         <span className="account-bar-label">Account:</span>
-        <button className={`account-pill ${!filters.marketplaceId ? "active" : ""}`} onClick={() => changeFilter("marketplaceId", "")}>All Accounts</button>
-        {accounts.map((account) => <button key={account.id} className={`account-pill ${filters.marketplaceId === String(account.id) ? "active" : ""}`}
-          onClick={() => changeFilter("marketplaceId", String(account.id))}>{account.name}</button>)}
+        {myntraAccounts.length > 1 && <button aria-pressed={!filters.marketplaceId} className={`account-pill ${!filters.marketplaceId ? "active" : ""}`} onClick={() => changeFilter("marketplaceId", "")}>{combinedAccountName}</button>}
+        {myntraAccounts.map((account) => <button key={account.id} aria-label={account.name} aria-pressed={filters.marketplaceId === String(account.id)} className={`account-pill ${filters.marketplaceId === String(account.id) ? "active" : ""}`}
+          onClick={() => changeFilter("marketplaceId", String(account.id))}><MarketplaceBadge name={account.name} /></button>)}
       </div>
       <div className="tracking-status-tabs">
-        {[["", "All Returns"], ["eligible", "Actively eligible"], ["expiring_soon", "Expiring soon"], ["delayed", "Delayed delivery"],
+        {[["tracking", "Tracking queue"], ["claimable", "SPF claim demand"], ["delivered", "Delivered records"], ["", "All records"], ["eligible", "Actively eligible"], ["expiring_soon", "Expiring soon"], ["delayed", "Delayed delivery"],
           ["awaiting_receipt", "Awaiting receipt"], ["claim_draft", "Drafts"], ["claim_submitted", "Submitted"]].map(([key, label]) => (
-          <button key={key} className={`status-tab-btn ${filters.status === key ? "active" : ""}`} onClick={() => {
+          <button key={key} aria-pressed={filters.status === key} className={`status-tab-btn ${filters.status === key ? "active" : ""}`} onClick={() => {
             setFilters((old) => ({ ...old, status: key, receiptState: "" })); setPage(1)
           }}>{label}</button>
         ))}
@@ -215,22 +229,27 @@ export function ReturnTracking() {
           </select></label>
           <label className="filter-group">Warehouse<input value={filters.warehouse} onChange={(event) => changeFilter("warehouse", event.target.value)} /></label>
           <label className="filter-group">Model<input value={filters.model} onChange={(event) => changeFilter("model", event.target.value)} /></label>
-          <label className="filter-group">Delivery / receipt state<select value={filters.receiptState} onChange={(event) => changeFilter("receiptState", event.target.value)}>
+          <label className="filter-group">Delivery / receipt state<select value={filters.receiptState} onChange={(event) => {
+            setFilters((old) => ({ ...old, receiptState: event.target.value, status: "" })); setPage(1)
+          }}>
             <option value="">All</option><option value="received">Delivered or received</option><option value="not_received">Not delivered or received</option>
             <option value="late">Late</option><option value="discrepancy">Discrepancy</option>
           </select></label>
           <label className="filter-group">SPF status<select value={filters.status} onChange={(event) => changeFilter("status", event.target.value)}>
-            <option value="">All</option><option value="eligible">Actively eligible</option><option value="expiring_soon">Expiring soon</option><option value="delayed">Delayed delivery</option>
+            <option value="tracking">Tracking queue</option><option value="claimable">SPF claim demand</option><option value="delivered">Delivered records</option>
+            <option value="">All records</option><option value="eligible">Actively eligible</option><option value="expiring_soon">Expiring soon</option><option value="delayed">Delayed delivery</option>
             {Object.entries(STATUS_LABELS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select></label>
           <div className="filter-group">Creation date from<DateField label="Creation date from" value={filters.dateFrom} onChange={(value) => changeFilter("dateFrom", value)} /></div>
           <div className="filter-group">Creation date to<DateField label="Creation date to" value={filters.dateTo} onChange={(value) => changeFilter("dateTo", value)} /></div>
           <button className="btn-reset-filters" onClick={() => {
-            setFilters({ marketplaceId: "", reportMonth: "", returnType: "", warehouse: "", model: "", receiptState: "", status: "", dateFrom: "", dateTo: "", search: "" })
+            setFilters({ marketplaceId: "", reportMonth: "", returnType: "", warehouse: "", model: "", receiptState: "", status: "tracking", dateFrom: "", dateTo: "", search: "" })
             setSearch(""); setPage(1)
           }}>Reset Filters</button>
         </div>
       </div>
+      <details className="tracking-volume-details">
+      <summary>Return volume by type, day and month (all statuses)</summary>
       {!loading && !error && summary && <div className="table-container">
         <h3>Distinct order counts by return type</h3>
         <table className="data-table"><thead><tr><th>Return type</th><th>Orders (distinct)</th><th>Return lines</th><th>Units</th></tr></thead>
@@ -246,13 +265,14 @@ export function ReturnTracking() {
           <table className="data-table"><thead><tr><th>Period</th><th>Return type</th><th>Orders (distinct)</th><th>Return lines</th><th>Units</th></tr></thead>
             <tbody>{counts?.rows.map((row) => <tr key={`${row.period}-${row.returnType}`}><td>{row.period}</td><td>{row.returnType}</td><td>{row.orders}</td><td>{row.lines}</td><td>{row.units}</td></tr>)}</tbody></table>}
       </div>
+      </details>
       {loading ? <Loading label="Loading return tracking records…" /> : error ? <PageError message={error} /> : !data?.records.length ?
         <div className="empty-state tracking-empty-box"><Icon name="box" /><h3>No Return Tracking Records Found</h3><p>Try broadening the filters or upload a returns report.</p></div> :
         <div className="table-container tracking-table-wrapper" style={{ overflowX: "auto" }}>
           <table className="data-table tracking-table">
             <thead><tr>{["Account", "Return type", "Return Creation Date", "Date source", "Order ID", "Order Line ID", "Return ID", "Return AWB", "Forward AWB", "SKU", "Qty",
               "Portal status / Last modified", "Delivery date (IST) / source", "First verified receipt", "Delivery remark", "SPF status / Deadline", "Review reasons", "Operator note", "Action"].map((label) => <th key={label}>{label}</th>)}</tr></thead>
-            <tbody>{data.records.map((row) => <tr key={row.id} className={row.spfStatus === "portal_delivered_discrepancy" ? "row-false-delivery" : undefined}>
+            <tbody>{data.records.map((row) => <tr key={row.id} className={claimDemand(row) ? "row-spf-demand" : undefined}>
               <td><MarketplaceBadge name={row.marketplaceName} /></td>
               <td><span className={`return-type-badge ${row.returnType === "Courier Return" ? "badge-rto" : "badge-return"}`}>{row.returnType}</span></td>
               <td style={{ whiteSpace: "nowrap" }}>{row.returnCreationDate || "—"}</td><td>{row.effectiveDateSource || "—"}</td>
@@ -261,7 +281,7 @@ export function ReturnTracking() {
               <td><span className="portal-status-badge">{row.portalStatus || "—"}</span><small>{row.portalSubStatus}</small><small className="muted-text">{row.portalLastModifiedAt || "—"}</small></td>
               <td>{row.actualDeliveredAt ? <>{istDate(row.actualDeliveredAt)}<small>{row.actualDeliverySource === "lmdo_last_modified_on" ? "Myntra LMDO" : row.actualDeliverySource || "Source not recorded"}</small></> : "—"}</td>
               <td>{row.firstReceiptAt || "Not received"}</td><td>{row.deliveryRemark || "—"}</td>
-              <td><Badge>{STATUS_LABELS[row.spfStatus]}</Badge><div>{row.deadline || "—"}</div>{row.daysRemaining !== null && <small>{row.daysRemaining} days remaining</small>}</td>
+              <td>{claimDemand(row) && <strong className="spf-demand-label">SPF claim demand</strong>}<Badge>{STATUS_LABELS[row.spfStatus]}</Badge><div>{row.deadline || "—"}</div>{row.daysRemaining !== null && <small>{row.daysRemaining} days remaining</small>}</td>
               <td><small>{row.reviewReasons.join("; ") || "—"}</small></td>
               <td><small>{row.operatorNote || "—"}</small><button className="btn secondary" onClick={() => openAction("note", row)}>Edit note</button></td>
               <td>{row.claimState === "submitted" ? <span className="claim-ticket-label">SPF ticket: {row.ticketNumber}</span>

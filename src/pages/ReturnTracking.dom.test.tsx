@@ -97,7 +97,8 @@ describe("Return tracking", () => {
     fireEvent.change(screen.getByLabelText("Search returns"), { target: { value: "SYN-LINE" } })
     fireEvent.click(screen.getByRole("button", { name: "Search" }))
     await waitFor(() => assert.ok(calls.some((call) => call.path.endsWith("/tracking") && call.query.get("search") === "SYN-LINE")))
-    fireEvent.click(screen.getByRole("button", { name: /Actively eligible 0/ }))
+    fireEvent.click(await screen.findByRole("button", { name: /Actively eligible 0/ }))
+    fireEvent.click(screen.getByText("Return volume by type, day and month (all statuses)"))
     fireEvent.click(screen.getByRole("button", { name: "Monthly" }))
     await waitFor(() => assert.ok(calls.some((call) => call.path.endsWith("/order-counts") && call.query.get("groupBy") === "month" && call.query.get("status") === "eligible")))
     const countCall = calls.filter((call) => call.path.endsWith("/order-counts")).at(-1)!
@@ -127,6 +128,29 @@ describe("Return tracking", () => {
     assert.ok(screen.getByText("Myntra LMDO"))
     assert.ok(screen.getByText("Not received"))
     assert.equal((screen.getByRole("button", { name: "Prepare SPF claim" }) as HTMLButtonElement).disabled, true)
+    assert.ok(!screen.getByText("SYN-123456789012").closest("tr")!.classList.contains("row-spf-demand"))
+  })
+
+  it("starts with the tracking queue, preserves the account in delivered records and highlights claim demand only", async () => {
+    rows = [row({ spfStatus: "eligible_rnr", ageDays: 60, deadline: "2027-03-01", daysRemaining: 60 }),
+      row({ id: 2, orderId: "SYN-PORTAL-ORDER", spfStatus: "portal_delivered_discrepancy" })]
+    await mount()
+    assert.equal(calls.find((call) => call.path === "/api/returns/tracking")!.query.get("status"), "tracking")
+    assert.ok(screen.getByText("SYN-123456789012").closest("tr")!.classList.contains("row-spf-demand"))
+    assert.ok(!screen.getByText("SYN-PORTAL-ORDER").closest("tr")!.classList.contains("row-spf-demand"))
+    fireEvent.click(screen.getByRole("button", { name: "SYN-Myntra VB" }))
+    fireEvent.click(screen.getByRole("button", { name: "Delivered records" }))
+    await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/returns/tracking" && call.query.get("status") === "delivered" && call.query.get("marketplaceId") === "1")))
+    fireEvent.click(screen.getByRole("button", { name: "Reset Filters" }))
+    await waitFor(() => assert.equal(calls.filter((call) => call.path === "/api/returns/tracking").at(-1)!.query.get("status"), "tracking"))
+  })
+
+  it("uses server order-level claim demand and names only accessible accounts", async () => {
+    rows = [Object.assign(row({ spfStatus: "eligible_rnr", ageDays: 60 }), { spfClaimDemand: false })]
+    await mount()
+    assert.ok(!screen.getByText("SYN-123456789012").closest("tr")!.classList.contains("row-spf-demand"))
+    assert.ok(!screen.queryByText(/Myntra EJ/))
+    assert.match(screen.getByText(/delivered returns stay in Delivered records/).textContent!, /^SYN-Myntra VB:/)
   })
 
   it("validates the SPF ticket and saves an operator note through the new routes", async () => {
