@@ -435,7 +435,7 @@ export function ReturnTracking() {
             <tbody>{counts?.rows.map((row) => <tr key={`${row.period}-${row.returnType}`}><td>{row.period}</td><td>{row.returnType}</td><td>{row.orders}</td><td>{row.lines}</td><td>{row.units}</td></tr>)}</tbody></table>}
       </div>
       </details>
-      {action && <Modal onClose={() => { if (!saving) setAction(null) }}>
+      {action && <Modal label={action.kind === "note" ? "Edit operator note" : recordsTicket ? "Record SPF ticket" : "Prepare SPF claim"} onClose={() => { if (!saving) setAction(null) }}>
         <div className="claim-confirm-modal">
           <h3>{action.kind === "note" ? "Edit operator note" : recordsTicket ? "Record SPF ticket" : "Prepare SPF claim"}</h3>
           <div className="claim-item-summary">
@@ -467,7 +467,7 @@ export function ReturnTracking() {
         </div>
       </Modal>}
       {coverageOpen && <ReturnTrackingCoverage onClose={() => setCoverageOpen(false)} onSaved={() => setRefresh((value) => value + 1)} />}
-      {uploadOpen && <Modal wide onClose={() => { if (!uploading) setUploadOpen(false) }}>
+      {uploadOpen && <Modal wide label="Upload Returns Report" onClose={() => { if (!uploading) setUploadOpen(false) }}>
         <div className="tracking-upload-modal-content">
           <h3>Upload Returns Report</h3>
           <p className="policy-note-banner">Preview the report before importing. Dated LMDO values become delivery dates for PPMP and FBM, not warehouse receipts. Confirm the source format before accepting slash dates. Changing any upload setting requires a new preview.</p>

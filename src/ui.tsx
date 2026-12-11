@@ -1,6 +1,7 @@
-import { ReactNode, useState } from "react"
+import { ReactNode, useEffect, useRef, useState } from "react"
 import { MARKETPLACE_CLASS, MARKETPLACE_LOGO } from "./marketplaces"
 import { PARTNER_LOGO } from "./partners"
+import { useTabTrap } from "./tab-trap"
 import type { IconName } from "./types"
 
 const iconPaths: Partial<Record<IconName, ReactNode>> = {
@@ -239,14 +240,34 @@ export function Modal({
   children,
   onClose,
   wide,
+  label,
 }: {
   children: ReactNode
   onClose: () => void
   wide?: boolean
+  // The dialog's name for screen readers. With it, focus moves in, stays in, and returns to the opener; Escape closes.
+  label?: string
 }) {
+  const panel = useRef<HTMLDivElement>(null)
+  const close = useRef(onClose)
+  close.current = onClose
+  const named = Boolean(label)
+  useTabTrap(panel, named)
+  useEffect(() => {
+    if (!named) return
+    const opener = document.activeElement as HTMLElement | null
+    if (!panel.current?.contains(opener)) panel.current?.focus({ preventScroll: true })
+    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) close.current() }
+    window.addEventListener("keydown", onKey)
+    return () => {
+      window.removeEventListener("keydown", onKey)
+      if (opener && document.contains(opener)) opener.focus({ preventScroll: true })
+    }
+  }, [named])
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className={wide ? "modal modal-wide" : "modal"} onMouseDown={(event) => event.stopPropagation()}>
+      <div ref={panel} className={wide ? "modal modal-wide" : "modal"} onMouseDown={(event) => event.stopPropagation()}
+        {...(named && { role: "dialog", "aria-modal": true, "aria-label": label, tabIndex: -1 })}>
         {children}
       </div>
     </div>

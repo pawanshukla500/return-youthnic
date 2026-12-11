@@ -593,6 +593,8 @@ button.iron-stat:hover { border-color: #94a3b8; }
 .spf-claim-chip { display: inline-flex; font-size: 11px; font-weight: 700; padding: 3px 8px; border-radius: 999px; background: #f1f5f9; color: #475569; }
 .spf-claim-chip.demand { background: #fef3c7; color: #92400e; }
 .tracking-page .tracking-report-old { color: #b45309; font-weight: 600; }
+.tracking-page .tracking-blocked-banner { color: #9f2f2f; }
+.modal[role="dialog"]:focus { outline: none; }
 .tracking-blocked-banner { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .tracking-blocked-banner > span { flex: 1 1 320px; }
 .tracking-coverage-choice { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }

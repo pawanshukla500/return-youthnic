@@ -27,7 +27,7 @@ export function ReturnTrackingCoverage({ onClose, onSaved }: { onClose: () => vo
     finally { setSaving(false) }
   }
 
-  return <Modal wide onClose={() => { if (!saving) onClose() }}>
+  return <Modal wide label="SPF claim coverage" onClose={() => { if (!saving) onClose() }}>
     <div className="tracking-upload-modal-content">
       <h3>SPF claim coverage</h3>
       <p className="policy-note-banner">Choose which returns are claimed under SPF. “Track only” returns stay in the records and are never offered for a claim. An undecided warehouse is not claimed either, until you choose.</p>
