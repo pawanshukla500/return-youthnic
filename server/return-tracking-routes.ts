@@ -23,6 +23,7 @@ import {
   setOperatorNote,
   submitSpfClaim,
   trackingCsv,
+  spfClaimCsv,
   type ParsedTrackingReport,
   type ReturnTrackingFilters,
 } from "./return-tracking.js"
@@ -282,9 +283,12 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
 
   app.get("/api/returns/tracking/export", requireUser, async (req, res, next) => {
     try {
+      const spf = req.query.format === "spf"
       const filters = { ...filtersOf(req.query as Record<string, unknown>), page: 1, limit: 10_000 }
+      if (spf) { filters.status = "claimable"; filters.receiptState = undefined }
       const ids = await allowedIds(req)
       const first = await getReturnTrackingList(getPool(), ids, filters)
+      filters.refDay = first.refDay
       const records = first.records
       for (let page = 2; records.length < first.total; page++) {
         const next = await getReturnTrackingList(getPool(), ids, { ...filters, page })
@@ -292,8 +296,8 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
         records.push(...next.records)
       }
       res.setHeader("Content-Type", "text/csv; charset=utf-8")
-      res.setHeader("Content-Disposition", `attachment; filename=return-tracking-${new Date().toISOString().slice(0, 10)}.csv`)
-      res.send(`\uFEFF${trackingCsv(records)}`)
+      res.setHeader("Content-Disposition", `attachment; filename=${spf ? "spf-claims" : "return-tracking"}-${new Date().toISOString().slice(0, 10)}.csv`)
+      res.send(`\uFEFF${spf ? spfClaimCsv(records) : trackingCsv(records)}`)
     } catch (error) {
       next(error)
     }

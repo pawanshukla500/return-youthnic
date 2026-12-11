@@ -5,9 +5,9 @@ import { applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
 import { scopeFor } from "../access.js"
 import { getClaim, listClaims, updateClaimStatus } from "../claims-service.js"
-import { addDaysIso, commitTrackingReport, computeSpfAging, fileHash, getReturnTrackingList,
+import { addDaysIso, commitTrackingReport, computeSpfAging, fileHash, getReturnTrackingList, getReturnTrackingSummary,
   getReturnTrackingOrderCounts, parseMyntraReturnsReport, prepareSpfClaimDraft, reconcileScan,
-  setOperatorNote, submitSpfClaim } from "../return-tracking.js"
+  setOperatorNote, submitSpfClaim, trackingCsv, spfClaimCsv } from "../return-tracking.js"
 
 const url = process.env.TEST_DATABASE_URL || ""
 const skip = !url || !/test/i.test(new URL(url).pathname) ? "Requires a dedicated TEST_DATABASE_URL" : false
@@ -23,8 +23,8 @@ function csv(seller: string, suffix: string, overrides: Record<string, string> =
     model: "PPMP", warehouse_id: run, status: "In Transit", ...overrides }
   return Object.keys(r).join(",") + "\n" + Object.values(r).join(",")
 }
-async function commit(account: number, content: string, at = "2026-12-01T00:00:00Z") {
-  const parsed = parseMyntraReturnsReport(content, { exportAt: at })
+async function commit(account: number, content: string, at = "2026-12-01T00:00:00Z", refDay?: string) {
+  const parsed = parseMyntraReturnsReport(content, { exportAt: at, refDay })
   return commitTrackingReport(pool, { marketplaceId: account, filename: `${run}-${++seq}.csv`,
     fileHash: fileHash(content + at), parsed, userId: actor, userName: run })
 }
@@ -61,6 +61,66 @@ before(async () => {
     VALUES ($1,'PPMP',$2) ON CONFLICT DO NOTHING`, [account, run])
 })
 after(async () => { if (pool) await pool.end() })
+
+test("tracking queue hides delivered records while claim demand includes timely delayed deliveries and drafts only", { skip }, async () => {
+  const prefix = "spf-views"
+  await commit(vb, csv("10708", `${prefix}-open`))
+  await commit(vb, csv("10708", `${prefix}-delivered`, { lmdo_last_modified_on: "2026-11-20 10:00:00" }))
+  await commit(vb, csv("10708", `${prefix}-portal`, { status: "Delivered" }))
+  await commit(ej, csv("45833", `${prefix}-other`))
+  const filters = { search: `${run}-LINE-${prefix}`, refDay: "2026-12-31" }
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, status: "tracking" })).total, 1)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, status: "delivered" })).total, 2)
+  const candidates = await getReturnTrackingList(pool, [vb], { ...filters, status: "claimable" })
+  assert.equal(candidates.total, 1)
+  assert.equal(candidates.records[0].spfStatus, "eligible_rnr")
+  assert.equal(candidates.records[0].spfClaimDemand, true)
+  assert.match(spfClaimCsv(candidates.records), /Forward QC video on Myntra VMS mandatory/)
+  assert.match(spfClaimCsv(candidates.records), /"2026-12-31"/)
+  assert.ok(!spfClaimCsv(candidates.records).includes(`${prefix}-delivered`))
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, marketplaceId: ej, status: "claimable" })).total, 0)
+  const counts = await getReturnTrackingSummary(pool, [vb], filters)
+  assert.deepEqual([counts.claimDemand, counts.claimDueSoon, counts.inTransit, counts.deliveredRecords], [1, 0, 1, 2])
+  const lateFilters = { ...filters, refDay: "2027-02-25" }
+  assert.equal((await getReturnTrackingSummary(pool, [vb], { ...lateFilters, status: "delivered" })).claimDueSoon, 1)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...lateFilters, status: "claim_due_soon" })).total, 1)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, status: "claim_due_soon" })).total, 0)
+  await prepareSpfClaimDraft(pool, [vb], candidates.records[0].id, actor, filters.refDay)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, status: "claimable" })).total, 1)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, refDay: "2027-03-02", status: "claimable" })).total, 0)
+  await commit(ej, csv("45833", `${prefix}-delayed`, { lmdo_last_modified_on: "2027-03-02 10:00:00" }), "2027-03-02T12:00:00Z", "2027-03-02")
+  const delayed = await getReturnTrackingList(pool, [ej], { search: `${run}-LINE-${prefix}-delayed`, refDay: "2027-03-09", status: "claimable" })
+  assert.equal(delayed.total, 1)
+  assert.match(spfClaimCsv(delayed.records), /Delayed RTS \/ RTO Deliveries/)
+  assert.equal((await getReturnTrackingList(pool, [ej], { search: `${run}-LINE-${prefix}-delayed`, refDay: "2027-03-10", status: "claimable" })).total, 0)
+  const file = spfClaimCsv([candidates.records[0], { ...candidates.records[0], id: -1, orderLineId: "SYN-SECOND-LINE", quantity: 2 }])
+  assert.equal(file.split("\r\n").length, 2)
+  assert.match(file, /SYN-SECOND-LINE/)
+  const grouped = spfClaimCsv([candidates.records[0], { ...delayed.records[0], marketplaceId: vb, orderId: candidates.records[0].orderId,
+    deadline: "2027-02-01", actualDeliveredAt: "2027-01-25T10:00:00+05:30" }])
+  assert.match(grouped, /Delayed RTS \/ RTO Deliveries/)
+  assert.match(grouped, /"2027-02-01"/)
+  assert.match(grouped, /"2027-01-25"/)
+  assert.equal(candidates.records[0].quantity, 1)
+  const draft = candidates.records[0].claimId || (await getReturnTrackingList(pool, [vb], { ...filters, status: "claimable" })).records[0].claimId!
+  await pool.query("UPDATE claims SET spf_state='submitted', spf_ticket_number='12345678' WHERE id=$1 AND marketplace_id=$2", [draft, vb])
+  await commit(vb, csv("10708", `${prefix}-sibling`, { order_id: candidates.records[0].orderId }))
+  const sibling = (await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-${prefix}-sibling`, refDay: filters.refDay })).records[0]
+  assert.equal(sibling.spfStatus, "eligible_rnr")
+  assert.equal(sibling.spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-${prefix}-sibling`, refDay: filters.refDay, status: "claimable" })).total, 0)
+  await pool.query("UPDATE claims SET spf_order_id='' WHERE id=$1 AND marketplace_id=$2", [draft, vb])
+  const siblingFilters = { search: `${run}-LINE-${prefix}-sibling`, refDay: filters.refDay }
+  assert.equal((await getReturnTrackingList(pool, [vb], siblingFilters)).records[0].spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...siblingFilters, status: "claimable" })).total, 0)
+  const receipt = await scan(vb, `${run}-UNMATCHED-CLAIM`, `${prefix}-open`)
+  await pool.query("UPDATE claims SET return_tracking_id=NULL, receipt_scan_id=$3 WHERE id=$1 AND marketplace_id=$2", [draft, vb, receipt])
+  assert.equal((await getReturnTrackingList(pool, [vb], siblingFilters)).records[0].spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...siblingFilters, status: "claimable" })).total, 0)
+  await pool.query("UPDATE receipt_scans SET order_number_snapshot='' WHERE id=$1", [receipt])
+  assert.equal((await getReturnTrackingList(pool, [vb], siblingFilters)).records[0].spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...siblingFilters, status: "claimable" })).total, 0)
+})
 
 test("PostgreSQL SPF status agrees with the acceptance boundaries in IST", { skip }, async () => {
   for (const age of [0, 59, 60, 61, 100, 120, 121]) {
@@ -111,6 +171,55 @@ test("SPF draft/submit without a receipt is visible in scoped claims and require
   await reconcileScan(pool, vb, rs)
   assert.equal((await pool.query("SELECT count(*)::int n FROM return_tracking_scan_links WHERE receipt_scan_id=$1", [rs])).rows[0].n, 1)
   assert.equal((await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-claim`, refDay: "2027-01-02" })).records[0].spfStatus, "received_after_filing")
+})
+
+test("LMDO imports deliver both models, invalidate RNR drafts, and preserve delivery across blank snapshots", { skip }, async () => {
+  await pool.query(`INSERT INTO return_tracking_policy_scopes (marketplace_id,model,warehouse_id)
+    VALUES ($1,'FBM',$2) ON CONFLICT DO NOTHING`, [vb, run])
+  for (const model of ["PPMP", "FBM"]) {
+    const suffix = `lmdo-${model}`
+    const original = csv("10708", suffix, { model })
+    await commit(vb, original)
+    const id = await recordId(vb, suffix)
+    const draft = await prepareSpfClaimDraft(pool, [vb], id, actor, "2027-01-15")
+    const delivered = csv("10708", suffix, { model, status: "In Transit", lmdo_last_modified_on: "2027-01-15 10:00:00" })
+    await commit(vb, delivered, "2027-01-16T00:00:00Z", "2027-01-16")
+    const filters = { search: `${run}-LINE-${suffix}`, refDay: "2027-01-16" }
+    const list = await getReturnTrackingList(pool, [vb], { ...filters, receiptState: "received" })
+    assert.equal(list.total, 1)
+    const r = list.records[0]
+    assert.equal(r.actualDeliveredAt, "2027-01-15T04:30:00.000Z")
+    assert.equal(r.actualDeliverySource, "lmdo_last_modified_on")
+    assert.equal(r.firstReceiptAt, null)
+    assert.equal(r.spfStatus, "received_late")
+    assert.match(r.deliveryRemark, /Myntra LMDO delivery/)
+    assert.match(trackingCsv([r]), /"Delivery Source"/)
+    assert.match(trackingCsv([r]), /"lmdo_last_modified_on"/)
+    assert.equal((await getReturnTrackingSummary(pool, [vb], filters)).received, 1)
+    assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, receiptState: "not_received" })).total, 0)
+    assert.equal((await pool.query("SELECT spf_state FROM claims WHERE id=$1", [draft.claimId])).rows[0].spf_state, "invalidated")
+    assert.equal((await pool.query("SELECT count(*)::int n FROM operator_tasks WHERE task_key=$1", [`late_receipt:${id}`])).rows[0].n, 1)
+    assert.equal((await commit(vb, delivered, "2027-01-16T00:00:00Z", "2027-01-16")).idempotent, true)
+    await commit(vb, original, "2027-01-17T00:00:00Z", "2027-01-17")
+    assert.equal((await getReturnTrackingList(pool, [vb], filters)).records[0].actualDeliveredAt, r.actualDeliveredAt)
+  }
+})
+
+test("LMDO re-upload repairs legacy metadata; verified delivery overrides remain intact", { skip }, async () => {
+  const content = csv("45833", "lmdo-legacy", { lmdo_last_modified_on: "2026-11-16 10:00:00" })
+  await commit(ej, content)
+  const id = await recordId(ej, "lmdo-legacy")
+  await pool.query("UPDATE return_tracking_records SET actual_delivered_at=NULL,actual_delivery_source='' WHERE id=$1 AND marketplace_id=$2", [id, ej])
+  assert.equal((await commit(ej, content)).idempotent, false)
+  let r = (await getReturnTrackingList(pool, [ej], { search: `${run}-LINE-lmdo-legacy` })).records[0]
+  assert.equal(r.actualDeliverySource, "lmdo_last_modified_on")
+  await pool.query("UPDATE return_tracking_records SET actual_delivered_at=$3,actual_delivery_source='SYN-POD' WHERE id=$1 AND marketplace_id=$2",
+    [id, ej, "2026-11-17T04:30:00Z"])
+  assert.equal((await commit(ej, content)).idempotent, true)
+  r = (await getReturnTrackingList(pool, [ej], { search: `${run}-LINE-lmdo-legacy`, refDay: "2026-12-11" })).records[0]
+  assert.equal(r.actualDeliverySource, "SYN-POD")
+  assert.match(r.deliveryRemark, /^Verified delivery/)
+  assert.equal(r.actualDeliveredAt, "2026-11-17T04:30:00.000Z")
 })
 
 test("upload-after-scan, customer forward-only review, draft invalidation and late receipt task", { skip }, async () => {

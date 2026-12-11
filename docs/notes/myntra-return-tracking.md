@@ -10,7 +10,9 @@ Customer returns use `return_created_date`; Courier Returns (RTO) use `order_rto
 
 Customer identity is account + return ID + order line ID. RTO identity is account + order line ID + RTO date. AWBs are aliases, not identity keys. Fully represented scientific notation expands to text; rounded notation requires review. A verified newer RTO correction keeps the established record and links.
 
-Supply the actual report export timestamp where available. Newer snapshots win; older snapshots do not overwrite. Unknown or equal ordering with different content is flagged. `lmdo_last_modified_on` is portal last-modified information, never proof of delivery.
+Supply the actual report export timestamp where available. Newer snapshots win; older snapshots do not overwrite. Unknown or equal ordering with different content is flagged.
+
+A dated `lmdo_last_modified_on` is the Myntra delivery date, for both PPMP and FBM, Customer Returns and RTO (owner, 2026-12-11). On import the accepted snapshot's LMDO becomes `actual_delivered_at` with `actual_delivery_source = 'lmdo_last_modified_on'`. It drives SPF aging, late-delivery tasks, RNR draft invalidation and delayed RTS. It is not a warehouse receipt: `first_receipt_at` stays separate. A blank LMDO never creates a delivery. A later snapshot with a blank LMDO does not erase an earlier delivery date, and an LMDO never replaces delivery evidence from another source. An LMDO value that cannot be parsed, or that is after the reference day, sends the row to review (`invalid_lmdo_timestamp`, `future_lmdo_timestamp`) and is not used as a delivery. Delivery evidence from another source is shown as Verified delivery. An identical re-upload that fills in LMDO deliveries is reported as a change, not as idempotent. Portal status Delivered without an LMDO date is still a portal-delivered discrepancy.
 
 ## Receipts and coverage
 
@@ -36,6 +38,16 @@ Acceptance dates: 2026-11-01 + 60 = 2026-12-31; + 120 = 2027-03-01; + 121 = 2027
 
 Tracking-backed claims remain visible in Claims list, detail and export without a receipt scan. Tracking filters apply to list and CSV; count tables count distinct account/order pairs separately by stored return type, with lines and units shown separately.
 
+## Action queue and claim file
+
+The page opens on **Tracking queue**, excluding dated deliveries, verified receipts and portal-only Delivered records. **Delivered records** retains them without a claim-demand highlight unless they qualify for a timely delayed RTS/RTO claim. **All records** remains available. Account buttons select Myntra EJ or VB and preserve the other filters. The return-volume tables are collapsed by default and explicitly cover all statuses.
+
+Only eligible RNR, timely delayed RTS/RTO and in-window undelivered drafts are highlighted. Portal-only delivery, normal delivery, expired claims and verification problems are not claim demand. **SPF claim demand** selects those candidates and excludes orders with an existing submitted SPF claim.
+
+**Download SPF claim file** uses `GET /api/returns/tracking/export?format=spf`. It retains account, dates, report month, return type, model, warehouse and search filters, but replaces status and receipt-state filters with policy claimability. It exports one row per account/Order ID, collecting candidate line IDs, return IDs, AWBs and SKUs, summing candidate quantities and using the earliest candidate deadline and its category/date basis. It includes policy version 5.1, category, window-opening date (IST), deadline, evidence requirements, Partner Portal filing channel, policy checks and a factual draft description. No candidates produces a header-only file. Normal CSV export still exports the selected record view.
+
+This is a preparation file, not a marketplace bulk-upload template or an evidence bundle. Confirm Forward QC video on VMS for NPR, previous tickets, coverage, OTC/Swipe handovers, refused delivery and possible clawback before filing via Partner Portal → Support → Seller Protection Fund. Damage, partial, wrong-item and shortage claims require inspection evidence and must not be inferred from return aging; their seven-day windows are not automatically classified by this tracker.
+
 ## Validation boundary
 
-Fixtures are synthetic. The original EJ/VB report files were not present locally, so no original-file dry run was performed. The synthetic VB cohort has 8,238 lines: 5,419 Customer Returns and 2,819 Courier Returns. Warehouse policy coverage and live Partner Portal filing require operational confirmation.
+Fixtures are synthetic. On 2026-12-11 the real VB November report (seller 10708) was imported into a local test database only: 8,238 rows, 7,334 accepted, 904 review, 0 fatal. 7,581 rows received an LMDO delivery date, which equals the number of dated LMDO cells in the file, all with status Delivered or Ret Delivered. No EJ original file was tested. The synthetic VB cohort has 8,238 lines: 5,419 Customer Returns and 2,819 Courier Returns. Warehouse policy coverage and live Partner Portal filing require operational confirmation.

@@ -93,11 +93,12 @@ describe("Return tracking", () => {
     await mount()
     fireEvent.change(screen.getByLabelText("Report month"), { target: { value: "2026-11" } })
     fireEvent.change(screen.getByLabelText("Return type"), { target: { value: "Courier Return" } })
-    fireEvent.change(screen.getByLabelText("Receipt state"), { target: { value: "received" } })
+    fireEvent.change(screen.getByLabelText("Delivery / receipt state"), { target: { value: "received" } })
     fireEvent.change(screen.getByLabelText("Search returns"), { target: { value: "SYN-LINE" } })
     fireEvent.click(screen.getByRole("button", { name: "Search" }))
     await waitFor(() => assert.ok(calls.some((call) => call.path.endsWith("/tracking") && call.query.get("search") === "SYN-LINE")))
-    fireEvent.click(screen.getByRole("button", { name: /Actively eligible 0/ }))
+    fireEvent.click(await screen.findByRole("button", { name: /Actively eligible 0/ }))
+    fireEvent.click(screen.getByText("Return volume by type, day and month (all statuses)"))
     fireEvent.click(screen.getByRole("button", { name: "Monthly" }))
     await waitFor(() => assert.ok(calls.some((call) => call.path.endsWith("/order-counts") && call.query.get("groupBy") === "month" && call.query.get("status") === "eligible")))
     const countCall = calls.filter((call) => call.path.endsWith("/order-counts")).at(-1)!
@@ -118,6 +119,60 @@ describe("Return tracking", () => {
     assert.deepEqual(JSON.parse(String(calls.find((call) => call.path === "/api/returns/tracking/claim")?.body)), { trackingRecordId: 1 })
   })
 
+  it("shows the LMDO delivery date and source separately from physical receipt", async () => {
+    rows = [row({ actualDeliveredAt: "2026-11-16T12:04:30.000Z", actualDeliverySource: "lmdo_last_modified_on",
+      spfStatus: "received", deliveryRemark: "Myntra LMDO delivery · day 15" })]
+    await mount()
+    assert.ok(screen.getByText("16 Nov 2026"))
+    assert.ok(screen.getByText("Myntra LMDO"))
+    assert.ok(!screen.queryByText("Not received"))
+    fireEvent.click(screen.getByRole("button", { name: "Details" }))
+    assert.ok(screen.getByText("Not received"))
+    assert.equal((screen.getByRole("button", { name: "Prepare SPF claim" }) as HTMLButtonElement).disabled, true)
+    assert.ok(!screen.getByText("SYN-123456789012").closest("tr")!.classList.contains("row-spf-demand"))
+  })
+
+  it("starts with claim demand, preserves the account in delivered records and highlights claim demand only", async () => {
+    rows = [row({ spfStatus: "eligible_rnr", ageDays: 60, deadline: "2027-03-01", daysRemaining: 60 }),
+      row({ id: 2, orderId: "SYN-PORTAL-ORDER", spfStatus: "portal_delivered_discrepancy" })]
+    await mount()
+    assert.equal(calls.find((call) => call.path === "/api/returns/tracking")!.query.get("status"), "claimable")
+    assert.ok(screen.getByText("SYN-123456789012").closest("tr")!.classList.contains("row-spf-demand"))
+    assert.ok(!screen.getByText("SYN-PORTAL-ORDER").closest("tr")!.classList.contains("row-spf-demand"))
+    fireEvent.click(screen.getByRole("button", { name: "SYN-Myntra VB" }))
+    fireEvent.click(screen.getByRole("button", { name: /^Delivered records/ }))
+    await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/returns/tracking" && call.query.get("status") === "delivered" && call.query.get("marketplaceId") === "1")))
+    fireEvent.click(screen.getByRole("button", { name: "Reset Filters" }))
+    await waitFor(() => assert.equal(calls.filter((call) => call.path === "/api/returns/tracking").at(-1)!.query.get("status"), "claimable"))
+  })
+
+  it("shows SPF counts, filters claims due in 7 days and offers the tracking queue when nothing is claimable", async () => {
+    rows = []
+    Object.assign(summary, { claimDemand: 3, claimDueSoon: 1, inTransit: 1204, deliveredRecords: 7581 })
+    try {
+      render(<ReturnTracking />)
+      await waitFor(() => assert.ok(screen.getByText("No return needs an SPF claim right now")))
+      assert.ok(screen.getByRole("button", { name: /^Claim now 3/ }))
+      assert.ok(screen.getByRole("button", { name: /^Delivered records\s*7581/ }))
+      fireEvent.click(screen.getByRole("button", { name: /^Due in 7 days 1/ }))
+      await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/returns/tracking" && call.query.get("status") === "claim_due_soon")))
+      await waitFor(() => assert.ok(screen.getByText("No Return Tracking Records Found")))
+      fireEvent.click(screen.getByRole("button", { name: /^Claim demand/ }))
+      fireEvent.click(await screen.findByRole("button", { name: "Open tracking queue" }))
+      await waitFor(() => assert.equal(calls.filter((call) => call.path === "/api/returns/tracking").at(-1)!.query.get("status"), "tracking"))
+    } finally {
+      Object.assign(summary, { claimDemand: undefined, claimDueSoon: undefined, inTransit: undefined, deliveredRecords: undefined })
+    }
+  })
+
+  it("uses server order-level claim demand and names only accessible accounts", async () => {
+    rows = [Object.assign(row({ spfStatus: "eligible_rnr", ageDays: 60 }), { spfClaimDemand: false })]
+    await mount()
+    assert.ok(!screen.getByText("SYN-123456789012").closest("tr")!.classList.contains("row-spf-demand"))
+    assert.ok(!screen.queryByText(/Myntra EJ/))
+    assert.match(screen.getByText(/delivered returns stay in Delivered records/).textContent!, /^SYN-Myntra VB:/)
+  })
+
   it("validates the SPF ticket and saves an operator note through the new routes", async () => {
     rows = [row({ spfStatus: "claim_draft", claimState: "draft", claimId: 2 })]
     await mount()
@@ -131,6 +186,7 @@ describe("Return tracking", () => {
     fireEvent.click(save)
     await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/returns/tracking/claims/2/submit")))
     assert.deepEqual(JSON.parse(String(calls.find((call) => call.path.endsWith("/2/submit"))?.body)), { ticketNumber: "12345678" })
+    fireEvent.click(await screen.findByRole("button", { name: "Details" }))
     await waitFor(() => assert.ok(screen.getByRole("button", { name: "Edit note" })))
     fireEvent.click(screen.getByRole("button", { name: "Edit note" }))
     fireEvent.change(screen.getByLabelText("Operator note"), { target: { value: "SYN-Checked receipt" } })
