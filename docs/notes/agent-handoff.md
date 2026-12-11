@@ -4763,3 +4763,11 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not run:** no ticket was recorded against a real claim. Whether Myntra accepts a second claim on an order after rejecting one is not known.
 - **After the merge:** set the coverage in production (PPMP 14417 on, the FBM warehouses off) and check the page.
 - **The next agent must not:** let the desktop file an SPF claim, put an SPF ticket on a bench claim, compute the order's other claims per line, or change the SQL status without `computeSpfAging`.
+
+### 2026-12-11, Claude Code (Opus 5.5), tracking live and its coverage set; clearer ticket refusals (`web-app` 1.3.79)
+- **Merged and live:** PR #196 (report import, `e2c09c8`) and PR #197 (claims, 1.3.78, `fa19188`). Deploy, desktop release `desktop-v1.3.78.423` and `main` CI passed; `GET /api/health` returned HTTP 200.
+- **Set in production (owner decision: only PPMP 14417), on the Claim coverage screen:** Myntra VB PPMP 14417 on Claim, all 40 Myntra VB FBM warehouses in the November report on Track only, none undecided. Read back from the server: 395 returns not back yet = 335 waiting for day 60, 53 tracked only, 7 to verify (PPMP, `no_pickup_unconfirmed`). Five returns reach day 60 on 2026-12-31.
+- **Changed (1.3.79):** three refusals now say the way on: an order's ticket typed on its bench claim while the SPF claim holds it, a new ticket on a rejected SPF claim (Reclaim), and two SPF tickets saved crosswise, which can now be corrected one after the other. `AGENTS.md` current state updated.
+- **Ran:** `npm run typecheck` and `npm run build` exit 0; `npm test` with PostgreSQL 16: 1,814 tests, 1,814 pass, 0 fail, 0 skipped.
+- **Not run:** no real report was imported with the new build, and no ticket was recorded against a real claim.
+- **The next agent must not:** switch on an FBM warehouse or Myntra EJ without asking the owner. A warehouse that first appears in a later report starts undecided and is not claimed until an Admin decides.

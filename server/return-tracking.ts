@@ -1879,15 +1879,19 @@ async function recordTicket(client: pg.PoolClient, allowedIds: number[], claimId
     if (claim.spf_ticket_number === ticket) return { claimId, ticketNumber: ticket, marketplaceId }
     const held = `Claim #${claimId} of this order is already submitted with ticket ${claim.spf_ticket_number}.`
     // A decided claim keeps its number; a rejected one is filed again through Reclaim.
-    if (!mayCorrect || !["submitted", "under_review", "escalated"].includes(claim.status)) throw new TrackingClaimError(409, held)
+    if (!mayCorrect || !["submitted", "under_review", "escalated"].includes(claim.status)) {
+      const again = ["rejected", "reclaim"].includes(claim.status) ? " Filed again on Myntra? Set the claim to Reclaim on the Claims page and save the new ticket there." : ""
+      throw new TrackingClaimError(409, held + again)
+    }
     doubts.push(`${held} Saving replaces that number.`)
   }
   const owner = await claimWithTicket(client, marketplaceId, ticket, claimId)
   if (owner) {
     const held = `Ticket ${ticket} is already saved on claim #${owner.claimId}.`
-    // On a bench claim it may have been typed in the wrong place. On another SPF claim, that claim is corrected first.
-    if (owner.spf) throw new TrackingClaimError(409, `${held} Check the number, or correct it on that claim first.`)
-    doubts.push(held)
+    // On a bench claim it may have been typed in the wrong place. Another SPF claim keeps its number, unless this is a
+    // correction: two tickets saved crosswise are put right one after the other.
+    if (owner.spf && !correcting) throw new TrackingClaimError(409, `${held} Check the number, or correct it on that claim first.`)
+    doubts.push(owner.spf ? `${held} If the two were mixed up, correct that claim next.` : held)
   }
   const lines = correcting ? [] : (await evaluateOrder(client, marketplaceId, claim.spf_order_id, filedOn, true)).filter((l) => Number(l.row.claim_id) === claimId)
   if (!correcting) {

@@ -1989,7 +1989,13 @@ export async function resolveManualClaim(
     }
     // An SPF claim has its own ticket. Two bench claims of one order share the one ticket Myntra gives per order.
     const owner = /myntra/i.test(String(claim.marketplace || "")) ? await claimWithTicket(client, marketplaceId, ticket, claimId) : null
-    if (owner && (owner.spf || claim.spf_order_id)) throw new ServiceError(409, `Ticket ${ticket} is already saved on claim #${owner.claimId}. Check the number.`)
+    if (owner && (owner.spf || claim.spf_order_id)) {
+      // Saving it here would also delete this claim's photos, needed if Myntra rejects the SPF claim.
+      const sameOrder = !claim.spf_order_id && (await filedSpfTicket(client, claimId)) === ticket
+      throw new ServiceError(409, sameOrder
+        ? `Ticket ${ticket} is already saved on claim #${owner.claimId} of this order. Myntra pays one claim per order: leave this one unfiled until Myntra decides that claim, or close it with Escalated, then Rejected.`
+        : `Ticket ${ticket} is already saved on claim #${owner.claimId}. Check the number.`)
+    }
     if (claim.spf_order_id) {
       if (!isMyntraTicket(ticket)) throw new ServiceError(400, MYNTRA_TICKET_ERROR)
       if (claim.spf_state === "submitted" && claim.spf_ticket_number !== ticket && claimStatus !== "reclaim") {

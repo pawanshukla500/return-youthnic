@@ -701,8 +701,17 @@ test("a ticket typed on the wrong order can be corrected, which frees it for the
   assert.deepEqual([(await one(vb, "swap-a", filedOn)).ticketNumber, (await one(vb, "swap-b", filedOn)).ticketNumber], ["79000001", "79000002"])
   assert.equal((await pool.query("SELECT marketplace_claim_id FROM claim_automation_follow_ups WHERE claim_id=$1", [claimId])).rows[0].marketplace_claim_id, "79000001")
   assert.match((await pool.query("SELECT reason FROM claim_status_history WHERE claim_id=$1 ORDER BY id DESC LIMIT 1", [claimId])).rows[0].reason, /corrected from 79000002 to 79000001/)
-  await pool.query("UPDATE claims SET status='approved' WHERE id=$1", [claimId])
-  await assert.rejects(submitSpfClaim(pool, [vb], claimId, { ticketNumber: "79000009", filedOn, confirmed: true }, actor), (error: any) => error.confirmable === false)
+  // Two tickets saved crosswise: one is corrected, then the other.
+  const other = (await one(vb, "swap-b", filedOn)).claimId!
+  const put = (id: number, ticketNumber: string, confirmed = true) => submitSpfClaim(pool, [vb], id, { ticketNumber, filedOn, confirmed }, actor)
+  await assert.rejects(put(claimId, "79000002", false), new RegExp(`Saving replaces that number\\. Ticket 79000002 is already saved on claim #${other}\\..*correct that claim next`))
+  await put(claimId, "79000002")
+  await put(other, "79000001")
+  assert.deepEqual([(await one(vb, "swap-a", filedOn)).ticketNumber, (await one(vb, "swap-b", filedOn)).ticketNumber], ["79000002", "79000001"])
+  for (const [status, way] of [["rejected", /set the claim to Reclaim/i], ["approved", /submitted with ticket 79000002\.$/]] as const) {
+    await pool.query("UPDATE claims SET status=$2 WHERE id=$1", [claimId, status])
+    await assert.rejects(put(claimId, "79000009"), (error: any) => error.confirmable === false && way.test(error.message))
+  }
 })
 
 test("an SPF ticket is one claim's alone, also for two saves at once; bench claims of one order share theirs", { skip }, async () => {
@@ -840,6 +849,7 @@ test("the desktop never files an undelivered-return claim, nor a second claim fo
     const after = (await pool.query("SELECT status, remarks FROM claims WHERE id=$1", [bench])).rows[0]
     assert.equal(after.status, "manual_action_required")
     assert.match(after.remarks, /existing ticket 67890123/)
+    await assert.rejects(resolveManualClaim(pool, who(), all, bench, { marketplaceClaimId: "67890123" }), /of this order\. Myntra pays one claim per order/)
     // Reclaim of a rejected bench claim does not get past it either, until Myntra rejects the SPF claim as well.
     const reclaim = async () => {
       await pool.query("UPDATE claims SET status='reclaim' WHERE id=$1", [bench])
