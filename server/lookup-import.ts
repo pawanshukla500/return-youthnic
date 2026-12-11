@@ -631,7 +631,7 @@ export async function commitLookupUpload(db: pg.Pool, input: LookupCommitInput):
     )
     await client.query(
       `UPDATE upload_batches SET status = 'Replaced'
-       WHERE marketplace_id = $1 AND id <> $2 AND status <> 'Replaced'`,
+       WHERE marketplace_id = $1 AND id <> $2 AND status <> 'Replaced' AND report_kind = ''`,
       [marketplaceId, batchId],
     )
 

@@ -9,6 +9,8 @@ const realFetch = globalThis.fetch
 let calls: { path: string; method: string; query: URLSearchParams; body: RequestInit["body"] }[] = []
 let rows: ReturnTrackingItem[] = []
 let blocked = false
+let notApplied = 0
+let failedScans = 0
 
 function row(extra: Partial<ReturnTrackingItem> = {}): ReturnTrackingItem {
   return {
@@ -53,6 +55,8 @@ beforeEach(() => {
   calls = []
   rows = [row()]
   blocked = false
+  notApplied = 0
+  failedScans = 0
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost")
     const method = init?.method || "GET"
@@ -62,7 +66,7 @@ beforeEach(() => {
     if (url.pathname.endsWith("/upload/preview")) return json(preview())
     if (url.pathname.endsWith("/upload/commit")) return json({
       batchId: 1, idempotent: true, marketplaceId: 1, marketplaceName: "SYN-Myntra VB",
-      counts: { inserted: 0, updated: 0, unchanged: 1, olderSnapshot: 0, snapshotConflict: 0, duplicate: 0, review: 0, quarantine: 0, outsideRange: 0, matchedScans: 0 },
+      counts: { inserted: 0, updated: 0, unchanged: 1, olderSnapshot: 0, snapshotConflict: notApplied, duplicate: 0, review: 0, quarantine: 0, outsideRange: 0, matchedScans: 0, failedScans },
     })
     if (method !== "GET") return json({ success: true, ok: true, claimId: 2, created: true, recordIds: [1] })
     if (url.pathname === "/api/returns/tracking") return json({ records: rows, total: rows.length, page: 1, limit: 50, refDay: summary.refDay, summary })
@@ -192,6 +196,23 @@ describe("Return tracking", () => {
     fireEvent.change(screen.getByLabelText("Operator note"), { target: { value: "SYN-Checked receipt" } })
     fireEvent.click(screen.getByRole("button", { name: "Save note" }))
     await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/returns/tracking/1/note" && call.method === "PATCH")))
+  })
+
+  it("says when a report changed nothing because it does not look newer, and keeps the file for another try", async () => {
+    notApplied = 3
+    failedScans = 2
+    await mount()
+    fireEvent.click(screen.getByRole("button", { name: "Upload Returns Report" }))
+    fireEvent.change(screen.getByLabelText("Returns report CSV"), { target: { files: [new File(["SYN-report"], "SYN-report.csv", { type: "text/csv" })] } })
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }))
+    const confirm = screen.getByRole("button", { name: "Confirm import" }) as HTMLButtonElement
+    await waitFor(() => assert.equal(confirm.disabled, false))
+    fireEvent.click(confirm)
+    // Also when the server answers "already imported": the same file tried twice with a time that is still not newer.
+    await waitFor(() => assert.ok(screen.getByText("3 changed returns were not updated.")))
+    assert.ok(screen.getByText("2 saved scans could not be matched to this report."))
+    fireEvent.click(screen.getByRole("button", { name: "Enter the export time" }))
+    assert.equal((await screen.findByRole("button", { name: "Preview" }) as HTMLButtonElement).disabled, false, "the same file is still chosen")
   })
 
   it("blocks fatal previews, invalidates changed settings, and commits with the preview hash", async () => {

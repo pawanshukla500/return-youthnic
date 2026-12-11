@@ -80,6 +80,36 @@ test("LMDO timestamps are parsed for both models and return types; blank and inv
   assert.equal(future.exportAt, null)
 })
 
+test("the export time: never in the future, and never earlier than the newest delivery inside the file", () => {
+  const file = (lmdo = "") => fixture("10708", { lmdo_last_modified_on: lmdo })
+  assert.match(parseMyntraReturnsReport(file(), { exportAt: "2027-12-11", refDay: "2026-12-11" }).fatal.join(), /export time is in the future/i)
+  assert.deepEqual(parseMyntraReturnsReport(file(), { exportAt: "2026-12-11T23:00", refDay: "2026-12-11" }).fatal, [])
+  for (const unreadable of ["yesterday", "2026-13-01", "11/12/2026"]) assert.match(parseMyntraReturnsReport(file(), { exportAt: unreadable }).fatal.join(), /could not be read/, unreadable)
+  // A date without a time reads as midnight: an evening report must not lose to that morning's.
+  const evening = parseMyntraReturnsReport(file("2026-12-11 18:30:00"), { exportAt: "2026-12-11", refDay: "2026-12-11" })
+  assert.deepEqual([evening.exportAt, evening.exportPrecision], ["2026-12-11T13:00:00.000Z", "at_least"])
+  const timed = parseMyntraReturnsReport(file("2026-12-09 18:30:00"), { exportAt: "2026-12-11T10:00", refDay: "2026-12-11" })
+  assert.deepEqual([timed.exportAt, timed.exportPrecision], ["2026-12-11T04:30:00.000Z", "supplied"])
+})
+
+test("a file whose dates can be read two ways is refused until its format is confirmed, so it never wipes known dates", () => {
+  const slash = fixture("10708", { return_created_date: "11/1/2026" })
+  assert.match(parseMyntraReturnsReport(slash, { refDay: "2026-12-11" }).fatal[0], /two ways \(return_created_date "11\/1\/2026"\).*M\/D\/YYYY/)
+  assert.deepEqual(parseMyntraReturnsReport(slash, { slashFormat: "mdy", refDay: "2026-12-11" }).fatal, [])
+  assert.match(parseMyntraReturnsReport(fixture("10708", { lmdo_last_modified_on: "12/8/2026 11:30" }), { refDay: "2026-12-11" }).fatal[0], /lmdo_last_modified_on "12\/8\/2026 11:30"/)
+})
+
+test("a confirmed M/D/YYYY file gives its LMDO delivery dates too", () => {
+  assert.equal(parsePortalTimestamp("12/8/2026 11:30", { slashFormat: "mdy" }), "2026-12-08T06:00:00.000Z")
+  assert.equal(parsePortalTimestamp("12/8/2026 1:30:15 PM", { slashFormat: "mdy" }), "2026-12-08T08:00:15.000Z")
+  assert.equal(parsePortalTimestamp("12/8/2026 12:05 AM", { slashFormat: "mdy" }), "2026-12-07T18:35:00.000Z")
+  assert.equal(parsePortalTimestamp("12/8/2026", { slashFormat: "mdy" }), "2026-12-07T18:30:00.000Z")
+  for (const bad of ["13/8/2026 11:30", "12/8/2026 25:00", "1/1/1970 5:30"]) assert.equal(parsePortalTimestamp(bad, { slashFormat: "mdy" }), null, bad)
+  assert.equal(parsePortalTimestamp("12/8/2026 11:30"), null, "a slash date is read only when a person confirmed the profile")
+  const parsed = parseMyntraReturnsReport(fixture("10708", { return_created_date: "11/1/2026", lmdo_last_modified_on: "12/8/2026 11:30" }), { slashFormat: "mdy", refDay: "2026-12-11" })
+  assert.deepEqual([parsed.rows[0].record?.portalLastModifiedAt, parsed.rows[0].reasons], ["2026-12-08T06:00:00.000Z", []])
+})
+
 test("identifiers remain full-digit text and only fully represented scientific notation expands", () => {
   assert.equal(normalizeIdentifier("12345678901234567890").value, "12345678901234567890")
   assert.deepEqual(normalizeIdentifier("1.23456789012E+11"), { value: "123456789012", status: "sci_expanded" })

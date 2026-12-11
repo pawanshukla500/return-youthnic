@@ -160,11 +160,17 @@ test("the same AWB can exist in Myntra EJ and Myntra VB without touching each ot
     [row({ trackingId: TRACK.shared, marketplace: "Myntra EJ", channelListingId: "SYN-EJ-A", sku: "SYN-EJ-A", orderLineId: "SYN-EJ-L1" })],
     "EJ-1",
   )
+  const tracking = await pool.query(
+    `INSERT INTO upload_batches (filename, marketplace_id, row_count, uploaded_label, status, report_kind)
+     SELECT 'SYN-tracking.csv', id, 1, 'SYN', 'tracking_committed', 'SYN-report' FROM marketplaces WHERE name = 'Myntra VB' RETURNING id`,
+  )
   await upload(
     "Myntra VB",
     [row({ trackingId: TRACK.shared, marketplace: "Myntra VB", channelListingId: "SYN-VB-A", sku: "SYN-VB-A", orderLineId: "SYN-VB-L1" })],
     "VB-1",
   )
+  const kept = await pool.query("SELECT status FROM upload_batches WHERE id = $1", [tracking.rows[0].id])
+  assert.equal(kept.rows[0].status, "tracking_committed", "a lookup upload never retires a return tracking report")
   const both = await lookupShipment(pool, { tracking: TRACK.shared, marketplace: "Auto detect", shipmentId: null }, ALL_ACCOUNTS)
   assert.equal(both.status, "choose", "one AWB in two accounts must not be picked silently")
   if (both.status !== "choose") throw new Error("unreachable")

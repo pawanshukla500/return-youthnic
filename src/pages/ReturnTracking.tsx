@@ -204,6 +204,8 @@ export function ReturnTracking() {
     link.click()
     URL.revokeObjectURL(url)
   }
+  const notApplied = importResult ? importResult.counts.olderSnapshot + importResult.counts.snapshotConflict : 0
+  const failedScans = (importResult?.counts as { failedScans?: number } | undefined)?.failedScans || 0
   const summary = data?.summary as Summary | undefined
   const myntraAccounts = accounts.filter((account) => /myntra/i.test(account.name))
   const combinedAccountName = myntraAccounts.map((account) => account.name).join(" & ") || "Accessible Myntra accounts"
@@ -413,6 +415,14 @@ export function ReturnTracking() {
             <h4>{importResult.idempotent ? "Already imported — this re-upload made no changes." : "Import complete"}</h4>
             <p>{importResult.marketplaceName} · Batch {importResult.batchId}</p>
             <dl className="success-details-grid">{Object.entries(importResult.counts).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
+            {notApplied > 0 && <div className="form-error" role="alert">
+              <p><strong>{notApplied} changed {notApplied === 1 ? "return was" : "returns were"} not updated.</strong> This report does not look newer than the last one imported.</p>
+              <p>If it is newer, upload the same file again and enter the date and time it was downloaded from Myntra.</p>
+              <button className="btn secondary" onClick={resetPreview}>Enter the export time</button>
+            </div>}
+            {failedScans > 0 && <div className="form-error" role="alert">
+              <strong>{failedScans} saved {failedScans === 1 ? "scan" : "scans"} could not be matched to this report.</strong> The next import tries again. Until then those returns show as not received.
+            </div>}
             <button className="btn primary" onClick={() => setUploadOpen(false)}>View records</button>
           </div> : <>
             <div className="upload-form">

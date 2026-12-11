@@ -12,9 +12,12 @@ import { Badge, DataTable, Icon, MarketplaceBadge, Modal } from "../ui"
 
 const NO_MARKETPLACE = "Select marketplace"
 
+// A report for Return Tracking: it is not lookup data, so it has no ready, pending or invalid rows.
+const TRACKING_REPORT = "tracking_committed"
+
 // A file that was replaced by a later activation keeps a neutral badge. Anything that is not Imported is shown as a problem.
 function uploadTone(status: string) {
-  if (status === "Imported" || status === "Imported with exceptions") return "success"
+  if (status === "Imported" || status === "Imported with exceptions" || status === TRACKING_REPORT) return "success"
   if (status === "Replaced") return "neutral"
   return "danger"
 }
@@ -1135,7 +1138,7 @@ export function Uploads() {
                 <>
                   <strong>{row.rowCount}</strong>
                   <small style={{ display: "block", color: "#89928f" }}>
-                    {count(row.scannableRows)} ready · {count(row.pendingRows)} pending · {count(row.rejectedRows)} invalid
+                    {row.status === TRACKING_REPORT ? "Return tracking report" : <>{count(row.scannableRows)} ready · {count(row.pendingRows)} pending · {count(row.rejectedRows)} invalid</>}
                   </small>
                 </>
               ),
@@ -1144,7 +1147,7 @@ export function Uploads() {
             {
               key: "status",
               header: "Status",
-              render: (row) => <Badge tone={uploadTone(row.status)}>{row.status}</Badge>,
+              render: (row) => <Badge tone={uploadTone(row.status)}>{row.status === TRACKING_REPORT ? "Imported" : row.status}</Badge>,
             },
           ]}
           rows={history}
