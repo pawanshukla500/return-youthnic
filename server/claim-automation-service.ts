@@ -1987,9 +1987,9 @@ export async function resolveManualClaim(
     if (["approved", "reconciled", "paid"].includes(claimStatus)) {
       throw new ServiceError(409, `Claim already has settled outcome ${claimStatus}.`)
     }
-    // Myntra gives every claim its own ticket, bench claims included.
+    // An SPF claim has its own ticket. Two bench claims of one order share the one ticket Myntra gives per order.
     const owner = /myntra/i.test(String(claim.marketplace || "")) ? await claimWithTicket(client, marketplaceId, ticket, claimId) : null
-    if (owner) throw new ServiceError(409, `Ticket ${ticket} is already saved on claim #${owner.claimId}. Check the number.`)
+    if (owner && (owner.spf || claim.spf_order_id)) throw new ServiceError(409, `Ticket ${ticket} is already saved on claim #${owner.claimId}. Check the number.`)
     if (claim.spf_order_id) {
       if (!isMyntraTicket(ticket)) throw new ServiceError(400, MYNTRA_TICKET_ERROR)
       if (claim.spf_state === "submitted" && claim.spf_ticket_number !== ticket && claimStatus !== "reclaim") {

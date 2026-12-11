@@ -1744,7 +1744,7 @@ async function claimsForOrder(db: Queryable, marketplaceId: number, orderId: str
 async function evaluateOrder(db: Queryable, marketplaceId: number, orderId: string, refDay: string, filed = false) {
   const res = await db.query(`SELECT e.* FROM (${EVALUATED}) e WHERE e.order_id = $3 ORDER BY e.id`, [[marketplaceId], refDay, orderId])
   return res.rows.map((row: any) => {
-    if (!filed) return { row, view: mapRow(row, refDay) }
+    if (!filed) return { row, view: mapRow(row, refDay), portalDelivered: Boolean(row.portal_delivered) }
     const eff = toIsoDate(row.effective_return_date)
     const sameDayCounts = eff !== null && daysBetween(eff, refDay) > 120
     const known = (at: Date | null) => {
@@ -1753,7 +1753,7 @@ async function evaluateOrder(db: Queryable, marketplaceId: number, orderId: stri
     }
     const then = { ...row, actual_delivered_at: known(row.actual_delivered_at), first_receipt_at: known(row.first_receipt_at), bench_seen_at: known(row.bench_seen_at) }
     if (then.actual_delivered_at !== row.actual_delivered_at) then.portal_delivered = false
-    return { row, view: mapRow(then, refDay) }
+    return { row, view: mapRow(then, refDay), portalDelivered: Boolean(then.portal_delivered) }
   })
 }
 
@@ -1789,7 +1789,7 @@ export const submitSpfClaim = (pool: pg.Pool, allowedIds: number[], claimId: num
 export const recordFiledSpfClaim = (pool: pg.Pool, allowedIds: number[], recordId: number, input: TicketInput, actorId: number): Promise<Filed> =>
   inTransaction(pool, async (client) => {
     const day = filingDay(input)
-    const draft = await prepareDraft(client, allowedIds, recordId, actorId, day, true, input.confirmed)
+    const draft = await prepareDraft(client, allowedIds, recordId, actorId, day, true)
     return recordTicket(client, allowedIds, draft.claimId, input, actorId, day)
   })
 
@@ -1811,7 +1811,8 @@ function spfCategory(view: ReturnTrackingRow): keyof typeof SPF_REASONS {
   return back && view.returnCreationDate && daysBetween(view.returnCreationDate, back) > 120 ? "delayed_rts_rto" : "undelivered_rnr"
 }
 
-async function prepareDraft(client: pg.PoolClient, allowedIds: number[], recordId: number, actorId: number, refDay: string, filed: boolean, confirmed = false): Promise<Draft> {
+// `filed`: the claim is already on Myntra, so nothing is refused here: recordTicket judges it, in the same transaction.
+async function prepareDraft(client: pg.PoolClient, allowedIds: number[], recordId: number, actorId: number, refDay: string, filed: boolean): Promise<Draft> {
   const rec = await client.query(
     "SELECT id, marketplace_id, order_id FROM return_tracking_records WHERE id = $1 AND marketplace_id = ANY($2::int[])",
     [recordId, allowedIds],
@@ -1820,16 +1821,15 @@ async function prepareDraft(client: pg.PoolClient, allowedIds: number[], recordI
   const marketplaceId = Number(rec.rows[0].marketplace_id)
   const orderId = String(rec.rows[0].order_id)
   await lockOrder(client, marketplaceId, orderId)
-  // The order's SPF claim first. A bench claim stops this too, until the person confirms that Myntra gave them a ticket.
   const others = await claimsForOrder(client, marketplaceId, orderId)
-  const existing = others.find((c: any) => c.spf_order_id) ?? (confirmed ? undefined : others[0])
+  const existing = others.find((c: any) => c.spf_order_id) ?? (filed ? undefined : others[0])
   if (existing) return { claimId: Number(existing.id), created: false, recordIds: [], marketplaceId }
   const lines = await evaluateOrder(client, marketplaceId, orderId, refDay, filed)
   const target = lines.find((l) => l.view.id === recordId)!
   const fits = (l: (typeof lines)[number]) => ["eligible_rnr", "delayed_rts_eligible"].includes(l.view.spfStatus)
   const eligible = lines.filter((l) => fits(l) || l === target)
-  if (!fits(target) && !confirmed) {
-    throw new TrackingClaimError(409, `This return ${filed ? `was not SPF-eligible on ${refDay}` : "is not SPF-eligible today"} (${target.view.spfStatus}): ${target.view.deliveryRemark}.`, filed)
+  if (!fits(target) && !filed) {
+    throw new TrackingClaimError(409, `This return is not SPF-eligible today (${target.view.spfStatus}): ${target.view.deliveryRemark}.`)
   }
   const category = spfCategory(target.view)
   const deadline = eligible.map((l) => l.view.deadline).filter(Boolean).sort()[0] ?? null
@@ -1864,12 +1864,13 @@ async function prepareDraft(client: pg.PoolClient, allowedIds: number[], recordI
 async function recordTicket(client: pg.PoolClient, allowedIds: number[], claimId: number, input: TicketInput, actorId: number, filedOn: string, mayCorrect = false): Promise<Filed> {
   const ticket = String(input.ticketNumber || "").trim()
   if (!isMyntraTicket(ticket)) throw new TrackingClaimError(400, MYNTRA_TICKET_ERROR)
-  // Myntra's ticket is a fact, also when this data says the claim should not have been filed. The person confirms it once.
-  const refuse = (message: string) => { if (!input.confirmed) throw new TrackingClaimError(409, message, true) }
+  // Myntra's ticket is a fact, also when this data says the claim should not have been filed. The person is told every
+  // reason at once and confirms once.
+  const doubts: string[] = []
   const CLAIM_SQL = `SELECT id, marketplace_id, status, return_tracking_id, spf_state, spf_order_id, spf_ticket_number FROM claims WHERE id = $1 AND marketplace_id = ANY($2::int[])`
   let claim = (await client.query(CLAIM_SQL, [claimId, allowedIds])).rows[0]
   if (!claim) throw new TrackingClaimError(404, "SPF claim not found.")
-  if (!claim.spf_order_id) throw new TrackingClaimError(409, `This order already has claim #${claimId}.`, true)
+  if (!claim.spf_order_id) throw new TrackingClaimError(409, `Claim #${claimId} was not made here. Save its ticket on the Claims page.`)
   const marketplaceId = Number(claim.marketplace_id)
   await lockOrder(client, marketplaceId, claim.spf_order_id)
   claim = (await client.query(`${CLAIM_SQL} FOR UPDATE`, [claimId, allowedIds])).rows[0]
@@ -1879,15 +1880,31 @@ async function recordTicket(client: pg.PoolClient, allowedIds: number[], claimId
     const held = `Claim #${claimId} of this order is already submitted with ticket ${claim.spf_ticket_number}.`
     // A decided claim keeps its number; a rejected one is filed again through Reclaim.
     if (!mayCorrect || !["submitted", "under_review", "escalated"].includes(claim.status)) throw new TrackingClaimError(409, held)
-    refuse(`${held} Saving replaces that number.`)
+    doubts.push(`${held} Saving replaces that number.`)
   }
   const owner = await claimWithTicket(client, marketplaceId, ticket, claimId)
   if (owner) {
     const held = `Ticket ${ticket} is already saved on claim #${owner.claimId}.`
     // On a bench claim it may have been typed in the wrong place. On another SPF claim, that claim is corrected first.
     if (owner.spf) throw new TrackingClaimError(409, `${held} Check the number, or correct it on that claim first.`)
-    refuse(held)
+    doubts.push(held)
   }
+  const lines = correcting ? [] : (await evaluateOrder(client, marketplaceId, claim.spf_order_id, filedOn, true)).filter((l) => Number(l.row.claim_id) === claimId)
+  if (!correcting) {
+    const clash = (await claimsForOrder(client, marketplaceId, claim.spf_order_id)).filter((c: any) => Number(c.id) !== claimId)
+    const spfClash = clash.find((c: any) => c.spf_order_id)
+    if (spfClash) throw new TrackingClaimError(409, `Another SPF claim (#${spfClash.id}) already exists for this order.`)
+    if (clash.length) doubts.push(`This order also has claim #${clash[0].id}.`)
+    const early = lines.find((l) => l.view.ageDays !== null && l.view.ageDays < 60)
+    const unfit = lines.find((l) => !["claim_draft", "eligible_rnr", "delayed_rts_eligible"].includes(l.view.spfStatus))
+    const late = lines.find((l) => l.view.deadline && l.view.deadline < filedOn)
+    if (early) doubts.push(`The SPF window opened on ${addDaysIso(early.view.returnCreationDate!, 60)}, after that filing date.`)
+    else if (!lines.length || unfit) doubts.push(`This order could not be claimed on ${filedOn}${unfit ? `: ${unfit.view.deliveryRemark}` : ""}. Check the filing date.`)
+    else if (late) doubts.push(`The SPF deadline ${late.view.deadline} was before that filing date.`)
+    // A draft hides this status, and the report does not say when.
+    else if (lines.some((l) => l.portalDelivered && l.view.spfStatus === "claim_draft")) doubts.push("The Myntra report says this return was delivered, without a date.")
+  }
+  if (doubts.length && !input.confirmed) throw new TrackingClaimError(409, doubts.join(" "), true)
   if (correcting) {
     await client.query("UPDATE claims SET status = 'submitted', spf_ticket_number = $3, updated_at = now() WHERE id = $1 AND marketplace_id = $2", [claimId, marketplaceId, ticket])
     await client.query("UPDATE return_tracking_records SET claim_ticket_code = $3, updated_at = now() WHERE claim_id = $1 AND marketplace_id = $2", [claimId, marketplaceId, ticket])
@@ -1899,17 +1916,6 @@ async function recordTicket(client: pg.PoolClient, allowedIds: number[], claimId
     await startFollowUp(client, claimId, ticket)
     return { claimId, ticketNumber: ticket, marketplaceId }
   }
-  const clash = (await claimsForOrder(client, marketplaceId, claim.spf_order_id)).filter((c: any) => Number(c.id) !== claimId)
-  const spfClash = clash.find((c: any) => c.spf_order_id)
-  if (spfClash) throw new TrackingClaimError(409, `Another SPF claim (#${spfClash.id}) already exists for this order.`)
-  if (clash.length) refuse(`This order also has claim #${clash[0].id}.`)
-  const lines = (await evaluateOrder(client, marketplaceId, claim.spf_order_id, filedOn, true)).filter((l) => Number(l.row.claim_id) === claimId)
-  const early = lines.find((l) => l.view.ageDays !== null && l.view.ageDays < 60)
-  if (early) refuse(`The SPF window opened on ${addDaysIso(early.view.returnCreationDate!, 60)}, after that filing date.`)
-  const unfit = lines.find((l) => !["claim_draft", "eligible_rnr", "delayed_rts_eligible"].includes(l.view.spfStatus))
-  if (!lines.length || unfit) refuse(`This order could not be claimed on ${filedOn}${unfit ? `: ${unfit.view.deliveryRemark}` : ""}. Check the filing date.`)
-  const late = lines.find((l) => l.view.deadline && l.view.deadline < filedOn)
-  if (late) refuse(`The SPF deadline ${late.view.deadline} was before that filing date.`)
   // What was claimed is what the return was on the filing day, which may not be what the draft was prepared for.
   const own = lines.find((l) => l.view.id === Number(claim.return_tracking_id)) ?? lines[0]
   const category = own && spfCategory(own.view)

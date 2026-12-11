@@ -532,8 +532,9 @@ test("an order with any other live claim is not offered again, and the row names
   const claim = Number((await pool.query(`INSERT INTO claims (marketplace_id,receipt_scan_id,claim_reason,status,created_by) VALUES ($1,$2,'SYN-damaged','ready_for_claim',$3) RETURNING id`, [vb, rs, actor])).rows[0].id)
   const row = await one(vb, "other", "2026-12-31")
   assert.deepEqual([row.spfStatus, row.spfClaimDemand, row.otherClaimId], ["eligible_rnr", false, claim])
+  assert.equal((await prepareSpfClaimDraft(pool, [vb], row.id, actor, "2026-12-31")).claimId, claim, "no second claim is prepared")
   assert.equal((await getReturnTrackingSummary(pool, [vb], { search: `${run}-LINE-other`, refDay: "2026-12-31" })).claimDemand, 0)
-  await assert.rejects(recordFiledSpfClaim(pool, [vb], row.id, { ticketNumber: "12345678", filedOn: "2026-12-31" }, actor), new RegExp(`claim #${claim}`))
+  await assert.rejects(recordFiledSpfClaim(pool, [vb], row.id, { ticketNumber: "70000001", filedOn: "2026-12-31" }, actor), new RegExp(`claim #${claim}`))
   await pool.query("UPDATE claims SET spf_state='invalidated' WHERE id=$1", [claim])
   assert.equal((await one(vb, "other", "2026-12-31")).spfClaimDemand, true)
 })
@@ -583,7 +584,7 @@ test("a ticket recorded days later is judged by the day the claim was filed", { 
   const direct = await recordId(ej, "direct")
   await assert.rejects(recordFiledSpfClaim(pool, [ej], direct, { ticketNumber: "1", filedOn: "2027-02-20", today }, actor), /7–8 digit/)
   assert.equal((await one(ej, "direct", today)).claimId, null, "no draft is left behind")
-  await assert.rejects(recordFiledSpfClaim(pool, [ej], direct, { ticketNumber: "56789012", filedOn: "2027-03-05", today }, actor), /not SPF-eligible on 2027-03-05/)
+  await assert.rejects(recordFiledSpfClaim(pool, [ej], direct, { ticketNumber: "56789012", filedOn: "2027-03-05", today }, actor), /deadline 2027-03-01 was before that filing date/)
   await recordFiledSpfClaim(pool, [ej], direct, { ticketNumber: "56789012", filedOn: "2027-02-20", today }, actor)
   assert.deepEqual([(await one(ej, "direct", today)).spfStatus, (await one(ej, "direct", today)).ticketNumber], ["claim_submitted", "56789012"])
 })
@@ -629,7 +630,8 @@ test("a ticket Myntra really gave can always be saved once the person confirms i
     await commit(vb, csv("10708", suffix))
     await commit(vb, csv("10708", suffix, extra), "2027-01-05T06:00:00Z", "2027-01-05")
     const id = await recordId(vb, suffix)
-    await assert.rejects(filed(vb, id, String(++ticket)), (error: any) => error.status === 409 && error.confirmable === true, suffix)
+    await assert.rejects(filed(vb, id, String(++ticket)), (error: any) => error.status === 409 && error.confirmable === true && (suffix !== "fact-portal" || /delivered, without a date/.test(error.message)), suffix)
+    assert.equal((await one(vb, suffix, today)).claimId, null, "nothing is saved before the person confirms")
     const { claimId } = await filed(vb, id, String(ticket), true)
     const row = await one(vb, suffix, today)
     assert.deepEqual([row.claimId, row.claimState, row.ticketNumber], [claimId, "submitted", String(ticket)], suffix)
@@ -703,7 +705,7 @@ test("a ticket typed on the wrong order can be corrected, which frees it for the
   await assert.rejects(submitSpfClaim(pool, [vb], claimId, { ticketNumber: "79000009", filedOn, confirmed: true }, actor), (error: any) => error.confirmable === false)
 })
 
-test("one ticket per claim holds for bench claims and for two saves at the same moment", { skip }, async () => {
+test("an SPF ticket is one claim's alone, also for two saves at once; bench claims of one order share theirs", { skip }, async () => {
   const filedOn = "2026-12-31"
   for (const suffix of ["race-a", "race-b", "race-c"]) await commit(vb, csv("10708", suffix))
   const save = async (suffix: string) => recordFiledSpfClaim(pool, [vb], await recordId(vb, suffix), { ticketNumber: "79100001", filedOn }, actor)
@@ -711,12 +713,20 @@ test("one ticket per claim holds for bench claims and for two saves at the same 
   assert.equal(both.filter((r) => r.status === "fulfilled").length, 1)
   const bench = await benchClaim(vb, "race-c", "manual_action_required")
   await assert.rejects(resolveManualClaim(pool, who(), all, bench, { marketplaceClaimId: "79100001" }), /already saved on claim/)
-  // Typed on a bench claim by mistake: the order it belongs to can still take it, once confirmed.
+  // An order that came back in two parcels has two bench claims and one Myntra ticket.
   await resolveManualClaim(pool, who(), all, bench, { marketplaceClaimId: "79100002" })
+  const parcel = await benchClaim(vb, "race-c", "manual_action_required")
+  await resolveManualClaim(pool, who(), all, parcel, { marketplaceClaimId: "79100002" })
+  assert.equal((await pool.query("SELECT status FROM claims WHERE id=$1", [parcel])).rows[0].status, "submitted")
+  // Typed on a bench claim by mistake: the order it belongs to can still take it, once confirmed with every reason named.
   await commit(vb, csv("10708", "race-d"))
+  await commit(vb, csv("10708", "race-d", { status: "Delivered" }), "2026-12-05T00:00:00Z")
   const own = { ticketNumber: "79100002", filedOn }
-  await assert.rejects(recordFiledSpfClaim(pool, [vb], await recordId(vb, "race-d"), own, actor), (error: any) => error.confirmable === true)
-  await recordFiledSpfClaim(pool, [vb], await recordId(vb, "race-d"), { ...own, confirmed: true }, actor)
+  await assert.rejects(recordFiledSpfClaim(pool, [vb], await recordId(vb, "race-d"), own, actor), (error: any) =>
+    error.confirmable === true && new RegExp(`already saved on claim #(${bench}|${parcel})\\..*without a date`).test(error.message))
+  const { claimId } = await recordFiledSpfClaim(pool, [vb], await recordId(vb, "race-d"), { ticketNumber: "79100003", filedOn, confirmed: true }, actor)
+  await assert.rejects(submitSpfClaim(pool, [vb], claimId, own, actor), /ticket 79100003\. Saving replaces that number\. Ticket 79100002 is already saved on claim/)
+  await submitSpfClaim(pool, [vb], claimId, { ...own, confirmed: true }, actor)
 })
 
 test("after Reclaim the new ticket of an SPF claim replaces the rejected one, each time", { skip }, async () => {

@@ -193,6 +193,24 @@ test("a hand-off asking for a retry is handed out again once due, then replaced 
   assert.equal(retried[0].outcome, "", "the appeal answers the rejection; it is not stamped by it")
 })
 
+test("after the ticket is corrected its first reading is decided anew, and the old ticket's drafts no longer show", { skip: skip || false }, async () => {
+  const { claimId, followUpId } = await ticket("CORRECTED", [{ text: "SYN wrong ticket, reading 1", normalized: "open" }])
+  for (const n of [1, 2]) {
+    if (n === 2) await addReading(followUpId, "SYN wrong ticket, reading 2", "open")
+    await storeDecision(pool, ALL, post(followUpId, n, { ...modelReply, draftText: `SYN draft for the wrong ticket ${n}`, usage: [] }))
+  }
+  assert.equal(await undecided(followUpId), false)
+  // What startFollowUp does for the corrected number; then the right ticket is read for the first time.
+  await pool.query("UPDATE claim_automation_follow_ups SET check_count = 0 WHERE id = $1", [followUpId])
+  await addReading(followUpId, "Rejected | Reason: SYN video missing", "rejected")
+  assert.equal(await undecided(followUpId), true)
+  const appeal = { ...modelReply, action: "appeal", task: "rejection", normalizedStatus: "rejected", draftText: "SYN appeal for the right ticket", usage: [] }
+  assert.equal((await storeDecision(pool, ALL, post(followUpId, 1, appeal))).saved, true)
+  assert.equal((await storeDecision(pool, ALL, post(followUpId, 1, appeal))).saved, false, "once per reading")
+  assert.equal((await latestAgentDecision(pool, ALL, claimId))!.draftText, "SYN appeal for the right ticket")
+  assert.equal(await undecided(followUpId), false)
+})
+
 test("posts outside the agent's scope or for a reading that does not exist are refused", { skip: skip || false }, async () => {
   const { followUpId } = await ticket("REFUSE", [{ text: "Under review", normalized: "under_review" }])
   await assert.rejects(storeDecision(pool, { all: false, marketplaceIds: [] }, post(followUpId, 1)), (err: unknown) => err instanceof ServiceError && err.status === 404)
