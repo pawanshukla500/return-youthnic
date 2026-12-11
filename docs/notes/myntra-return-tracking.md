@@ -18,9 +18,19 @@ A dated `lmdo_last_modified_on` is the Myntra delivery date, for both PPMP and F
 
 ## Receipts and coverage
 
-Scan saving, upload-after-scan and Admin reconciliation share the same account-scoped matcher. Customer forward-AWB scans do not prove receipt. RTO forward AWBs can match. Ambiguous events and zero/missing line receipts create intake review records rather than guessing. Scan links are unique; the earliest verified receipt is retained.
+Scan saving, upload-after-scan and Admin reconciliation share the same account-scoped matcher. Customer forward-AWB scans do not prove receipt. RTO forward AWBs can match. A scan made with the Order ID or the line ID is a receipt when the lookup row it chose carries the return AWB; a lookup row that carries only the forward AWB is not. Ambiguous events, partial receipts, every other line of a parcel the bench opened that was short or missing, and a tracked order line scanned under an AWB the report does not know create intake review records rather than guessing. Scan links are unique; the earliest verified receipt is retained.
 
-An Admin must confirm each covered model/warehouse combination using `GET` and `POST /api/returns/tracking/policy-scopes`. POST takes `marketplaceId`, `model`, `warehouseId`, optional `receivingSite`, `active` and `note`. Scopes are switched on/off, never deleted, and changes are audited. Unconfirmed coverage blocks SPF preparation, including FBM.
+A return named by an open intake review may already be in the building, so it is not claimed (`scanned_at_bench_unconfirmed`). After checking, a person presses **It is not this return** in the row's Details (`POST /api/returns/tracking/:id/not-at-bench`, audited). The answer is kept in `released_ids`, so a later report does not undo it.
+
+When a return has both a Myntra delivery and a bench receipt, the earlier one is the day it came back, in SQL (`LEAST`) and in TypeScript (`arrivalDay`).
+
+An Admin decides per account, model and warehouse on `/tracking` → **Claim coverage** (`GET` and `POST /api/returns/tracking/policy-scopes`; the GET lists every combination seen in the reports with `active` true, false or null). Scopes are switched on or off, never deleted, and every change is audited.
+
+- **Claim:** the returns are offered for SPF claims.
+- **Track only:** the returns stay in the records and are never offered (`claims_switched_off`); they are not counted as needing verification.
+- **Not decided:** nothing is claimed, and the page says how many returns in a claim window wait for the decision (`claimBlocked`, view `claim_blocked`).
+
+Owner decision (2026-12-11): SPF claims only for Myntra VB, PPMP, warehouse 14417. The FBM warehouses are tracked and never claimed.
 
 Admin `POST /api/returns/tracking/reconcile` takes `marketplaceId` and reconciles existing scans. Operator notes are separate from generated delivery remarks and are audited.
 
@@ -33,8 +43,10 @@ All aging uses IST calendar dates, with creation as day zero:
 - Receipt on days 61–120 creates a late-receipt task and invalidates an unsubmitted RNR draft.
 - Verified delivery after day 120 can qualify for delayed RTS/RTO, through delivery date + 7 inclusive.
 - Portal-only Delivered requires POD/handover/scan verification, not an automatic claim.
-- Preparing a claim saves a local Draft. Recording a 7–8 digit Partner Portal SPF ticket marks it Submitted. This page does not file claims in Myntra.
-- One active claim per account/order; eligible lines are grouped. Receipt after filing retains the existing ticket and creates a follow-up task.
+- Preparing a claim saves a local Draft. Recording a 7–8 digit Partner Portal SPF ticket marks it Submitted and starts its ticket checks. This page does not file claims in Myntra, and the desktop never does either for these claims: it files bench claims only.
+- A ticket is recorded with the day the claim was filed (`filedOn`, today unless changed), and the return is judged as it stood on that day. A draft cancelled because the parcel came back later can still take its ticket; the received-after-filing task is then raised. A claim filed straight from the claim file is recorded with **Record its ticket** in Details, draft and ticket together. Myntra's ticket is a fact: when the data does not fit it (delivered before the filing day, outside the window, switched-off warehouse, a bench claim on the order), the app refuses it once, gives every reason together, and saves it after the person confirms with **Myntra gave me this ticket** (`confirmed: true`). An SPF ticket never goes onto a bench claim. An SPF claim's ticket number belongs to it alone; two bench claims of one order may share the order's one ticket. A wrong number is corrected with **Correct it** in Details while the claim is open, and the history keeps both numbers. On a decided claim, use Reclaim. The claim is saved in the category that applied on the filing day. A ticket entered in Claims marks the tracking rows too.
+- A rejected SPF claim is filed again through **Reclaim** in Claims: a person files it on Myntra and enters the new ticket there, which replaces the old one.
+- One claim per account/order: any other live claim of the order, a bench claim included, takes it out of claim demand and the row names that claim. A bench claim Myntra rejected paid nothing and frees the order; a rejected SPF claim keeps it (Reclaim). Whether Myntra accepts a second claim on an order after rejecting one is not known. The desktop queue refuses a bench claim whose order already has a filed SPF claim that was not rejected, also after Reclaim. Eligible lines are grouped. Receipt after filing retains the existing ticket and creates a follow-up task.
 
 Acceptance dates: 2026-11-01 + 60 = 2026-12-31; + 120 = 2027-03-01; + 121 = 2027-03-02. 2026-11-30 + 60 = 2027-01-29.
 
@@ -44,9 +56,11 @@ Tracking-backed claims remain visible in Claims list, detail and export without 
 
 The page opens on **Tracking queue**, excluding dated deliveries, verified receipts and portal-only Delivered records. **Delivered records** retains them without a claim-demand highlight unless they qualify for a timely delayed RTS/RTO claim. **All records** remains available. Account buttons select Myntra EJ or VB and preserve the other filters. The return-volume tables are collapsed by default and explicitly cover all statuses.
 
-Only eligible RNR, timely delayed RTS/RTO and in-window undelivered drafts are highlighted. Portal-only delivery, normal delivery, expired claims and verification problems are not claim demand. **SPF claim demand** selects those candidates and excludes orders with an existing submitted SPF claim.
+Only eligible RNR, timely delayed RTS/RTO and in-window undelivered drafts are highlighted. Portal-only delivery, normal delivery, expired claims and verification problems are not claim demand. **SPF claim demand** selects those candidates and excludes orders with any other live claim.
 
-**Download SPF claim file** uses `GET /api/returns/tracking/export?format=spf`. It retains account, dates, report month, return type, model, warehouse and search filters, but replaces status and receipt-state filters with policy claimability. It exports one row per account/Order ID, collecting candidate line IDs, return IDs, AWBs and SKUs, summing candidate quantities and using the earliest candidate deadline and its category/date basis. It includes policy version 5.1, category, window-opening date (IST), deadline, evidence requirements, Partner Portal filing channel, policy checks and a factual draft description. No candidates produces a header-only file. Normal CSV export still exports the selected record view.
+The header shows the date of each account's newest Myntra report and warns when it is more than 3 days old; a claimable row warns when that return was last in an older report. Deliveries after the report are not known here, so upload a fresh report before filing.
+
+**Download SPF claim file** uses `GET /api/returns/tracking/export?format=spf`. It retains account, dates, report month, return type, model, warehouse and search filters, but replaces status and receipt-state filters with policy claimability. It exports one row per account/Order ID, collecting candidate line IDs, return IDs, AWBs and SKUs, summing candidate quantities and using the earliest candidate deadline and its category/date basis. It includes policy version 5.1, category, window-opening date (IST), deadline, evidence requirements, the Myntra report date the claim relies on, Partner Portal filing channel, policy checks and a factual draft description. No candidates produces a header-only file. Normal CSV export still exports the selected record view.
 
 This is a preparation file, not a marketplace bulk-upload template or an evidence bundle. Confirm Forward QC video on VMS for NPR, previous tickets, coverage, OTC/Swipe handovers, refused delivery and possible clawback before filing via Partner Portal → Support → Seller Protection Fund. Damage, partial, wrong-item and shortage claims require inspection evidence and must not be inferred from return aging; their seven-day windows are not automatically classified by this tracker.
 

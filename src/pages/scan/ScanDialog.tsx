@@ -1,10 +1,9 @@
 import { type ReactNode, useEffect, useRef } from "react"
 import { Icon } from "../../ui"
+import { useTabTrap } from "../../tab-trap"
 import type { IconName } from "../../types"
 
 export type DialogTone = "neutral" | "success" | "warning" | "danger" | "info"
-
-const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
 
 // The one dialog frame of the scan bench: a coloured header, a body that never scrolls the page, and a footer whose
 // actions are always visible. The bench shows at most one at a time (ScanReturns keeps a single dialog state).
@@ -46,34 +45,7 @@ export function ScanDialog({
     }
   }, [])
 
-  // Tab and Shift+Tab stay inside the open dialog: focus never reaches the scan box or buttons behind it.
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent) => {
-      const box = panel.current
-      if (event.key !== "Tab" || !box) return
-      const focusable = [...box.querySelectorAll<HTMLElement>(FOCUSABLE)]
-      const active = document.activeElement as HTMLElement | null
-      if (!focusable.length) {
-        event.preventDefault()
-        box.focus({ preventScroll: true })
-        return
-      }
-      const first = focusable[0]
-      const last = focusable[focusable.length - 1]
-      if (!active || !box.contains(active)) {
-        event.preventDefault()
-        ;(event.shiftKey ? last : first).focus()
-      } else if (event.shiftKey && (active === first || active === box)) {
-        event.preventDefault()
-        last.focus()
-      } else if (!event.shiftKey && active === last) {
-        event.preventDefault()
-        first.focus()
-      }
-    }
-    window.addEventListener("keydown", onKey)
-    return () => window.removeEventListener("keydown", onKey)
-  }, [])
+  useTabTrap(panel)
 
   useEffect(() => {
     if (!onClose) return

@@ -26,6 +26,7 @@ import {
   prepareMeeshoClaim,
 } from "./meesho-claims.js"
 import { loadPartialReturn, type PartialReturn } from "./partial-return.js"
+import { claimWithTicket, isMyntraTicket, lockOrder, MYNTRA_TICKET_ERROR, saveSpfTicket } from "./return-tracking.js"
 import { OBD_ISSUE_FAMILIES } from "./register-rules.js"
 
 // AES-256-GCM encryption for marketplace portal credentials. Production must provide a unique key; there is no
@@ -558,18 +559,41 @@ const ACTIVE_AUTOMATION_STAGES = new Set([
   "submitting",
 ])
 
+/**
+ * The SPF ticket of a bench claim's order, when a person already claimed the order as undelivered and Myntra did not
+ * reject that claim. Myntra pays one claim per order, so the desktop never files the bench claim then, Reclaim included.
+ */
+async function filedSpfTicket(db: Pick<pg.Pool, "query">, claimId: number): Promise<string> {
+  const res = await db.query(
+    `/* spf_order_guard */
+     SELECT spf.spf_ticket_number AS spf_ticket
+     FROM claims c
+     JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
+     JOIN expected_returns er ON er.id = rs.expected_return_id
+     JOIN claims spf ON spf.marketplace_id = c.marketplace_id AND spf.id <> c.id AND spf.spf_order_id <> ''
+       AND spf.spf_state = 'submitted' AND spf.status <> 'rejected'
+       AND UPPER(BTRIM(spf.spf_order_id)) IN (UPPER(BTRIM(er.order_number)), UPPER(BTRIM(rs.order_number_snapshot)))
+     WHERE c.id = $1
+     LIMIT 1`,
+    [claimId],
+  )
+  return String(res.rows[0]?.spf_ticket || "")
+}
+
 export async function createOrQueueAutomationJob(
   db: pg.Pool,
   claimId: number,
   options: { browserMode?: string; requeueReopened?: boolean } = {},
 ): Promise<number | null> {
   const marketplace = await db.query(
-    `SELECT m.name, c.status
+    `SELECT m.name, c.status, c.spf_order_id
      FROM claims c
      JOIN marketplaces m ON m.id = c.marketplace_id
      WHERE c.id = $1`,
     [claimId],
   )
+  // A claim for a return that never arrived (Return tracking) is filed by a person: the desktop files bench claims only.
+  if (marketplace.rows[0]?.spf_order_id) return null
   if (!automationMarketplaces().includes(String(marketplace.rows[0]?.name || "").trim().toLowerCase())) {
     return null
   }
@@ -594,9 +618,10 @@ export async function createOrQueueAutomationJob(
     return Number(existing.rows[0].id)
   }
 
+  let dupTicket = await filedSpfTicket(db, claimId)
   // Duplicate order/sub-order prevention: never queue another active filing job if a completed
   // ticket already exists for the same sub-order (or order when sub-order is blank) unless reopened as reclaim.
-  if (!options.requeueReopened) {
+  if (!dupTicket && !options.requeueReopened) {
     const dupOrder = await db.query<{ ticket_id: string }>(
       `/* duplicate_order_guard_create */
        SELECT other_j.marketplace_claim_id AS ticket_id
@@ -623,18 +648,18 @@ export async function createOrQueueAutomationJob(
        LIMIT 1`,
       [claimId],
     )
-    const dupTicket = dupOrder.rows[0]?.ticket_id ? String(dupOrder.rows[0].ticket_id) : ""
-    if (dupTicket) {
-      await db.query(
-        `UPDATE claims
-         SET status = 'manual_action_required',
-             remarks = COALESCE(remarks, '') || '\nDuplicate prevented: existing ticket ' || $2,
-             updated_at = now()
-         WHERE id = $1 AND status NOT IN ('submitted', 'approved', 'reconciled', 'paid', 'manual_action_required')`,
-        [claimId, dupTicket],
-      )
-      return null
-    }
+    dupTicket = dupOrder.rows[0]?.ticket_id ? String(dupOrder.rows[0].ticket_id) : ""
+  }
+  if (dupTicket) {
+    await db.query(
+      `UPDATE claims
+       SET status = 'manual_action_required',
+           remarks = COALESCE(remarks, '') || '\nDuplicate prevented: existing ticket ' || $2,
+           updated_at = now()
+       WHERE id = $1 AND status NOT IN ('submitted', 'approved', 'reconciled', 'paid', 'manual_action_required')`,
+      [claimId, dupTicket],
+    )
+    return null
   }
 
   // Find matching credential for claim's marketplace
@@ -884,7 +909,8 @@ export async function pollNextAutomationJob(
 
       // Duplicate order/sub-order guard at lease time: if another completed job already filed
       // a ticket for this sub-order (or order when sub-order is blank), never file a second time.
-      if (String(candidate.claim_status || "") !== "reclaim") {
+      let duplicateTicket = await filedSpfTicket(client, Number(candidate.claim_id))
+      if (!duplicateTicket && String(candidate.claim_status || "") !== "reclaim") {
         const dupCheck = await client.query<{ ticket_id: string }>(
           `/* completed_other_order_check */
            SELECT other_j.marketplace_claim_id AS ticket_id
@@ -913,32 +939,32 @@ export async function pollNextAutomationJob(
             String(candidate.order_number || ""),
           ],
         )
-        const duplicateTicket = dupCheck.rows[0]?.ticket_id ? String(dupCheck.rows[0].ticket_id) : ""
-        if (duplicateTicket) {
-          const dupReason = `Duplicate prevented: already filed with Ticket ID ${duplicateTicket}`
-          await client.query(
-            `UPDATE claim_automation_jobs
-             SET stage = 'manual_intervention_required',
-                 manual_action_reason = $2,
-                 failure_reason = $2,
-                 next_retry_at = NULL,
-                 lease_expires_at = NULL,
-                 updated_at = now()
-             WHERE id = $1`,
-            [candidate.id, dupReason],
-          )
-          await client.query(
-            `INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by)
-             SELECT id, status, 'manual_action_required', $2, NULL FROM claims WHERE id = $1 AND status <> 'manual_action_required'`,
-            [candidate.claim_id, dupReason],
-          )
-          await client.query(
-            `UPDATE claims SET status = 'manual_action_required', remarks = COALESCE(remarks, '') || '\n' || $2, updated_at = now() WHERE id = $1`,
-            [candidate.claim_id, dupReason],
-          )
-          // Same transaction: committing here would release the filing lock mid-poll. The parked row no longer matches.
-          continue
-        }
+        duplicateTicket = dupCheck.rows[0]?.ticket_id ? String(dupCheck.rows[0].ticket_id) : ""
+      }
+      if (duplicateTicket) {
+        const dupReason = `Duplicate prevented: already filed with Ticket ID ${duplicateTicket}`
+        await client.query(
+          `UPDATE claim_automation_jobs
+           SET stage = 'manual_intervention_required',
+               manual_action_reason = $2,
+               failure_reason = $2,
+               next_retry_at = NULL,
+               lease_expires_at = NULL,
+               updated_at = now()
+           WHERE id = $1`,
+          [candidate.id, dupReason],
+        )
+        await client.query(
+          `INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by)
+           SELECT id, status, 'manual_action_required', $2, NULL FROM claims WHERE id = $1 AND status <> 'manual_action_required'`,
+          [candidate.claim_id, dupReason],
+        )
+        await client.query(
+          `UPDATE claims SET status = 'manual_action_required', remarks = COALESCE(remarks, '') || '\n' || $2, updated_at = now() WHERE id = $1`,
+          [candidate.claim_id, dupReason],
+        )
+        // Same transaction: committing here would release the filing lock mid-poll. The parked row no longer matches.
+        continue
       }
 
       job = candidate
@@ -1940,8 +1966,11 @@ export async function resolveManualClaim(
     await client.query("BEGIN")
     const claimParams: unknown[] = [claimId]
     const claimScope = accountCondition(scope, "c.marketplace_id", claimParams)
+    // An SPF claim takes the order lock before its row, the order Return tracking takes them in.
+    const spf = await client.query(`SELECT c.marketplace_id, c.spf_order_id FROM claims c WHERE c.id = $1 AND c.spf_order_id <> '' AND ${claimScope}`, claimParams)
+    if (spf.rows[0]) await lockOrder(client, Number(spf.rows[0].marketplace_id), String(spf.rows[0].spf_order_id))
     const claimRes = await client.query(
-      `SELECT c.id, c.marketplace_id, c.status, c.receipt_scan_id, c.claim_reason,
+      `SELECT c.id, c.marketplace_id, c.status, c.receipt_scan_id, c.claim_reason, c.spf_state, c.spf_order_id, c.spf_ticket_number,
               c.marketplace_issue_code, c.marketplace_issue_label, COALESCE(m.name, '') AS marketplace
        FROM claims c
        LEFT JOIN marketplaces m ON m.id = c.marketplace_id
@@ -1957,6 +1986,20 @@ export async function resolveManualClaim(
     const claimStatus = String(claim.status || "")
     if (["approved", "reconciled", "paid"].includes(claimStatus)) {
       throw new ServiceError(409, `Claim already has settled outcome ${claimStatus}.`)
+    }
+    // An SPF claim has its own ticket. Two bench claims of one order share the one ticket Myntra gives per order.
+    const owner = /myntra/i.test(String(claim.marketplace || "")) ? await claimWithTicket(client, marketplaceId, ticket, claimId) : null
+    if (owner && (owner.spf || claim.spf_order_id)) throw new ServiceError(409, `Ticket ${ticket} is already saved on claim #${owner.claimId}. Check the number.`)
+    if (claim.spf_order_id) {
+      if (!isMyntraTicket(ticket)) throw new ServiceError(400, MYNTRA_TICKET_ERROR)
+      if (claim.spf_state === "submitted" && claim.spf_ticket_number !== ticket && claimStatus !== "reclaim") {
+        throw new ServiceError(409, `Claim already submitted with ticket ${claim.spf_ticket_number}.`)
+      }
+      const other = await client.query(
+        `SELECT id FROM claims WHERE marketplace_id = $1 AND spf_order_id = $2 AND spf_state IN ('draft', 'submitted') AND id <> $3 LIMIT 1`,
+        [marketplaceId, claim.spf_order_id, claimId],
+      )
+      if (other.rows[0]) throw new ServiceError(409, `This order already has claim #${other.rows[0].id}. Save the ticket there.`)
     }
 
     const jobRes = await client.query(
@@ -1983,7 +2026,9 @@ export async function resolveManualClaim(
         await client.query("ROLLBACK")
         return { claimId, marketplaceId, marketplaceClaimId: ticket }
       }
-      if (String(jobRes.rows[0].stage) === "completed" && prevTicket && prevTicket !== ticket) {
+      // The desktop never files an SPF claim again, so after Reclaim the person's new ticket replaces the old one here.
+      const spfReclaim = Boolean(claim.spf_order_id) && claimStatus === "reclaim"
+      if (String(jobRes.rows[0].stage) === "completed" && prevTicket && prevTicket !== ticket && !spfReclaim) {
         throw new ServiceError(409, `Claim already completed with ticket ${prevTicket}.`)
       }
       await client.query(
@@ -2027,6 +2072,7 @@ export async function resolveManualClaim(
        WHERE id = $1`,
       [claimId, ticket],
     )
+    if (claim.spf_order_id) await saveSpfTicket(client, marketplaceId, claimId, ticket, actor.id)
     await client.query(
       `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
        VALUES ($1, 'claim.manual_resolve', 'claim', $2, $3::jsonb)`,

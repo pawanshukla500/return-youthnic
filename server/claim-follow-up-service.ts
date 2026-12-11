@@ -412,6 +412,7 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
          SELECT c.id AS claim_id, c.marketplace_id, j.id AS job_id, j.marketplace_credential_id,
                 COALESCE(mc.account_name, '') AS account_name,
                 COALESCE(jt.marketplace_claim_id,
+                         NULLIF(c.spf_ticket_number, ''),
                          (regexp_match(c.remarks, $3, 'i'))[1],
                          (regexp_match(c.claim_description, $4, 'i'))[1]) AS ticket
          FROM claims c
@@ -473,6 +474,44 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
   }
 }
 
+/** Starts (or restarts) the ticket checks of one claim, the first one due now. The caller locked the claim and checked the ticket. */
+export async function startFollowUp(client: pg.PoolClient, claimId: number, ticket: string): Promise<number> {
+  const res = await client.query(
+    `INSERT INTO claim_automation_follow_ups (
+       claim_id, job_id, marketplace_id, marketplace_credential_id, marketplace_claim_id, account_name,
+       stage, is_active, stop_reason, next_check_at, check_interval_hours, updated_at
+     )
+     SELECT c.id, j.id, c.marketplace_id, j.marketplace_credential_id, $2, COALESCE(mc.account_name, ''),
+            'scheduled', true, '', now(), $3::int, now()
+     FROM claims c
+     LEFT JOIN LATERAL (
+       SELECT id, marketplace_credential_id FROM claim_automation_jobs WHERE claim_id = c.id ORDER BY id DESC LIMIT 1
+     ) j ON true
+     LEFT JOIN marketplace_credentials mc ON mc.id = j.marketplace_credential_id
+     WHERE c.id = $1
+     ON CONFLICT (claim_id) DO UPDATE
+       SET job_id = COALESCE(EXCLUDED.job_id, claim_automation_follow_ups.job_id),
+           marketplace_id = EXCLUDED.marketplace_id,
+           marketplace_credential_id = COALESCE(EXCLUDED.marketplace_credential_id, claim_automation_follow_ups.marketplace_credential_id),
+           marketplace_claim_id = EXCLUDED.marketplace_claim_id,
+           account_name = CASE WHEN EXCLUDED.account_name <> '' THEN EXCLUDED.account_name ELSE claim_automation_follow_ups.account_name END,
+           stage = 'scheduled',
+           is_active = true,
+           stop_reason = '',
+           status_at_last_check = '',
+           check_count = 0,
+           error_streak = 0,
+           lease_expires_at = NULL,
+           agent_id = NULL,
+           last_error = '',
+           next_check_at = now(),
+           updated_at = now()
+     RETURNING id`,
+    [claimId, ticket, FOLLOW_UP_INTERVAL_HOURS],
+  )
+  return Number(res.rows[0]?.id || 0)
+}
+
 /**
  * A supervisor starts (or restarts) ticket tracking for one open claim with the marketplace's ticket number. The
  * follow-up is re-armed the way a completed filing re-arms it, and checked at the engine's next poll.
@@ -504,40 +543,7 @@ export async function trackClaimTicket(
         `A ${status} claim is not tracked. Only submitted, under review, escalated and reclaim claims have an open ticket; approved, rejected, paid and reconciled are final.`,
       )
     }
-    const res = await client.query(
-      `INSERT INTO claim_automation_follow_ups (
-         claim_id, job_id, marketplace_id, marketplace_credential_id, marketplace_claim_id, account_name,
-         stage, is_active, stop_reason, next_check_at, check_interval_hours, updated_at
-       )
-       SELECT c.id, j.id, c.marketplace_id, j.marketplace_credential_id, $2, COALESCE(mc.account_name, ''),
-              'scheduled', true, '', now(), $3::int, now()
-       FROM claims c
-       LEFT JOIN LATERAL (
-         SELECT id, marketplace_credential_id FROM claim_automation_jobs WHERE claim_id = c.id ORDER BY id DESC LIMIT 1
-       ) j ON true
-       LEFT JOIN marketplace_credentials mc ON mc.id = j.marketplace_credential_id
-       WHERE c.id = $1
-       ON CONFLICT (claim_id) DO UPDATE
-         SET job_id = COALESCE(EXCLUDED.job_id, claim_automation_follow_ups.job_id),
-             marketplace_id = EXCLUDED.marketplace_id,
-             marketplace_credential_id = COALESCE(EXCLUDED.marketplace_credential_id, claim_automation_follow_ups.marketplace_credential_id),
-             marketplace_claim_id = EXCLUDED.marketplace_claim_id,
-             account_name = CASE WHEN EXCLUDED.account_name <> '' THEN EXCLUDED.account_name ELSE claim_automation_follow_ups.account_name END,
-             stage = 'scheduled',
-             is_active = true,
-             stop_reason = '',
-             status_at_last_check = '',
-             check_count = 0,
-             error_streak = 0,
-             lease_expires_at = NULL,
-             agent_id = NULL,
-             last_error = '',
-             next_check_at = now(),
-             updated_at = now()
-       RETURNING id`,
-      [claimId, ticket, FOLLOW_UP_INTERVAL_HOURS],
-    )
-    const followUpId = Number(res.rows[0]?.id || 0)
+    const followUpId = await startFollowUp(client, claimId, ticket)
     await auditClaimChange(client, actor.id, "claim.track_ticket", String(claimId), {
       marketplaceClaimId: ticket,
       followUpId,

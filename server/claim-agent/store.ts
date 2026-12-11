@@ -80,7 +80,8 @@ export async function listUndecidedTickets(db: pg.Pool, scope: AccountScope, lim
      LEFT JOIN claim_agent_decisions dec ON dec.follow_up_id = f.id AND dec.check_count = f.check_count
      WHERE f.check_count > 0
        AND f.history->-1->>'outcome' = 'status_read'
-       AND (dec.id IS NULL OR dec.retry_at <= now())
+       -- A decision older than the latest reading belongs to a ticket that was since replaced: the count started again.
+       AND (dec.id IS NULL OR dec.retry_at <= now() OR dec.created_at < f.last_checked_at)
        AND ${scopeCondition}
      ORDER BY dec.id IS NOT NULL, f.last_checked_at ASC NULLS LAST
      LIMIT $1`,
@@ -174,7 +175,8 @@ type DecisionInsert = {
 }
 
 /**
- * One decision per ticket reading. It replaces an earlier decision only when that one was waiting for a retry;
+ * One decision per ticket reading. It replaces an earlier decision only when that one was waiting for a retry or was
+ * made for a reading of a ticket that was since replaced;
  * otherwise a second writer for the same reading is ignored. Returns the row id, or 0 when ignored.
  */
 async function saveDecision(db: pg.Pool, d: DecisionInsert): Promise<number> {
@@ -189,6 +191,7 @@ async function saveDecision(db: pg.Pool, d: DecisionInsert): Promise<number> {
        provider = EXCLUDED.provider, model = EXCLUDED.model, cost_usd = EXCLUDED.cost_usd, retry_at = EXCLUDED.retry_at,
        created_at = now()
      WHERE claim_agent_decisions.retry_at IS NOT NULL
+        OR claim_agent_decisions.created_at < (SELECT last_checked_at FROM claim_automation_follow_ups WHERE id = EXCLUDED.follow_up_id)
      RETURNING id`,
     [
       d.followUpId, d.claimId, d.checkCount, d.statusText.slice(0, 1000), d.normalizedStatus.slice(0, 40), d.action,
@@ -337,7 +340,7 @@ export async function latestAgentDecision(db: pg.Pool, scope: AccountScope, clai
     `SELECT d.* FROM claim_agent_decisions d
      JOIN claims c ON c.id = d.claim_id
      WHERE d.claim_id = $1 AND ${scopeCondition}
-     ORDER BY d.id DESC LIMIT 1`,
+     ORDER BY d.created_at DESC, d.id DESC LIMIT 1`,
     params,
   )
   const row = res.rows[0]

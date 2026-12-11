@@ -1057,8 +1057,8 @@ test("start-up enrollment adds a due follow-up for open claims with a ticket and
   assert.match(insert.sql, /NOT EXISTS \(SELECT 1 FROM claim_automation_follow_ups f WHERE f\.claim_id = c\.id\)/)
   assert.match(insert.sql, /ON CONFLICT \(claim_id\) DO NOTHING/)
   assert.doesNotMatch(insert.sql, /DO UPDATE/)
-  // Newest non-empty job ticket first, then the remarks, then the description; no ticket means no row.
-  assert.match(insert.sql, /COALESCE\(jt\.marketplace_claim_id,\s+\(regexp_match\(c\.remarks, \$3, 'i'\)\)\[1\],\s+\(regexp_match\(c\.claim_description, \$4, 'i'\)\)\[1\]\)/)
+  // Newest non-empty job ticket first, then the SPF ticket, the remarks and the description; no ticket means no row.
+  assert.match(insert.sql, /COALESCE\(jt\.marketplace_claim_id,\s+NULLIF\(c\.spf_ticket_number, ''\),\s+\(regexp_match\(c\.remarks, \$3, 'i'\)\)\[1\],\s+\(regexp_match\(c\.claim_description, \$4, 'i'\)\)\[1\]\)/)
   assert.match(insert.sql, /WHERE t\.ticket IS NOT NULL/)
   assert.match(insert.sql, /'scheduled', true, '', now\(\), \$2::int/)
   assert.deepEqual(insert.params, [
