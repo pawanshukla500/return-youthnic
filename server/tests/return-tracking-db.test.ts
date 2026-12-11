@@ -103,6 +103,17 @@ test("tracking queue hides delivered records while claim demand includes timely 
   assert.equal(sibling.spfStatus, "eligible_rnr")
   assert.equal(sibling.spfClaimDemand, false)
   assert.equal((await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-${prefix}-sibling`, refDay: filters.refDay, status: "claimable" })).total, 0)
+  await pool.query("UPDATE claims SET spf_order_id='' WHERE id=$1 AND marketplace_id=$2", [draft, vb])
+  const siblingFilters = { search: `${run}-LINE-${prefix}-sibling`, refDay: filters.refDay }
+  assert.equal((await getReturnTrackingList(pool, [vb], siblingFilters)).records[0].spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...siblingFilters, status: "claimable" })).total, 0)
+  const receipt = await scan(vb, `${run}-UNMATCHED-CLAIM`, `${prefix}-open`)
+  await pool.query("UPDATE claims SET return_tracking_id=NULL, receipt_scan_id=$3 WHERE id=$1 AND marketplace_id=$2", [draft, vb, receipt])
+  assert.equal((await getReturnTrackingList(pool, [vb], siblingFilters)).records[0].spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...siblingFilters, status: "claimable" })).total, 0)
+  await pool.query("UPDATE receipt_scans SET order_number_snapshot='' WHERE id=$1", [receipt])
+  assert.equal((await getReturnTrackingList(pool, [vb], siblingFilters)).records[0].spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...siblingFilters, status: "claimable" })).total, 0)
 })
 
 test("PostgreSQL SPF status agrees with the acceptance boundaries in IST", { skip }, async () => {

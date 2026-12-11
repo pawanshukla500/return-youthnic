@@ -1170,8 +1170,13 @@ const DEADLINE_SQL = `CASE
 
 const CLAIM_DEMAND_SQL = `((e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible') OR
   (e.spf_status = 'claim_draft' AND NOT e.portal_delivered AND $2::date - e.effective_return_date BETWEEN 60 AND 120))
-  AND NOT EXISTS (SELECT 1 FROM claims filed WHERE filed.marketplace_id = e.marketplace_id
-    AND filed.spf_order_id = e.order_id AND filed.spf_state = 'submitted'))`
+  AND NOT EXISTS (SELECT 1 FROM claims filed
+    LEFT JOIN return_tracking_records rt ON rt.id = filed.return_tracking_id AND rt.marketplace_id = filed.marketplace_id
+    LEFT JOIN receipt_scans rs ON rs.id = filed.receipt_scan_id
+    LEFT JOIN expected_returns er ON er.id = rs.expected_return_id AND er.marketplace_id = filed.marketplace_id
+    WHERE filed.marketplace_id = e.marketplace_id AND filed.spf_state = 'submitted'
+      AND (filed.spf_order_id = e.order_id OR rt.order_id = e.order_id
+        OR rs.order_number_snapshot = e.order_id OR er.order_number = e.order_id)))`
 
 function buildWhere(filters: ReturnTrackingFilters, params: unknown[], withStatus: boolean): string[] {
   const where: string[] = []
