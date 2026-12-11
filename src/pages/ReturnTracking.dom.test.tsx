@@ -145,6 +145,14 @@ describe("Return tracking", () => {
     await waitFor(() => assert.equal(calls.filter((call) => call.path === "/api/returns/tracking").at(-1)!.query.get("status"), "tracking"))
   })
 
+  it("uses server order-level claim demand and names only accessible accounts", async () => {
+    rows = [Object.assign(row({ spfStatus: "eligible_rnr", ageDays: 60 }), { spfClaimDemand: false })]
+    await mount()
+    assert.ok(!screen.getByText("SYN-123456789012").closest("tr")!.classList.contains("row-spf-demand"))
+    assert.ok(!screen.queryByText(/Myntra EJ/))
+    assert.match(screen.getByText(/delivered returns stay in Delivered records/).textContent!, /^SYN-Myntra VB:/)
+  })
+
   it("validates the SPF ticket and saves an operator note through the new routes", async () => {
     rows = [row({ spfStatus: "claim_draft", claimState: "draft", claimId: 2 })]
     await mount()

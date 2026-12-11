@@ -27,9 +27,9 @@ const CARDS: { label: string; count: keyof ReturnTrackingSummary; status?: strin
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed."
 const istDate = (value: string) => new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "Asia/Kolkata" }).format(new Date(value))
 const eligible = (row: ReturnTrackingItem) => row.spfStatus === "eligible_rnr" || row.spfStatus === "delayed_rts_eligible"
-const claimDemand = (row: ReturnTrackingItem) => eligible(row) || (row.spfStatus === "claim_draft" &&
+const claimDemand = (row: ReturnTrackingItem & { spfClaimDemand?: boolean }) => row.spfClaimDemand ?? (eligible(row) || (row.spfStatus === "claim_draft" &&
   row.ageDays !== null && row.ageDays >= 60 && row.ageDays <= 120 && !row.actualDeliveredAt && !row.firstReceiptAt &&
-  !["delivered", "ret delivered", "return delivered", "dls"].includes(row.portalStatus.trim().toLowerCase()))
+  !["delivered", "ret delivered", "return delivered", "dls"].includes(row.portalStatus.trim().toLowerCase())))
 
 export function ReturnTracking() {
   const [accounts, setAccounts] = useState<AccountOption[]>([])
@@ -157,7 +157,8 @@ export function ReturnTracking() {
   }
   const summary = data?.summary
   const myntraAccounts = accounts.filter((account) => /myntra/i.test(account.name))
-  const accountName = myntraAccounts.find((account) => String(account.id) === filters.marketplaceId)?.name || "Myntra EJ & VB"
+  const combinedAccountName = myntraAccounts.map((account) => account.name).join(" & ") || "Accessible Myntra accounts"
+  const accountName = myntraAccounts.find((account) => String(account.id) === filters.marketplaceId)?.name || combinedAccountName
   const actionDisabled = saving || (action?.kind === "ticket" && (!action.row.claimId || !/^\d{7,8}$/.test(actionValue.trim())))
   const disabledReason = saving ? "Saving, please wait." : "Enter the 7–8 digit SPF ticket number."
 
@@ -166,7 +167,7 @@ export function ReturnTracking() {
       <div className="tracking-header-row">
         <div>
           <h2>Return Tracking & SPF Claim Aging</h2>
-          <p className="subtitle">Reconcile Myntra EJ & VB return reports with verified warehouse receipts and monitor SPF deadlines.</p>
+          <p className="subtitle">Reconcile {accountName} return reports with verified warehouse receipts and monitor SPF deadlines.</p>
         </div>
         <div className="tracking-header-actions">
           <button className="btn primary" disabled={exporting}
@@ -202,7 +203,7 @@ export function ReturnTracking() {
       <p className="policy-note-banner">{accountName}: delivered returns stay in Delivered records, not the default tracking queue. Only SPF claim candidates are highlighted. Undelivered: days 60–120; delayed RTS/RTO beyond 120 days: file within 7 days of delivery. A dated LMDO proves Myntra delivery for PPMP and FBM, not warehouse receipt.</p>
       <div className="tracking-account-bar">
         <span className="account-bar-label">Account:</span>
-        <button aria-pressed={!filters.marketplaceId} className={`account-pill ${!filters.marketplaceId ? "active" : ""}`} onClick={() => changeFilter("marketplaceId", "")}>Myntra EJ & VB</button>
+        {myntraAccounts.length > 1 && <button aria-pressed={!filters.marketplaceId} className={`account-pill ${!filters.marketplaceId ? "active" : ""}`} onClick={() => changeFilter("marketplaceId", "")}>{combinedAccountName}</button>}
         {myntraAccounts.map((account) => <button key={account.id} aria-label={account.name} aria-pressed={filters.marketplaceId === String(account.id)} className={`account-pill ${filters.marketplaceId === String(account.id) ? "active" : ""}`}
           onClick={() => changeFilter("marketplaceId", String(account.id))}><MarketplaceBadge name={account.name} /></button>)}
       </div>

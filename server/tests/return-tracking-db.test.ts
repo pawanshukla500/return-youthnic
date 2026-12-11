@@ -74,6 +74,7 @@ test("tracking queue hides delivered records while claim demand includes timely 
   const candidates = await getReturnTrackingList(pool, [vb], { ...filters, status: "claimable" })
   assert.equal(candidates.total, 1)
   assert.equal(candidates.records[0].spfStatus, "eligible_rnr")
+  assert.equal(candidates.records[0].spfClaimDemand, true)
   assert.match(spfClaimCsv(candidates.records), /Forward QC video on Myntra VMS mandatory/)
   assert.match(spfClaimCsv(candidates.records), /"2026-12-31"/)
   assert.ok(!spfClaimCsv(candidates.records).includes(`${prefix}-delivered`))
@@ -95,6 +96,13 @@ test("tracking queue hides delivered records while claim demand includes timely 
   assert.match(grouped, /"2027-02-01"/)
   assert.match(grouped, /"2027-01-25"/)
   assert.equal(candidates.records[0].quantity, 1)
+  const draft = candidates.records[0].claimId || (await getReturnTrackingList(pool, [vb], { ...filters, status: "claimable" })).records[0].claimId!
+  await pool.query("UPDATE claims SET spf_state='submitted', spf_ticket_number='12345678' WHERE id=$1 AND marketplace_id=$2", [draft, vb])
+  await commit(vb, csv("10708", `${prefix}-sibling`, { order_id: candidates.records[0].orderId }))
+  const sibling = (await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-${prefix}-sibling`, refDay: filters.refDay })).records[0]
+  assert.equal(sibling.spfStatus, "eligible_rnr")
+  assert.equal(sibling.spfClaimDemand, false)
+  assert.equal((await getReturnTrackingList(pool, [vb], { search: `${run}-LINE-${prefix}-sibling`, refDay: filters.refDay, status: "claimable" })).total, 0)
 })
 
 test("PostgreSQL SPF status agrees with the acceptance boundaries in IST", { skip }, async () => {

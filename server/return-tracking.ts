@@ -1168,6 +1168,11 @@ const DEADLINE_SQL = `CASE
       THEN e.effective_return_date + 120
   END`
 
+const CLAIM_DEMAND_SQL = `((e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible') OR
+  (e.spf_status = 'claim_draft' AND NOT e.portal_delivered AND $2::date - e.effective_return_date BETWEEN 60 AND 120))
+  AND NOT EXISTS (SELECT 1 FROM claims filed WHERE filed.marketplace_id = e.marketplace_id
+    AND filed.spf_order_id = e.order_id AND filed.spf_state = 'submitted'))`
+
 function buildWhere(filters: ReturnTrackingFilters, params: unknown[], withStatus: boolean): string[] {
   const where: string[] = []
   const add = (sql: string, value: unknown) => {
@@ -1197,10 +1202,7 @@ function buildWhere(filters: ReturnTrackingFilters, params: unknown[], withStatu
     if (filters.status === "tracking") where.push("e.first_receipt_at IS NULL AND e.actual_delivered_at IS NULL AND NOT e.portal_delivered")
     else if (filters.status === "delivered") where.push("(e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL OR e.portal_delivered)")
     else if (filters.status === "claimable") {
-      where.push(`(e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible') OR
-        (e.spf_status = 'claim_draft' AND NOT e.portal_delivered AND $2::date - e.effective_return_date BETWEEN 60 AND 120))`)
-      where.push(`NOT EXISTS (SELECT 1 FROM claims filed WHERE filed.marketplace_id = e.marketplace_id
-        AND filed.spf_order_id = e.order_id AND filed.spf_state = 'submitted')`)
+      where.push(CLAIM_DEMAND_SQL)
     }
     else if (filters.status === "eligible") where.push("e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible')")
     else if (filters.status === "expiring_soon") {
@@ -1269,6 +1271,7 @@ function mapRow(row: any, refDay: string) {
     actualDeliverySource: String(row.actual_delivery_source || ""),
     receiptScanId: row.physical_scan_id ? Number(row.physical_scan_id) : null,
     spfStatus: aging.status,
+    spfClaimDemand: Boolean(row.spf_claim_demand),
     ageDays: aging.ageDays,
     deadline: aging.deadline,
     daysRemaining: aging.daysRemaining,
@@ -1294,7 +1297,7 @@ export async function getReturnTrackingList(db: Queryable, allowedIds: number[],
   const count = await db.query(`SELECT COUNT(*)::int AS n FROM (${EVALUATED}) e ${whereSql}`, params)
   params.push(limit, (page - 1) * limit)
   const list = await db.query(
-    `SELECT e.* FROM (${EVALUATED}) e ${whereSql}
+    `SELECT e.*, ${CLAIM_DEMAND_SQL} AS spf_claim_demand FROM (${EVALUATED}) e ${whereSql}
      ORDER BY e.effective_return_date ASC NULLS FIRST, e.id LIMIT $${params.length - 1} OFFSET $${params.length}`,
     params,
   )
