@@ -1194,7 +1194,15 @@ function buildWhere(filters: ReturnTrackingFilters, params: unknown[], withStatu
       OR e.order_id ILIKE ${p} OR e.order_line_id ILIKE ${p} OR e.sku ILIKE ${p} OR e.myntra_sku_code ILIKE ${p})`)
   }
   if (withStatus && filters.status && filters.status !== "all") {
-    if (filters.status === "eligible") where.push("e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible')")
+    if (filters.status === "tracking") where.push("e.first_receipt_at IS NULL AND e.actual_delivered_at IS NULL AND NOT e.portal_delivered")
+    else if (filters.status === "delivered") where.push("(e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL OR e.portal_delivered)")
+    else if (filters.status === "claimable") {
+      where.push(`(e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible') OR
+        (e.spf_status = 'claim_draft' AND NOT e.portal_delivered AND $2::date - e.effective_return_date BETWEEN 60 AND 120))`)
+      where.push(`NOT EXISTS (SELECT 1 FROM claims filed WHERE filed.marketplace_id = e.marketplace_id
+        AND filed.spf_order_id = e.order_id AND filed.spf_state = 'submitted')`)
+    }
+    else if (filters.status === "eligible") where.push("e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible')")
     else if (filters.status === "expiring_soon") {
       where.push(`e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible', 'claim_draft') AND (${DEADLINE_SQL}) - $2::date BETWEEN 0 AND ${EXPIRING_SOON_DAYS}`)
     } else if (filters.status === "delayed") where.push("e.spf_status IN ('delayed_rts_eligible', 'delayed_rts_expired')")
@@ -1383,13 +1391,14 @@ export async function getReturnTrackingOrderCounts(
   return res.rows.map((r: any) => ({ period: String(r.period), returnType: r.return_type, orders: Number(r.orders), lines: Number(r.lines), units: Number(r.units) }))
 }
 
-export function trackingCsv(rows: ReturnTrackingRow[]): string {
+export function trackingCsv(rows: ReturnTrackingRow[], spf = false): string {
   const headers = [
     "Account", "Seller ID", "Return Type", "Return Creation Date", "Date Source", "Order ID", "Order Line ID", "Return ID",
     "Return AWB", "Forward AWB", "Seller SKU", "Myntra SKU", "Quantity", "Model", "Warehouse", "Portal Status",
     "Portal Last Modified", "First Verified Receipt", "Delivery Date", "Delivery Source", "Match Source", "SPF Status", "Age (days)",
     "Deadline", "Days Remaining", "Delivery Remark", "Operator Note", "Review Reasons", "Claim State", "Ticket Number",
   ]
+  if (spf) headers.push("Policy Version", "SPF Category", "Window Opens (IST)", "Required Evidence", "Filing Channel", "Policy Checks", "Claim Description")
   // Identifiers are quoted text; a leading formula character is neutralised.
   const cell = (v: unknown) => {
     const s = String(v ?? "").replace(/"/g, '""')
@@ -1397,15 +1406,45 @@ export function trackingCsv(rows: ReturnTrackingRow[]): string {
   }
   const out = [headers.map(cell).join(",")]
   for (const r of rows) {
-    out.push([
+    const values: unknown[] = [
       r.marketplaceName, r.sellerId, r.returnType, r.returnCreationDate ?? "", r.effectiveDateSource, r.orderId, r.orderLineId,
       r.returnId, r.returnTrackingNumber, r.forwardTrackingNumber, r.sku, r.myntraSkuCode, r.quantity, r.model, r.warehouseId,
       r.portalStatus, r.portalLastModifiedAt ?? "", r.firstReceiptAt ?? "", r.actualDeliveredAt ?? "", r.actualDeliverySource,
       r.receiptScanId ? `scan ${r.receiptScanId}` : "", r.spfStatus, r.ageDays ?? "", r.deadline ?? "", r.daysRemaining ?? "",
       r.deliveryRemark, r.operatorNote, r.reviewReasons.join("; "), r.claimState, r.ticketNumber,
-    ].map(cell).join(","))
+    ]
+    if (spf) {
+      const delayed = r.spfStatus === "delayed_rts_eligible"
+      const category = delayed ? "Delayed RTS / RTO Deliveries (>120 days)" : "Undelivered Shipments (RTS/RTO/Lost/Canceled)"
+      const opens = delayed ? toIstDay(r.actualDeliveredAt || r.firstReceiptAt) : r.returnCreationDate ? addDaysIso(r.returnCreationDate, 60) : ""
+      values.push("5.1", category, opens,
+        delayed ? "Delivery date proof; Order/Return IDs" : "Forward QC video on Myntra VMS mandatory for NPR; Order/Return IDs",
+        "Partner Portal > Support > Seller Protection Fund",
+        "One compensation claim per Order ID; verify no prior ticket; OTC/Swipe-validated handovers cannot be disputed; delayed claims invalid after seller refusal; clawback if delivered after compensation; confirm evidence and policy coverage before filing",
+        delayed ? `Order ${r.orderId}: return created ${r.returnCreationDate}; delivered ${opens}, after ${r.returnCreationDate && opens ? daysBetween(r.returnCreationDate, opens) : ""} days. Request delayed RTS/RTO review; file by ${r.deadline}.`
+          : `Order ${r.orderId}: return created ${r.returnCreationDate}; no verified delivery or warehouse receipt recorded as of day ${r.ageDays}. Request undelivered/NPR review; file by ${r.deadline}.`)
+    }
+    out.push(values.map(cell).join(","))
   }
   return out.join("\r\n")
+}
+
+export function spfClaimCsv(rows: ReturnTrackingRow[]): string {
+  const orders = new Map<string, ReturnTrackingRow>()
+  for (const row of [...rows].sort((a, b) => (a.deadline || "").localeCompare(b.deadline || ""))) {
+    if (!(row.spfStatus === "eligible_rnr" || row.spfStatus === "delayed_rts_eligible" ||
+      (row.spfStatus === "claim_draft" && row.ageDays !== null && row.ageDays >= 60 && row.ageDays <= 120 &&
+        !row.actualDeliveredAt && !row.firstReceiptAt && !["delivered", "ret delivered", "return delivered", "dls"].includes(row.portalStatus.trim().toLowerCase())))) continue
+    if (row.claimState === "submitted") continue
+    const key = `${row.marketplaceId}:${row.orderId}`
+    const existing = orders.get(key)
+    if (!existing) { orders.set(key, { ...row }); continue }
+    for (const field of ["orderLineId", "returnId", "returnTrackingNumber", "forwardTrackingNumber", "sku", "myntraSkuCode"] as const) {
+      existing[field] = [...new Set([...existing[field].split("; "), row[field]].filter(Boolean))].join("; ")
+    }
+    existing.quantity += row.quantity
+  }
+  return trackingCsv([...orders.values()], true)
 }
 
 // ---------------------------------------------------------------------------------------------------------------

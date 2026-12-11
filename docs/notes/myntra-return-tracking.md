@@ -38,6 +38,16 @@ Acceptance dates: 2026-11-01 + 60 = 2026-12-31; + 120 = 2027-03-01; + 121 = 2027
 
 Tracking-backed claims remain visible in Claims list, detail and export without a receipt scan. Tracking filters apply to list and CSV; count tables count distinct account/order pairs separately by stored return type, with lines and units shown separately.
 
+## Action queue and claim file
+
+The page opens on **Tracking queue**, excluding dated deliveries, verified receipts and portal-only Delivered records. **Delivered records** retains them without a claim-demand highlight unless they qualify for a timely delayed RTS/RTO claim. **All records** remains available. Account buttons select Myntra EJ or VB and preserve the other filters. The return-volume tables are collapsed by default and explicitly cover all statuses.
+
+Only eligible RNR, timely delayed RTS/RTO and in-window undelivered drafts are highlighted. Portal-only delivery, normal delivery, expired claims and verification problems are not claim demand. **SPF claim demand** selects those candidates and excludes orders with an existing submitted SPF claim.
+
+**Download SPF claim file** uses `GET /api/returns/tracking/export?format=spf`. It retains account, dates, report month, return type, model, warehouse and search filters, but replaces status and receipt-state filters with policy claimability. It exports one row per account/Order ID, collecting candidate line IDs, return IDs, AWBs and SKUs, summing candidate quantities and using the earliest candidate deadline and its category/date basis. It includes policy version 5.1, category, window-opening date (IST), deadline, evidence requirements, Partner Portal filing channel, policy checks and a factual draft description. No candidates produces a header-only file. Normal CSV export still exports the selected record view.
+
+This is a preparation file, not a marketplace bulk-upload template or an evidence bundle. Confirm Forward QC video on VMS for NPR, previous tickets, coverage, OTC/Swipe handovers, refused delivery and possible clawback before filing via Partner Portal → Support → Seller Protection Fund. Damage, partial, wrong-item and shortage claims require inspection evidence and must not be inferred from return aging; their seven-day windows are not automatically classified by this tracker.
+
 ## Validation boundary
 
 Fixtures are synthetic. On 2026-12-11 the real VB November report (seller 10708) was imported into a local test database only: 8,238 rows, 7,334 accepted, 904 review, 0 fatal. 7,581 rows received an LMDO delivery date, which equals the number of dated LMDO cells in the file, all with status Delivered or Ret Delivered. No EJ original file was tested. The synthetic VB cohort has 8,238 lines: 5,419 Customer Returns and 2,819 Courier Returns. Warehouse policy coverage and live Partner Portal filing require operational confirmation.
