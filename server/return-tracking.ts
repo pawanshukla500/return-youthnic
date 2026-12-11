@@ -1168,6 +1168,7 @@ const DEADLINE_SQL = `CASE
       THEN e.effective_return_date + 120
   END`
 
+const CLAIM_DUE_SOON_DAYS = 7
 const CLAIM_DEMAND_SQL = `((e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible') OR
   (e.spf_status = 'claim_draft' AND NOT e.portal_delivered AND $2::date - e.effective_return_date BETWEEN 60 AND 120))
   AND NOT EXISTS (SELECT 1 FROM claims filed
@@ -1209,6 +1210,8 @@ function buildWhere(filters: ReturnTrackingFilters, params: unknown[], withStatu
     else if (filters.status === "claimable") {
       where.push(CLAIM_DEMAND_SQL)
     }
+    else if (filters.status === "claim_due_soon") where.push(`${CLAIM_DEMAND_SQL} AND (${DEADLINE_SQL}) - $2::date BETWEEN 0 AND ${CLAIM_DUE_SOON_DAYS}`)
+    else if (filters.status === "submitted") where.push("e.spf_status IN ('claim_submitted', 'received_after_filing')")
     else if (filters.status === "eligible") where.push("e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible')")
     else if (filters.status === "expiring_soon") {
       where.push(`e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible', 'claim_draft') AND (${DEADLINE_SQL}) - $2::date BETWEEN 0 AND ${EXPIRING_SOON_DAYS}`)
@@ -1323,6 +1326,10 @@ export type ReturnTrackingSummary = {
   received: number
   claimDrafts: number
   claimsSubmitted: number
+  claimDemand: number
+  claimDueSoon: number
+  inTransit: number
+  deliveredRecords: number
   orders: { returnType: StoredReturnType; orders: number; lines: number; units: number }[]
 }
 
@@ -1331,7 +1338,8 @@ export async function getReturnTrackingSummary(db: Queryable, allowedIds: number
   const ids = scopedIds(allowedIds, filters.marketplaceId)
   const zero: ReturnTrackingSummary = {
     refDay, totalLines: 0, activelyEligible: 0, expiringSoon: 0, delayedDelivery: 0, portalDeliveredDiscrepancies: 0,
-    receivedAfter60: 0, expired: 0, needsVerification: 0, awaitingReceipt: 0, received: 0, claimDrafts: 0, claimsSubmitted: 0, orders: [],
+    receivedAfter60: 0, expired: 0, needsVerification: 0, awaitingReceipt: 0, received: 0, claimDrafts: 0, claimsSubmitted: 0,
+    claimDemand: 0, claimDueSoon: 0, inTransit: 0, deliveredRecords: 0, orders: [],
   }
   if (!ids.length) return zero
   const params: unknown[] = [ids, refDay]
@@ -1351,8 +1359,12 @@ export async function getReturnTrackingSummary(db: Queryable, allowedIds: number
        COUNT(*) FILTER (WHERE e.spf_status = 'awaiting_receipt')::int AS awaiting,
        COUNT(*) FILTER (WHERE e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL)::int AS received,
        COUNT(*) FILTER (WHERE e.spf_status = 'claim_draft')::int AS drafts,
-       COUNT(*) FILTER (WHERE e.spf_status IN ('claim_submitted', 'received_after_filing'))::int AS submitted
-     FROM (${EVALUATED}) e ${whereSql}`,
+       COUNT(*) FILTER (WHERE e.spf_status IN ('claim_submitted', 'received_after_filing'))::int AS submitted,
+       COUNT(*) FILTER (WHERE e.demand)::int AS demand,
+       COUNT(*) FILTER (WHERE e.demand AND (${DEADLINE_SQL}) - $2::date BETWEEN 0 AND ${CLAIM_DUE_SOON_DAYS})::int AS due_soon,
+       COUNT(*) FILTER (WHERE e.first_receipt_at IS NULL AND e.actual_delivered_at IS NULL AND NOT e.portal_delivered)::int AS in_transit,
+       COUNT(*) FILTER (WHERE e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL OR e.portal_delivered)::int AS delivered
+     FROM (SELECT e.*, ${CLAIM_DEMAND_SQL} AS demand FROM (${EVALUATED}) e ${whereSql}) e`,
     params,
   )
   const orders = await getReturnTrackingOrderCounts(db, allowedIds, { ...filters, refDay }, "all")
@@ -1371,6 +1383,10 @@ export async function getReturnTrackingSummary(db: Queryable, allowedIds: number
     received: Number(r.received || 0),
     claimDrafts: Number(r.drafts || 0),
     claimsSubmitted: Number(r.submitted || 0),
+    claimDemand: Number(r.demand || 0),
+    claimDueSoon: Number(r.due_soon || 0),
+    inTransit: Number(r.in_transit || 0),
+    deliveredRecords: Number(r.delivered || 0),
     orders: orders.map((o) => ({ returnType: o.returnType, orders: o.orders, lines: o.lines, units: o.units })),
   }
 }

@@ -79,6 +79,12 @@ test("tracking queue hides delivered records while claim demand includes timely 
   assert.match(spfClaimCsv(candidates.records), /"2026-12-31"/)
   assert.ok(!spfClaimCsv(candidates.records).includes(`${prefix}-delivered`))
   assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, marketplaceId: ej, status: "claimable" })).total, 0)
+  const counts = await getReturnTrackingSummary(pool, [vb], filters)
+  assert.deepEqual([counts.claimDemand, counts.claimDueSoon, counts.inTransit, counts.deliveredRecords], [1, 0, 1, 2])
+  const lateFilters = { ...filters, refDay: "2027-02-25" }
+  assert.equal((await getReturnTrackingSummary(pool, [vb], { ...lateFilters, status: "delivered" })).claimDueSoon, 1)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...lateFilters, status: "claim_due_soon" })).total, 1)
+  assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, status: "claim_due_soon" })).total, 0)
   await prepareSpfClaimDraft(pool, [vb], candidates.records[0].id, actor, filters.refDay)
   assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, status: "claimable" })).total, 1)
   assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, refDay: "2027-03-02", status: "claimable" })).total, 0)
