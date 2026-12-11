@@ -73,6 +73,11 @@ test("LMDO timestamps are parsed for both models and return types; blank and inv
   const invalid = parseMyntraReturnsReport(fixture("10708", { lmdo_last_modified_on: "SYN-invalid" })).rows[0]
   assert.equal(invalid.record!.portalLastModifiedAt, null)
   assert.ok(invalid.reasons.includes("invalid_lmdo_timestamp"))
+  const future = parseMyntraReturnsReport(fixture("10708", { lmdo_last_modified_on: "2027-03-10 10:00:00" }), { refDay: "2027-03-09" })
+  assert.equal(future.rows[0].status, "review")
+  assert.equal(future.rows[0].record!.portalLastModifiedAt, null)
+  assert.match(future.rows[0].reasons.join(), /future_lmdo_timestamp/)
+  assert.equal(future.exportAt, null)
 })
 
 test("identifiers remain full-digit text and only fully represented scientific notation expands", () => {

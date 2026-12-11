@@ -328,7 +328,7 @@ export function computeSpfAging(input: SpfAgingInput, refDay: string): SpfAging 
 }
 
 export function deliveryRemark(a: SpfAging, ticket = "", source = ""): string {
-  const delivery = source === "lmdo_last_modified_on" ? "Myntra LMDO delivery" : "Warehouse receipt"
+  const delivery = source === "lmdo_last_modified_on" ? "Myntra LMDO delivery" : source ? "Verified delivery" : "Warehouse receipt"
   switch (a.status) {
     case "awaiting_receipt":
       return `Awaiting warehouse receipt · day ${a.ageDays}`
@@ -522,8 +522,11 @@ export function parseMyntraReturnsReport(
     }
     seen.add(identityKey)
     const lmdoRaw = get(rec.cells, "lmdo_last_modified_on")
-    const lmdo = parsePortalTimestamp(lmdoRaw)
-    if (lmdoRaw && !lmdo) review.push("invalid_lmdo_timestamp")
+    const parsedLmdo = parsePortalTimestamp(lmdoRaw)
+    // A future LMDO cannot be a delivery; the raw value stays in upload history.
+    const lmdo = parsedLmdo && toIstDay(parsedLmdo)! > refDay ? null : parsedLmdo
+    if (lmdoRaw && !parsedLmdo) review.push("invalid_lmdo_timestamp")
+    if (parsedLmdo && !lmdo) review.push(`future_lmdo_timestamp: ${lmdoRaw}`)
     if (lmdo && (!maxLmdo || lmdo > maxLmdo)) maxLmdo = lmdo
     const record: TrackingRecordInput = {
       identityKey,
@@ -648,7 +651,7 @@ export async function commitTrackingReport(
          WHERE marketplace_id = $1 AND upload_batch_id = $2 AND return_tracking_id IS NOT NULL`,
         [marketplaceId, prior.rows[0].id],
       )
-      await applyLmdoDelivery(client, marketplaceId, priorRecords.rows.map((r: any) => Number(r.id)), input.userId)
+      const repaired = await applyLmdoDelivery(client, marketplaceId, priorRecords.rows.map((r: any) => Number(r.id)), input.userId)
       if (parsed.exportPrecision === "supplied" && parsed.exportAt) {
         await client.query(
           `UPDATE return_tracking_records r SET portal_snapshot_at = $3::timestamptz
@@ -662,7 +665,7 @@ export async function commitTrackingReport(
         )
       }
       await client.query("COMMIT")
-      return { batchId: Number(prior.rows[0].id), idempotent: true, counts: prior.rows[0].result_counts as CommitCounts }
+      return { batchId: Number(prior.rows[0].id), idempotent: repaired === 0, counts: prior.rows[0].result_counts as CommitCounts }
     }
     const batch = await client.query(
       `INSERT INTO upload_batches (filename, marketplace_id, row_count, status, uploaded_label, detected_format,
@@ -998,8 +1001,8 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
   return { status: "linked", recordIds }
 }
 
-async function applyLmdoDelivery(db: Queryable, marketplaceId: number, recordIds: number[], actorId: number) {
-  if (!recordIds.length) return
+async function applyLmdoDelivery(db: Queryable, marketplaceId: number, recordIds: number[], actorId: number): Promise<number> {
+  if (!recordIds.length) return 0
   // Use the accepted snapshot so older/conflicting exports cannot replace delivery evidence.
   const changed = await db.query(
     `UPDATE return_tracking_records SET actual_delivered_at = portal_last_modified_at,
@@ -1011,6 +1014,7 @@ async function applyLmdoDelivery(db: Queryable, marketplaceId: number, recordIds
     [marketplaceId, recordIds],
   )
   if (changed.rows.length) await applyReceiptEffects(db, marketplaceId, changed.rows.map((r: any) => Number(r.id)), actorId)
+  return changed.rows.length
 }
 
 async function applyReceiptEffects(db: Queryable, marketplaceId: number, recordIds: number[], actorId: number) {
@@ -1026,7 +1030,7 @@ async function applyReceiptEffects(db: Queryable, marketplaceId: number, recordI
     const eff = r.effective_return_date ? toIsoDate(r.effective_return_date) : null
     const day = toIstDay(r.actual_delivered_at) || toIstDay(r.first_receipt_at)
     const age = eff && day ? daysBetween(eff, day) : null
-    const delivery = r.actual_delivery_source === "lmdo_last_modified_on" ? "Myntra LMDO delivery" : "Warehouse receipt"
+    const delivery = r.actual_delivery_source === "lmdo_last_modified_on" ? "Myntra LMDO delivery" : r.actual_delivery_source ? "Verified delivery" : "Warehouse receipt"
     if (age !== null && age >= 61 && age <= 120) {
       await db.query(
         `INSERT INTO operator_tasks (marketplace_id, marketplace, kind, title, note, source, task_key, return_tracking_id, history)

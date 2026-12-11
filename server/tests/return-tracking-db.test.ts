@@ -23,8 +23,8 @@ function csv(seller: string, suffix: string, overrides: Record<string, string> =
     model: "PPMP", warehouse_id: run, status: "In Transit", ...overrides }
   return Object.keys(r).join(",") + "\n" + Object.values(r).join(",")
 }
-async function commit(account: number, content: string, at = "2026-12-01T00:00:00Z") {
-  const parsed = parseMyntraReturnsReport(content, { exportAt: at })
+async function commit(account: number, content: string, at = "2026-12-01T00:00:00Z", refDay?: string) {
+  const parsed = parseMyntraReturnsReport(content, { exportAt: at, refDay })
   return commitTrackingReport(pool, { marketplaceId: account, filename: `${run}-${++seq}.csv`,
     fileHash: fileHash(content + at), parsed, userId: actor, userName: run })
 }
@@ -123,7 +123,7 @@ test("LMDO imports deliver both models, invalidate RNR drafts, and preserve deli
     const id = await recordId(vb, suffix)
     const draft = await prepareSpfClaimDraft(pool, [vb], id, actor, "2027-01-15")
     const delivered = csv("10708", suffix, { model, status: "In Transit", lmdo_last_modified_on: "2027-01-15 10:00:00" })
-    await commit(vb, delivered, "2027-01-16T00:00:00Z")
+    await commit(vb, delivered, "2027-01-16T00:00:00Z", "2027-01-16")
     const filters = { search: `${run}-LINE-${suffix}`, refDay: "2027-01-16" }
     const list = await getReturnTrackingList(pool, [vb], { ...filters, receiptState: "received" })
     assert.equal(list.total, 1)
@@ -139,8 +139,8 @@ test("LMDO imports deliver both models, invalidate RNR drafts, and preserve deli
     assert.equal((await getReturnTrackingList(pool, [vb], { ...filters, receiptState: "not_received" })).total, 0)
     assert.equal((await pool.query("SELECT spf_state FROM claims WHERE id=$1", [draft.claimId])).rows[0].spf_state, "invalidated")
     assert.equal((await pool.query("SELECT count(*)::int n FROM operator_tasks WHERE task_key=$1", [`late_receipt:${id}`])).rows[0].n, 1)
-    assert.equal((await commit(vb, delivered, "2027-01-16T00:00:00Z")).idempotent, true)
-    await commit(vb, original, "2027-01-17T00:00:00Z")
+    assert.equal((await commit(vb, delivered, "2027-01-16T00:00:00Z", "2027-01-16")).idempotent, true)
+    await commit(vb, original, "2027-01-17T00:00:00Z", "2027-01-17")
     assert.equal((await getReturnTrackingList(pool, [vb], filters)).records[0].actualDeliveredAt, r.actualDeliveredAt)
   }
 })
@@ -150,14 +150,15 @@ test("LMDO re-upload repairs legacy metadata; verified delivery overrides remain
   await commit(ej, content)
   const id = await recordId(ej, "lmdo-legacy")
   await pool.query("UPDATE return_tracking_records SET actual_delivered_at=NULL,actual_delivery_source='' WHERE id=$1 AND marketplace_id=$2", [id, ej])
-  assert.equal((await commit(ej, content)).idempotent, true)
+  assert.equal((await commit(ej, content)).idempotent, false)
   let r = (await getReturnTrackingList(pool, [ej], { search: `${run}-LINE-lmdo-legacy` })).records[0]
   assert.equal(r.actualDeliverySource, "lmdo_last_modified_on")
   await pool.query("UPDATE return_tracking_records SET actual_delivered_at=$3,actual_delivery_source='SYN-POD' WHERE id=$1 AND marketplace_id=$2",
     [id, ej, "2026-11-17T04:30:00Z"])
-  await commit(ej, content)
-  r = (await getReturnTrackingList(pool, [ej], { search: `${run}-LINE-lmdo-legacy` })).records[0]
+  assert.equal((await commit(ej, content)).idempotent, true)
+  r = (await getReturnTrackingList(pool, [ej], { search: `${run}-LINE-lmdo-legacy`, refDay: "2026-12-11" })).records[0]
   assert.equal(r.actualDeliverySource, "SYN-POD")
+  assert.match(r.deliveryRemark, /^Verified delivery/)
   assert.equal(r.actualDeliveredAt, "2026-11-17T04:30:00.000Z")
 })
 
