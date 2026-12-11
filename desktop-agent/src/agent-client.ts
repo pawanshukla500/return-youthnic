@@ -769,7 +769,7 @@ export class AgentBackendClient {
       if (filter.page) q.set("page", String(filter.page))
       if (filter.pageSize) q.set("pageSize", String(filter.pageSize))
       const url = `${this.config.backendUrl}/api/automation/agent/jobs?${q.toString()}`
-      const res = await fetch(url, {
+      const res = await this.fetchWithTimeout(url, {
         headers: { "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey },
       })
       if (!res.ok) return { rows: [], total: 0 }

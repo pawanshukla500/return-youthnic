@@ -52,12 +52,15 @@ export type PanelStatus = {
 /** How long a panel cools down after 3 straight failures before it takes queued jobs again. */
 export const PANEL_COOLDOWN_MS = 30 * 60_000
 
-const runtime = new Map<string, { state: PanelRuntimeState; reloginRequired: boolean; activeJobId: number | null; consecutiveErrors: number; cooldownUntil: number; lastResult: string | null; lastResultAt: string | null }>()
+/** The job behind a "prepared" hold, so the hold can end with it. */
+export type PreparedJob = { jobId: number; trackingId: string }
+
+const runtime = new Map<string, { state: PanelRuntimeState; reloginRequired: boolean; activeJobId: number | null; preparedJob: PreparedJob | null; consecutiveErrors: number; cooldownUntil: number; lastResult: string | null; lastResultAt: string | null }>()
 
 function runtimeFor(key: string) {
   let r = runtime.get(key)
   if (!r) {
-    r = { state: "idle", reloginRequired: false, activeJobId: null, consecutiveErrors: 0, cooldownUntil: 0, lastResult: null, lastResultAt: null }
+    r = { state: "idle", reloginRequired: false, activeJobId: null, preparedJob: null, consecutiveErrors: 0, cooldownUntil: 0, lastResult: null, lastResultAt: null }
     runtime.set(key, r)
   }
   // A cooled-down panel's queued jobs are skipped when polling, so no success
@@ -80,7 +83,7 @@ export function markPanelResult(
   panelKey: string,
   outcome: "completed" | "prepared" | "manual_action" | "not_eligible" | "claim_manual" | "failed",
   detail?: string,
-  options?: { loginRequired?: boolean },
+  options?: { loginRequired?: boolean; job?: PreparedJob },
 ): void {
   const r = runtimeFor(panelKey)
   r.activeJobId = null
@@ -96,6 +99,7 @@ export function markPanelResult(
     // Prepared claims wait for operator review and approval on this specific
     // panel without blocking other panels from filing round-robin.
     r.state = "prepared"
+    r.preparedJob = options?.job ?? null
     r.lastResult = detail || "Prepared on the supplier panel. Waiting for approval."
   } else if (outcome === "manual_action") {
     r.consecutiveErrors = 0
@@ -155,8 +159,31 @@ export function marketplacesToSkip(): string[] {
   }).map((p) => p.name)
 }
 
+type HeldPanelClient<T> = {
+  pollJob(skipMarketplaces: readonly string[]): Promise<T>
+  getRecentJobs(filter: { search: string }): Promise<{ rows: Array<{ id?: unknown; stage?: unknown; claimStatus?: unknown }> }>
+}
+
+/**
+ * Ends each "prepared" hold whose claim no longer waits for approval: retried, edited, or filed by hand. Without this a
+ * retried claim is skipped behind its own hold until someone presses Rejoin rotation (claim 1075, 2026-12-10). An
+ * approved claim keeps the hold while it is processing: its job leases past it. Only the server's own row ends a hold,
+ * never an empty answer, which is also what a failed read looks like.
+ */
+async function releaseSettledHolds(client: Pick<HeldPanelClient<unknown>, "getRecentJobs">): Promise<void> {
+  for (const panel of CLAIM_PANELS) {
+    const { state, preparedJob } = runtimeFor(panel.key)
+    if (state !== "prepared" || !preparedJob) continue
+    const { rows } = await client.getRecentJobs({ search: preparedJob.trackingId })
+    const row = rows.find((r) => Number(r.id) === preparedJob.jobId)
+    const waiting = !row || (row.stage === "prepared" && row.claimStatus === "waiting_for_approval") || (row.stage === "approved" && row.claimStatus === "processing")
+    if (!waiting) clearPanelHold(panel.key)
+  }
+}
+
 /** The engine's job poll: asks the backend for work, skipping held and cooling-down panels. */
-export function pollJobSkippingHeldPanels<T>(client: { pollJob(skipMarketplaces: readonly string[]): Promise<T> }): Promise<T> {
+export async function pollJobSkippingHeldPanels<T>(client: HeldPanelClient<T>): Promise<T> {
+  await releaseSettledHolds(client)
   return client.pollJob(marketplacesToSkip())
 }
 

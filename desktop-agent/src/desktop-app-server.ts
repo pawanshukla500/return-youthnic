@@ -576,7 +576,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
         // it, so another account's form never covers theirs.
         keepBrowserOpen = true
         if (workerMayShowTab(panelKey)) openSupplierTab(panelKey)
-        markPanelResult(panelKey, "prepared", "Prepared on the supplier panel. Waiting for approval.")
+        markPanelResult(panelKey, "prepared", "Prepared on the supplier panel. Waiting for approval.", { job: { jobId: jobHeader.jobId, trackingId: jobHeader.trackingId } })
         await client.updateProgress(jobHeader.jobId, {
           stage: "prepared",
           checkpoint: "prepared_for_approval",
