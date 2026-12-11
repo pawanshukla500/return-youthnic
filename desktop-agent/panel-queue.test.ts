@@ -1,5 +1,6 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import fs from "node:fs"
 import {
   CLAIM_PANELS,
   clearPanelHold,
@@ -153,10 +154,16 @@ describe("job poll skips held panels (checklist 3.1)", () => {
 
   // A fake backend with the server's lease rule: the oldest job leases, except
   // queued jobs of a marketplace named in skipMarketplaces. Each lease counts.
-  function fakeClient(jobs: SynJob[]) {
+  function fakeClient(jobs: SynJob[], listed: Array<Record<string, unknown>> = []) {
     const polls: string[][] = []
+    const searches: string[] = []
     return {
       polls,
+      searches,
+      async getRecentJobs(filter: { search: string }) {
+        searches.push(filter.search)
+        return { rows: listed }
+      },
       async pollJob(skipMarketplaces: readonly string[]): Promise<JobPollResult> {
         polls.push([...skipMarketplaces])
         const skip = new Set(skipMarketplaces.map((name) => name.toLowerCase()))
@@ -191,6 +198,36 @@ describe("job poll skips held panels (checklist 3.1)", () => {
     const afterRejoin = await pollJobSkippingHeldPanels(client)
     assert.equal(afterRejoin.job?.jobId, 1, "Rejoin rotation lets the queued job lease again")
     assert.deepEqual(client.polls[3], [])
+  })
+
+  it("a hold ends once its prepared claim no longer waits for approval, so a retried claim starts by itself", async () => {
+    // Live 2026-12-10 (claim 1075): prepared, then retried with a new label photo, and skipped behind its own hold.
+    const cases: Array<[string, Array<Record<string, unknown>>, boolean]> = [
+      ["retried: back in the queue", [{ id: 70, stage: "queued", claimStatus: "ready_for_claim" }], true],
+      ["filed by hand", [{ id: 70, stage: "completed", claimStatus: "submitted" }], true],
+      ["reopened with a new job beside it", [{ id: 71, stage: "queued", claimStatus: "ready_for_claim" }, { id: 70, stage: "prepared", claimStatus: "ready_for_claim" }], true],
+      ["approved, then its status changed by hand: the job never leases", [{ id: 70, stage: "approved", claimStatus: "submitted" }], true],
+      ["still waiting", [{ id: 70, stage: "prepared", claimStatus: "waiting_for_approval" }], false],
+      ["approved: it leases past the hold", [{ id: 70, stage: "approved", claimStatus: "processing" }], false],
+      ["the server did not answer", [], false],
+      ["only another claim's job is listed", [{ id: 99, stage: "queued", claimStatus: "ready_for_claim" }], false],
+    ]
+    for (const [name, listed, released] of cases) {
+      resetPanelRuntime()
+      markPanelResult("myntra_vb", "prepared", "Waiting for approval", { job: { jobId: 70, trackingId: "SYN-AWB-70" } })
+      markPanelResult("meesho", "manual_action", "OTP needed")
+      const client = fakeClient([{ jobId: 70, marketplace: "Myntra VB", stage: "queued", leases: 0 }], listed)
+      const poll = await pollJobSkippingHeldPanels(client)
+      assert.equal(poll.hasJob, released, name)
+      assert.equal(getPanelRuntimeState("myntra_vb"), released ? "idle" : "prepared", name)
+      assert.equal(getPanelRuntimeState("meesho"), "manual_action", "a person's sign-in is never skipped")
+      assert.deepEqual(client.searches, ["SYN-AWB-70"], "only the prepared claim is looked up")
+    }
+  })
+
+  it("the engine names the prepared job when it holds a panel: without it the hold never ends by itself", () => {
+    const engine = fs.readFileSync(new URL("./src/desktop-app-server.ts", import.meta.url), "utf8")
+    assert.match(engine, /markPanelResult\(panelKey, "prepared", .*\{ job: \{ jobId: jobHeader\.jobId, trackingId: jobHeader\.trackingId \} \}\)/)
   })
 
   it("the real client sends the skip list on the poll URL and nothing when no panel is held", async () => {
