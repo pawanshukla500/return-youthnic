@@ -71,14 +71,16 @@ const STATUS_PATTERNS: ReadonlyArray<{ key: string; test: RegExp; beforeReasonOn
     test: /\bpending\b|\bawait|\byet\b|\b(?:under|in|for)\s*review|in\s*progress|on\s*hold|verification|action\s+required|please\s+provide|waiting\s+for\s+(?:you|your)|share\s+proof|reply\s+required|dispute\s+opened/i,
     beforeReasonOnly: true,
   },
-  { key: "rejected", test: negated("approved|accepted|eligible") },
+  { key: "rejected", test: negated("approved|accepted|eligible|granted") },
   { key: "under_review", test: negated("settled|credited|paid") },
-  { key: "approved", test: /\bapproved\b|\baccepted\b|\bsettled\b|\bcredited\b/i },
+  // Amazon SAFE-T says "Granted" (read live 2026-12-12).
+  { key: "approved", test: /\bapproved\b|\baccepted\b|\bgranted\b|\bsettled\b|\bcredited\b/i },
   { key: "paid", test: /\bpaid\b|payment\s+(done|completed|released|processed)/i },
   { key: "reconciled", test: /\breconcil|\badjusted\b/i },
   { key: "escalated", test: /\bescalat/i },
   { key: "reclaim", test: /\breclaim|re-?opened?\b/i },
-  { key: "under_review", test: /processing/i },
+  // Amazon SAFE-T's "Under Investigation" (read live 2026-12-12); after the final states, so "granted after investigation" stays approved.
+  { key: "under_review", test: /processing|\binvestigat/i },
   { key: "submitted", test: /\bsubmitted|\braised|\bcreated|ticket\s+open|\bopen\b/i },
 ]
 
@@ -395,7 +397,7 @@ export async function createFollowUpForJob(
  * stopped. Runs at server start; returns how many claims it enrolled.
  */
 /** Marketplace name patterns (lower case, SQL LIKE) whose desktop ticket readers came after their first follow-ups. */
-export const FOLLOW_UP_READER_MARKETPLACES: readonly string[] = ["flipkart%", "myntra%"]
+export const FOLLOW_UP_READER_MARKETPLACES: readonly string[] = ["flipkart%", "myntra%", "amazon%"]
 
 export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
   const client = await db.connect()
@@ -440,7 +442,8 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
         [JSON.stringify({ count: claimIds.length, claimIds })],
       )
     }
-    // Flipkart and Myntra got ticket readers after their follow-ups were stopped as "not supported": re-arm the open
+    // Flipkart, Myntra and Amazon (SAFE-T, desktop 1.3.84) got ticket readers after their follow-ups were stopped as
+    // "not supported": re-arm the open
     // ones. A desktop not yet updated stops them again with the same reason, and the next start re-arms them.
     const rearmed = await client.query(
       `UPDATE claim_automation_follow_ups f

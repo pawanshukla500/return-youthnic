@@ -409,6 +409,16 @@ export const SUBMIT_CLICKED_CHECKPOINT = "submitting_clicked"
 export const POLICY_REFUSED_CHECKPOINT = "refused_by_policy"
 
 /**
+ * Reported by the Amazon filer with stage "not_eligible" when SAFE-T will not take the claim yet because Amazon has not
+ * charged the buyer's refund to the seller (read live 2026-12-12: "Seller needs to be debited to be eligible…"). The claim
+ * is not refused: the job waits REFUND_DEBIT_RECHECK_HOURS and tries again without using an attempt, and only a claim
+ * raised more than REFUND_DEBIT_WAIT_DAYS ago goes to a person.
+ */
+export const AWAITING_REFUND_DEBIT_CHECKPOINT = "awaiting_refund_debit"
+const REFUND_DEBIT_RECHECK_HOURS = 12
+const REFUND_DEBIT_WAIT_DAYS = 30
+
+/**
  * Meesho refuses a claim when the order's package and label were not linked when it was shipped: such a claim can never
  * be filed, so it is Rejected with this reason and no ticket ("NULL" in the Return Register) (owner, 2026-12-12).
  */
@@ -1388,13 +1398,14 @@ export async function updateJobProgress(
     await client.query("BEGIN")
     const currentJob = await client.query(
       `SELECT j.attempts, j.max_attempts, j.stage, j.agent_id, j.lease_expires_at, j.checkpoint, c.marketplace_id,
-              c.id AS claim_id, c.receipt_scan_id, COALESCE(m.name, '') AS marketplace
+              c.id AS claim_id, c.receipt_scan_id, COALESCE(m.name, '') AS marketplace,
+              c.created_at < now() - ($2::int * INTERVAL '1 day') AS waited_too_long
        FROM claim_automation_jobs j
        JOIN claims c ON c.id = j.claim_id
        LEFT JOIN marketplaces m ON m.id = c.marketplace_id
        WHERE j.id = $1
        FOR UPDATE OF j`,
-      [jobId],
+      [jobId, REFUND_DEBIT_WAIT_DAYS],
     )
     if (!currentJob.rows[0]) throw new ServiceError(404, "Automation job not found.")
     if (agentId != null) {
@@ -1426,6 +1437,13 @@ export async function updateJobProgress(
     // Submit may already have been pressed (the marker, or an approved submission lease): a retry could file the same
     // claim twice, so a person checks the portal. The desktop's crash report carries its own checkpoint, so the stored
     // marker counts too.
+    // Amazon has not charged the refund yet: wait and look again, unless the claim has waited too long.
+    const refundNotCharged =
+      /amazon/i.test(String(currentJob.rows[0].marketplace)) && data.stage === "not_eligible" && data.checkpoint === AWAITING_REFUND_DEBIT_CHECKPOINT
+    const awaitingDebit = refundNotCharged && currentJob.rows[0].waited_too_long !== true
+    if (refundNotCharged && !awaitingDebit) {
+      data = { ...data, manualActionReason: `Amazon has still not charged this refund after ${REFUND_DEBIT_WAIT_DAYS} days, so SAFE-T takes no claim for it. ${rawReason}` }
+    }
     const submitMayHaveHappened =
       data.stage === "failed" &&
       (String(currentJob.rows[0].checkpoint || "") === SUBMIT_CLICKED_CHECKPOINT ||
@@ -1433,16 +1451,18 @@ export async function updateJobProgress(
         String(currentJob.rows[0].stage || "") === "submitting")
     const retryAfterFailure = data.stage === "failed" && !submitMayHaveHappened && !isTerminalAttempt(attempts, maxAttempts)
     const exhaustedToManual = data.stage === "failed" && !submitMayHaveHappened && isTerminalAttempt(attempts, maxAttempts)
-    const storedStage = retryAfterFailure
+    const storedStage = retryAfterFailure || awaitingDebit
       ? "queued"
       : exhaustedToManual || submitMayHaveHappened
         ? "manual_intervention_required"
         : data.stage
-    const finalManualReason = submitMayHaveHappened
-      ? `The desktop stopped after pressing Submit (${rawReason}). Verify whether the marketplace created a ticket before retrying.`
-      : exhaustedToManual
-        ? (rawReason.startsWith("Failed after ") ? rawReason : `Failed after ${attempts} attempts: ${rawReason}`)
-        : data.manualActionReason
+    const finalManualReason = awaitingDebit
+      ? undefined
+      : submitMayHaveHappened
+        ? `The desktop stopped after pressing Submit (${rawReason}). Verify whether the marketplace created a ticket before retrying.`
+        : exhaustedToManual
+          ? (rawReason.startsWith("Failed after ") ? rawReason : `Failed after ${attempts} attempts: ${rawReason}`)
+          : data.manualActionReason
 
     const level = data.stage === "failed" || data.stage === "manual_intervention_required" ? "error" : data.stage === "not_eligible" ? "warn" : "info"
     const newLog = data.logMessage
@@ -1463,7 +1483,13 @@ export async function updateJobProgress(
       // The Submit marker stays until an operator's Retry clears it, whatever the desktop reports after it.
       setClauses.push(`checkpoint = CASE WHEN checkpoint = $${params.length} THEN checkpoint ELSE $${params.length - 1} END`)
     }
-    if (retryAfterFailure) {
+    if (awaitingDebit) {
+      // The lease spent an attempt on a claim Amazon was not ready for: give it back.
+      params.push(REFUND_DEBIT_RECHECK_HOURS)
+      setClauses.push(`next_retry_at = now() + ($${params.length}::int * INTERVAL '1 hour')`, "attempts = GREATEST(attempts - 1, 0)", "agent_id = NULL")
+      params.push(rawReason)
+      setClauses.push(`last_error = $${params.length}`, `failure_reason = $${params.length}`)
+    } else if (retryAfterFailure) {
       const backoffSec =
         data.nextRetrySeconds && data.nextRetrySeconds > 0
           ? Math.min(300, Math.round(data.nextRetrySeconds))
@@ -1482,6 +1508,11 @@ export async function updateJobProgress(
       setClauses.push("agent_id = NULL")
     } else if (storedStage === "queued" || storedStage === "approved" || storedStage === "manual_intervention_required" || storedStage === "not_eligible") {
       setClauses.push("next_retry_at = NULL")
+    }
+    if (refundNotCharged && !awaitingDebit) {
+      // The job list shows failure_reason first: replace the earlier wait's text with why a person now has the claim.
+      params.push(data.manualActionReason)
+      setClauses.push(`last_error = $${params.length}`, `failure_reason = $${params.length}`)
     }
 
     if (data.screenshotPath) {
