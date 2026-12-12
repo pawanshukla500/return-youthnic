@@ -422,3 +422,12 @@ CREATE TABLE IF NOT EXISTS claim_status_phrases (
   is_active boolean NOT NULL DEFAULT true,
   UNIQUE (marketplace_id, phrase)
 );
+
+-- Amazon SAFE-T details recorded on the phone (owner's document "Amazon SAFE-T Claim Coding Agent Prompt" §3-4,
+-- 2026-12-12): the sub-reason (ADMGD-a…f for a damaged or used return, MSNG-a for missing parts), the observed condition,
+-- and each missing part with its quantity and amount. The INR total stays in missing_item_amount; amount_basis says
+-- what it is based on. A damaged, used or missing-part Amazon claim without them is never ready_for_claim.
+ALTER TABLE claims ADD COLUMN IF NOT EXISTS safet_sub_reason text NOT NULL DEFAULT '';
+ALTER TABLE claims ADD COLUMN IF NOT EXISTS observed_condition text NOT NULL DEFAULT '';
+ALTER TABLE claims ADD COLUMN IF NOT EXISTS missing_parts jsonb NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE claims ADD COLUMN IF NOT EXISTS amount_basis text NOT NULL DEFAULT '';

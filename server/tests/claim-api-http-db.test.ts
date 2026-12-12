@@ -32,9 +32,9 @@ import pg from "pg"
 import type { AccountScope } from "../access.js"
 import { createDeviceSession } from "../auth.js"
 import { mountClaimAutomationRoutes } from "../claim-automation-routes.js"
-import { activeFilingAgentId } from "../claim-automation-service.js"
+import { activeFilingAgentId, getJobExecutionBundle } from "../claim-automation-service.js"
 import { mountClaimsRoutes } from "../claims-routes.js"
-import { isEvidenceStorageConfigured } from "../claims-service.js"
+import { addClaimMedia, getClaim, isEvidenceStorageConfigured } from "../claims-service.js"
 import { applySchema, connectionSettingsFor, getPool } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
 import { mountRegisterRoutes } from "../register-routes.js"
@@ -81,7 +81,7 @@ let scopedSupervisorToken = ""
 
 type Created = { id: number; tracking: string; itemId: number }
 
-async function makeReturn(label: string, marketplaceId: number, courierId: number, skuId: number): Promise<Created> {
+async function makeReturn(label: string, marketplaceId: number, courierId: number, skuId: number, qty = 1): Promise<Created> {
   const tracking = `SYN-${run}-${label}-AWB`
   const er = await pool.query(
     `INSERT INTO expected_returns (tracking_id, marketplace_id, order_number, courier_id, return_type, matched_from, lookup_status)
@@ -91,13 +91,13 @@ async function makeReturn(label: string, marketplaceId: number, courierId: numbe
   const id = Number(er.rows[0].id)
   const item = await pool.query(
     `INSERT INTO expected_return_items (expected_return_id, sku_id, qty, sort_order, label)
-     VALUES ($1, $2, 1, 1, 'SYN product') RETURNING id`,
-    [id, skuId],
+     VALUES ($1, $2, $3, 1, 'SYN product') RETURNING id`,
+    [id, skuId, qty],
   )
   return { id, tracking, itemId: Number(item.rows[0].id) }
 }
 
-async function benchScan(ret: Created, actor: Actor, scope: AccountScope): Promise<number> {
+async function benchScan(ret: Created, actor: Actor, scope: AccountScope, missingPartIds: number[] = []): Promise<number> {
   const receipt = await recordScan(
     pool,
     actor,
@@ -107,7 +107,12 @@ async function benchScan(ret: Created, actor: Actor, scope: AccountScope): Promi
         clientScanKey: `SYN-${run}-${ret.id}`,
         notes: "",
         scannedTracking: ret.tracking,
-        items: [{ itemId: ret.itemId, receivedQty: 1, verified: true, issues: [] }],
+        items: [{
+          itemId: ret.itemId,
+          receivedQty: missingPartIds.length ? 0 : 1,
+          verified: true,
+          issues: missingPartIds.map((subIssueId) => ({ categoryCode: "missing_component", subIssueId, qty: 1, ticketCode: "", notes: "" })),
+        }],
       },
       photoCount: 0,
       hasVideo: false,
@@ -294,6 +299,76 @@ describe("http: the phone's claim calls", () => {
     assert.equal(res.status, 404)
     assert.equal(await claimsForScan(flipkartScanId), 0)
   })
+  test("http: an Amazon damaged or missing-part claim is ready only with its SAFE-T details, which the job bundle carries", { skip: skip || false }, async () => {
+    const amazonId = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = 'Amazon'`)).rows[0].id)
+    const all: AccountScope = { all: true }
+    const create = async (label: string, body: Record<string, unknown>, missingPartIds: number[] = []) => {
+      // At the bench a unit with a missing part is a missing unit: one unit per part here.
+      const ret = await makeReturn(label, amazonId, courierId, skuId, Math.max(1, missingPartIds.length))
+      const scanId = await benchScan(ret, supervisorActor, all, missingPartIds)
+      const base = { receiptScanId: scanId, claimTitle: `SYN ${label}`, claimDescription: `SYN ${label}`, awb: ret.tracking, subOrderId: `SYN-${run}-${label}-ORD` }
+      const res = await call("/api/claims/unified-create", { method: "POST", token: supervisorToken, body: { ...base, ...body } })
+      assert.equal(res.status, 201, `unified-create answered ${res.status}: ${await res.clone().text()}`)
+      const claimId = Number(((await res.json()) as { claim: { id: number } }).claim.id)
+      for (const fieldKey of ["return_contents", "return_package_with_shipping_label"]) {
+        await addClaimMedia(pool, supervisorActor, all, claimId, {
+          fieldKey, storageObjectPath: `SYN/${run}/${claimId}/${fieldKey}.jpg`, contentHash: crypto.randomUUID(), sizeBytes: 10,
+          mimeType: "image/jpeg", originalFilename: `SYN-${fieldKey}.jpg`, capturedAt: null,
+        })
+      }
+      return { claimId, awb: ret.tracking, resend: (extra: Record<string, unknown>) => call("/api/claims/unified-create", { method: "POST", token: supervisorToken, body: { ...base, ...body, ...extra } }) }
+    }
+    const state = async (claimId: number) => {
+      const detail = await getClaim(pool, all, claimId)
+      return { status: detail.status, missing: detail.missingEvidence }
+    }
+
+    // A damaged return with its photos but no damage option waits, and says what it lacks.
+    // A price in paise once made PostgreSQL read the amount as an integer and answer 500.
+    const damaged = await create("AMZDMG", { claimReason: "SYN damaged", marketplaceIssueCode: "damaged_return", totalPrice: 499.5 })
+    assert.deepEqual(await state(damaged.claimId), { status: "pending_evidence", missing: ["Amazon damage option", "Observed condition"] })
+    const refused = await damaged.resend({ safetSubReason: "ADMGD-z", observedCondition: "SYN torn" })
+    assert.equal(refused.status, 400, "a sub-reason Amazon does not offer is refused")
+    assert.equal((await state(damaged.claimId)).status, "pending_evidence")
+    const fixed = await damaged.resend({ safetSubReason: "ADMGD-b", observedCondition: "SYN  scratch on the\nfront panel" })
+    assert.equal(fixed.status, 201, await fixed.clone().text())
+    assert.deepEqual(await state(damaged.claimId), { status: "ready_for_claim", missing: [] })
+    // While a desktop holds the job's lease, a different damage option is refused like any other issue change.
+    await pool.query(`INSERT INTO claim_automation_jobs (claim_id, stage, lease_expires_at) VALUES ($1, 'submitting', now() + interval '10 minutes')`, [damaged.claimId])
+    const duringFiling = await damaged.resend({ safetSubReason: "ADMGD-a", observedCondition: "SYN scratch on the front panel" })
+    assert.equal(duringFiling.status, 409, "the filed option and the stored one must not differ")
+    const sameAgain = await damaged.resend({ safetSubReason: "ADMGD-b", observedCondition: "SYN scratch on the front panel" })
+    assert.equal(sameAgain.status, 201, "the same details sent again are not a change")
+    assert.equal((await pool.query(`SELECT safet_sub_reason FROM claims WHERE id = $1`, [damaged.claimId])).rows[0].safet_sub_reason, "ADMGD-b")
+
+    // A missing-part claim files the bench scan's parts at their Admin prices (owner, 2026-12-12); a part with no price
+    // holds it, and the phone's own figure is never used.
+    const option = async (label: string, amount: string) => Number((await pool.query(
+      `INSERT INTO missing_component_options (label, active, sort_order, category_code, claim_amount) VALUES ($1, true, 902, 'missing_component', $2) RETURNING id`,
+      [`SYN-${run}-${label}`, amount],
+    )).rows[0].id)
+    const dupatta = await option("Dupatta", "350.00")
+    const belt = await option("Belt", "0")
+    const missing = await create("AMZMSNG", { claimReason: "SYN missing", marketplaceIssueCode: "missing_items", missingAmount: 9999 }, [dupatta, belt])
+    assert.deepEqual(await state(missing.claimId), { status: "pending_evidence", missing: ["Admin price per part"] })
+    const lookup = (await (await call(`/api/claims/return-lookup?query=${encodeURIComponent(missing.awb)}&marketplaceId=${amazonId}`, { token: supervisorToken })).json()) as Record<string, any>
+    assert.match(lookup.safetMissing.problem, new RegExp(`No price is set for "SYN-${run}-Belt"`), "the phone shows the same hold")
+    await pool.query(`UPDATE missing_component_options SET claim_amount = 120.50 WHERE id = $1`, [belt])
+    const priced = await missing.resend({})
+    assert.equal(priced.status, 201, await priced.clone().text())
+    assert.deepEqual(await state(missing.claimId), { status: "ready_for_claim", missing: [] })
+    assert.equal((await pool.query(`SELECT missing_item_amount FROM claims WHERE id = $1`, [missing.claimId])).rows[0].missing_item_amount, "470.50")
+
+    const job = await pool.query(`INSERT INTO claim_automation_jobs (claim_id, stage) VALUES ($1, 'queued') RETURNING id`, [missing.claimId])
+    const bundle = await getJobExecutionBundle(pool, Number(job.rows[0].id))
+    assert.deepEqual(bundle.claim.safeT, {
+      subReason: "MSNG-a", observedCondition: "", amount: "470.50", amountBasis: "the price per part set for these components",
+      missingParts: [{ part: `SYN-${run}-Dupatta`, quantity: 1, amount: "350.00" }, { part: `SYN-${run}-Belt`, quantity: 1, amount: "120.50" }],
+    })
+    const damagedRow = (await pool.query(`SELECT safet_sub_reason, observed_condition FROM claims WHERE id = $1`, [damaged.claimId])).rows[0]
+    assert.deepEqual(damagedRow, { safet_sub_reason: "ADMGD-b", observed_condition: "SYN scratch on the front panel" })
+  })
+
   // A claim on a fresh bench scan, saved by the all-accounts supervisor.
   async function claimFor(label: string, marketplaceId: number, packetState = ""): Promise<number> {
     const ret = await makeReturn(label, marketplaceId, courierId, skuId)

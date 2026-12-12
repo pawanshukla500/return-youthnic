@@ -25,9 +25,10 @@ import {
   normalizeMeeshoPacketState,
   prepareMeeshoClaim,
 } from "./meesho-claims.js"
-import { loadPartialReturn, type PartialReturn } from "./partial-return.js"
+import { loadMissingPartRows, loadPartialReturn, type PartialReturn } from "./partial-return.js"
 import { claimWithTicket, isMyntraTicket, lockOrder, MYNTRA_TICKET_ERROR, saveSpfTicket } from "./return-tracking.js"
 import { OBD_ISSUE_FAMILIES } from "./register-rules.js"
+import { amazonSafeTFromRow, amazonSafeTMissing, isAmazonMarketplace, AMAZON_MISSING_SUB_REASON, amazonMissingParts, amazonSafeTFor, saveAmazonSafeT, SAFET_COLUMNS, type AmazonSafeT } from "./amazon-safet.js"
 
 // AES-256-GCM encryption for marketplace portal credentials. Production must provide a unique key; there is no
 // source-code fallback because that would make every installation's encrypted supplier password recoverable.
@@ -1272,6 +1273,8 @@ export async function getJobExecutionBundle(
     affectedQuantity: number
     /** Myntra missing_items claims: the "Partial Return" disputed amount for the claim's order line (partial-return.ts). */
     partialReturn?: PartialReturn
+    /** Amazon: the SAFE-T sub-reason, observed condition, missing parts, INR amount and its basis (amazon-safet.ts). */
+    safeT?: AmazonSafeT
     /** Flipkart: the "OBD Remarks" saved with the scan and the server's OBD check (advisory; the desktop decides). */
     obdRemarks: string
     obdCheck: string
@@ -1294,7 +1297,7 @@ export async function getJobExecutionBundle(
             mc.auth_state, mc.automation_mode, mc.require_approval_before_submit,
             c.claim_reason, c.claim_title, c.claim_description, c.claim_content, c.remarks,
             c.sub_order_id_snapshot, c.awb_snapshot, c.packet_id_snapshot, c.customer_name_snapshot,
-            c.total_price_snapshot, c.sku_snapshot, c.packet_state_snapshot, c.marketplace_issue_code,
+            c.total_price_snapshot, c.sku_snapshot, c.packet_state_snapshot, c.marketplace_issue_code, ${SAFET_COLUMNS},
             COALESCE(
               NULLIF(c.return_type_snapshot, ''),
               NULLIF((SELECT string_agg(DISTINCT btrim(rsi.return_type), ', ') FROM receipt_scan_items rsi WHERE rsi.receipt_scan_id = c.receipt_scan_id AND btrim(rsi.return_type) <> ''), ''),
@@ -1386,6 +1389,7 @@ export async function getJobExecutionBundle(
       missingComponents: issueRes.rows[0]?.missing_components ?? [],
       affectedQuantity: Number(issueRes.rows[0]?.affected_quantity || 0),
       ...(partialReturn ? { partialReturn } : {}),
+      ...(isAmazonMarketplace(String(row.marketplace)) ? { safeT: amazonSafeTFromRow(row) } : {}),
       obdRemarks: String(row.obd_remarks_snapshot || ""),
       obdCheck: String(row.obd_check || "not_applicable"),
     },
@@ -2478,6 +2482,8 @@ export type ClaimReturnLookupResult = {
     amount: number
   }>
   missingAmount: number
+  /** Amazon: the parts, amount and any problem a missing-part SAFE-T claim is saved with (amazonMissingParts). */
+  safetMissing?: { parts: Array<{ part: string; quantity: number; amount: string }>; amount: string; problem: string }
   existingClaim: {
     id: number
     status: string
@@ -2947,6 +2953,8 @@ export async function lookupReturnForClaim(
   const subOrderId = scannedSubOrderId || items[0]?.subOrderId || orderId
   const packetId = String(row.flyer_id || "NA")
   const missingAmount = missingItems.reduce((acc, it) => acc + it.amount, 0)
+  // Amazon: the phone shows exactly what a missing-part claim is filed with, and blocks it with the same problem.
+  const safetMissing = row.scan_id && isAmazonMarketplace(marketplaceName) ? amazonMissingParts(await loadMissingPartRows(db, Number(row.scan_id))) : undefined
 
   // Turnaround Time (TAT) Calculation per marketplace (Meesho/Myntra/Ajio: 7 days, Flipkart: 14 days, Amazon: 15 days)
   const receivedAtVal = row.scanned_at || new Date()
@@ -3083,6 +3091,7 @@ export async function lookupReturnForClaim(
     overdue,
     missingItems,
     missingAmount,
+    ...(safetMissing ? { safetMissing } : {}),
     existingClaim: row.claim_id
       ? {
           id: Number(row.claim_id),
@@ -3151,6 +3160,8 @@ export async function updateExistingClaimForSubmission(
     shippedDate?: string | null
     sku?: string
     missingAmount?: number
+    /** The request body: an Amazon claim's SAFE-T details are read from it (amazon-safet.ts). */
+    safeTBody?: Record<string, unknown>
   },
 ): Promise<{ claim: Awaited<ReturnType<typeof getClaim>>; updatedIssue: boolean; requeued: boolean; alreadyFiled: boolean }> {
   const client = await db.connect()
@@ -3169,7 +3180,7 @@ export async function updateExistingClaimForSubmission(
               c.marketplace_issue_code, c.marketplace_issue_label,
               c.packet_state_snapshot, c.packet_id_snapshot,
               c.sub_order_id_snapshot, c.awb_snapshot,
-              c.missing_item_amount, c.total_price_snapshot, c.claim_amount,
+              c.total_price_snapshot, c.claim_amount, ${SAFET_COLUMNS},
               m.name AS marketplace
        FROM claims c
        JOIN marketplaces m ON m.id = c.marketplace_id
@@ -3234,7 +3245,7 @@ export async function updateExistingClaimForSubmission(
       await client.query(
         `UPDATE claims
          SET customer_name_snapshot = COALESCE(NULLIF($2, ''), customer_name_snapshot),
-             total_price_snapshot = COALESCE(NULLIF($3, 0), total_price_snapshot),
+             total_price_snapshot = COALESCE(NULLIF($3::numeric, 0), total_price_snapshot),
              shipped_date = COALESCE($4::date, shipped_date),
              sku_snapshot = COALESCE(NULLIF($5, ''), sku_snapshot),
              packet_id_snapshot = COALESCE(NULLIF($6, ''), packet_id_snapshot),
@@ -3259,7 +3270,10 @@ export async function updateExistingClaimForSubmission(
       return { claim: await getClaim(db, scope, claimId), updatedIssue: false, requeued: false, alreadyFiled: true }
     }
 
-    if (LEASED_JOB_STAGES.has(jobStage) && leaseValid && issueFieldsChanged) {
+    // An Amazon claim's SAFE-T details are part of its issue: a desktop filing it must not have them change underneath.
+    const sentSafeT = isAmazonMarketplace(mktName) ? await amazonSafeTFor(client, scanId, reqIssueCode || prevIssueCode, input.safeTBody ?? {}) : null
+    const safeTChanged = sentSafeT !== null && JSON.stringify({ ...sentSafeT, amount: "" }) !== JSON.stringify({ ...amazonSafeTFromRow(row), amount: "" })
+    if (LEASED_JOB_STAGES.has(jobStage) && leaseValid && (issueFieldsChanged || safeTChanged)) {
       throw new ServiceError(
         409,
         `Desktop automation is currently submitting Claim #${claimId}. Wait for it to settle before changing the issue.`,
@@ -3279,6 +3293,7 @@ export async function updateExistingClaimForSubmission(
     let nextSubOrderId = (input.subOrderId || "").trim() || String(row.sub_order_id_snapshot || "")
     const nextAwb = (input.awb || "").trim() || String(row.awb_snapshot || "")
     let nextMissingAmount = Number(input.missingAmount) || Number(row.missing_item_amount || 0)
+    if (sentSafeT?.subReason === AMAZON_MISSING_SUB_REASON) nextMissingAmount = Number(sentSafeT.amount) || 0
 
     if (mktLower === "meesho" && (reqIssueCode || issueFieldsChanged || input.packetState || input.packetId)) {
       const prepared = await prepareMeeshoClaim(client, scope, scanId, nextIssueCode, {
@@ -3322,9 +3337,13 @@ export async function updateExistingClaimForSubmission(
        GROUP BY f.id, f.min_count`,
       [claimId, Number(row.claim_template_id), mktName],
     )
+    // An Amazon claim's SAFE-T details are saved first, so a damaged or missing-part claim without them is not ready.
+    if (sentSafeT) await saveAmazonSafeT(client, claimId, sentSafeT)
+    const safeT = { ...(sentSafeT ?? amazonSafeTFromRow(row)), amount: nextMissingAmount > 0 ? nextMissingAmount.toFixed(2) : "" }
     const evidenceComplete =
       mediaCheck.rows.length > 0 &&
-      mediaCheck.rows.every((m) => Number(m.uploaded_count) >= Math.max(1, Number(m.min_count)))
+      mediaCheck.rows.every((m) => Number(m.uploaded_count) >= Math.max(1, Number(m.min_count))) &&
+      amazonSafeTMissing(mktName, nextIssueCode, safeT).length === 0
 
     const requeueableStatuses = new Set(["waiting_for_approval", "failed", "manual_action_required", "processing"])
     // Submit may already have filed it: the claim stays with the operator (not "ready") until Retry.
@@ -3348,8 +3367,8 @@ export async function updateExistingClaimForSubmission(
            marketplace_issue_label = $6,
            status = $7,
            customer_name_snapshot = COALESCE(NULLIF($8, ''), customer_name_snapshot),
-           total_price_snapshot = COALESCE(NULLIF($9, 0), total_price_snapshot),
-           claim_amount = COALESCE(NULLIF($10, 0), claim_amount),
+           total_price_snapshot = COALESCE(NULLIF($9::numeric, 0), total_price_snapshot),
+           claim_amount = COALESCE(NULLIF($10::numeric, 0), claim_amount),
            shipped_date = COALESCE($11::date, shipped_date),
            sku_snapshot = COALESCE(NULLIF($12, ''), sku_snapshot),
            packet_id_snapshot = COALESCE(NULLIF($13, ''), packet_id_snapshot),
