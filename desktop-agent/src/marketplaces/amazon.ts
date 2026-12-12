@@ -4,728 +4,520 @@ import {
   type ClaimStatusCheckResult,
   type MarketplaceAutomationResult,
 } from "./base-automation.js"
-import { isPortalLoggedIn, READ_PORTAL_PAGE_SCRIPT, resolvePortalLoginUrl } from "../portal-login.js"
+import { isPortalLoggedIn, READ_PORTAL_PAGE_SCRIPT } from "../portal-login.js"
 import { logger } from "../logger.js"
 
-/**
- * Amazon SAFE-T (Safe-T) issue reason mapping.
- * Never invent an issue label: unmapped codes pause for manual review.
+/*
+ * Amazon Seller Central India SAFE-T claims, built from the live pages read with the owner's sign-in on 2026-12-12
+ * (nothing was submitted then). The wizard at /safet-claims/create-v2 is made of Katal web components whose parts sit
+ * in open shadow roots: a script finds them there and clicks them, which the page accepts like a person's click.
+ *   1. channel dropdown (Easy Ship/ Self Ship/ Seller Flex = SAFET)   2. Tracking ID / Order ID lookup, Check Eligibility
+ *   3. item rows (tick, quantity up to Max Allowed)                    4. claim reason and sub-reason
+ *   5. one photo box for every photo                                   6-7. summary, additional information, declaration,
+ *                                                                           Submit SAFE-T Claim (not yet seen live)
+ * Manage SAFE-T Claims (/safet-claims) lists filed claims with their SAFE-T Claim ID and state.
  */
-export const AMAZON_SAFE_T_ISSUE_LABELS: Record<string, string> = {
-  wrong_return: "Wrong / Different Item Returned",
-  missing_items: "Missing Item / Empty Package",
-  damaged_return: "Damaged / Defective Return",
-  used_product: "Used / Unsellable Item Returned",
-  wrong_barcode_rto: "Wrong Barcode / LPN Mismatch",
+
+export const SAFET_LIST_URL = "https://sellercentral.amazon.in/safet-claims"
+export const SAFET_WIZARD_URL = "https://sellercentral.amazon.in/safet-claims/create-v2"
+
+/** Claim issue code → Amazon's live reason and sub-reason values. A code with no verified pair waits for a person. */
+export const AMAZON_SAFE_T_REASONS: Record<string, { reason: string; subReason: string; label: string }> = {
+  wrong_return: { reason: "NOCOT", subReason: "NOCOT-a", label: "I received different item/ empty box → Different item received" },
 }
 
-export function resolveAmazonIssueLabel(issueCode: string): string | null {
-  return AMAZON_SAFE_T_ISSUE_LABELS[(issueCode || "").trim()] ?? null
+/** Amazon's evidence slots, in upload order: what came back, then the label, then a serial number if one was taken. */
+export const AMAZON_EVIDENCE_ORDER = ["return_contents", "return_package_with_shipping_label", "item_serial_number"] as const
+
+/** SAFE-T takes no claim until Amazon has charged the buyer's refund to the seller (two wordings seen live). */
+export const AMAZON_NOT_DEBITED = /Seller needs to be debited|not yet been charged a refund/i
+
+/** The SAFE-T additional-information box takes at most this many characters (owner's document). */
+export const AMAZON_DESCRIPTION_LIMIT = 1000
+
+export const AMAZON_SIGN_OFF = "Regards,\nReturn Team VB EXPORT"
+
+/** The additional information for a wrong-item claim, from verified facts only; the AWB phrase is left out without one. */
+export function amazonClaimText(input: { orderId: string; sku: string; awb: string; shippedItem: string }): string {
+  const ids = [input.sku && `SKU ${input.sku}`, input.awb && `AWB ${input.awb}`].filter(Boolean).join(", ")
+  const shipped = input.shippedItem.replace(/\s+/g, " ").trim()
+  const head = `The return for Amazon order ${input.orderId}${ids ? ` (${ids})` : ""} contained a different item from the one shipped.`
+  const tail = ` The attached photos show the returned contents and the shipping label.\n${AMAZON_SIGN_OFF}`
+  const room = AMAZON_DESCRIPTION_LIMIT - head.length - tail.length - " The item shipped was .".length
+  const item = shipped ? ` The item shipped was ${shipped.length > room ? `${shipped.slice(0, Math.max(0, room - 1))}…` : shipped}.` : ""
+  return `${head}${item}${tail}`
 }
 
-/** Amazon SAFE-T photo categories, matching the portal form fields. */
-export type AmazonSafeTUploadField =
-  | "return_contents"
-  | "return_package_with_shipping_label"
-  | "item_serial_number"
+export type SafeTListRow = { orderId: string; status: string; claimId: string; reason: string }
 
-/** Per-category upload limits on the SAFE-T form. */
-export const AMAZON_SAFE_T_LIMITS: Record<AmazonSafeTUploadField, number> = {
-  return_contents: 2,
-  return_package_with_shipping_label: 2,
-  item_serial_number: 1,
-}
-
-/**
- * Map an upload input's id/name/label to one of the three SAFE-T photo fields.
- * Returns null for anything unrecognized so the claim pauses rather than filing wrong evidence.
- */
-export function resolveAmazonUploadField(inputIdOrLabel: string): AmazonSafeTUploadField | null {
-  const norm = (inputIdOrLabel || "").toLowerCase()
-  if (!norm) return null
-  if (norm.includes("serial")) return "item_serial_number"
-  if (norm.includes("shipping label") || norm.includes("returned package")) {
-    return "return_package_with_shipping_label"
+/** The claims on a Manage SAFE-T Claims page, read from its text ("Order ID: … <date> <status>", then labelled lines). */
+export function parseSafeTList(text: string): SafeTListRow[] {
+  const rows: SafeTListRow[] = []
+  const blocks = String(text || "").split(/(?=Order ID:\s*\d{3}-\d{7}-\d{7})/)
+  for (const block of blocks) {
+    // "Order ID: <order>\t<claim date>\t<status>", then one labelled line per field.
+    const head = block.match(/^Order ID:\s*(\d{3}-\d{7}-\d{7})[ \t]*[^\t\n]*?[ \t]+([A-Za-z][A-Za-z ]+?)\s*\n/)
+    if (!head) continue
+    const field = (label: string) => block.match(new RegExp(`${label}:[ \\t]*([^\\n]*)`))?.[1].trim() || ""
+    rows.push({
+      orderId: head[1],
+      status: head[2].trim(),
+      claimId: field("SAFE-T Claim ID").match(/^\d[\d-]*\d$/)?.[0] || "",
+      reason: field("Reason"),
+    })
   }
-  if (norm.includes("contents") || norm.includes("content")) return "return_contents"
-  return null
+  return rows
 }
 
-const AMAZON_EARLY_BLOCKERS = [
-  "already raised",
-  "not eligible for safe-t",
-  "claim window expired",
-  "return not delivered",
-  "in transit",
-  "claim rejected previously",
-]
-
-export function detectAmazonEarlyBlocker(text: string): string | null {
-  const raw = (text || "").trim()
-  if (!raw) return null
-  const lower = raw.toLowerCase()
-  for (const phrase of AMAZON_EARLY_BLOCKERS) {
-    if (lower.includes(phrase)) {
-      return raw.replace(/\s+/g, " ").slice(0, 400)
-    }
-  }
-  return null
+/** Amazon's claim state as a ticket state the server knows ("Granted" → approved); "" when it is not one of them. */
+export function normalizeSafeTStatus(status: string): string {
+  const s = status.trim().toLowerCase()
+  if (s === "granted") return "approved"
+  if (s === "denied") return "rejected"
+  if (s === "under investigation" || s === "awaiting seller response") return "under_review"
+  return ""
 }
 
-/**
- * Pure helper to extract the SAFE-T Claim ID from confirmation text or URL.
- * Only labelled IDs are accepted; guesses are never filed as tickets.
- */
-export function extractAmazonClaimId(url: string, text: string, orderNumber: string): string | null {
-  const known = new Set<string>()
-  for (const digits of String(orderNumber || "").match(/\d{9,16}/g) || []) {
-    known.add(digits)
-  }
+// ---- page scripts (run in the page; each returns plain data) ----------------------------------------------------
 
-  const labelled = /(?:safe-?t\s*)?(?:claim|case)[-_\s]*(?:id|number|#)?[-_\s#:=/]*((?:[A-Za-z]{2,}-)?\d[A-Za-z0-9_\-]{4,})/gi
-  for (const source of [text, url]) {
-    for (const match of source.matchAll(labelled)) {
-      const candidate = (match[1] ?? "").trim()
-      if (candidate && /\d/.test(candidate) && !known.has(candidate)) return candidate
-    }
-  }
+const js = (value: unknown): string => JSON.stringify(value)
 
-  return null
-}
-
-/**
- * A post-submit Claim ID is only trusted when it is new: it must not already
- * appear in either the pre-submit page text or the pre-submit URL (a stale case
- * ID carried in the URL must never be filed as this claim's ticket).
- */
-export function isFreshAmazonClaimId(candidate: string | null, preSubmitText: string, preSubmitUrl: string): boolean {
-  if (!candidate) return false
-  return !preSubmitText.includes(candidate) && !preSubmitUrl.includes(candidate)
-}
-
-/**
- * The claim is only trusted when the page under inspection names the job's
- * order. Empty order numbers never verify, so a blank search page can never
- * pass as the searched order.
- */
-export function isAmazonOrderVerified(pageText: string, orderNumber: string): boolean {
-  const order = (orderNumber || "").trim()
-  if (!order) return false
-  return (pageText || "").includes(order)
-}
-
-/**
- * A description entry is only trusted when the field actually holds the
- * intended text. Focusing alone (humanType returning true) never counts.
- */
-export function isAmazonDescriptionVerified(fieldValue: string, expected: string): boolean {
-  const actual = (fieldValue || "").trim()
-  const want = (expected || "").trim()
-  if (!actual || !want) return false
-  return actual.includes(want)
-}
-
-/**
- * Description fields, tried in order. A comma list never prioritizes by
- * list order, so the caller probes each selector in sequence and the generic
- * textarea is only ever the last resort.
- */
-export const AMAZON_DESCRIPTION_SELECTORS = [
-  'textarea[name*="description" i]',
-  'textarea[id*="description" i]',
-  'textarea[placeholder*="description" i]',
-  'input[name*="description" i]',
-  'textarea[placeholder*="remarks" i]',
-  'textarea[aria-label*="description" i]',
-  'textarea',
-]
-
-/**
- * JavaScript that clicks a SAFE-T trigger bound to the searched order. Only
- * the trigger's closest row-like ancestor counts: wrappers such as tbody or
- * table can contain a sibling row naming the order, so a generic ancestor
- * walk could click another order's action. Nothing is clicked otherwise.
- */
-export function amazonOrderBoundTriggerScript(orderNumber: string): string {
+/** Picks `value` in the Katal dropdown matching `selector` (an option inside its shadow root); true once it shows it. */
+export function katPickScript(selector: string, value: string): string {
   return `(() => {
-    const order = ${JSON.stringify(orderNumber)};
-    const triggers = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter((el) => {
-      const t = (el.textContent || '').trim().toLowerCase();
-      return t.includes('safe-t') || t.includes('safe t') || t.includes('raise claim') || t.includes('file claim') || t.includes('new claim');
+    const dd = document.querySelector(${js(selector)});
+    const option = dd && dd.shadowRoot && Array.from(dd.shadowRoot.querySelectorAll('kat-option')).find((o) => o.getAttribute('value') === ${js(value)});
+    if (!option) return false;
+    option.click();
+    return true;
+  })()`
+}
+
+/** The value a Katal dropdown shows now and the values it offers. */
+export function katDropdownScript(selector: string): string {
+  return `(() => {
+    const dd = document.querySelector(${js(selector)});
+    if (!dd) return null;
+    return { value: String(dd.value || ''), options: Array.isArray(dd.options) ? dd.options.map((o) => String(o.value)) : [] };
+  })()`
+}
+
+/** Presses the Katal button with this label when it is enabled: "clicked", "disabled" or "missing". */
+export function katButtonScript(label: string): string {
+  return `(() => {
+    const b = Array.from(document.querySelectorAll('kat-button')).find((x) => x.getAttribute('label') === ${js(label)});
+    if (!b) return 'missing';
+    if (b.hasAttribute('disabled') && b.getAttribute('disabled') !== 'false') return 'disabled';
+    b.click();
+    return 'clicked';
+  })()`
+}
+
+/** Chooses the lookup kind and types the value into the lookup box; returns what the page shows back. */
+export function lookupScript(kind: "trackingId" | "orderId", value: string): string {
+  return `(() => {
+    const radio = document.querySelector('kat-radiobutton[value=' + ${js(js(kind))} + ']');
+    if (!radio) return null;
+    if (radio.checked !== true) radio.click();
+    const box = document.querySelector('kat-input');
+    const inner = box && box.shadowRoot && box.shadowRoot.querySelector('input');
+    if (!inner) return null;
+    inner.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inner, ${js(value)});
+    inner.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    inner.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    // Only the clicked radio's own property: the default Order ID radio can keep its checked attribute after the click.
+    return { kind: radio.checked === true ? radio.getAttribute('value') : '', value: String(box.value || '') };
+  })()`
+}
+
+export type SafeTItems = { orderId: string; rows: Array<{ title: string; eligible: boolean; max: number; note: string }>; alert: string }
+
+/** The item step: the order Amazon found, each item row (title, eligible, Max Allowed, any refusal line) and alerts. */
+export function itemsScript(): string {
+  return `(() => {
+    const link = document.querySelector('kat-link[href^="/orders-v3/order/"]');
+    const alert = Array.from(document.querySelectorAll('kat-alert')).map((a) => [a.getAttribute('header'), a.getAttribute('description'), a.textContent].filter(Boolean).join(' ')).join(' | ').replace(/\\s+/g, ' ').trim();
+    const boxes = Array.from(document.querySelectorAll('kat-checkbox.QuantityCheckbox'));
+    if (!link && !boxes.length) return { orderId: '', rows: [], alert };
+    const rows = boxes.map((box) => {
+      let row = box.parentElement;
+      while (row && row.parentElement && !row.querySelector('kat-input[type="number"]')) row = row.parentElement;
+      const qty = row ? row.querySelector('kat-input[type="number"]') : null;
+      const lines = ((row && row.innerText) || '').split('\\n').map((l) => l.trim()).filter(Boolean);
+      const note = lines.find((l) => /eligible|debited|charged/i.test(l)) || '';
+      const title = lines.find((l) => l.length > 15 && !/eligible|debited|charged|quantity|max allowed/i.test(l)) || '';
+      return { title, eligible: !box.hasAttribute('disabled'), max: Number(qty ? qty.getAttribute('max') : 0) || 0, note };
     });
-    for (const trigger of triggers) {
-      if (trigger.getBoundingClientRect().width <= 0) continue;
-      const row = trigger.closest('tr, li, article, [class*="row"], [class*="item"], [class*="card"]');
-      if (!row) continue;
-      if (!(row.textContent || '').includes(order)) continue;
-      trigger.click();
-      return true;
+    return { orderId: link ? String(link.getAttribute('label') || '') : '', rows, alert };
+  })()`
+}
+
+/** Ticks item row `index` and sets its quantity; returns whether it is ticked and the quantity it shows. */
+export function tickItemScript(index: number, quantity: number): string {
+  return `(() => {
+    const box = document.querySelectorAll('kat-checkbox.QuantityCheckbox')[${index}];
+    const tick = box && box.shadowRoot && box.shadowRoot.querySelector('[role="checkbox"]');
+    if (!tick) return null;
+    if (tick.getAttribute('aria-checked') !== 'true') tick.click();
+    let row = box.parentElement;
+    while (row && row.parentElement && !row.querySelector('kat-input[type="number"]')) row = row.parentElement;
+    const qty = row && row.querySelector('kat-input[type="number"]');
+    const inner = qty && qty.shadowRoot && qty.shadowRoot.querySelector('input');
+    if (inner && String(qty.value) !== ${js(String(quantity))}) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(inner, ${js(String(quantity))});
+      inner.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      inner.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
     }
+    return { ticked: tick.getAttribute('aria-checked') === 'true' || box.checked === true, quantity: String(qty ? qty.value : '') };
+  })()`
+}
+
+export const PHOTO_INPUT = 'div.ImageUploadView input[type="file"]'
+
+/** Pictures attached in the photo step (any image in the upload box other than Amazon's sample). */
+export function photoCountScript(): string {
+  return `(() => {
+    const input = document.querySelector(${js(PHOTO_INPUT)});
+    if (!input) return -1;
+    let box = input.closest('.ImageUploadView') || input.parentElement;
+    while (box && box.parentElement && !/Photographs of product/i.test(box.innerText || '')) box = box.parentElement;
+    const imgs = Array.from((box || document).querySelectorAll('img')).filter((img) => !/sample/i.test((img.getAttribute('alt') || '') + ' ' + (img.getAttribute('src') || '')) && !img.closest('a'));
+    return imgs.length;
+  })()`
+}
+
+/** The order number the wizard shows (a Katal link whose label is the order; its text is not in innerText). */
+export const SHOWN_ORDER_SCRIPT = `(() => { const link = document.querySelector('kat-link[href^="/orders-v3/order/"]'); return link ? String(link.getAttribute('label') || '') : ''; })()`
+
+/** Fills the additional-information box (a Katal text area or a plain one) and returns what it now holds. */
+export function additionalInfoScript(text: string): string {
+  return `(() => {
+    const host = Array.from(document.querySelectorAll('kat-textarea')).find((t) => t.getBoundingClientRect().width > 0) || null;
+    const area = host ? host.shadowRoot && host.shadowRoot.querySelector('textarea') : Array.from(document.querySelectorAll('textarea')).find((t) => t.getBoundingClientRect().width > 0);
+    if (!area) return null;
+    area.focus();
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(area, ${js(text)});
+    area.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    area.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    return String(host ? host.value : area.value);
+  })()`
+}
+
+/** Ticks the SAFE-T declaration ("I confirm that the above mentioned details are true…"); true once it is ticked. */
+export function declarationScript(tick: boolean): string {
+  return `(() => {
+    const box = Array.from(document.querySelectorAll('kat-checkbox')).find((b) => /I confirm that the above mentioned details are true/i.test((b.getAttribute('label') || '') + ' ' + (b.textContent || '') + ' ' + ((b.parentElement && b.parentElement.textContent) || '')));
+    const mark = box && box.shadowRoot && box.shadowRoot.querySelector('[role="checkbox"]');
+    if (!mark) return null;
+    if (${tick} && mark.getAttribute('aria-checked') !== 'true' && box.checked !== true) mark.click();
+    return mark.getAttribute('aria-checked') === 'true' || box.checked === true;
+  })()`
+}
+
+/** Sets the claims list to the last 90 days; true when it already was (nothing to wait for). */
+export function listDaysScript(): string {
+  return `(() => {
+    const days = document.querySelector('#date-filter-value-dropdown');
+    if (!days || days.value === '90') return true;
+    days.value = '90';
+    days.dispatchEvent(new Event('change', { bubbles: true }));
     return false;
   })()`
 }
 
-/**
- * JavaScript returning the text of the opened form/dialog/modal, falling back
- * to the whole page only when no form-like element exists. Scoping to the
- * opened form stops a results list behind it from satisfying the order check.
- */
-export function amazonFormTextScript(): string {
+/** Searches the claims list for `query` (an Order ID or a SAFE-T Claim ID). */
+export function listSearchScript(query: string): string {
   return `(() => {
-    const cands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
-      .filter((el) => el.getBoundingClientRect().width > 0);
-    if (cands.length > 0) {
-      cands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
-      return cands[0].innerText || '';
-    }
-    return document.body ? document.body.innerText : '';
+    const box = document.querySelector('#list-claims-search-panel-input');
+    const button = Array.from(document.querySelectorAll('.a-button')).find((b) => /^Search$/.test((b.innerText || b.textContent || '').trim()));
+    if (!box || !button) return false;
+    box.focus();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(box, ${js(query)});
+    box.dispatchEvent(new Event('input', { bubbles: true }));
+    box.dispatchEvent(new Event('change', { bubbles: true }));
+    (button.querySelector('input[type="submit"]') || button).click();
+    return true;
   })()`
 }
 
-/**
- * JavaScript click script for the enabled Amazon SAFE-T Submit/Confirm button.
- * The search is restricted to the verified form/dialog: the largest visible
- * dialog/modal/form must name the job order, and only buttons inside it are
- * clicked. Falls back to the document only when no form-like element exists
- * (full-page form), so a control behind an opened modal can never be hit.
- */
-export function amazonSubmitClickScript(orderNumber: string): string {
-  return `(() => {
-    const order = ${JSON.stringify(orderNumber)};
-    const scopeCands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
-      .filter((el) => el.getBoundingClientRect().width > 0);
-    let scope = document;
-    if (scopeCands.length > 0) {
-      scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
-      scope = scopeCands[0];
-      if (!(scope.innerText || '').includes(order)) return false;
-    } else if (!(document.body ? document.body.innerText : '').includes(order)) {
-      return false;
-    }
-    const candidates = Array.from(scope.querySelectorAll('button, [role="button"], input[type="submit"]'));
-    const match = candidates.find((el) => {
-      const isInput = el instanceof HTMLInputElement;
-      const text = (isInput ? el.value : (el.textContent || '')).trim().toLowerCase();
-      const rect = el.getBoundingClientRect();
-      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-      if (style && (style.visibility === 'hidden' || style.display === 'none')) return false;
-      const visible = rect.width > 0 && rect.height > 0 && (el.offsetParent !== null || (style && style.position === 'fixed'));
-      const disabled = Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
-      const isSubmitText = text === 'submit' || text === 'submit claim' || text === 'submit request' || text === 'create claim' || text === 'file claim' || text === 'confirm';
-      return visible && !disabled && isSubmitText;
-    });
-    if (match) {
-      match.scrollIntoView({ block: 'center' });
-      match.click();
-      return true;
-    }
-    return false;
-  })()`
-}
+// ---- the filer ----------------------------------------------------------------------------------------------------
 
-/**
- * JavaScript returning the value of the first visible, enabled description
- * field inside the opened SAFE-T form (or the document when no form-like
- * element exists), or null when no such field exists. Hidden fields never
- * satisfy this probe, so typing must land on the visible form.
- */
-export function amazonDescriptionValueScript(selector: string): string {
-  return `(() => {
-    let scope = document;
-    const scopeCands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
-      .filter((el) => el.getBoundingClientRect().width > 0);
-    if (scopeCands.length > 0) {
-      scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
-      scope = scopeCands[0];
-    }
-    const els = Array.from(scope.querySelectorAll(${JSON.stringify(selector)}));
-    for (const el of els) {
-      if (el.disabled) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) continue;
-      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-      if (style && (style.visibility === 'hidden' || style.display === 'none')) continue;
-      return el.value || '';
-    }
-    return null;
-  })()`
-}
-
-/**
- * JavaScript selecting the SAFE-T issue category inside the verified form.
- * Only visible selects in the largest visible dialog/modal/form (or the
- * document when none exists) are considered, and success requires the
- * chosen value to be set on that select.
- */
-export function amazonIssueSelectScript(issueLabel: string): string {
-  return `(() => {
-    let scope = document;
-    const scopeCands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
-      .filter((el) => el.getBoundingClientRect().width > 0);
-    if (scopeCands.length > 0) {
-      scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
-      scope = scopeCands[0];
-    }
-    const selects = Array.from(scope.querySelectorAll('select')).filter((s) => {
-      if (s.disabled) return false;
-      const rect = s.getBoundingClientRect();
-      return rect.width > 0 && rect.height > 0;
-    });
-    const sel = selects.find((s) =>
-      Array.from(s.options || []).some((o) => o.text.toLowerCase().includes('damaged') || o.text.toLowerCase().includes('wrong') || o.text.toLowerCase().includes('missing'))
-    );
-    if (!sel) return false;
-    const wanted = ${JSON.stringify(issueLabel.toLowerCase())};
-    const matches = Array.from(sel.options || []).filter((o) => o.text.trim().toLowerCase().includes(wanted));
-    if (matches.length !== 1) return false;
-    sel.value = matches[0].value;
-    sel.dispatchEvent(new Event('change', { bubbles: true }));
-    return sel.value === matches[0].value && sel.value !== '';
-  })()`
-}
-
-/**
- * JavaScript enumerating the file inputs inside the verified SAFE-T form
- * (largest visible dialog/modal/form, or the document when none exists).
- * Each enumerated input is tagged with its slot index so upload and
- * verification later address that exact element, never the first input
- * matching a global selector. Background forms must never contribute
- * evidence to the active claim.
- */
-export function amazonFileInputsScript(): string {
-  return `(() => {
-    let scope = document;
-    const scopeCands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
-      .filter((el) => el.getBoundingClientRect().width > 0);
-    if (scopeCands.length > 0) {
-      scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
-      scope = scopeCands[0];
-    }
-    return Array.from(scope.querySelectorAll('input[type="file"]')).map((el, slot) => {
-      el.setAttribute('data-amazon-slot', String(slot));
-      return {
-        slot,
-        id: el.id || '',
-        name: el.name || '',
-        label: (el.getAttribute('aria-label') || el.placeholder || (el.closest('label') ? el.closest('label').textContent : '') || (el.parentElement ? el.parentElement.textContent : '') || '').trim().slice(0, 160),
-      };
-    });
-  })()`
-}
-
-/** JavaScript returning how many files the given upload input actually holds. */
-export function amazonAcceptedFilesScript(selector: string): string {
-  return `(() => { const el = document.querySelector(${JSON.stringify(selector)}); return el && el.files ? el.files.length : 0; })()`
-}
-
-/**
- * JavaScript listing visible, enabled, still-empty required controls inside
- * the opened SAFE-T form (or the document when no form-like element exists):
- * required text inputs, textareas and selects that the bot does not fill
- * itself (description and issue selection are already filled by then, and
- * file inputs are handled as evidence). Any hit pauses for manual review.
- */
-export function amazonRequiredFieldsScript(): string {
-  return `(() => {
-    let scope = document;
-    const scopeCands = Array.from(document.querySelectorAll('[role="dialog"], .modal, form, [class*="modal"], [class*="dialog"]'))
-      .filter((el) => el.getBoundingClientRect().width > 0);
-    if (scopeCands.length > 0) {
-      scopeCands.sort((a, b) => (b.getBoundingClientRect().width * b.getBoundingClientRect().height) - (a.getBoundingClientRect().width * a.getBoundingClientRect().height));
-      scope = scopeCands[0];
-    }
-    const out = [];
-    const els = Array.from(scope.querySelectorAll('input, textarea, select'));
-    const radioGroups = new Map();
-    for (const el of els) {
-      const tag = el.tagName.toLowerCase();
-      if (tag === 'input' && ['file', 'submit', 'button', 'hidden'].includes(el.type)) continue;
-      const required = el.required || el.getAttribute('aria-required') === 'true';
-      if (!required) continue;
-      if (el.disabled) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) continue;
-      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
-      if (style && (style.visibility === 'hidden' || style.display === 'none')) continue;
-      if (tag === 'input' && el.type === 'radio') {
-        const key = el.name || el.id || 'radio';
-        const group = radioGroups.get(key) || { checked: false, label: '' };
-        if (el.checked) group.checked = true;
-        if (!group.label) group.label = (el.getAttribute('aria-label') || el.name || el.id || 'radio').trim().slice(0, 80);
-        radioGroups.set(key, group);
-        continue;
-      }
-      if (tag === 'input' && el.type === 'checkbox') {
-        if (el.checked) continue;
-        const label = (el.getAttribute('aria-label') || el.name || el.id || 'checkbox').trim().slice(0, 80);
-        out.push('checkbox:' + label);
-        continue;
-      }
-      const value = (el.value || '').trim();
-      if (value) continue;
-      const label = (el.getAttribute('aria-label') || el.placeholder || el.name || el.id || tag).trim().slice(0, 80);
-      out.push(tag + ':' + label);
-    }
-    for (const [key, group] of radioGroups) {
-      if (!group.checked) out.push('radio:' + group.label);
-    }
-    return out;
-  })()`
-}
+type Stop = MarketplaceAutomationResult
 
 export class AmazonAutomation extends BaseMarketplaceAutomation {
   readonly marketplaceName = "Amazon"
 
-  async execute(action: "prepare" | "submit"): Promise<MarketplaceAutomationResult> {
-    const issueLabel = resolveAmazonIssueLabel(this.job.claim.marketplaceIssueCode)
-    if (!issueLabel) {
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        manualActionReason: `Claim issue "${this.job.claim.marketplaceIssueCode || "missing"}" has no verified Amazon SAFE-T category. An operator must review this claim manually.`,
-      }
-    }
+  private manual(checkpoint: string, reason: string, screenshotPath?: string): Stop {
+    return { success: false, stage: "manual_intervention_required", checkpoint, manualActionReason: reason, ...(screenshotPath && { screenshotPath }) }
+  }
 
-    const portalUrl = resolvePortalLoginUrl("Amazon", this.job.portalUrl || "https://sellercentral.amazon.in/")
-    logger.info(`Starting Amazon SAFE-T automation for Job #${this.job.jobId} (Order: ${this.job.claim.orderNumber}, Action: ${action})...`)
+  private async shot(name: string): Promise<string> {
+    const file = path.join(this.workDir, `${name}-amazon-${this.job.jobId}.png`)
+    await this.browser.captureScreenshot(file).catch(() => "")
+    return file
+  }
 
-    await this.browser.navigate(portalUrl)
-    await this.delay(2000)
+  private async pageText(): Promise<string> {
+    return this.browser.evaluate<string>(`(document.body && document.body.innerText) || ''`).catch(() => "")
+  }
 
-    // Check challenge (CAPTCHA / OTP)
-    const challenge = await this.browser.detectCaptchaOrOtp()
-    if (challenge.challengeDetected) {
-      const shot = path.join(this.workDir, `challenge-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        loginRequired: true,
-        checkpoint: "login_required",
-        manualActionReason: challenge.reason || "CAPTCHA or 2FA detected on Amazon Seller Central.",
-      }
-    }
-
-    // Check session login state
+  private async signedIn(): Promise<boolean> {
     const page = await this.browser
       .evaluate<{ href: string; text: string; hasPassword: boolean; signedInChrome?: boolean } | null>(READ_PORTAL_PAGE_SCRIPT)
       .catch(() => null)
-    const loggedIn = Boolean(page && isPortalLoggedIn("Amazon", page.href, page.text, page.hasPassword, page.signedInChrome))
-
-    if (!loggedIn) {
-      if (this.job.credentials.username && this.job.credentials.password) {
-        logger.info("Attempting auto-fill of Amazon seller credentials...")
-        const userSelector = 'input[type="text"][name*="login" i], input[name="username" i], input[type="text"]'
-        await this.humanType(userSelector, this.job.credentials.username)
-        await this.humanType('input[type="password"]', this.job.credentials.password)
-        await this.humanClick('button[type="submit"]')
-        await this.delay(5000)
-      } else {
-        const shot = path.join(this.workDir, `login-needed-amazon-${this.job.jobId}.png`)
-        await this.browser.captureScreenshot(shot)
-        return {
-          success: false,
-          stage: "manual_intervention_required",
-          screenshotPath: shot,
-          loginRequired: true,
-          checkpoint: "login_required",
-          manualActionReason: "Please sign in to Amazon Seller Central in the open browser window.",
-        }
-      }
-    }
-
-    await this.reportCheckpoint("portal_authenticated", "Signed in to Amazon Seller Central.")
-
-    // Step 2: Search the return order (required: never file against an unverified order)
-    logger.info(`Searching for Amazon order ${this.job.claim.orderNumber}...`)
-    const searchSelector = 'input[placeholder*="Order" i], input[placeholder*="Tracking" i], input[placeholder*="Return" i], input[type="search"]'
-    const hasSearch = await this.waitForSelector(searchSelector, 10000)
-    if (!hasSearch) {
-      const shot = path.join(this.workDir, `search-missing-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        checkpoint: "search_missing",
-        manualActionReason: "Amazon order search was not found. Filing without verifying the order could target the wrong return; an operator must search it and run the job again.",
-      }
-    }
-    await this.humanType(searchSelector, this.job.claim.orderNumber)
-    await this.delay(1000)
-    await this.browser.evaluate(`
-      (() => {
-        const inp = document.querySelector(${JSON.stringify(searchSelector)});
-        if (inp) {
-          inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-          inp.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', bubbles: true }));
-        }
-        const btn = Array.from(document.querySelectorAll('button')).find(b => /search|find/i.test(b.textContent || ''));
-        if (btn) btn.click();
-      })()
-    `)
-    await this.delay(2500)
-    const searchText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-    if (!searchText.includes(this.job.claim.orderNumber)) {
-      const shot = path.join(this.workDir, `order-unverified-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        checkpoint: "order_unverified",
-        manualActionReason: `Amazon order ${this.job.claim.orderNumber} was not found in the search results. The claim must never be filed against a different order; an operator must open it and run the job again.`,
-      }
-    }
-
-    // Step 3: Check eligibility / early blockers
-    const pageText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-    const blocker = detectAmazonEarlyBlocker(pageText)
-    if (blocker) {
-      const shot = path.join(this.workDir, `not-eligible-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      logger.warn(`Amazon says return is not eligible: ${blocker}`)
-      return {
-        success: false,
-        stage: "not_eligible",
-        screenshotPath: shot,
-        manualActionReason: `Not eligible on Amazon SAFE-T: ${blocker}`,
-      }
-    }
-
-    // Step 4: Open the SAFE-T claim form (trigger bound to the searched order)
-    logger.info("Looking for the SAFE-T claim form...")
-    let safeTFormOpen = await this.browser.evaluate<boolean>(amazonOrderBoundTriggerScript(this.job.claim.orderNumber)).catch(() => false)
-
-    if (safeTFormOpen) {
-      await this.delay(2000)
-      const formText = await this.browser.evaluate<string>(amazonFormTextScript()).catch(() => "")
-      if (!isAmazonOrderVerified(formText, this.job.claim.orderNumber)) {
-        const shot = path.join(this.workDir, `form-order-unverified-amazon-${this.job.jobId}.png`)
-        await this.browser.captureScreenshot(shot)
-        return {
-          success: false,
-          stage: "manual_intervention_required",
-          screenshotPath: shot,
-          checkpoint: "form_order_unverified",
-          manualActionReason: `The opened Amazon form does not name order ${this.job.claim.orderNumber}. Filing could target a different return; an operator must open the correct order and run the job again.`,
-        }
-      }
-    } else {
-      const shot = path.join(this.workDir, `safe-t-form-missing-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        checkpoint: "form_open_failed",
-        manualActionReason: "Amazon SAFE-T claim form could not be opened automatically. Please open it in the browser and run the job again.",
-      }
-    }
-
-    await this.reportCheckpoint("category_opened", `Opened Amazon SAFE-T claim section. Category: ${issueLabel}`)
-
-    // Step 5: Fill description and select the issue category when the form offers one
-    const description = this.job.claim.claimDescription || this.job.claim.claimContent ||
-      `Team,\n\nOrder ID: ${this.job.claim.orderNumber}\nSKU: ${this.job.claim.sku || "NA"}\n` +
-      `Issue: ${issueLabel}\nPlease approve SAFE-T reimbursement. ` +
-      `Photographs: return contents, returned package with shipping label, and item serial number where applicable.\n\nRegards,\nReturn Team`
-
-    let descSelector: string | null = null
-    for (const sel of AMAZON_DESCRIPTION_SELECTORS) {
-      const probe = await this.browser.evaluate<string | null>(amazonDescriptionValueScript(sel)).catch(() => null)
-      if (probe !== null) {
-        descSelector = sel
-        break
-      }
-    }
-    const descEntered = descSelector ? await this.humanType(descSelector, description) : false
-    const descValue = descEntered && descSelector
-      ? (await this.browser.evaluate<string | null>(amazonDescriptionValueScript(descSelector)).catch(() => null)) ?? ""
-      : ""
-    if (!descEntered || !isAmazonDescriptionVerified(descValue, description)) {
-      const shot = path.join(this.workDir, `description-failed-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        checkpoint: "description_failed",
-        manualActionReason: "The Amazon SAFE-T description could not be entered automatically. The claim was not filed without its description; an operator must enter it and run the job again.",
-      }
-    }
-    await this.delay(500)
-
-    const issueSelected = await this.browser.evaluate<boolean>(amazonIssueSelectScript(issueLabel)).catch(() => false)
-    if (!issueSelected) {
-      const shot = path.join(this.workDir, `issue-select-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        checkpoint: "issue_select_failed",
-        manualActionReason: `Amazon SAFE-T issue category "${issueLabel}" could not be uniquely matched in the form. An operator must select it and run the job again.`,
-      }
-    }
-
-    // Step 6: Upload the three categorized SAFE-T photographs (JPEG/JPG/PNG, max 2/2/1)
-    const safeFiles = (field: AmazonSafeTUploadField) =>
-      (this.evidenceFilesMap.get(field) || []).filter((f) => /\.(jpe?g|png)$/i.test(f))
-
-    const fileInputs = await this.browser.evaluate<Array<{ slot: number; id: string; name: string; label: string }>>(amazonFileInputsScript()).catch(() => [])
-
-    const attached = new Set<string>()
-    if (fileInputs.length > 0) {
-      logger.info(`Attaching SAFE-T evidence to ${fileInputs.length} Amazon upload boxes...`)
-      for (const input of fileInputs) {
-        const key = input.id || input.name || "file-input"
-        const selector = `input[data-amazon-slot="${input.slot}"]`
-        const field = resolveAmazonUploadField(`${input.id} ${input.name} ${input.label} ${key}`)
-        if (!field) {
-          const shot = path.join(this.workDir, `unknown-upload-amazon-${this.job.jobId}.png`)
-          await this.browser.captureScreenshot(shot)
-          return {
-            success: false,
-            stage: "manual_intervention_required",
-            screenshotPath: shot,
-            checkpoint: "upload_field_unknown",
-            manualActionReason: `Amazon SAFE-T form shows an unrecognized file input ("${key}"). Evidence must not be filed into the wrong box; an operator must review this claim manually.`,
-          }
-        }
-        const chosen = safeFiles(field).slice(0, AMAZON_SAFE_T_LIMITS[field])
-        if (chosen.length > 0) {
-          const ok = await this.uploadFiles(selector, chosen)
-          const accepted = ok ? await this.browser.evaluate<number>(amazonAcceptedFilesScript(selector)).catch(() => 0) : 0
-          if (accepted > 0) attached.add(field)
-          await this.delay(1000)
-        }
-      }
-    }
-
-    const missingRequired = (["return_contents", "return_package_with_shipping_label"] as const).filter(
-      (field) => !attached.has(field),
-    )
-    if (missingRequired.length > 0) {
-      const shot = path.join(this.workDir, `evidence-missing-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        checkpoint: "evidence_missing",
-        manualActionReason: `Required SAFE-T photographs are missing (${missingRequired.join(", ")}). Upload them in the browser or recapture before filing.`,
-      }
-    }
-
-    const unsupportedRequired = await this.browser.evaluate<string[]>(amazonRequiredFieldsScript()).catch(() => null)
-    if (unsupportedRequired === null) {
-      const shot = path.join(this.workDir, `required-inspect-failed-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        checkpoint: "required_fields_uninspectable",
-        manualActionReason: "The Amazon SAFE-T form's required fields could not be inspected automatically. The claim was not submitted; an operator must review it manually.",
-      }
-    }
-    if (unsupportedRequired.length > 0) {
-      const shot = path.join(this.workDir, `required-fields-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        checkpoint: "required_fields_unsupported",
-        manualActionReason: `Amazon SAFE-T form has required fields the bot does not fill (${unsupportedRequired.join(", ")}). The claim was not submitted; an operator must complete them and run the job again.`,
-      }
-    }
-
-    await this.reportCheckpoint("details_filled", "Filled Amazon SAFE-T details and evidence.")
-
-    // Step 7: Capture Prepared Screenshot
-    const prepScreenshot = path.join(this.workDir, `prepared-amazon-${this.job.jobId}.png`)
-    await this.browser.captureScreenshot(prepScreenshot)
-
-    if (action === "prepare" && this.job.requireApprovalBeforeSubmit) {
-      logger.info(`Amazon SAFE-T claim prepared for Job #${this.job.jobId}. Awaiting operator review.`)
-      return {
-        success: true,
-        stage: "prepared",
-        screenshotPath: prepScreenshot,
-        checkpoint: "details_filled",
-      }
-    }
-
-    // Step 8: Submission. The Claim ID is only trusted when it is new: it must not
-    // already be present in the page text or the URL before this submission (a stale
-    // case ID must never be filed as this claim's ticket).
-    const preSubmitText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => null)
-    const preSubmitUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => null)
-    if (preSubmitText === null || preSubmitUrl === null) {
-      const shot = path.join(this.workDir, `pre-submit-inspect-failed-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        checkpoint: "pre_submit_uninspectable",
-        manualActionReason: "The Amazon SAFE-T page could not be inspected before submission. The claim was not submitted; an operator must review it manually.",
-      }
-    }
-    logger.info(`Submitting Amazon SAFE-T claim (Job #${this.job.jobId})...`)
-    const submitted = await this.browser.evaluate<boolean>(amazonSubmitClickScript(this.job.claim.orderNumber)).catch(() => false)
-    if (!submitted) {
-      const shot = path.join(this.workDir, `submit-failed-amazon-${this.job.jobId}.png`)
-      await this.browser.captureScreenshot(shot)
-      return {
-        success: false,
-        stage: "manual_intervention_required",
-        screenshotPath: shot,
-        checkpoint: "submit_failed",
-        manualActionReason: "Amazon SAFE-T submit control was not found or not enabled. The claim was not submitted; an operator must submit it in the browser.",
-      }
-    }
-    await this.delay(3000)
-
-    const confScreenshot = path.join(this.workDir, `submitted-amazon-${this.job.jobId}.png`)
-    await this.browser.captureScreenshot(confScreenshot)
-
-    const postUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
-    const postText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-    const claimId = extractAmazonClaimId(postUrl, postText, this.job.claim.orderNumber)
-    const isFreshClaimId = isFreshAmazonClaimId(claimId, preSubmitText, preSubmitUrl)
-
-    if (claimId && isFreshClaimId) {
-      logger.info(`Amazon SAFE-T claim successfully submitted! Claim ID: ${claimId}`)
-      await this.reportCheckpoint("ticket_extracted", `SAFE-T claim raised: ${claimId}`)
-      return {
-        success: true,
-        stage: "completed",
-        marketplaceClaimId: claimId,
-        screenshotPath: confScreenshot,
-        checkpoint: "ticket_extracted",
-      }
-    }
-
-    // If no verified Claim ID was extracted, require operator review to confirm
-    return {
-      success: false,
-      stage: "manual_intervention_required",
-      screenshotPath: confScreenshot,
-      checkpoint: "ticket_id_missing",
-      manualActionReason: claimId
-        ? `A Claim ID (${claimId}) was visible before submission and could not be confirmed as new. Please verify the SAFE-T submission in the open browser window.`
-        : "Amazon SAFE-T claim submitted or prepared, but the Claim ID could not be automatically confirmed. Please check the open browser window to verify or complete.",
-    }
+    return Boolean(page && isPortalLoggedIn("Amazon", page.href, page.text, page.hasPassword, page.signedInChrome))
   }
 
-  async checkClaimStatus(_marketplaceClaimId: string): Promise<ClaimStatusCheckResult> {
-    return {
-      supported: false,
-      reason: `Automated ticket status check is not implemented for ${this.marketplaceName} yet (live verification pending).`,
+  /** Opens a page and waits for Seller Central's navigation; false when Amazon asks for a sign-in. */
+  private async open(url: string): Promise<boolean> {
+    await this.browser.navigate(url)
+    for (let i = 0; i < 15; i++) {
+      await this.delay(1000)
+      if (await this.signedIn()) return true
     }
+    return false
+  }
+
+  /** Waits until `script` returns something truthy (or `until` says so), checking every second. */
+  private async waitFor<T>(script: string, seconds: number, until: (value: T) => boolean = (v) => Boolean(v)): Promise<T | null> {
+    for (let i = 0; i < seconds; i++) {
+      await this.delay(1000)
+      const value = await this.browser.evaluate<T>(script).catch(() => null as T | null)
+      if (value !== null && until(value)) return value
+    }
+    return null
+  }
+
+  /** This order's claims on Manage SAFE-T Claims (last 90 days), or null when the list could not be read. */
+  private async listClaims(query: string): Promise<SafeTListRow[] | null> {
+    if (!(await this.open(SAFET_LIST_URL))) return null
+    if (!(await this.waitFor<boolean>(`Boolean(document.querySelector('#list-claims-search-panel-input'))`, 15))) return null
+    // The day filter reloads the list; the search goes in after it settles (as read live).
+    if (!(await this.browser.evaluate<boolean>(listDaysScript()).catch(() => true))) await this.delay(3000)
+    if (!(await this.browser.evaluate<boolean>(listSearchScript(query)).catch(() => false))) return null
+    // Only Amazon's own "no results" line, or rows that all belong to the search, end it: a list still loading shows no
+    // rows, and reading that as "no claim" would file this one a second time.
+    let last = ""
+    for (let i = 0; i < 20; i++) {
+      await this.delay(1000)
+      const text = await this.pageText()
+      const rows = parseSafeTList(text)
+      const empty = /did not find any results/i.test(text)
+      const settled = empty || (rows.length > 0 && rows.every((row) => row.orderId === query || row.claimId === query))
+      if (settled && text === last) return empty ? [] : rows
+      last = text
+    }
+    return null
+  }
+
+  private async press(label: string, seconds = 10): Promise<boolean> {
+    for (let i = 0; i < seconds; i++) {
+      if ((await this.browser.evaluate<string>(katButtonScript(label)).catch(() => "missing")) === "clicked") return true
+      await this.delay(1000)
+    }
+    return false
+  }
+
+  async execute(action: "prepare" | "submit"): Promise<MarketplaceAutomationResult> {
+    const claim = this.job.claim
+    const orderId = String(claim.orderNumber || "").trim()
+    const awb = String(claim.trackingId || "").trim()
+    const mapping = AMAZON_SAFE_T_REASONS[String(claim.marketplaceIssueCode || "").trim()]
+    if (!mapping) {
+      return this.manual(
+        "reason_unmapped",
+        `Claim issue "${claim.marketplaceIssueCode || "missing"}" has no verified SAFE-T reason and sub-reason yet (only a wrong item is filed automatically: damaged, used and missing-part claims need the damage option or the missing parts recorded on the phone). File it by hand.`,
+      )
+    }
+    if (!/^\d{3}-\d{7}-\d{7}$/.test(orderId)) {
+      return this.manual("order_id_missing", `The claim has no Amazon Order ID ("${orderId || "blank"}"), so SAFE-T cannot be checked for it.`)
+    }
+    const photos = AMAZON_EVIDENCE_ORDER.flatMap((key) => this.evidenceFilesMap.get(key) || [])
+    if (!(this.evidenceFilesMap.get("return_contents") || []).length || !(this.evidenceFilesMap.get("return_package_with_shipping_label") || []).length) {
+      return this.manual("evidence_missing", "SAFE-T needs photos of the return contents and of the shipping label, and this claim's evidence is missing one of them.")
+    }
+    const loginStop = (where: string): Stop => ({
+      success: false,
+      stage: "manual_intervention_required",
+      loginRequired: true,
+      checkpoint: "login_required",
+      manualActionReason: `Amazon Seller Central asked for a sign-in (${where}). Sign in to Amazon in the Browsers tab and the claim continues automatically.`,
+    })
+
+    // 1. Filed already? A claim for this order on the list is recovered, never filed again.
+    const before = await this.listClaims(orderId)
+    if (before === null) {
+      if (!(await this.signedIn())) return loginStop("Manage SAFE-T Claims")
+      return { success: false, stage: "failed", checkpoint: "safet_list_unreadable", manualActionReason: "Manage SAFE-T Claims did not show its search results; the claim is tried again shortly.", portalDown: true }
+    }
+    // The list shows no AWB, so a listed claim cannot be tied to this return (two returns of one order, a Reclaim of a
+    // denied claim): any claim on the order stops for a person, who records the right SAFE-T Claim ID. Nothing is filed.
+    const onOrder = before.filter((row) => row.orderId === orderId)
+    if (onOrder.length) {
+      const listed = onOrder.map((r) => `${r.claimId || "no ID"} (${r.reason || "no reason"}, ${r.status})`).join("; ")
+      return this.manual("safet_claims_existing", `Manage SAFE-T Claims already lists ${onOrder.length === 1 ? "a claim" : `${onOrder.length} claims`} for order ${orderId}: ${listed}. If one is this return's, record its SAFE-T Claim ID on the claim; nothing was filed.`)
+    }
+
+    // 2. The wizard: fulfilment channel.
+    if (!(await this.open(SAFET_WIZARD_URL))) return loginStop("File a SAFE-T Claim")
+    if (!(await this.waitFor<boolean>(`Boolean(document.querySelector('kat-dropdown.ClaimTypeDropdown'))`, 20))) {
+      return { success: false, stage: "failed", checkpoint: "safet_wizard_unreadable", manualActionReason: "File a SAFE-T Claim did not open; the claim is tried again shortly.", portalDown: true }
+    }
+    await this.browser.evaluate(katPickScript("kat-dropdown.ClaimTypeDropdown", "SAFET")).catch(() => false)
+    const channel = await this.waitFor<{ value: string } | null>(katDropdownScript("kat-dropdown.ClaimTypeDropdown"), 5, (v) => v?.value === "SAFET")
+    if (!channel || !(await this.press("Next"))) return this.manual("channel_not_set", "SAFE-T's fulfilment channel (Easy Ship/ Self Ship/ Seller Flex) could not be chosen.", await this.shot("channel"))
+
+    // 3. Look up the return: Tracking ID first, the Order ID once when Amazon finds nothing for the AWB.
+    const lookups: Array<["trackingId" | "orderId", string]> = awb ? [["trackingId", awb], ["orderId", orderId]] : [["orderId", orderId]]
+    let items: SafeTItems | null = null
+    const tried: string[] = []
+    for (const [kind, value] of lookups) {
+      if (!(await this.waitFor<boolean>(`Boolean(document.querySelector('kat-radiobutton[value="${kind}"]'))`, 15))) break
+      // Re-run until the page shows it: the radio and the box take effect on the component's next update.
+      const typed = await this.waitFor<{ kind: string; value: string } | null>(lookupScript(kind, value), 5, (t) => t?.kind === kind && t.value === value)
+      if (!typed) return this.manual("lookup_not_typed", `SAFE-T's ${kind === "trackingId" ? "Tracking ID" : "Order ID"} box did not take ${value}.`, await this.shot("lookup"))
+      // The miss before an Order ID retry leaves its alert on the page: only a new answer counts.
+      const priorAlert: string = items?.alert || ""
+      if (!(await this.press("Check Eligibility"))) return this.manual("lookup_not_pressed", "SAFE-T's Check Eligibility button could not be pressed.", await this.shot("lookup"))
+      items = await this.waitFor<SafeTItems>(itemsScript(), 20, (v) => Boolean(v && (v.orderId || v.rows.length || (v.alert && v.alert !== priorAlert))))
+      tried.push(`${kind === "trackingId" ? "Tracking ID" : "Order ID"} ${value}: ${items?.orderId ? `order ${items.orderId}` : items?.alert || "nothing found"}`)
+      if (items?.orderId || items?.rows.length) break
+      // Nothing found: back to the lookup for the Order ID (the page keeps the lookup open on a miss).
+    }
+    if (!items || (!items.orderId && !items.rows.length)) {
+      return this.manual("return_not_found", `SAFE-T found no order for this return (${tried.join("; ") || "the lookup did not open"}).`, await this.shot("lookup"))
+    }
+    if (items.orderId !== orderId) {
+      return this.manual("order_mismatch", `SAFE-T's lookup opened order ${items.orderId || "(none shown)"}, not this claim's order ${orderId} (${tried.join("; ")}). Nothing was filed; check the return's AWB and Order ID.`, await this.shot("order-mismatch"))
+    }
+
+    // 4. The item: one row, eligible, quantity within Max Allowed. Amazon not having charged the refund yet is a wait.
+    const eligible = items.rows.map((row, index) => ({ ...row, index })).filter((row) => row.eligible)
+    if (!eligible.length) {
+      const notes = [...new Set(items.rows.map((row) => row.note).filter(Boolean))].join(" | ")
+      if (items.rows.length && items.rows.every((row) => AMAZON_NOT_DEBITED.test(row.note))) {
+        return { success: false, stage: "not_eligible", checkpoint: "awaiting_refund_debit", manualActionReason: `Amazon has not charged this refund to the seller yet, so SAFE-T takes no claim for order ${orderId} now ("${notes.slice(0, 200)}"). It is checked again later.` }
+      }
+      return { success: false, stage: "not_eligible", checkpoint: "safet_not_eligible", manualActionReason: `SAFE-T says order ${orderId} is not eligible: "${(notes || items.alert || "no item can be ticked").slice(0, 300)}".`, screenshotPath: await this.shot("not-eligible") }
+    }
+    if (items.rows.length !== 1) {
+      return this.manual("item_ambiguous", `Order ${orderId} has ${items.rows.length} items on SAFE-T and the claim does not say which one Amazon lists as its SKU ${claim.sku || "(none)"}. Tick the right item and file it by hand.`, await this.shot("items"))
+    }
+    const row = eligible[0]
+    const quantity = Math.max(1, Math.round(Number(claim.affectedQuantity) || 1))
+    if (row.max && quantity > row.max) {
+      return this.manual("quantity_over_max", `The claim is for ${quantity} units but SAFE-T allows ${row.max} for order ${orderId}.`, await this.shot("items"))
+    }
+    const ticked = await this.browser.evaluate<{ ticked: boolean; quantity: string } | null>(tickItemScript(row.index, quantity)).catch(() => null)
+    if (!ticked?.ticked || ticked.quantity !== String(quantity) || !(await this.press("Next"))) {
+      return this.manual("item_not_ticked", `SAFE-T's item for order ${orderId} could not be ticked with quantity ${quantity}.`, await this.shot("items"))
+    }
+
+    // 5. Reason and sub-reason.
+    const reasonDropdown = "kat-dropdown.reasonDropdown"
+    const subDropdown = 'kat-dropdown[placeholder="Select Claim Sub-Reason"]'
+    if (!(await this.waitFor<boolean>(`Boolean(document.querySelector(${js(reasonDropdown)}))`, 20))) {
+      return this.manual("reason_missing", "SAFE-T's claim reason did not appear after the item.", await this.shot("reason"))
+    }
+    const asin = (await this.pageText()).match(/File a SAFE-T Claim for (\w{10})\b/)?.[1] || ""
+    await this.browser.evaluate(katPickScript(reasonDropdown, mapping.reason)).catch(() => false)
+    const sub = await this.waitFor<{ value: string; options: string[] } | null>(katDropdownScript(subDropdown), 10, (v) => Boolean(v?.options.includes(mapping.subReason)))
+    if (!sub) return this.manual("sub_reason_missing", `SAFE-T did not offer the sub-reason for "${mapping.label}".`, await this.shot("reason"))
+    await this.browser.evaluate(katPickScript(subDropdown, mapping.subReason)).catch(() => false)
+    const chosen = await this.waitFor<{ value: string } | null>(katDropdownScript(subDropdown), 5, (v) => v?.value === mapping.subReason)
+    const reasonNow = await this.browser.evaluate<{ value: string } | null>(katDropdownScript(reasonDropdown)).catch(() => null)
+    if (!chosen || reasonNow?.value !== mapping.reason || !(await this.press("Next"))) {
+      return this.manual("reason_not_set", `SAFE-T's reason could not be set to "${mapping.label}".`, await this.shot("reason"))
+    }
+    await this.reportCheckpoint("reason_selected", `SAFE-T: order ${orderId}${asin ? `, ASIN ${asin}` : ""}, quantity ${quantity}, ${mapping.label}.`)
+
+    // 6. Photos, one at a time; each must show in the photo box before the next.
+    if ((await this.waitFor<number>(photoCountScript(), 20, (n) => n >= 0)) === null) {
+      return this.manual("photo_box_missing", "SAFE-T's photo step did not open.", await this.shot("photos"))
+    }
+    for (const [index, file] of photos.entries()) {
+      const count = await this.browser.evaluate<number>(photoCountScript()).catch(() => -1)
+      if (!(await this.uploadFiles(PHOTO_INPUT, [file]))) {
+        return this.manual("photo_not_taken", `SAFE-T's photo box did not take photo ${index + 1} of ${photos.length} (${path.basename(file)}).`, await this.shot("photos"))
+      }
+      if ((await this.waitFor<number>(photoCountScript(), 120, (n) => n > count)) === null) {
+        return this.manual("photo_not_shown", `Photo ${index + 1} of ${photos.length} (${path.basename(file)}) did not show in SAFE-T's photo box within 2 minutes. Nothing was submitted.`, await this.shot("photos"))
+      }
+      await this.reportCheckpoint("evidence_uploading", `SAFE-T: photo ${index + 1} of ${photos.length} shows on the form.`)
+    }
+    if (!(await this.press("Next", 20))) return this.manual("photos_next_disabled", "SAFE-T kept Next disabled after the photos were attached.", await this.shot("photos"))
+
+    // 7. Summary: additional information, then the declaration and Submit.
+    const shippedItem = items.rows[row.index]?.title || ""
+    const text = amazonClaimText({ orderId, sku: String(claim.sku || "").trim(), awb, shippedItem })
+    const filled = await this.waitFor<string>(additionalInfoScript(text), 20, (v) => typeof v === "string")
+    if (filled !== text) return this.manual("description_not_filled", "SAFE-T's additional-information box did not take the claim text.", await this.shot("summary"))
+    const summary = await this.pageText()
+    const summaryOrder = await this.browser.evaluate<string>(SHOWN_ORDER_SCRIPT).catch(() => "")
+    if (summaryOrder !== orderId && !summary.includes(orderId)) {
+      return this.manual("summary_mismatch", `SAFE-T's summary shows order ${summaryOrder || "(none)"}, not ${orderId}. Nothing was submitted.`, await this.shot("summary"))
+    }
+    if ((await this.browser.evaluate<boolean | null>(declarationScript(false)).catch(() => null)) === null) {
+      return this.manual("declaration_missing", "SAFE-T's declaration box was not found on the summary.", await this.shot("summary"))
+    }
+    const prepared = await this.shot("prepared")
+    await this.reportCheckpoint("details_filled", `SAFE-T claim filled for order ${orderId}: ${mapping.label}, quantity ${quantity}, ${photos.length} photos.`)
+    if (action === "prepare" && this.job.requireApprovalBeforeSubmit) {
+      logger.info(`Amazon SAFE-T claim prepared for Job #${this.job.jobId}. Awaiting operator review.`)
+      return { success: true, stage: "prepared", screenshotPath: prepared, checkpoint: "details_filled" }
+    }
+    if ((await this.browser.evaluate<boolean | null>(declarationScript(true)).catch(() => null)) !== true) {
+      return this.manual("declaration_not_ticked", "SAFE-T's declaration could not be ticked. Nothing was submitted.", prepared)
+    }
+    // Recorded before the press: if this run stops after it, a person checks the list instead of a retry filing twice.
+    // A refusal means the job is no longer this run's (resolved by hand, lease gone), approved or not: no record, no press.
+    if (!(await this.reportCheckpoint("submitting_clicked", `Pressing Submit SAFE-T Claim for order ${orderId}; a retry must not file it again.`))) {
+      return this.manual("submit_not_recorded", "The server did not confirm the submit step, so Submit SAFE-T Claim was not pressed. Retry this claim.", prepared)
+    }
+    if (!(await this.press("Submit SAFE-T Claim", 5))) return this.manual("submit_missing", "SAFE-T's Submit SAFE-T Claim button could not be pressed. Nothing was submitted.", prepared)
+
+    // 8. Amazon's answer, then the new claim's SAFE-T Claim ID from the list (about 10 s later, up to three reads).
+    const said = new Set<string>()
+    for (let i = 0; i < 15; i++) {
+      await this.delay(1000)
+      const after = await this.pageText()
+      for (const line of after.split("\n").map((l) => l.trim()).filter(Boolean)) if (!summary.includes(line)) said.add(line)
+    }
+    const answer = [...said].join(" | ").slice(0, 300)
+    const confirmation = await this.shot("submitted")
+    let claimId = ""
+    for (let attempt = 0; attempt < 3 && !claimId; attempt++) {
+      await this.delay(10_000)
+      const rows = await this.listClaims(orderId)
+      // The order had no SAFE-T claim before this one (step 1), so a claim listed for it now is this one.
+      const fresh = (rows || []).filter((r) => r.orderId === orderId && r.claimId)
+      if (fresh.length === 1) claimId = fresh[0].claimId
+      else if (fresh.length > 1) return this.manual("ticket_ambiguous", `After Submit, Manage SAFE-T Claims lists ${fresh.length} claims for order ${orderId}. Record the new SAFE-T Claim ID by hand.`, confirmation)
+    }
+    if (claimId) {
+      await this.reportCheckpoint("ticket_extracted", `SAFE-T claim raised: ${claimId}${answer ? ` (Amazon showed: "${answer}")` : ""}`)
+      return { success: true, stage: "completed", marketplaceClaimId: claimId, screenshotPath: confirmation, checkpoint: "ticket_extracted" }
+    }
+    return this.manual(
+      "ticket_id_missing",
+      `Submit SAFE-T Claim was pressed for order ${orderId}${answer ? ` (Amazon showed: "${answer}")` : ""}, but Manage SAFE-T Claims shows no claim for it yet. Search the order there and record the SAFE-T Claim ID before filing again; a retry looks there first.`,
+      confirmation,
+    )
+  }
+
+  /** The claim's state on Manage SAFE-T Claims, searched by its SAFE-T Claim ID. */
+  async checkClaimStatus(marketplaceClaimId: string): Promise<ClaimStatusCheckResult> {
+    const id = String(marketplaceClaimId || "").trim()
+    if (!/^\d[\d-]*\d$/.test(id)) return { supported: true, statusText: "", note: `"${id}" is not a SAFE-T Claim ID.` }
+    const rows = await this.listClaims(id)
+    if (rows === null) {
+      const signedIn = await this.signedIn()
+      return { supported: true, statusText: "", loginRequired: !signedIn, note: signedIn ? "Manage SAFE-T Claims did not show its search results." : "Amazon asked for a sign-in." }
+    }
+    const row = rows.find((r) => r.claimId === id)
+    if (!row) return { supported: true, statusText: "", note: `Manage SAFE-T Claims shows no claim ${id} in the last 90 days.` }
+    const normalized = normalizeSafeTStatus(row.status)
+    return { supported: true, statusText: row.status, ...(normalized && { normalizedStatus: normalized }), note: `Order ${row.orderId}, ${row.reason}` }
   }
 }

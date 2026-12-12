@@ -86,7 +86,7 @@ describe("ticket status reader contract", () => {
   // Until a marketplace implements checkClaimStatus(), the engine must say so
   // rather than guess a ticket state. The server stops the follow-up on that
   // answer, so a wrong "supported: true" would silently close live tickets.
-  for (const marketplace of ["Amazon", "Ajio"]) {
+  for (const marketplace of ["Ajio"]) {
     it(`${marketplace} does not advertise a status reader it has not built`, async () => {
       const engine = getAutomationEngine(
         marketplace,
@@ -100,6 +100,18 @@ describe("ticket status reader contract", () => {
       if (!result.supported) assert.match(result.reason, /not implemented/)
     })
   }
+
+  // Built from the live Manage SAFE-T Claims page on 2026-12-12 (desktop-agent/amazon-safe-t.test.ts).
+  it("Amazon overrides checkClaimStatus with its Manage SAFE-T Claims reader, and reads nothing from a ticket that is not a SAFE-T Claim ID", async () => {
+    const { AmazonAutomation } = await import("./src/marketplaces/amazon.js")
+    const { BaseMarketplaceAutomation } = await import("./src/marketplaces/base-automation.js")
+    assert.notEqual(AmazonAutomation.prototype.checkClaimStatus, BaseMarketplaceAutomation.prototype.checkClaimStatus)
+    const engine = getAutomationEngine("Amazon", {} as never, followUpExecutionBundle({ claimId: 1, marketplace: "Amazon", accountName: "SYN", portalUrl: "" }), new Map(), ".")
+    assert.ok(engine instanceof AmazonAutomation)
+    const result = await engine.checkClaimStatus("SYN-TICKET-1")
+    assert.equal(result.supported, true)
+    assert.equal(result.supported && result.statusText, "", "no state is guessed for a ticket that is not a SAFE-T Claim ID")
+  })
 
   it("Meesho overrides checkClaimStatus with a real ticket reader", async () => {
     const { MeeshoAutomation } = await import("./src/marketplaces/meesho.js")

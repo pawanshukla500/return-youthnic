@@ -31,13 +31,14 @@ test("rules: a rejection drafts an appeal, until two appeal drafts were written"
 })
 
 test("rules: a request for proof drafts a reply even while the ticket reads under review", () => {
-  for (const text of ["Action Required: share unboxing video", "Please upload the invoice", "Kindly provide additional details"]) {
+  for (const text of ["Action Required: share unboxing video", "Please upload the invoice", "Kindly provide additional details", "Awaiting Seller Response", "Awaiting your response"]) {
     assert.equal(decideByRules(ctx({ normalizedStatus: "under_review", statusText: text })).action, "reply", text)
   }
 })
 
 test("rules: open states wait for free; unknown wording asks a model to classify", () => {
   assert.equal(decideByRules(ctx({ normalizedStatus: "under_review", statusText: "Under review" })).action, "wait")
+  assert.equal(decideByRules(ctx({ normalizedStatus: "under_review", statusText: "Awaiting Agent Response" })).action, "wait", "the portal's own wait")
   assert.equal(decideByRules(ctx({ normalizedStatus: "submitted", statusText: "Ticket open" })).action, "wait")
   const unknown = decideByRules(ctx({ normalizedStatus: "unknown", statusText: "Seller to note the following" }))
   assert.equal(unknown.action, "operator")
