@@ -4,7 +4,7 @@ import {
   type ClaimStatusCheckResult,
   type MarketplaceAutomationResult,
 } from "./base-automation.js"
-import { isPortalLoggedIn, resolvePortalLoginUrl } from "../portal-login.js"
+import { isPortalLoggedIn, READ_PORTAL_PAGE_SCRIPT, resolvePortalLoginUrl } from "../portal-login.js"
 import { logger } from "../logger.js"
 
 /**
@@ -408,10 +408,10 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     }
 
     // Check session login state
-    const currentUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
-    const bodyText = await this.browser.evaluate<string>(`document.body ? document.body.innerText : ''`).catch(() => "")
-    const hasPassword = await this.browser.evaluate<boolean>(`Boolean(document.querySelector('input[type="password"]'))`).catch(() => false)
-    const loggedIn = isPortalLoggedIn("Amazon", currentUrl, bodyText, hasPassword)
+    const page = await this.browser
+      .evaluate<{ href: string; text: string; hasPassword: boolean; signedInChrome?: boolean } | null>(READ_PORTAL_PAGE_SCRIPT)
+      .catch(() => null)
+    const loggedIn = Boolean(page && isPortalLoggedIn("Amazon", page.href, page.text, page.hasPassword, page.signedInChrome))
 
     if (!loggedIn) {
       if (this.job.credentials.username && this.job.credentials.password) {

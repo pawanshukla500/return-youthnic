@@ -353,7 +353,7 @@ export default function SettingsPage() {
       setTestBusy(true)
       setTestNotice({
         tone: 'info',
-        text: 'A supplier window opens inside this app with the saved ID and password filled in. Click Log in there (and enter any code) within about 3 minutes.',
+        text: 'A supplier window opens inside this app. A saved ID and password are filled in; with none saved (Amazon), type them there yourself. Click Log in (and enter any code) within about 3 minutes.',
       })
       try {
         const result = await apiPost<PortalLoginTestResult>('/api/portal-logins/test', {

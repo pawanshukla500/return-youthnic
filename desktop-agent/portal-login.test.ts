@@ -12,6 +12,7 @@ import {
   LOGIN_CHALLENGE_SCRIPT,
   MARK_LOGIN_BUTTON_SCRIPT,
   portalLoginSavePayload,
+  READ_PORTAL_PAGE_SCRIPT,
   REFUSED_LOGIN_SCRIPT,
   requireApprovalBeforeSubmitForMarketplace,
   secretFromEnvironment,
@@ -52,24 +53,57 @@ test("isPortalLoggedIn: Myntra's public landing page on the portal host is not a
 })
 
 test("isPortalLoggedIn: merely opening Seller Central is not an Amazon sign-in", () => {
-  // The signed-out landing is a long page with a Sign in button and no password box: length proves nothing.
+  // The signed-out landing (read live 2026-12-12) is a long page with Log in and Start selling, no password box and no
+  // Seller Central navigation: length proves nothing.
   const landing =
-    "Sell on Amazon Seller Central Sign in Start selling Reach millions of customers " +
-    "Grow your business with Fulfilment by Amazon, advertising and seller tools. " +
-    "Create your seller account today and list your products for buyers across India."
-  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/", landing, false), false)
-  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/home", landing, false), false)
-  // The auth platform's step-up pages have no password box either.
-  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/ap/mfa", landing, false), false)
+    "SYN Save on seller fees. Log in Start selling Get ready for the sale Learn how you can grow your business " +
+    "Sale events Tools to scale Seller dashboard Participate in sale events and reach customers across India."
+  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/", landing, false, false), false)
+  // The auth platform's sign-in and step-up pages: /ap/ is never a session, whatever else the page has.
+  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/ap/mfa", landing, false, true), false)
   // A long page on the public selling site is not Seller Central at all.
-  assert.equal(isPortalLoggedIn("Amazon", "https://sell.amazon.in/", landing, false), false)
-  // The signed-in workspace chrome counts.
+  assert.equal(isPortalLoggedIn("Amazon", "https://sell.amazon.in/", landing, false, true), false)
+})
+
+test("isPortalLoggedIn: Amazon is signed in when Seller Central's own navigation is on the page", () => {
+  // Read live 2026-12-12: the signed-in workspace (/amazonsell/business, /safet-claims) has no visible "Manage Orders"
+  // or "Sign out" (its Log out link sits in a closed menu); its navigation bar and that link are what only it has.
   const workspace =
-    "Seller Central Home Orders Manage Orders Inventory Payments Reports Advertising Your account Sign out " +
-    "Sales summary and account health for the store."
-  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/home", workspace, false), true)
-  // A password box always wins, workspace text or not.
-  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/home", workspace, true), false)
+    "Menu\nSwitch back to the classic Seller Central menu here.\nMy business\nProducts\nWorkspace\nManage products\n" +
+    "SYN-Store\nIndia\nInventory"
+  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/amazonsell/business?ref=SYN", workspace, false, true), true)
+  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/safet-claims", "Manage SAFE-T Claims\nFile a new SAFE-T Claim", false, true), true)
+  // The words alone, without the navigation, are not a session (the rule before 1.3.82 needed words the page never shows).
+  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/home", "Seller Central Manage Orders Sign out", false, false), false)
+  // A password box always wins.
+  assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/amazonsell/business", workspace, true, true), false)
+})
+
+test("READ_PORTAL_PAGE_SCRIPT reports Seller Central's navigation and its hidden Log out link", () => {
+  const read = (url: string, html: string) => {
+    const window = new Window({ url })
+    window.document.body.innerHTML = html
+    return (window as unknown as { eval(code: string): unknown }).eval(READ_PORTAL_PAGE_SCRIPT) as {
+      href: string
+      text: string
+      hasPassword: boolean
+      signedInChrome: boolean
+    }
+  }
+  const workspace = read(
+    "https://sellercentral.amazon.in/amazonsell/business?ref=SYN",
+    '<div id="sc-navbar-container"><button aria-label="Menu">Menu</button><span>SYN-Store</span><span>India</span></div><main>SYN workspace</main>',
+  )
+  assert.equal(workspace.signedInChrome, true, "the navigation bar")
+  assert.equal(workspace.href, "https://sellercentral.amazon.in/amazonsell/business?ref=SYN")
+  assert.match(workspace.text, /SYN workspace/)
+  const menu = read("https://sellercentral.amazon.in/safet-claims", '<nav style="display:none"><a href="/sign-out">Log out</a></nav><h1>Manage SAFE-T Claims</h1>')
+  assert.equal(menu.signedInChrome, true, "the Log out link counts even inside a closed menu")
+  const landing = read("https://sellercentral.amazon.in/", "<header><a href='/ap/signin?SYN=1'>Log in</a><a href='/SYN-register'>Start selling</a></header>")
+  assert.equal(landing.signedInChrome, false, "the signed-out landing has neither")
+  assert.equal(landing.hasPassword, false)
+  const signin = read("https://sellercentral.amazon.in/ap/signin?SYN=1", '<form><input type="email" name="email"><input type="password" name="password"></form>')
+  assert.deepEqual([signin.hasPassword, signin.signedInChrome], [true, false])
 })
 
 test("isPortalLoggedIn correctly recognizes Meesho supplier panel states", () => {
@@ -387,6 +421,62 @@ async function onFakeClock<T>(run: () => Promise<T>): Promise<T> {
     Date.now = realNow
   }
 }
+
+test("completePortalLogin: an Amazon sign-in a person finishes by hand is recognised and its session saved", async () => {
+  // Amazon has no saved login: the person types the ID, password and code; the app must see the workspace and save it.
+  const dir = tempDir("SYN-amazon-signin-")
+  const window = new Window({ url: "https://sellercentral.amazon.in/" })
+  window.document.body.innerHTML = "<header><a href='/ap/signin?SYN=1'>Log in</a><a href='/SYN-register'>Start selling</a></header>"
+  let reads = 0
+  const browser: any = {
+    profileDirectory: dir,
+    async navigate() {},
+    async evaluate(script: string) {
+      // A few readings in, the person has signed in: the workspace with Seller Central's navigation (read live 2026-12-12).
+      if (++reads === 8) {
+        window.happyDOM.setURL("https://sellercentral.amazon.in/amazonsell/business?ref=SYN")
+        window.document.body.innerHTML =
+          '<div id="sc-navbar-container">Menu Switch back to the classic Seller Central menu here. SYN-Store India<nav style="display:none"><a href="/sign-out">Log out</a></nav></div>'
+      }
+      return (window as unknown as { eval(code: string): unknown }).eval(script)
+    },
+    async humanType() { throw new Error("nothing is typed: Amazon has no saved login") },
+    async humanClick() { throw new Error("nothing is clicked on Amazon") },
+    async detectCaptchaOrOtp() { return { challengeDetected: false } },
+    async showForManualStep() {},
+    async delay() {},
+    async close() {},
+  }
+  const res = await onFakeClock(() =>
+    completePortalLogin(browser, { marketplace: "Amazon", portalUrl: "https://sellercentral.amazon.in/", username: "", password: "", waitMs: 120000, sessionDir: dir }),
+  )
+  assert.equal(res.ok, true, res.message)
+  assert.ok(readSessionSavedAt(dir), "the session marker is written")
+  assert.ok(reads >= 8, "it waited for the person")
+})
+
+test("completePortalLogin: an unfinished sign-in with no saved login points to that marketplace's own tab", async () => {
+  const dir = tempDir("SYN-amazon-unfinished-")
+  const window = new Window({ url: "https://sellercentral.amazon.in/ap/signin?SYN=1" })
+  window.document.body.innerHTML = '<form><input type="email" name="email"><input type="password" name="password"></form>'
+  const browser: any = {
+    profileDirectory: dir,
+    async navigate() {},
+    async evaluate(script: string) { return (window as unknown as { eval(code: string): unknown }).eval(script) },
+    async humanType() { throw new Error("nothing is typed: Amazon has no saved login") },
+    async humanClick() { throw new Error("nothing is clicked on Amazon") },
+    async detectCaptchaOrOtp() { return { challengeDetected: false } },
+    async showForManualStep() {},
+    async delay() {},
+    async close() {},
+  }
+  const res = await onFakeClock(() =>
+    completePortalLogin(browser, { marketplace: "Amazon", portalUrl: "https://sellercentral.amazon.in/", username: "", password: "", waitMs: 20000, sessionDir: dir }),
+  )
+  assert.equal(res.ok, false)
+  assert.match(res.message, /Open the Amazon tab under Browsers/)
+  assert.doesNotMatch(res.message, /Meesho/)
+})
 
 const SYN_LOGIN = { username: "SYN-user", password: "SYN-pass" }
 const claimLogin = (marketplace: string, sessionDir: string) => ({
