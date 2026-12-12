@@ -1,7 +1,7 @@
 import crypto from "node:crypto"
 import type pg from "pg"
 import { accountCondition, scopeFor, type AccountScope } from "./access.js"
-import { ServiceError, savedScansFor, type Actor } from "./register-service.js"
+import { ServiceError, savedScansFor, writeAudit, type Actor } from "./register-service.js"
 import { createFollowUpForJob, flipkartTicketError, isFlipkartClaimId } from "./claim-follow-up-service.js"
 import {
   claimDescriptionError,
@@ -334,6 +334,7 @@ export async function listMarketplaceCredentials(
   autoPrepare: boolean
   isActive: boolean
   lastLoginAt: string | null
+  updatedAt: string | null
 }>> {
   const params: unknown[] = []
   const scopeCondition = accountCondition(scope, "mc.marketplace_id", params)
@@ -341,7 +342,7 @@ export async function listMarketplaceCredentials(
   const res = await db.query(
     `SELECT mc.id, mc.marketplace_id, m.name AS marketplace_name, mc.account_name,
             mc.portal_url, mc.username_encrypted, mc.automation_mode,
-            mc.require_approval_before_submit, mc.auto_prepare, mc.is_active, mc.last_login_at
+            mc.require_approval_before_submit, mc.auto_prepare, mc.is_active, mc.last_login_at, mc.updated_at
      FROM marketplace_credentials mc
      LEFT JOIN marketplaces m ON m.id = mc.marketplace_id
      WHERE mc.is_active = true AND (${scopeCondition} OR mc.marketplace_id IS NULL)
@@ -363,6 +364,7 @@ export async function listMarketplaceCredentials(
       autoPrepare: Boolean(r.auto_prepare),
       isActive: Boolean(r.is_active),
       lastLoginAt: r.last_login_at instanceof Date ? r.last_login_at.toISOString() : null,
+      updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : null,
     }
   })
 }
@@ -614,6 +616,18 @@ export function defaultMarketplacePortalUrl(accountName: string): string {
   return "https://supplier.meesho.com/panel/v3/new/root/login"
 }
 
+// The account settings a save records from/to in its audit row. The login ID and password are recorded only as changed
+// or not, never a value or its ciphertext (AGENTS.md rule 8).
+const AUDITED_CREDENTIAL_COLUMNS = {
+  accountName: "account_name",
+  marketplaceId: "marketplace_id",
+  portalUrl: "portal_url",
+  automationMode: "automation_mode",
+  requireApprovalBeforeSubmit: "require_approval_before_submit",
+  autoPrepare: "auto_prepare",
+} as const
+const AUDITED_CREDENTIAL_SELECT = `id, ${Object.values(AUDITED_CREDENTIAL_COLUMNS).join(", ")}, username_encrypted, password_encrypted`
+
 export async function saveMarketplaceCredential(
   db: pg.Pool,
   actor: Actor,
@@ -636,78 +650,110 @@ export async function saveMarketplaceCredential(
   const userEnc = data.username ? encryptSecret(data.username.trim()) : undefined
   const passEnc = data.password ? encryptSecret(data.password.trim()) : undefined
 
-  let targetId = data.id
-  if (!targetId) {
-    const existing = await db.query(
-      `SELECT id FROM marketplace_credentials 
-       WHERE is_active = true AND (
-         (marketplace_id IS NOT NULL AND marketplace_id = $1)
-         OR LOWER(account_name) = LOWER($2)
-       ) LIMIT 1`,
-      [data.marketplaceId || null, name],
-    )
-    if (existing.rows.length > 0) {
-      targetId = Number(existing.rows[0].id)
-    }
-  }
-
-  if (targetId) {
-    const setClauses: string[] = ["account_name = $1", "portal_url = $2", "updated_at = now()"]
-    const params: unknown[] = [name, portalUrl]
-
-    if (data.marketplaceId !== undefined) {
-      params.push(data.marketplaceId)
-      setClauses.push(`marketplace_id = $${params.length}`)
-    }
-    if (userEnc !== undefined) {
-      params.push(userEnc)
-      setClauses.push(`username_encrypted = $${params.length}`)
-    }
-    if (passEnc !== undefined) {
-      params.push(passEnc)
-      setClauses.push(`password_encrypted = $${params.length}`)
-    }
-    if (data.automationMode !== undefined) {
-      params.push(data.automationMode)
-      setClauses.push(`automation_mode = $${params.length}`)
-    }
-    if (data.requireApprovalBeforeSubmit !== undefined) {
-      params.push(data.requireApprovalBeforeSubmit)
-      setClauses.push(`require_approval_before_submit = $${params.length}`)
-    }
-    if (data.autoPrepare !== undefined) {
-      params.push(data.autoPrepare)
-      setClauses.push(`auto_prepare = $${params.length}`)
+  const client = await db.connect()
+  try {
+    await client.query("BEGIN")
+    let targetId = data.id
+    if (!targetId) {
+      const existing = await client.query(
+        `SELECT id FROM marketplace_credentials
+         WHERE is_active = true AND (
+           (marketplace_id IS NOT NULL AND marketplace_id = $1)
+           OR LOWER(account_name) = LOWER($2)
+         ) LIMIT 1`,
+        [data.marketplaceId || null, name],
+      )
+      if (existing.rows.length > 0) {
+        targetId = Number(existing.rows[0].id)
+      }
     }
 
-    params.push(targetId)
-    await db.query(
-      `UPDATE marketplace_credentials SET ${setClauses.join(", ")} WHERE id = $${params.length}`,
-      params,
-    )
-    return targetId
-  } else {
-    const res = await db.query(
-      `INSERT INTO marketplace_credentials (
-        marketplace_id, account_name, portal_url, username_encrypted, password_encrypted,
-        automation_mode, require_approval_before_submit, auto_prepare
-       )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       RETURNING id`,
-      [
-        data.marketplaceId || null,
-        name,
-        portalUrl,
-        userEnc || "",
-        passEnc || "",
-        data.automationMode || "assisted",
-        data.requireApprovalBeforeSubmit !== undefined
-          ? data.requireApprovalBeforeSubmit
-          : defaultRequireApprovalBeforeSubmit(name),
-        data.autoPrepare !== false,
-      ],
-    )
-    return Number(res.rows[0].id)
+    let previous: Record<string, unknown> | undefined
+    let saved: Record<string, unknown>
+    if (targetId) {
+      // Locked so the audit's "from" values are the ones this save replaces.
+      previous = (await client.query(`SELECT ${AUDITED_CREDENTIAL_SELECT} FROM marketplace_credentials WHERE id = $1 FOR UPDATE`, [targetId])).rows[0]
+      if (!previous) throw new ServiceError(404, "Marketplace account not found.")
+      const setClauses: string[] = ["account_name = $1", "portal_url = $2", "updated_at = now()"]
+      const params: unknown[] = [name, portalUrl]
+
+      if (data.marketplaceId !== undefined) {
+        params.push(data.marketplaceId)
+        setClauses.push(`marketplace_id = $${params.length}`)
+      }
+      if (userEnc !== undefined) {
+        params.push(userEnc)
+        setClauses.push(`username_encrypted = $${params.length}`)
+      }
+      if (passEnc !== undefined) {
+        params.push(passEnc)
+        setClauses.push(`password_encrypted = $${params.length}`)
+      }
+      if (data.automationMode !== undefined) {
+        params.push(data.automationMode)
+        setClauses.push(`automation_mode = $${params.length}`)
+      }
+      if (data.requireApprovalBeforeSubmit !== undefined) {
+        params.push(data.requireApprovalBeforeSubmit)
+        setClauses.push(`require_approval_before_submit = $${params.length}`)
+      }
+      if (data.autoPrepare !== undefined) {
+        params.push(data.autoPrepare)
+        setClauses.push(`auto_prepare = $${params.length}`)
+      }
+
+      params.push(targetId)
+      saved = (await client.query(
+        `UPDATE marketplace_credentials SET ${setClauses.join(", ")} WHERE id = $${params.length} RETURNING ${AUDITED_CREDENTIAL_SELECT}`,
+        params,
+      )).rows[0]
+    } else {
+      saved = (await client.query(
+        `INSERT INTO marketplace_credentials (
+          marketplace_id, account_name, portal_url, username_encrypted, password_encrypted,
+          automation_mode, require_approval_before_submit, auto_prepare
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING ${AUDITED_CREDENTIAL_SELECT}`,
+        [
+          data.marketplaceId || null,
+          name,
+          portalUrl,
+          userEnc || "",
+          passEnc || "",
+          data.automationMode || "assisted",
+          data.requireApprovalBeforeSubmit !== undefined
+            ? data.requireApprovalBeforeSubmit
+            : defaultRequireApprovalBeforeSubmit(name),
+          data.autoPrepare !== false,
+        ],
+      )).rows[0]
+    }
+
+    // A new account records every setting it was created with (from null).
+    const changes: Record<string, { from: unknown; to: unknown }> = {}
+    for (const [key, column] of Object.entries(AUDITED_CREDENTIAL_COLUMNS)) {
+      const from = previous ? previous[column] : null
+      if (from !== saved[column]) changes[key] = { from, to: saved[column] }
+    }
+    // Compared in plain text because every encryption uses a new IV; only yes or no leaves this function.
+    const loginChanged = (typed: string | undefined, column: string): boolean =>
+      Boolean(typed) && decryptSecret(String(previous?.[column] ?? "")) !== String(typed).trim()
+    const id = Number(saved.id)
+    await writeAudit(client, actor.id, "claim.credential_saved", "marketplace_credential", String(id), {
+      accountName: name,
+      created: !previous,
+      changes,
+      usernameChanged: loginChanged(data.username, "username_encrypted"),
+      passwordChanged: loginChanged(data.password, "password_encrypted"),
+    })
+    await client.query("COMMIT")
+    return id
+  } catch (error) {
+    await client.query("ROLLBACK")
+    throw error
+  } finally {
+    client.release()
   }
 }
 
