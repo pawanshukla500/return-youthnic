@@ -18,13 +18,32 @@ Chromium install needed. Meesho and Flipkart file on their own (the server
 queues desktop jobs only for the marketplaces in `CLAIM_AUTOMATION_MARKETPLACES`,
 `meesho,flipkart,myntra vb` since 2026-12-09). Myntra VB waits for a person's
 approval before Submit; Myntra EJ uses the same filer and is not switched on;
-Amazon and Ajio are assisted (prepare + evidence, a person
-submits). Only one desktop files at a time (§4). Filing a claim also
-creates a ticket follow-up: the engine re-opens that panel every 2 days to
-read the ticket status until the ticket is finished. Meesho, Flipkart and
-Myntra VB/EJ implement `checkClaimStatus()`; Amazon and Ajio tickets still stop
-with "not supported" rather than guessing a status, and implementing the reader
-in a marketplace class turns tracking on for it. Closing the window keeps the app
+Ajio is assisted (prepare + evidence, a person submits).
+Amazon (desktop 1.3.84) files SAFE-T claims through Seller Central's own
+wizard once `amazon` is in `CLAIM_AUTOMATION_MARKETPLACES`, built from the live
+pages read on 2026-12-12: it first searches Manage SAFE-T Claims for the order
+(any claim already listed stops for a person: the list shows no AWB, so it
+cannot be tied to this return), looks the return up by Tracking ID (the Order
+ID once if Amazon finds nothing), refuses an order other than the claim's,
+ticks the only item (an order with two items goes to a person), chooses
+"I received different item/ empty box → Different item received", uploads
+every photo one at a time, writes the text signed "Return Team VB EXPORT",
+stops before Submit on an account that needs approval, and reads the new SAFE-T
+Claim ID back from the list. Only wrong-item claims are filed: damaged, used and
+missing-part claims wait for a person until the phone records the SAFE-T
+sub-reason. Amazon's SAFE-T takes no claim until Amazon has charged the buyer's
+refund to the seller ("Seller needs to be debited…"): an Amazon job that
+reports this (`not_eligible`, checkpoint `awaiting_refund_debit`) goes back in
+the queue for 12 hours without using an attempt (server 1.3.83), and one whose
+claim was raised over 30 days ago goes to a person. Only one desktop files at a
+time (§4). Filing a claim also creates a ticket follow-up: the engine re-opens
+that panel every 2 days to read the ticket status until the ticket is finished.
+Meesho, Flipkart, Myntra VB/EJ and Amazon (Manage SAFE-T Claims, searched by
+the SAFE-T Claim ID: Granted → approved, Denied → rejected, Under
+Investigation → under review, Awaiting Seller Response → the claim agent drafts
+a reply) implement `checkClaimStatus()`; Ajio tickets still stop with "not
+supported" rather than guessing a status, and implementing the reader in a
+marketplace class turns tracking on for it. Closing the window keeps the app
 running in the tray.
 
 ## 1. Install
@@ -247,8 +266,17 @@ that marker. The engine now re-checks each saved session on its own:
   `Could not record the session check …`. A signed-out result then removes
   the marker, so the chip reads *Not set up* rather than an older *Signed in*;
   a signed-in result keeps the previous check.
-- An Amazon page counts as signed in only on `sellercentral.amazon.*`: a
-  signed-out visit can land on the public `sell.amazon.*` site.
+- An Amazon page counts as signed in only on `sellercentral.amazon.*`,
+  outside the sign-in pages (`/ap/…`), when Seller Central's own navigation
+  bar or its Log out link is on the page (1.3.82). Words cannot decide it:
+  the signed-in workspace shows no "Manage Orders" or "Sign out" text (Log
+  out sits in a closed menu), and the signed-out landing shows Log in and
+  Start selling. Read live on 2026-12-12: a signed-in `/` opens
+  `/amazonsell/business`, `/safet-claims` is Manage SAFE-T Claims, and a
+  signed-out `/safet-claims` goes to `/ap/signin`. Amazon has no saved login:
+  a person signs in (ID, password, code) in the Amazon tab under Browsers or
+  with **Sign in and save cookies**, and the desktop saves the session once
+  the workspace opens.
 - A sign-in the desktop completes (Connect, **Sign in and save cookies**, or
   the bot's own Log in) also counts as a check, and a hold for a person
   (captcha, code) marks the session signed out.

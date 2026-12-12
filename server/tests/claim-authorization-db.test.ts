@@ -36,6 +36,7 @@ import { applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
 import {
   approveJobForSubmission,
+  AWAITING_REFUND_DEBIT_CHECKPOINT,
   completeJobSubmission,
   createOrQueueAutomationJob,
   POLICY_REJECTION_REASON,
@@ -91,12 +92,12 @@ function errCode(promise: Promise<unknown>): Promise<number> {
   )
 }
 
-async function makeClaim(label: string): Promise<number> {
+async function makeClaim(label: string, marketplaceId = meeshoId): Promise<number> {
   const courier = await pool.query(`INSERT INTO couriers (name) VALUES ($1) RETURNING id`, [`SYN-${run}-${label}-C`])
   const er = await pool.query(
     `INSERT INTO expected_returns (tracking_id, marketplace_id, order_number, courier_id, return_type, matched_from)
      VALUES ($1, $2, $3, $4, 'Customer Return', 'SYN') RETURNING id`,
-    [`SYN-${run}-${label}-AWB`, meeshoId, `SYN-${run}-${label}-ORD`, Number(courier.rows[0].id)],
+    [`SYN-${run}-${label}-AWB`, marketplaceId, `SYN-${run}-${label}-ORD`, Number(courier.rows[0].id)],
   )
   const scan = await pool.query(
     `INSERT INTO receipt_scans (expected_return_id, scanned_by, scanned_time_label, outcome, issue_label, status)
@@ -106,16 +107,16 @@ async function makeClaim(label: string): Promise<number> {
   const claim = await pool.query(
     `INSERT INTO claims (receipt_scan_id, marketplace_id, claim_reason, created_by, status)
      VALUES ($1, $2, 'SYN damaged return', $3, 'ready_for_claim') RETURNING id`,
-    [Number(scan.rows[0].id), meeshoId, supervisor.id],
+    [Number(scan.rows[0].id), marketplaceId, supervisor.id],
   )
   return Number(claim.rows[0].id)
 }
 
-async function makeCredential(label: string, requireApproval: boolean): Promise<number> {
+async function makeCredential(label: string, requireApproval: boolean, marketplaceId = meeshoId): Promise<number> {
   const cred = await pool.query(
     `INSERT INTO marketplace_credentials (marketplace_id, account_name, require_approval_before_submit)
      VALUES ($1, $2, $3) RETURNING id`,
-    [meeshoId, `SYN-${run}-${label}`, requireApproval],
+    [marketplaceId, `SYN-${run}-${label}`, requireApproval],
   )
   return Number(cred.rows[0].id)
 }
@@ -419,6 +420,57 @@ test("db: Meesho's packaging refusal with the form kept open is Rejected with ti
   assert.match(String((await pool.query("SELECT manual_action_reason FROM claim_automation_jobs WHERE id = $1", [again])).rows[0].manual_action_reason), /holds a ticket from an earlier filing/)
 })
 
+test("db: Amazon's 'refund not yet charged' re-checks the claim 12 h later without using its attempts, and a person decides after 30 days", { skip: skip || false }, async () => {
+  // Read live 2026-12-12: SAFE-T refuses a claim until Amazon has charged the buyer's refund to the seller.
+  const before = process.env.CLAIM_AUTOMATION_MARKETPLACES
+  process.env.CLAIM_AUTOMATION_MARKETPLACES = "amazon"
+  try {
+    const amazonId = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = 'Amazon'`)).rows[0].id)
+    const claimId = await makeClaim("AWAIT-DEBIT", amazonId)
+    const jobId = await makeJob(claimId, await makeCredential("AWAIT-DEBIT-ACCT", false, amazonId), "queued")
+    const reason = "SYN-Amazon says: Seller needs to be debited to be eligible to file SAFE-T claim"
+    const report = { stage: "not_eligible", checkpoint: AWAITING_REFUND_DEBIT_CHECKPOINT, logMessage: reason, manualActionReason: reason }
+    const job = async () =>
+      (await pool.query(
+        `SELECT stage, attempts, agent_id, next_retry_at > now() + INTERVAL '11 hours' AND next_retry_at < now() + INTERVAL '13 hours' AS in_12h,
+                COALESCE(manual_action_reason, '') AS manual, failure_reason
+         FROM claim_automation_jobs WHERE id = $1`,
+        [jobId],
+      )).rows[0]
+
+    for (let round = 1; round <= 4; round++) {
+      assert.equal((await pollNextAutomationJob(pool, agentUuid1, scope))?.jobId, jobId, `round ${round} leases the claim`)
+      await updateJobProgress(pool, jobId, report, agent1)
+      assert.deepEqual(await job(), { stage: "queued", attempts: 0, agent_id: null, in_12h: true, manual: "", failure_reason: reason }, `round ${round}`)
+      assert.equal((await claimRow(claimId)).status, "ready_for_claim", "the claim keeps waiting to be filed")
+      assert.equal(await pollNextAutomationJob(pool, agentUuid1, scope), null, "and is not leased again before then")
+      await pool.query(`UPDATE claim_automation_jobs SET next_retry_at = now() - INTERVAL '1 minute' WHERE id = $1`, [jobId])
+    }
+    assert.equal((await statusHistory(claimId)).length, 0, "waiting writes no status change")
+
+    // Raised 31 days ago and still not charged: a person decides.
+    await pool.query(`UPDATE claims SET created_at = now() - INTERVAL '31 days' WHERE id = $1`, [claimId])
+    assert.equal((await pollNextAutomationJob(pool, agentUuid1, scope))?.jobId, jobId)
+    await updateJobProgress(pool, jobId, report, agent1)
+    assert.equal((await job()).stage, "not_eligible")
+    assert.equal((await claimRow(claimId)).status, "manual_action_required")
+    assert.match(String((await job()).manual), /still not charged this refund after 30 days/)
+  } finally {
+    if (before === undefined) delete process.env.CLAIM_AUTOMATION_MARKETPLACES
+    else process.env.CLAIM_AUTOMATION_MARKETPLACES = before
+  }
+})
+
+test("db: the refund-wait checkpoint is Amazon's only: another marketplace reporting it is an ordinary refusal", { skip: skip || false }, async () => {
+  const claimId = await makeClaim("AWAIT-DEBIT-MEESHO")
+  const jobId = await makeJob(claimId, await makeCredential("AWAIT-DEBIT-MEESHO-ACCT", false), "queued")
+  assert.equal((await pollNextAutomationJob(pool, agentUuid1, scope))?.jobId, jobId)
+  const reason = "SYN-not eligible"
+  await updateJobProgress(pool, jobId, { stage: "not_eligible", checkpoint: AWAITING_REFUND_DEBIT_CHECKPOINT, logMessage: reason, manualActionReason: reason }, agent1)
+  assert.equal((await jobRow(jobId)).stage, "not_eligible")
+  assert.equal((await claimRow(claimId)).status, "manual_action_required")
+})
+
 test("db: start-up finishes the packaging refusals made before this rule, once, and leaves a person's decision alone", { skip: skip || false }, async () => {
   // Left waiting by a desktop before 1.3.74.
   const waiting = await refusedClaim("PKG-OLD")
@@ -649,17 +701,21 @@ test("db: start-up enrollment tracks open claims filed outside the filing path, 
   assert.equal((await followUpOf(fromRemarks))?.marketplace_claim_id, `${ticketBase}2`, "a second run changes nothing")
 })
 
-test("db: start-up re-arms an open Flipkart follow-up stopped as not supported, and nothing else", { skip: skip || false }, async () => {
+test("db: start-up re-arms an open Flipkart or Amazon follow-up stopped as not supported, and nothing else", { skip: skip || false }, async () => {
   const flipkartId = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = 'Flipkart'`)).rows[0]?.id || 0)
-  assert.ok(flipkartId, "reference data has Flipkart")
+  const amazonId = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = 'Amazon'`)).rows[0]?.id || 0)
+  assert.ok(flipkartId && amazonId, "reference data has Flipkart and Amazon")
   const openFlipkart = await openClaim("REARM-FK", "submitted")
   const finalFlipkart = await openClaim("REARM-FIN", "rejected")
   const openMeesho = await openClaim("REARM-ME", "submitted")
+  const openAmazon = await openClaim("REARM-AMZ", "submitted")
   await pool.query(`UPDATE claims SET marketplace_id = $2 WHERE id = ANY($1::int[])`, [[openFlipkart, finalFlipkart], flipkartId])
+  await pool.query(`UPDATE claims SET marketplace_id = $2 WHERE id = $1`, [openAmazon, amazonId])
   const rows: Array<[number, number, string]> = [
     [openFlipkart, flipkartId, `${ticketBase}8`],
     [finalFlipkart, flipkartId, `${ticketBase}9`],
     [openMeesho, meeshoId, `${ticketBase}10`],
+    [openAmazon, amazonId, `${ticketBase}11`],
   ]
   for (const [claimId, marketplaceId, ticket] of rows) {
     await pool.query(
@@ -675,6 +731,9 @@ test("db: start-up re-arms an open Flipkart follow-up stopped as not supported, 
   assert.equal(rearmed?.due, true)
   assert.equal((await followUpOf(finalFlipkart))?.is_active, false, "a final claim is never re-armed")
   assert.equal((await followUpOf(openMeesho))?.is_active, false, "Meesho always had a reader, so its stop stands")
+  const amazon = await followUpOf(openAmazon)
+  assert.equal(amazon?.is_active, true, "Amazon's SAFE-T reader (desktop 1.3.84) tracks its open claims again")
+  assert.equal(amazon?.stop_reason, "")
   const audit = await pool.query(`SELECT details FROM register_audit_log WHERE action = 'claim.follow_up_rearm' ORDER BY id DESC LIMIT 1`)
   assert.ok((audit.rows[0]?.details.claimIds as number[]).includes(openFlipkart), "the re-arm is audited")
 })
