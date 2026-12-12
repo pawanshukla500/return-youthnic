@@ -168,6 +168,16 @@ test("a negation that means the marketplace said no is a rejection, never an app
   assert.equal(normalizeFollowUpStatus("Not applicable | Approved"), "approved")
 })
 
+test("Amazon SAFE-T's claim states read as the right ticket states", () => {
+  // The Manage SAFE-T Claims list shows each claim's state as one word or phrase (read live 2026-12-12).
+  assert.equal(normalizeFollowUpStatus("Granted"), "approved")
+  assert.equal(normalizeFollowUpStatus("Denied"), "rejected")
+  assert.equal(normalizeFollowUpStatus("Awaiting Seller Response"), "under_review")
+  assert.equal(normalizeFollowUpStatus("Under Investigation"), "under_review")
+  assert.equal(normalizeFollowUpStatus("Granted after investigation"), "approved")
+  assert.equal(normalizeFollowUpStatus("Not granted"), "rejected", "a negated grant is a refusal")
+})
+
 test("a rejection whose reason mentions waiting is still a rejection", () => {
   assert.equal(normalizeFollowUpStatus("Rejected - product not yet received at warehouse"), "rejected")
   assert.equal(normalizeFollowUpStatus("Claim declined: pickup pending"), "rejected")
@@ -1034,7 +1044,7 @@ function fakeEnrollPool(enrolled: number[]) {
   return { pool: { connect: async () => client } as unknown as pg.Pool, queries }
 }
 
-test("start-up re-arms open Flipkart and Myntra follow-ups stopped before their ticket readers existed", async () => {
+test("start-up re-arms open Flipkart, Myntra and Amazon follow-ups stopped before their ticket readers existed", async () => {
   const { pool, queries } = fakeEnrollPool([])
   await enrollUntrackedClaims(pool)
   const rearm = matching(queries, /UPDATE claim_automation_follow_ups f/)[0]
@@ -1043,7 +1053,7 @@ test("start-up re-arms open Flipkart and Myntra follow-ups stopped before their 
   assert.match(rearm.sql, /f\.is_active = false/)
   assert.match(rearm.sql, /LOWER\(m\.name\) LIKE ANY\(\$1::text\[\]\)/)
   assert.match(rearm.sql, /c\.status = ANY\(\$2::text\[\]\)/)
-  assert.deepEqual(rearm.params, [["flipkart%", "myntra%"], [...TRACKABLE_CLAIM_STATUSES]])
+  assert.deepEqual(rearm.params, [["flipkart%", "myntra%", "amazon%"], [...TRACKABLE_CLAIM_STATUSES]])
   // Nothing re-armed, nothing audited; the commit still runs after it.
   assert.equal(matching(queries, /claim\.follow_up_rearm/).length, 0)
   assert.equal(queries.at(-1)?.sql, "COMMIT")
