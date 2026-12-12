@@ -249,7 +249,8 @@ export function ReturnTracking() {
   const disabledReason = saving ? "Saving, please wait." : badTicket ? "Enter the 7–8 digit SPF ticket number." : "Enter the day you filed the claim on Myntra."
   const reports = (data?.reports || []).filter((report) => report.reportAt)
   const oldReports = data ? reports.filter((report) => reportIsOld(report.reportAt, data.refDay)) : []
-  const claimBlocked = (!loading && summary?.claimBlocked) || 0
+  // Kept while the page reloads: hiding it would replace its button, and a dialog it opened could not give focus back.
+  const claimBlocked = summary?.claimBlocked || 0
   const countOf = (key: keyof Summary) => loading || !summary ? "—" : String(summary[key] ?? 0)
   const setView = (status: string, receiptState = "") => { setFilters((old) => ({ ...old, status, receiptState })); setPage(1) }
   const extraFilters = [filters.reportMonth, filters.returnType, filters.warehouse, filters.model, filters.receiptState, filters.dateFrom, filters.dateTo].filter(Boolean).length

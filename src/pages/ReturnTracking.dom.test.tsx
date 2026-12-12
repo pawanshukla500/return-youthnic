@@ -16,6 +16,7 @@ let role = "Admin"
 let total: number | null = null
 let scopes: { active: boolean | null; model?: string }[] = []
 let refusal = ""
+let hold: Promise<void> | null = null
 
 function row(extra: Partial<ReturnTrackingItem> = {}): ReturnTrackingItem {
   return {
@@ -67,6 +68,7 @@ beforeEach(() => {
   total = null
   scopes = [{ active: null }]
   refusal = ""
+  hold = null
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost")
     const method = init?.method || "GET"
@@ -86,10 +88,10 @@ beforeEach(() => {
       return new Response(JSON.stringify({ error: refusal, confirmable: true }), { status: 409, headers: { "Content-Type": "application/json" } })
     }
     if (method !== "GET") return json({ success: true, ok: true, claimId: 2, created: true, recordIds: [1] })
-    if (url.pathname === "/api/returns/tracking") return json({
+    if (url.pathname === "/api/returns/tracking") return (hold ?? Promise.resolve()).then(() => json({
       records: rows, total: total ?? rows.length, page: 1, limit: 50, refDay: summary.refDay, summary,
       reports: [{ marketplaceId: 1, marketplaceName: "SYN-Myntra VB", reportAt: "2026-11-20T06:00:00Z" }],
-    })
+    }))
     throw new Error(`Unexpected request: ${url.pathname}`)
   }) as typeof fetch
 })
@@ -251,15 +253,25 @@ describe("Return tracking", () => {
       assert.equal(document.activeElement, dialog, "focus moves into the dialog")
       const choice = within(await screen.findByRole("group", { name: "SPF claims for SYN-Myntra VB PPMP SYN-W" }))
       assert.ok(choice.getByText("Not decided"))
+      const loads = () => calls.filter((call) => call.path === "/api/returns/tracking").length
+      const before = loads()
+      let release = (): void => undefined
+      hold = new Promise((resolve) => { release = () => resolve() })
       fireEvent.click(choice.getByRole("button", { name: "Claim" }))
       await waitFor(() => assert.equal(screen.getByRole("button", { name: "Claim" }).getAttribute("aria-pressed"), "true"))
+      // The save reloads the page behind the dialog. Its answer is held, as on a slow PC: the page shows it is loading
+      // while the dialog is still open (CI, 2026-12-12).
+      await waitFor(() => assert.ok(loads() > before))
       assert.deepEqual(JSON.parse(String(calls.find((call) => call.path.endsWith("/policy-scopes") && call.method === "POST")!.body)), { marketplaceId: 1, model: "PPMP", warehouseId: "SYN-W", active: true })
       const done = screen.getByRole("button", { name: "Done" })
       done.focus()
       fireEvent.keyDown(done, { key: "Tab" })
       assert.equal(document.activeElement, choice.getByRole("button", { name: "Claim" }), "Tab stays inside")
       fireEvent.keyDown(dialog, { key: "Escape" })
-      assert.deepEqual([screen.queryByRole("dialog"), document.activeElement], [null, opener], "Escape closes it and focus returns")
+      assert.equal(screen.queryByRole("dialog"), null, "Escape closes it")
+      // Compared as a yes/no: a diff of two DOM nodes runs the test process out of memory.
+      assert.ok(document.activeElement === opener, `focus returns to the opener, not ${document.activeElement?.tagName}`)
+      release()
       cleanup()
       scopes = [{ active: null, model: "" }]
       open()
