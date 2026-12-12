@@ -8,7 +8,7 @@
 import type pg from "pg"
 import { accountCondition, type AccountScope } from "./access.js"
 import type { ClaimStatus } from "./claims-service.js"
-import { formatCount, formatInr, percentOf } from "./format.js"
+import { formatCount, formatInr, percentOf, shownTicketSql } from "./format.js"
 
 const TODAY_IST = "(now() AT TIME ZONE 'Asia/Kolkata')::date"
 const SCAN_DAY_IST = "(rs.scanned_at AT TIME ZONE 'Asia/Kolkata')::date"
@@ -49,7 +49,7 @@ const RETURN_SELECT = `
     c.name AS courier,
     er.return_type,
     rs.issue_label AS issue,
-    ct.ticket_code AS ticket,
+    ${shownTicketSql("ct.ticket_code")} AS ticket,
     rs.status,
     rs.scanned_time_label,
     scanner.name AS scanned_by

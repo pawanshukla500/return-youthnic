@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useState } from "react"
+import { Fragment, useEffect, useRef, useState } from "react"
 import { api, ApiError, downloadFile } from "../api"
 import { DateField } from "../date-field"
 import { Loading, PageError } from "../shell"
@@ -114,6 +114,14 @@ export function ReturnTracking() {
   const [filedOn, setFiledOn] = useState("")
   const [confirmable, setConfirmable] = useState(false)
   const [coverageOpen, setCoverageOpen] = useState(false)
+  const title = useRef<HTMLHeadingElement>(null)
+  const coverageWasOpen = useRef(false)
+  // Deciding the coverage can remove the banner and its button: then focus goes to the page title, not nowhere.
+  useEffect(() => {
+    if (coverageOpen) { coverageWasOpen.current = true; return }
+    if (coverageWasOpen.current && (!document.activeElement || document.activeElement === document.body)) title.current?.focus()
+    coverageWasOpen.current = false
+  }, [coverageOpen])
   const [saving, setSaving] = useState(false)
   const [openRow, setOpenRow] = useState<number | null>(null)
   const [uploadOpen, setUploadOpen] = useState(false)
@@ -249,7 +257,8 @@ export function ReturnTracking() {
   const disabledReason = saving ? "Saving, please wait." : badTicket ? "Enter the 7–8 digit SPF ticket number." : "Enter the day you filed the claim on Myntra."
   const reports = (data?.reports || []).filter((report) => report.reportAt)
   const oldReports = data ? reports.filter((report) => reportIsOld(report.reportAt, data.refDay)) : []
-  const claimBlocked = (!loading && summary?.claimBlocked) || 0
+  // Kept while the page reloads: hiding it would replace its button, and a dialog it opened could not give focus back.
+  const claimBlocked = summary?.claimBlocked || 0
   const countOf = (key: keyof Summary) => loading || !summary ? "—" : String(summary[key] ?? 0)
   const setView = (status: string, receiptState = "") => { setFilters((old) => ({ ...old, status, receiptState })); setPage(1) }
   const extraFilters = [filters.reportMonth, filters.returnType, filters.warehouse, filters.model, filters.receiptState, filters.dateFrom, filters.dateTo].filter(Boolean).length
@@ -258,7 +267,7 @@ export function ReturnTracking() {
     <div className="page-content tracking-page">
       <div className="tracking-header-row">
         <div>
-          <h2>Return tracking</h2>
+          <h2 ref={title} tabIndex={-1}>Return tracking</h2>
           <p className="subtitle">{accountName} · SPF v5.1 · Reference day {summary?.refDay || "—"} (IST)</p>
           {reports.length > 0 && <p className={`subtitle ${oldReports.length ? "tracking-report-old" : ""}`}>
             {reports.map((report) => `${report.marketplaceName} report of ${istDate(report.reportAt!)}`).join(" · ")}
