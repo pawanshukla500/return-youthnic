@@ -1509,6 +1509,11 @@ export async function updateJobProgress(
     } else if (storedStage === "queued" || storedStage === "approved" || storedStage === "manual_intervention_required" || storedStage === "not_eligible") {
       setClauses.push("next_retry_at = NULL")
     }
+    if (refundNotCharged && !awaitingDebit) {
+      // The job list shows failure_reason first: replace the earlier wait's text with why a person now has the claim.
+      params.push(data.manualActionReason)
+      setClauses.push(`last_error = $${params.length}`, `failure_reason = $${params.length}`)
+    }
 
     if (data.screenshotPath) {
       params.push(data.screenshotPath)

@@ -455,6 +455,7 @@ test("db: Amazon's 'refund not yet charged' re-checks the claim 12 h later witho
     assert.equal((await job()).stage, "not_eligible")
     assert.equal((await claimRow(claimId)).status, "manual_action_required")
     assert.match(String((await job()).manual), /still not charged this refund after 30 days/)
+    assert.match(String((await job()).failure_reason), /still not charged this refund after 30 days/, "the job list shows why, not the earlier wait")
   } finally {
     if (before === undefined) delete process.env.CLAIM_AUTOMATION_MARKETPLACES
     else process.env.CLAIM_AUTOMATION_MARKETPLACES = before
