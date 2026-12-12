@@ -9,6 +9,7 @@ import android.content.res.ColorStateList
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.text.InputFilter
 import android.view.LayoutInflater
 import android.view.View
 import android.widget.AdapterView
@@ -32,6 +33,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import shop.youthnic.returnscan.R
 import shop.youthnic.returnscan.ReturnScanApp
+import shop.youthnic.returnscan.claim.AmazonSafeT
 import shop.youthnic.returnscan.claim.ClaimEvidenceUploadWorker
 import shop.youthnic.returnscan.claim.ClaimMarketplaceConfig
 import shop.youthnic.returnscan.claim.DraftFile
@@ -707,7 +709,25 @@ class ClaimCaptureActivity : AppCompatActivity() {
         return out
     }
 
+    private fun amazonDamageCode(): String =
+        AmazonSafeT.DAMAGE_OPTIONS.getOrNull(binding.spinnerAmazonDamage.selectedItemPosition - 1)?.first.orEmpty()
+
+    /** Why this Amazon claim cannot be queued (a damaged or used one: photographed) yet; null when it can, or not Amazon. */
+    private fun amazonSafeTProblem(): String? {
+        if (!ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) return null
+        if (AmazonSafeT.isDamage(selectedIssueCode)) {
+            return AmazonSafeT.damageProblem(amazonDamageCode(), binding.etDamageDetails.text?.toString().orEmpty())
+        }
+        return if (AmazonSafeT.isMissing(selectedIssueCode)) AmazonSafeT.missingProblem(lookupData?.safetMissing) else null
+    }
+
     private fun setupListeners() {
+        // Set once here so Android restores the pick itself when it recreates the screen.
+        binding.spinnerAmazonDamage.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            listOf(AmazonSafeT.DAMAGE_PROMPT) + AmazonSafeT.DAMAGE_OPTIONS.map { it.second }
+        )
         binding.checkFlipkartObd.setOnCheckedChangeListener { _, _ -> updateDescriptionAndTitle(selectedIssueCode) }
         binding.etDamageDetails.addTextChangedListener(object : android.text.TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
@@ -1089,7 +1109,19 @@ class ClaimCaptureActivity : AppCompatActivity() {
             (isMyntra && selectedIssueCode in setOf("missing_items", "shortage_in_return", "empty_box"))
         binding.layoutMissingComponents.visibility = if (showMissing) View.VISIBLE else View.GONE
         binding.checkFlipkartObd.visibility = if (isFlipkart && selectedIssueCode == "wrong_return") View.VISIBLE else View.GONE
-        binding.etDamageDetails.visibility = if ((isFlipkart && selectedIssueCode == "damaged_return") ||
+        val isAmazon = ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)
+        val amazonDamage = isAmazon && AmazonSafeT.isDamage(selectedIssueCode)
+        val amazonMissing = isAmazon && AmazonSafeT.isMissing(selectedIssueCode)
+        binding.spinnerAmazonDamage.visibility = if (amazonDamage) View.VISIBLE else View.GONE
+        binding.tvAmazonMissing.visibility = if (amazonMissing) View.VISIBLE else View.GONE
+        if (amazonMissing) {
+            val missing = lookupData?.safetMissing
+            val problem = AmazonSafeT.missingProblem(missing)
+            binding.tvAmazonMissing.text = AmazonSafeT.missingSummary(missing) + (problem?.let { "\n\n$it" } ?: "")
+        }
+        binding.etDamageDetails.hint = if (amazonDamage) "Observed condition * (e.g. torn seam, stain on the front)" else "Damage details (optional)"
+        binding.etDamageDetails.filters = if (amazonDamage) arrayOf(InputFilter.LengthFilter(AmazonSafeT.CONDITION_LIMIT)) else arrayOf()
+        binding.etDamageDetails.visibility = if ((isFlipkart && selectedIssueCode == "damaged_return") || amazonDamage ||
                 (isMyntra && selectedIssueCode in setOf("damaged_return", "stained_product", "damaged_packaging"))) View.VISIBLE else View.GONE
         if (!showMissing) return
         val container = binding.layoutMissingCheckboxes
@@ -1708,6 +1740,9 @@ class ClaimCaptureActivity : AppCompatActivity() {
             showMessage("Select at least one missing component for the Flipkart claim.")
             return false
         }
+        if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace) && AmazonSafeT.isDamage(selectedIssueCode)) {
+            amazonSafeTProblem()?.let { showMessage(it); return false }
+        }
         // The claim carries the looked-up return's details, so the form must show a return the server found. When it
         // does not (the lookup failed, or the sub order was changed), look it up now and let the operator check it.
         if (ClaimPayload.confirmedLookup(lookupData, subOrder, awb) == null) {
@@ -1804,7 +1839,15 @@ class ClaimCaptureActivity : AppCompatActivity() {
             showMessage("Description must be 2000 characters or fewer (portal limit).")
             return
         }
+        amazonSafeTProblem()?.let {
+            showStep(1)
+            showMessage(it)
+            return
+        }
         val body = ClaimPayload.build(effectiveLookupForDescription(), form, benchScan)
+        if (ClaimMarketplaceConfig.isThreeSection(selectedMarketplace)) {
+            body?.let { AmazonSafeT.putInto(it, selectedIssueCode, amazonDamageCode(), binding.etDamageDetails.text?.toString().orEmpty()) }
+        }
         if (body == null) {
             showStep(1)
             showMessage(
