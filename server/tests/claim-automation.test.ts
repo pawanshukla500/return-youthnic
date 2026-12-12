@@ -296,6 +296,7 @@ test("job progress: a claim the marketplace refused by its own policy is Rejecte
   const claimUpdate = queries.find((q) => q.sql.includes("UPDATE claims"))!
   assert.match(claimUpdate.sql, /status = 'rejected'/)
   assert.match(claimUpdate.sql, /\nRejected: /)
+  // The text starts with "SYN-", so the desktop's lead-in is not stripped here (the database test checks the stripping).
   const note = `${POLICY_REJECTION_REASON}. Ticket ID: NULL. Meesho: ${refusal}`
   assert.deepEqual(claimUpdate.params, [70, note])
   const history = queries.find((q) => q.sql.includes("INSERT INTO claim_status_history"))!

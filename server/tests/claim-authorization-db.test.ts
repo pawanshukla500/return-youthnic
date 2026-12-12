@@ -448,6 +448,8 @@ test("db: start-up finishes the packaging refusals made before this rule, once, 
     assert.deepEqual(await ticketOf(scanId), nullTicket(scanId))
     assert.match(String((await statusHistory(claimId)).at(-1)!.reason), new RegExp(`^${POLICY_REJECTION_REASON}\\. Ticket ID: NULL`))
   }
+  // Meesho's own words follow the reason, without the desktop's "Meesho refused this claim:" lead-in.
+  assert.equal((await statusHistory(earlier.claimId)).at(-1)!.reason, `${POLICY_REJECTION_REASON}. Ticket ID: NULL. Meesho: "${PACKAGING}" My Tickets shows no ticket for sub order SYN-6.`)
   assert.equal((await ticketOf(person.scanId)).ticket_code, `CLM-${person.claimId}`)
   assert.equal((await claimRow(other.claimId)).status, "manual_action_required")
   assert.deepEqual((await rejectRefusedByPolicy(pool)).filter((id) => mine.includes(id)), [], "a second start changes nothing")
