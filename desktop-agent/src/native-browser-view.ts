@@ -1798,9 +1798,11 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
         const targetY = Math.round(center.y)
         const startX = Math.max(0, targetX + Math.round(Math.random() * 240 - 120))
         const startY = Math.max(0, targetY + Math.round(Math.random() * 240 - 120))
-        this.contents.sendInputEvent({ type: "mouseMoved", x: startX, y: startY } as never)
+        // Electron's name is "mouseMove": "mouseMoved" is the DevTools protocol's, and Electron refused it with "Invalid
+        // event object", so every click made while a person had this window in front failed (seen 2026-12-11).
+        this.contents.sendInputEvent({ type: "mouseMove", x: startX, y: startY } as never)
         await this.delay(30 + Math.floor(Math.random() * 51))
-        this.contents.sendInputEvent({ type: "mouseMoved", x: Math.round((startX + targetX) / 2), y: Math.round((startY + targetY) / 2) } as never)
+        this.contents.sendInputEvent({ type: "mouseMove", x: Math.round((startX + targetX) / 2), y: Math.round((startY + targetY) / 2) } as never)
         await this.delay(30 + Math.floor(Math.random() * 51))
         // The moved steps take ~160ms: the element may have left the DOM. Press
         // only at freshly resolved coordinates, else fall back to a DOM click.

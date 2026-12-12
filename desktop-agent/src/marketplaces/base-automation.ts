@@ -17,6 +17,8 @@ export type MarketplaceAutomationResult = {
   manualActionReason?: string
   loginRequired?: boolean
   checkpoint?: string
+  /** The portal page itself would not work (not this claim): the panel waits before its next claim. */
+  portalDown?: boolean
 }
 
 /**
@@ -111,7 +113,8 @@ export abstract class BaseMarketplaceAutomation {
   protected async waitForSelector(selector: string, timeoutMs = 15000): Promise<boolean> {
     const start = Date.now()
     while (Date.now() - start < timeoutMs) {
-      const exists = await this.browser.evaluate<boolean>(`Boolean(document.querySelector(${JSON.stringify(selector)}))`)
+      // A page still loading (a reload) can make the read time out: that is "not there yet", not a crash of the claim.
+      const exists = await this.browser.evaluate<boolean>(`Boolean(document.querySelector(${JSON.stringify(selector)}))`).catch(() => false)
       if (exists) return true
       await new Promise((r) => setTimeout(r, 500))
     }

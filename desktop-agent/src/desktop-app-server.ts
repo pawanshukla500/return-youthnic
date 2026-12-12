@@ -662,7 +662,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
         // A portal hiccup before Submit: the server queues the job again with backoff until its attempts run out.
         const progress = settledJobProgress(result)!
         logger.warn(`Job #${jobHeader.jobId} stopped at ${progress.checkpoint}; it is queued again.`)
-        markPanelResult(panelKey, "failed", progress.logMessage)
+        markPanelResult(panelKey, "failed", progress.logMessage, { portalDown: result.portalDown })
         await client.updateProgress(jobHeader.jobId, progress)
       } else if (result.stage === "not_eligible") {
         logger.warn(`Job #${jobHeader.jobId} is not eligible for a claim${result.checkpoint === "refused_by_policy" ? "; the marketplace's policy is final" : ". Kept for manual review"}; moving to the next job.`)
