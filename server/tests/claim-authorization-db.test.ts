@@ -442,7 +442,13 @@ test("db: start-up finishes the packaging refusals made before this rule, once, 
   await pool.query(`UPDATE claims SET status = 'manual_action_required' WHERE id = $1`, [other.claimId])
 
   const mine = [waiting, earlier, person, other].map((c) => c.claimId)
-  assert.deepEqual((await rejectRefusedByPolicy(pool)).filter((id) => mine.includes(id)).sort(), [waiting.claimId, earlier.claimId].sort())
+  // Two server starts at once change each claim once.
+  const passes = await Promise.all([rejectRefusedByPolicy(pool), rejectRefusedByPolicy(pool)])
+  assert.deepEqual(passes.flat().filter((id) => mine.includes(id)).sort(), [waiting.claimId, earlier.claimId].sort())
+  for (const claimId of [waiting.claimId, earlier.claimId]) {
+    const notes = (await statusHistory(claimId)).filter((h) => String(h.reason).startsWith(POLICY_REJECTION_REASON))
+    assert.equal(notes.length, 1, `one rejection for claim ${claimId}`)
+  }
   for (const { claimId, scanId } of [waiting, earlier]) {
     assert.equal((await claimRow(claimId)).status, "rejected")
     assert.deepEqual(await ticketOf(scanId), nullTicket(scanId))

@@ -422,8 +422,10 @@ const TICKET_MAY_EXIST = /My Tickets lists|did not take effect|Meesho lists \d+ 
 
 /** Whether a reported stop is Meesho's packaging (or RTO packaging) refusal of a claim it took nothing for. */
 export function refusedUnderPolicy(marketplace: string, stage: string, checkpoint: string, reason: string): boolean {
+  // The owner's rule is for Meesho's packaging policy: another marketplace's refusal goes to a person.
+  if (!/meesho/i.test(marketplace)) return false
   if (stage === "not_eligible" && checkpoint === POLICY_REFUSED_CHECKPOINT) return true
-  return /meesho/i.test(marketplace) && ["manual_intervention_required", "not_eligible"].includes(stage) &&
+  return ["manual_intervention_required", "not_eligible"].includes(stage) &&
     FORM_KEPT_OPEN.test(reason.trim()) && MEESHO_POLICY_REFUSAL.test(reason) && !TICKET_MAY_EXIST.test(reason)
 }
 
@@ -522,12 +524,15 @@ export async function rejectRefusedByPolicy(db: pg.Pool): Promise<number[]> {
     try {
       await client.query("BEGIN")
       const now = await client.query(
-        `SELECT j.stage, c.status FROM claim_automation_jobs j JOIN claims c ON c.id = j.claim_id
+        `SELECT j.stage, c.status, COALESCE(NULLIF(j.manual_action_reason, ''), j.failure_reason, '') AS reason
+         FROM claim_automation_jobs j JOIN claims c ON c.id = j.claim_id
          WHERE j.id = $1 AND NOT EXISTS (SELECT 1 FROM claim_automation_jobs n WHERE n.claim_id = j.claim_id AND n.id > j.id)
          FOR UPDATE OF j, c`,
         [row.job_id],
       )
-      if (!now.rows[0] || now.rows[0].status !== row.status || now.rows[0].stage !== row.stage || (await holdsTicket(client, claimId, scanId))) {
+      // Re-read under the lock: another server start may have just finished this claim (its reason is then the owner's).
+      const current = now.rows[0]
+      if (!current || current.status !== row.status || current.stage !== row.stage || String(current.reason) !== reason || (await holdsTicket(client, claimId, scanId))) {
         await client.query("ROLLBACK")
         continue
       }
@@ -1498,7 +1503,8 @@ export async function updateJobProgress(
     )
 
     // Sync claim status with job stage
-    const refusedByPolicy = storedStage === "not_eligible" && data.checkpoint === POLICY_REFUSED_CHECKPOINT
+    const refusedByPolicy = storedStage === "not_eligible" && data.checkpoint === POLICY_REFUSED_CHECKPOINT &&
+      refusedUnderPolicy(String(currentJob.rows[0].marketplace), storedStage, data.checkpoint, rawReason)
     const targetClaimStatus =
       storedStage === "prepared"
         ? "waiting_for_approval"

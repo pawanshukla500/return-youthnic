@@ -268,7 +268,7 @@ describe("Return tracking", () => {
       fireEvent.keyDown(done, { key: "Tab" })
       assert.equal(document.activeElement, choice.getByRole("button", { name: "Claim" }), "Tab stays inside")
       fireEvent.keyDown(dialog, { key: "Escape" })
-      assert.equal(screen.queryByRole("dialog"), null, "Escape closes it")
+      assert.ok(!screen.queryByRole("dialog"), "Escape closes it")
       // Compared as a yes/no: a diff of two DOM nodes runs the test process out of memory.
       assert.ok(document.activeElement === opener, `focus returns to the opener, not ${document.activeElement?.tagName}`)
       release()
@@ -283,6 +283,29 @@ describe("Return tracking", () => {
       open()
       await screen.findByText(/Ask an administrator to set the claim coverage/)
       assert.ok(!screen.queryByRole("button", { name: "Claim coverage" }) && !screen.queryByRole("button", { name: "Set claim coverage" }))
+    } finally {
+      Object.assign(summary, { claimBlocked: undefined })
+    }
+  })
+
+  it("sends focus to the page title when deciding the coverage removes the banner", async () => {
+    Object.assign(summary, { claimBlocked: 2 })
+    rows = []
+    try {
+      open()
+      const opener = await screen.findByRole("button", { name: "Set claim coverage" })
+      opener.focus()
+      fireEvent.click(opener)
+      const dialog = screen.getByRole("dialog", { name: "SPF claim coverage" })
+      const choice = within(await screen.findByRole("group", { name: "SPF claims for SYN-Myntra VB PPMP SYN-W" }))
+      // The decision releases every waiting return: the reload after the save has no banner.
+      Object.assign(summary, { claimBlocked: 0 })
+      fireEvent.click(choice.getByRole("button", { name: "Claim" }))
+      // Yes/no checks only: a failed check on a DOM node prints the whole node and runs the test out of memory.
+      await waitFor(() => assert.ok(!screen.queryByRole("button", { name: "Set claim coverage" }), "the banner is gone"))
+      fireEvent.keyDown(dialog, { key: "Escape" })
+      assert.ok(!screen.queryByRole("dialog"), "Escape closes it")
+      assert.ok(document.activeElement === screen.getByRole("heading", { name: "Return tracking" }), `focus is on the page title, not ${document.activeElement?.tagName}`)
     } finally {
       Object.assign(summary, { claimBlocked: undefined })
     }
