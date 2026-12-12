@@ -505,10 +505,12 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     // submitting lease, where the server reads any failure as "after Submit", so it stops for a person instead.
     // portalDown: Seller Hub's page itself would not work, so the panel waits before its next claim; one bad hour on
     // Flipkart then no longer spends every claim's attempts within minutes (two claims on 2026-12-11).
-    const retryLater = async (checkpoint: string, reason: string, portalDown = false): Promise<MarketplaceAutomationResult> =>
-      action === "submit"
-        ? stop(checkpoint, reason.replace("The claim is tried again shortly.", "Retry this claim."))
-        : { ...(await stop(checkpoint, reason)), stage: "failed", ...(portalDown && { portalDown }) }
+    const retryLater = async (checkpoint: string, reason: string, portalDown = false): Promise<MarketplaceAutomationResult> => ({
+      ...(action === "submit"
+        ? await stop(checkpoint, reason.replace("The claim is tried again shortly.", "Retry this claim."))
+        : { ...(await stop(checkpoint, reason)), stage: "failed" as const }),
+      ...(portalDown && { portalDown }),
+    })
     if (!(await this.closeClaimPanel())) {
       return retryLater("claim_panel_stuck", "A Raise New SPF Claim panel from an earlier claim would not close. The claim is tried again shortly.", true)
     }
@@ -536,8 +538,9 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     const existing = readFlipkartSpfSearch(existingText)
     if (existing.found === "unreadable") {
       // An unreadable SPF page is most often a session that ended: sign in again (or hold for a person) before retrying.
-      const relogin = await completePortalLogin(this.browser, { ...loginInput, waitMs: 8000 })
-      if (!relogin.ok) return loginStop(relogin.message)
+      // A page that will not even answer the login check is a portal that is down too, not a crashed claim.
+      const relogin = await completePortalLogin(this.browser, { ...loginInput, waitMs: 8000 }).catch(() => null)
+      if (relogin && !relogin.ok) return loginStop(relogin.message)
       return retryLater("spf_page_unreadable", "The Flipkart SPF Claims page did not load its status counts. The claim is tried again shortly.", true)
     }
     if (existing.found !== "none") {

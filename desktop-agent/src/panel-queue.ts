@@ -88,8 +88,8 @@ export function markPanelResult(
   const r = runtimeFor(panelKey)
   r.activeJobId = null
   r.lastResultAt = new Date().toISOString()
-  // Only a portal that keeps failing lengthens its wait; anything else it answers ends the streak.
-  r.portalDownStreak = outcome === "failed" && options?.portalDown ? r.portalDownStreak + 1 : outcome === "failed" ? r.portalDownStreak : 0
+  // Only a portal that keeps failing lengthens its wait; anything else it answers (a claim's own failure too) ends the streak.
+  r.portalDownStreak = outcome === "failed" && options?.portalDown ? r.portalDownStreak + 1 : 0
   if (outcome === "completed" || outcome === "not_eligible" || outcome === "claim_manual") {
     r.consecutiveErrors = 0
     r.reloginRequired = false

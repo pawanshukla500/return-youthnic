@@ -85,7 +85,7 @@ const BUCKET_INDEX: Record<string, number> = { SELLER_PENDING: 0, PROCESSING: 1,
 
 function fakeSellerHub(
   tmpDir: string,
-  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean; slowSafety?: boolean; lateKeystroke?: boolean; firstFindEmpty?: boolean; spfMissing?: boolean; spfMissingUntilReload?: boolean; hangAfterReload?: boolean; sessionEnds?: boolean; noIncident?: boolean; panelClaimId?: string; panelItemId?: string } = {},
+  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean; slowSafety?: boolean; lateKeystroke?: boolean; firstFindEmpty?: boolean; spfMissing?: boolean; spfMissingUntilReload?: boolean; hangAfterReload?: boolean; reloginThrows?: boolean; sessionEnds?: boolean; noIncident?: boolean; panelClaimId?: string; panelItemId?: string } = {},
 ) {
   const page = {
     searched: "",
@@ -149,6 +149,8 @@ function fakeSellerHub(
     async connectToPage() {},
     async send() { return {} },
     async navigate(url: string) {
+      // The login check after a reload meets a page that will not load (CDP: the page's context is gone mid-load).
+      if (opts.reloginThrows && page.reloads > 0) throw new Error("Execution context was destroyed.")
       // The SPF page carries its search and status filter in the URL query.
       const query = JSON.parse(decodeURIComponent(String(url).split("?query=")[1] || "%7B%7D"))
       page.searched = query.filter?.search || ""
@@ -159,6 +161,9 @@ function fakeSellerHub(
       // Like the live Seller Hub: a page change leaves an open claim panel (and its form) open.
     },
     async evaluate(script: string) {
+      if (script.includes("location.reload()")) return Boolean(++page.reloads)
+      // A reloaded page that never finishes loading: every page read times out (Electron waits for the load).
+      if (opts.hangAfterReload && page.reloads > 0) throw new Error("Page evaluate timed out after 20s.")
       // sessionEnds: signed in for the first check only, as when the session ends during a claim.
       if (script.includes("isPortalLoggedIn")) return !opts.sessionEnds || page.loginChecks++ === 0
       if (script.includes('input[type="password"]')) return false
@@ -238,9 +243,6 @@ function fakeSellerHub(
         if (script.includes("Describe the specific issue")) return page.form
         return true
       }
-      if (script.includes("location.reload()")) return Boolean(++page.reloads)
-      // A reloaded page that never finishes loading: Electron's page read times out.
-      if (opts.hangAfterReload && page.reloads > 0) throw new Error("Page evaluate timed out after 20s.")
       if (script.includes("window.location.href")) return "https://seller.flipkart.com/index.html#dashboard/payments/spf"
       if (script.includes("document.body")) return text()
       return false
@@ -409,6 +411,7 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     assert.equal(approved.checkpoint, "spf_search_unsettled")
     assert.equal(approved.stage, "manual_intervention_required")
     assert.match(String(approved.manualActionReason), /Retry this claim\.$/)
+    assert.equal(approved.portalDown, true, "the panel still waits before its next claim")
   })
 
   it("re-checks the login when the SPF page is unreadable: signed out waits for a login, signed in tries again later", async () => {
@@ -428,6 +431,14 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
   it("a reloaded SPF page that never finishes loading still ends as a portal that is down, not a crashed claim", async () => {
     const tmpDir = tempDir("SYN-fk-hang-")
     const { browser, page } = fakeSellerHub(tmpDir, { spfMissing: true, hangAfterReload: true })
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
+    assert.deepEqual([result.stage, result.checkpoint, result.portalDown], ["failed", "spf_page_unreadable", true])
+    assert.equal(page.raiseClicks, 0)
+  })
+
+  it("a login check that fails on a page that will not load ends as a portal that is down, not a crashed claim", async () => {
+    const tmpDir = tempDir("SYN-fk-relogin-throws-")
+    const { browser, page } = fakeSellerHub(tmpDir, { spfMissing: true, reloginThrows: true })
     const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("prepare")
     assert.deepEqual([result.stage, result.checkpoint, result.portalDown], ["failed", "spf_page_unreadable", true])
     assert.equal(page.raiseClicks, 0)

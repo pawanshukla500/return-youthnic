@@ -644,10 +644,12 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
             title: `${bundle.marketplace}: manual filing needed for claim #${bundle.claimId}`,
             note: result.manualActionReason || "This claim needs manual review; remaining queue continues.",
           })
+          // A portal page that would not work stops an approved claim for a person; the panel still waits before its next.
           markPanelResult(
             panelKey,
-            "claim_manual",
+            result.portalDown ? "failed" : "claim_manual",
             result.manualActionReason || "Manual filing required for this claim; continuing queue.",
+            { portalDown: result.portalDown },
           )
           await client.updateProgress(jobHeader.jobId, {
             stage: "manual_intervention_required",

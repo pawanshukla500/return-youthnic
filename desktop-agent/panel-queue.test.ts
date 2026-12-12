@@ -146,6 +146,10 @@ describe("panel-wise continuous claim queue", () => {
     down(); waits(120)
     markPanelResult("flipkart", "completed", "Filed")
     down(); waits(30)
+    down(); waits(60)
+    // A claim's own failure means the page answered: the next outage starts again at 30 min.
+    markPanelResult("flipkart", "failed", "SYN claim's own hiccup")
+    down(); waits(30)
   })
 
   it("Rejoin rotation clears a cooldown's error count, so one more failure does not cool it down again", () => {
