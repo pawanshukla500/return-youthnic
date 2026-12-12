@@ -1,6 +1,6 @@
 import type { SupplierBrowserApi } from "./browser-adapter.js"
 import { CYCLE_TIMEOUT, withCycleTimeout } from "./cycle-watchdog.js"
-import { isPortalLoggedIn } from "./portal-login.js"
+import { isPortalLoggedIn, READ_PORTAL_PAGE_SCRIPT } from "./portal-login.js"
 import type { SessionMarker } from "./supplier-session.js"
 
 /**
@@ -46,8 +46,6 @@ export function pickSessionCheckPanel(candidates: readonly SessionCheckCandidate
   return pick?.key ?? null
 }
 
-const READ_SESSION_SCRIPT = `(() => ({ href: String(window.location.href || ""), text: (document.body && document.body.innerText) || "", hasPassword: Boolean(document.querySelector('input[type="password"], input[name="password"]')) }))()`
-
 /**
  * Opens the portal and reads whether it is signed in. True once two readings in a row (2 s apart, same address) are
  * signed in, so a loading shell that a signed-out portal shows before its login redirect is not taken for a session;
@@ -66,9 +64,11 @@ export async function readPortalSession(
   let signedInHref: string | null = null
   do {
     await browser.delay(2000)
-    const page = await browser.evaluate<{ href: string; text: string; hasPassword: boolean } | null>(READ_SESSION_SCRIPT).catch(() => null)
+    const page = await browser
+      .evaluate<{ href: string; text: string; hasPassword: boolean; signedInChrome?: boolean } | null>(READ_PORTAL_PAGE_SCRIPT)
+      .catch(() => null)
     if (!page || !/^https?:/i.test(page.href) || !page.text.trim()) continue
-    if (isPortalLoggedIn(panelName, page.href, page.text, page.hasPassword)) {
+    if (isPortalLoggedIn(panelName, page.href, page.text, page.hasPassword, page.signedInChrome)) {
       if (signedInHref === page.href) return true
       signedInHref = page.href
       continue

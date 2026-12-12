@@ -538,7 +538,7 @@ export async function completePortalLogin(
     return {
       ok: false,
       loginRequired: true,
-      message: `${input.marketplace} did not finish signing in yet. Open the Meesho tab under Browsers and log in once so cookies stay saved.`,
+      message: `${input.marketplace} did not finish signing in yet. Open the ${input.marketplace} tab under Browsers and sign in there once so the cookies stay saved.`,
     }
   }
   if (announcedOtp) {
@@ -560,11 +560,27 @@ export async function completePortalLogin(
 }
 
 /**
+ * Seller Central's signed-in chrome: its navigation bar, or its Log out link (which sits in a closed menu, so it is
+ * never in innerText). Read live 2026-12-12: every signed-in page had both; the signed-out landing and /ap/signin neither.
+ */
+export const AMAZON_SIGNED_IN_CHROME = '#sc-navbar-container, a[href$="/sign-out"]'
+
+/** One page reading for every sign-in check: address, visible text, a password box and Seller Central's signed-in chrome. */
+export const READ_PORTAL_PAGE_SCRIPT = `(() => ({ href: String(window.location.href || ""), text: (document.body && document.body.innerText) || "", hasPassword: Boolean(document.querySelector('input[type="password"], input[name="password"]')), signedInChrome: Boolean(document.querySelector(${JSON.stringify(AMAZON_SIGNED_IN_CHROME)})) }))()`
+
+/**
  * Evaluates whether a marketplace supplier portal is in an authenticated session state.
  * Rejects login pages and visible password fields, while verifying positive markers like
  * panel URL fragments or authenticated dashboard greetings (e.g. "Welcome back", "Pending Orders").
+ * `signedInChrome` is READ_PORTAL_PAGE_SCRIPT's reading of Seller Central's navigation; only Amazon uses it.
  */
-export function isPortalLoggedIn(marketplace: string, url: string, text: string = "", hasPasswordInput: boolean = false): boolean {
+export function isPortalLoggedIn(
+  marketplace: string,
+  url: string,
+  text: string = "",
+  hasPasswordInput: boolean = false,
+  signedInChrome: boolean = false,
+): boolean {
   const lowerUrl = url.toLowerCase()
   if (
     lowerUrl.includes("/login") ||
@@ -614,12 +630,12 @@ export function isPortalLoggedIn(marketplace: string, url: string, text: string 
   }
   // Seller Central signed in stays on sellercentral.amazon.*; a signed-out visit can land on the public sell.amazon.* site,
   // and an expired session can stop on the auth platform's step-up pages (/ap/mfa, /ap/cvf), which have no password box.
-  // The signed-out Seller Central landing is itself a long page with a Sign in button and no password box, so page
-  // length proves nothing there: only the signed-in workspace chrome (Seller Central with its orders/account
-  // navigation) counts. Merely opening the Amazon tab therefore never reads as a sign-in.
+  // The signed-out Seller Central landing is itself a long page with Log in and no password box, so neither page length
+  // nor its words prove anything: only Seller Central's navigation (AMAZON_SIGNED_IN_CHROME) counts. The signed-in
+  // workspace shows no "Manage Orders" or "Sign out" text at all (read live 2026-12-12), so words were never a test.
   if (normMarketplace.includes("amazon")) {
     if (!lowerUrl.includes("sellercentral.amazon.") || lowerUrl.includes("/ap/")) return false
-    return text.includes("Seller Central") && (text.includes("Manage Orders") || text.includes("Sign out") || text.includes("Sign Out"))
+    return signedInChrome
   }
   return text.length > 80
 }
@@ -627,10 +643,9 @@ export function isPortalLoggedIn(marketplace: string, url: string, text: string 
 async function loggedIn(browser: SupplierBrowserApi, marketplace: string): Promise<boolean> {
   return browser.evaluate<boolean>(`
     (() => {
-      const text = document.body ? document.body.innerText : '';
-      const password = Boolean(document.querySelector('input[type="password"], input[name="password"]'));
+      const page = ${READ_PORTAL_PAGE_SCRIPT};
       const fn = ${isPortalLoggedIn.toString()};
-      return fn(${JSON.stringify(marketplace)}, window.location.href, text, password);
+      return fn(${JSON.stringify(marketplace)}, page.href, page.text, page.hasPassword, page.signedInChrome);
     })()
   `)
 }

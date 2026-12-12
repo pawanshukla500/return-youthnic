@@ -14,7 +14,7 @@ import { AgentBackendClient, noteAgentError, setHeartbeatJob } from "./agent-cli
 import { BrowserRunner, findSystemBrowser } from "./browser-runner.js"
 import { getAutomationEngine, isMarketplaceSupported } from "./marketplaces/registry.js"
 import { currentOperator, loginOperator, logoutOperator } from "./operator-session.js"
-import { clearPortalLoginHold, closePortalLoginBrowser, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, requeueMarketplaceJobs, resolvePortalLoginUrl, savedPortalLoginForOperator, savePortalLogin, secretFromAdminApi, testPortalLogin } from "./portal-login.js"
+import { clearPortalLoginHold, closePortalLoginBrowser, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, READ_PORTAL_PAGE_SCRIPT, requeueMarketplaceJobs, resolvePortalLoginUrl, savedPortalLoginForOperator, savePortalLogin, secretFromAdminApi, testPortalLogin } from "./portal-login.js"
 import {
   activeSupplierTabPanelKey,
   attachSupplierViewForBackground,
@@ -227,14 +227,14 @@ export async function checkPanelLoginAndResume(panelKey: string): Promise<{ ok: 
   let triggerRunOnce = false
   let resumedOutcome = false
   try {
-    const readJs = `(() => ({ href: window.location.href || "", text: (document.body && document.body.innerText) || "", hasPassword: Boolean(document.querySelector('input[type="password"], input[name="password"]')) }))()`
+    type PageReading = { href: string; text: string; hasPassword: boolean; signedInChrome?: boolean }
     const snapshot =
-      (held ? await held.browser.evaluate<{ href: string; text: string; hasPassword: boolean }>(readJs).catch(() => null) : null) ||
-      (await evaluateSupplierView<{ href: string; text: string; hasPassword: boolean }>(key, readJs))
+      (held ? await held.browser.evaluate<PageReading>(READ_PORTAL_PAGE_SCRIPT).catch(() => null) : null) ||
+      (await evaluateSupplierView<PageReading>(key, READ_PORTAL_PAGE_SCRIPT))
     if (!snapshot) return { ok: false, loggedIn: false, resumed: false }
 
     const panelName = panelDisplayName(key)
-    const signedIn = isPortalLoggedIn(panelName, snapshot.href, snapshot.text, snapshot.hasPassword)
+    const signedIn = isPortalLoggedIn(panelName, snapshot.href, snapshot.text, snapshot.hasPassword, snapshot.signedInChrome)
     if (!signedIn) return { ok: true, loggedIn: false, resumed: false }
 
     // Myntra VB and EJ share one portal: a view signed in to the other account's login is not this panel's session.

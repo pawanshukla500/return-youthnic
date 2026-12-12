@@ -62,7 +62,7 @@ test("a panel with a live tab is never checked by navigation: the operator may b
   )
 })
 
-type Page = { href: string; text: string; hasPassword: boolean } | null
+type Page = { href: string; text: string; hasPassword: boolean; signedInChrome?: boolean } | null
 
 function fakeBrowser(pages: Page[]): SupplierBrowserApi & { visited: string[] } {
   const visited: string[] = []
@@ -94,7 +94,9 @@ function fakeBrowser(pages: Page[]): SupplierBrowserApi & { visited: string[] } 
   }
 }
 
-const AMAZON_HOME: Page = { href: "https://sellercentral.amazon.in/home", text: "SYN Seller Central home. Manage Orders, Inventory, Payments. Sign out. Orders and returns to manage today for this account.", hasPassword: false }
+// Read live 2026-12-12: "/" signed in lands on /amazonsell/business, with no visible "Manage Orders" or "Sign out";
+// Seller Central's navigation bar and its menu-hidden Log out link are what mark the session.
+const AMAZON_HOME: Page = { href: "https://sellercentral.amazon.in/amazonsell/business?ref=SYN", text: "Menu\nSwitch back to the classic Seller Central menu here.\nMy business\nProducts\nSYN-Store\nIndia", hasPassword: false, signedInChrome: true }
 const AMAZON_SIGNIN: Page = { href: "https://sellercentral.amazon.in/ap/signin?SYN=1", text: "Sign in. Email or mobile phone number. Password.", hasPassword: true }
 const MEESHO_LOGIN: Page = { href: "https://supplier.meesho.com/panel/v3/new/root/login", text: "Login to your supplier panel", hasPassword: false }
 const MEESHO_PANEL: Page = { href: "https://supplier.meesho.com/panel/v3/new/growth/SYN-slug/home", text: "Welcome back SYN", hasPassword: false }
@@ -109,8 +111,11 @@ test("a signed-in portal reads true, even after the login page redirects", async
 test("a portal that stays on its sign-in page reads false", async () => {
   assert.equal(await readPortalSession(fakeBrowser([AMAZON_SIGNIN]), "Amazon", "https://sellercentral.amazon.in/", 30), false)
   // Just opening Seller Central lands on this long public page (Sign in button, no password box): not a session.
-  const amazonLanding: Page = { href: "https://sellercentral.amazon.in/", text: "SYN Sell on Amazon. Seller Central. Sign in. Start selling and reach crores of customers across India today. Register now and grow your business.", hasPassword: false }
+  const amazonLanding: Page = { href: "https://sellercentral.amazon.in/", text: "SYN Save on seller fees. Log in. Start selling and reach customers across India today. Sale events. Tools to scale.", hasPassword: false, signedInChrome: false }
   assert.equal(await readPortalSession(fakeBrowser([amazonLanding]), "Amazon", "https://sellercentral.amazon.in/", 30), false, "the signed-out Seller Central landing is not a session")
+  // Words alone, without Seller Central's navigation, are not a session either.
+  const wordsOnly: Page = { href: "https://sellercentral.amazon.in/home", text: "SYN Seller Central home. Manage Orders, Inventory, Payments. Sign out.", hasPassword: false, signedInChrome: false }
+  assert.equal(await readPortalSession(fakeBrowser([wordsOnly]), "Amazon", "https://sellercentral.amazon.in/", 30), false, "no navigation bar, no session")
   const landing: Page = { href: "https://sell.amazon.in/", text: "SYN Start selling on Amazon today and reach crores of customers across India. Register now and grow.", hasPassword: false }
   assert.equal(await readPortalSession(fakeBrowser([landing]), "Amazon", "https://sellercentral.amazon.in/", 30), false, "the public sell.amazon site is not Seller Central")
 })
