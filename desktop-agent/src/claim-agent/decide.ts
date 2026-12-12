@@ -40,8 +40,9 @@ export type RuleDecision = { action: AgentAction; task: AgentTask | null; ration
 
 export const MAX_APPEAL_DRAFTS = 2
 
+// "Awaiting Seller Response" is Amazon SAFE-T asking the seller for something (it closes the claim if nobody answers).
 const ASKS_FOR_SOMETHING =
-  /action\s+required|proof\s+required|please\s+(provide|share|upload|send|attach)|(upload|share|provide|send|attach)\s+(the\s+|a\s+|an\s+)?(unboxing\s+)?(video|image|photo|picture|invoice|proof|evidence|details)|additional\s+(information|details|evidence)/i
+  /awaiting\s+(?:seller|your)\s+response|action\s+required|proof\s+required|please\s+(provide|share|upload|send|attach)|(upload|share|provide|send|attach)\s+(the\s+|a\s+|an\s+)?(unboxing\s+)?(video|image|photo|picture|invoice|proof|evidence|details)|additional\s+(information|details|evidence)/i
 
 export function decideByRules(ctx: Pick<ClaimContext, "normalizedStatus" | "statusText" | "priorAppeals">): RuleDecision {
   const status = ctx.normalizedStatus

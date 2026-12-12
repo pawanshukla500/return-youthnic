@@ -1,244 +1,493 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
+import path from "node:path"
+import { Window } from "happy-dom"
+import type { JobExecutionBundle } from "./src/agent-client.js"
+import type { SupplierBrowserApi } from "./src/browser-adapter.js"
 import {
-  AMAZON_SAFE_T_ISSUE_LABELS,
-  AMAZON_SAFE_T_LIMITS,
-  AMAZON_DESCRIPTION_SELECTORS,
-  amazonAcceptedFilesScript,
-  amazonDescriptionValueScript,
-  amazonFileInputsScript,
-  amazonFormTextScript,
-  amazonIssueSelectScript,
-  amazonOrderBoundTriggerScript,
-  amazonRequiredFieldsScript,
-  amazonSubmitClickScript,
-  detectAmazonEarlyBlocker,
-  extractAmazonClaimId,
-  isAmazonDescriptionVerified,
-  isAmazonOrderVerified,
-  isFreshAmazonClaimId,
-  resolveAmazonIssueLabel,
-  resolveAmazonUploadField,
+  AMAZON_DESCRIPTION_LIMIT,
+  AMAZON_NOT_DEBITED,
+  AMAZON_SIGN_OFF,
+  AmazonAutomation,
+  amazonClaimText,
+  normalizeSafeTStatus,
+  parseSafeTList,
+  SAFET_LIST_URL,
+  SAFET_WIZARD_URL,
 } from "./src/marketplaces/amazon.js"
 
-describe("Amazon SAFE-T issue reason mapping", () => {
-  it("maps known claim issue codes to SAFE-T categories", () => {
-    assert.equal(resolveAmazonIssueLabel("wrong_return"), "Wrong / Different Item Returned")
-    assert.equal(resolveAmazonIssueLabel("missing_items"), "Missing Item / Empty Package")
-    assert.equal(resolveAmazonIssueLabel("damaged_return"), "Damaged / Defective Return")
-    assert.equal(resolveAmazonIssueLabel("used_product"), "Used / Unsellable Item Returned")
-    assert.equal(resolveAmazonIssueLabel("wrong_barcode_rto"), "Wrong Barcode / LPN Mismatch")
+// Synthetic values. An Amazon order number must keep Amazon's 3-7-7 digit shape, so it is an all-nines/zeros one.
+const ORDER = "999-0000000-0000001"
+const OTHER_ORDER = "999-0000000-0000002"
+const AWB = "SYN-AWB-0001"
+const SKU = "SYN-KURTI-01"
+const TITLE = "SYN Women's Linen Floral Print Kurti With Salwar Set"
+const NEW_ID = "9990000000001-1-1"
+const WRONG = "I received different item/ empty box"
+
+function makeJob(requireApproval: boolean, overrides: Partial<JobExecutionBundle["claim"]> = {}): JobExecutionBundle {
+  return {
+    jobId: 801,
+    claimId: 990,
+    stage: "downloading_media",
+    claimStatus: "ready_for_claim",
+    marketplace: "Amazon",
+    accountName: "Amazon",
+    portalUrl: SAFET_LIST_URL,
+    credentials: { username: "", password: "", authState: {} },
+    automationMode: requireApproval ? "assisted" : "autonomous",
+    requireApprovalBeforeSubmit: requireApproval,
+    claim: {
+      orderNumber: ORDER,
+      subOrderId: "",
+      trackingId: AWB,
+      packetId: "",
+      packetState: "Unknown",
+      marketplaceIssueCode: "wrong_return",
+      sku: SKU,
+      customerName: "SYN Customer",
+      totalPrice: 499,
+      claimReason: "Wrong / Different Item Returned",
+      claimTitle: "SYN wrong item",
+      claimDescription: "SYN description",
+      claimContent: "",
+      remarks: "",
+      returnType: "Customer Return",
+      affectedQuantity: 1,
+      ...overrides,
+    },
+    evidenceFiles: [],
+  }
+}
+
+const PHOTOS = new Map<string, string[]>([
+  ["return_contents", ["/SYN/contents-1.jpg", "/SYN/contents-2.jpg"]],
+  ["return_package_with_shipping_label", ["/SYN/label-1.jpg"]],
+])
+
+type Item = { title: string; eligible?: boolean; note?: string; max?: number }
+type Found = { orderId: string; items: Item[] }
+type Row = { orderId: string; status: string; claimId: string; reason: string }
+type SiteOptions = {
+  list?: Row[]
+  byTracking?: Record<string, Found>
+  byOrder?: Record<string, Found>
+  /** After a search the list shows neither rows nor Amazon's "no results" line (still loading). */
+  listNeverSettles?: boolean
+  photoNeverShows?: boolean
+  signedOut?: boolean
+  /** The SAFE-T Claim ID Amazon lists after Submit; undefined: the list shows nothing new. */
+  newClaimId?: string
+}
+
+/** A stand-in for Seller Central's SAFE-T pages as read live on 2026-12-12: Katal parts with open shadow roots, changed in place. */
+function amazonSite(options: SiteOptions) {
+  const window = new Window({ url: SAFET_LIST_URL })
+  const W = window as unknown as Record<string, any>
+  // The desktop project has no DOM types; happy-dom's document is used loosely here.
+  const doc: any = window.document
+  ;(W.HTMLElement.prototype as { getBoundingClientRect: () => unknown }).getBoundingClientRect = () => ({ x: 0, y: 0, top: 0, left: 0, width: 100, height: 20, right: 100, bottom: 20 })
+  const fire = (el: any, type: string) => el.dispatchEvent(new W.Event(type, { bubbles: true, composed: true }))
+  W.customElements.define("kat-option", class extends W.HTMLElement {})
+  W.customElements.define("kat-alert", class extends W.HTMLElement {})
+  W.customElements.define("kat-link", class extends W.HTMLElement {})
+  W.customElements.define("kat-dropdown", class extends W.HTMLElement {
+    value = ""
+    private list: Array<{ name: string; value: string }> = []
+    constructor() { super(); this.attachShadow({ mode: "open" }) }
+    get options() { return this.list }
+    set options(list: Array<{ name: string; value: string }>) {
+      this.list = list
+      this.shadowRoot.innerHTML = ""
+      for (const option of list) {
+        const el = W.document.createElement("kat-option")
+        el.setAttribute("value", option.value)
+        el.textContent = option.name
+        el.addEventListener("click", () => { this.value = option.value; fire(this, "change") })
+        this.shadowRoot.appendChild(el)
+      }
+    }
+  })
+  W.customElements.define("kat-input", class extends W.HTMLElement {
+    constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<input>" }
+    get value() { return this.shadowRoot.querySelector("input").value }
+  })
+  W.customElements.define("kat-textarea", class extends W.HTMLElement {
+    constructor() { super(); this.attachShadow({ mode: "open" }).innerHTML = "<textarea></textarea>" }
+    get value() { return this.shadowRoot.querySelector("textarea").value }
+  })
+  W.customElements.define("kat-radiobutton", class extends W.HTMLElement {
+    checked = false
+    constructor() { super(); this.addEventListener("click", () => { for (const r of W.document.querySelectorAll("kat-radiobutton")) r.checked = r === this; fire(this, "change") }) }
+  })
+  W.customElements.define("kat-checkbox", class extends W.HTMLElement {
+    checked = false
+    constructor() {
+      super()
+      this.attachShadow({ mode: "open" }).innerHTML = '<div role="checkbox" aria-checked="false"></div>'
+      this.shadowRoot.firstChild.addEventListener("click", () => {
+        if (this.hasAttribute("disabled")) return
+        this.checked = !this.checked
+        // Katal redraws its shadow part on its next update, after the click returns.
+        queueMicrotask(() => this.shadowRoot.firstChild.setAttribute("aria-checked", String(this.checked)))
+        fire(this, "change")
+      })
+    }
+  })
+  W.customElements.define("kat-button", class extends W.HTMLElement {})
+
+  const state = { claims: [...(options.list || [])], found: null as Found | null, submitted: 0, uploads: [] as string[], visited: [] as string[], searches: [] as string[] }
+  const nav = '<div id="sc-navbar-container">Menu SYN-Store India<nav style="display:none"><a href="/sign-out">Log out</a></nav></div>'
+  const button = (label: string, onClick: () => void, disabled = false) => {
+    const b = doc.createElement("kat-button")
+    b.setAttribute("label", label)
+    if (disabled) b.setAttribute("disabled", "true")
+    b.addEventListener("click", () => { if (!b.hasAttribute("disabled")) onClick() })
+    return b
+  }
+  const enable = (label: string, on: boolean) => {
+    const b = doc.querySelector(`kat-button[label="${label}"]`)
+    if (on) b?.removeAttribute("disabled")
+    else b?.setAttribute("disabled", "true")
+  }
+  const rowText = (r: Row) =>
+    `Order ID: ${r.orderId}\tTue, Dec 08, 2026, 01:31 pm\t${r.status}\nProduct:\t${TITLE}\nQuantity:\t1\nClaim Amount:\t₹0.00\nSAFE-T Claim ID:\t${r.claimId}\nWarehouseId:\tSYN\nReason:\t${r.reason}\nSee more\n`
+
+  const showList = () => {
+    doc.body.innerHTML = `${nav}<h1>Manage SAFE-T Claims</h1><select id="date-filter-value-dropdown"><option value="30" selected>Last 30 days</option><option value="90">Last 90 days</option></select><input id="list-claims-search-panel-input" type="search"><span class="a-button"><input type="submit"><span>Search</span></span><div id="results"></div>`
+    const results = doc.getElementById("results")!
+    const show = (query: string) => {
+      const rows = query ? state.claims.filter((r) => r.orderId === query || r.claimId === query) : state.claims
+      results.innerHTML = ""
+      if (query && options.listNeverSettles) return
+      if (!rows.length) results.textContent = "Your search did not find any results."
+      // One block per line: the live list's table gives innerText one line per row of cells, tab-separated.
+      for (const r of rows) {
+        for (const line of rowText(r).split("\n").filter(Boolean)) {
+          const div = doc.createElement("div")
+          div.textContent = line
+          results.appendChild(div)
+        }
+      }
+    }
+    show("")
+    doc.querySelector(".a-button input")!.addEventListener("click", () => {
+      const query = doc.getElementById("list-claims-search-panel-input").value
+      state.searches.push(query)
+      show(query)
+    })
+  }
+
+  const showChannel = () => {
+    doc.body.innerHTML = `${nav}<h1>File a SAFE-T Claim</h1>`
+    const dd = doc.createElement("kat-dropdown") as any
+    dd.className = "ClaimTypeDropdown"
+    doc.body.appendChild(dd)
+    dd.options = [{ name: "Easy Ship/ Self Ship/ Seller Flex", value: "SAFET" }, { name: "Fee related disputes", value: "FEE_RELATED_DISPUTES" }]
+    dd.addEventListener("change", () => enable("Next", dd.value === "SAFET"))
+    doc.body.appendChild(button("Next", showLookup, true))
+  }
+
+  const showLookup = () => {
+    doc.body.innerHTML = `${nav}<h1>File a SAFE-T Claim</h1>`
+    for (const [value, name] of [["orderId", "Order ID"], ["trackingId", "Tracking ID"], ["returnId", "RMA ID"]]) {
+      const r = doc.createElement("kat-radiobutton") as any
+      r.setAttribute("value", value)
+      r.setAttribute("name", name)
+      r.checked = value === "orderId"
+      // The default keeps its checked attribute after another radio is chosen (only the property changes).
+      if (value === "orderId") r.setAttribute("checked", "")
+      doc.body.appendChild(r)
+    }
+    const box = doc.createElement("kat-input")
+    box.setAttribute("placeholder", "Order ID")
+    doc.body.appendChild(box)
+    doc.body.appendChild(button("Check Eligibility", () => {
+      const kind = (Array.from(doc.querySelectorAll("kat-radiobutton")) as any[]).find((r) => r.checked)?.getAttribute("value")
+      const found = (kind === "trackingId" ? options.byTracking : options.byOrder)?.[(box as any).value]
+      // Amazon answers after a moment: until then the page keeps what it showed (an earlier miss's alert included).
+      if (found && doc.querySelector("kat-alert")) {
+        setTimeout(() => { state.found = found; showItems() }, 20)
+        return
+      }
+      if (!found) {
+        const alert = doc.createElement("kat-alert")
+        alert.setAttribute("description", "SYN: no order matches what you entered.")
+        doc.body.appendChild(alert)
+        return
+      }
+      state.found = found
+      showItems()
+    }))
+  }
+
+  const showItems = () => {
+    const found = state.found!
+    doc.body.innerHTML = `${nav}<h1>File a SAFE-T Claim</h1><div>Order ID : <kat-link href="/orders-v3/order/${found.orderId}" label="${found.orderId}"></kat-link></div><p>Select the ASIN and enter quantity for which you want to file a SAFE-T claim</p>`
+    for (const item of found.items) {
+      const row = doc.createElement("div")
+      row.innerHTML = `<kat-checkbox class="QuantityCheckbox"${item.eligible === false ? ' disabled="true"' : ""}></kat-checkbox><div>${item.title}</div>${item.note ? `<div>${item.note}</div>` : ""}<div>Enter Quantity</div><div>Max Allowed : ${item.max ?? 1}</div><kat-input type="number" max="${item.max ?? 1}"${item.eligible === false ? ' disabled="true"' : ""}></kat-input>`
+      ;(row.querySelector("kat-input") as any).shadowRoot.querySelector("input").value = "1"
+      row.querySelector("kat-checkbox")!.addEventListener("change", () => enable("Next", Boolean(doc.querySelector("kat-checkbox"))))
+      doc.body.appendChild(row)
+    }
+    doc.body.appendChild(button("Next", showReason, true))
+  }
+
+  const SUBS: Record<string, Array<{ name: string; value: string }>> = {
+    NOCOT: [{ name: "Different item received", value: "NOCOT-a" }, { name: "Empty box received", value: "NOCOT-b" }],
+    ADMGD: [{ name: "Product heavily damaged", value: "ADMGD-a" }],
+  }
+  const showReason = () => {
+    doc.body.innerHTML = `${nav}<h1>File a SAFE-T Claim</h1><p>File a SAFE-T Claim for B0SYNTEST1</p>`
+    const reason = doc.createElement("kat-dropdown") as any
+    reason.className = "reasonDropdown"
+    reason.setAttribute("placeholder", "Select Claim Reason")
+    const sub = doc.createElement("kat-dropdown") as any
+    sub.setAttribute("placeholder", "Select Claim Sub-Reason")
+    doc.body.append(reason, sub)
+    reason.options = [{ name: "I received damaged/ used item", value: "ADMGD" }, { name: WRONG, value: "NOCOT" }]
+    reason.addEventListener("change", () => { sub.options = SUBS[reason.value] || []; sub.value = ""; enable("Next", false) })
+    sub.addEventListener("change", () => enable("Next", Boolean(reason.value && sub.value)))
+    doc.body.appendChild(button("Next", showPhotos, true))
+  }
+
+  const showPhotos = () => {
+    doc.body.innerHTML = `${nav}<h1>File a SAFE-T Claim</h1><div><p>Photographs of product, shipping label, serial number (for electronics) *</p><a href="#"><img alt="Sample" src="sample.png"></a><div class="ImageUploadView"><input type="file"><div class="thumbs"></div></div></div>`
+    doc.body.appendChild(button("Next", showSummary, true))
+  }
+
+  const showSummary = () => {
+    const found = state.found!
+    doc.body.innerHTML = `${nav}<h1>File a SAFE-T Claim</h1><div>Order ID : <kat-link href="/orders-v3/order/${found.orderId}" label="${found.orderId}"></kat-link></div><p>Additional information</p><kat-textarea></kat-textarea><div><kat-checkbox class="declaration"></kat-checkbox><span>I confirm that the above mentioned details are true and that any mis-statement may lead to suspension of my selling privileges</span></div>`
+    doc.querySelector("kat-checkbox.declaration")!.addEventListener("change", () => enable("Submit SAFE-T Claim", true))
+    doc.body.appendChild(button("Submit SAFE-T Claim", () => {
+      state.submitted++
+      if (options.newClaimId) state.claims.push({ orderId: found.orderId, status: "Under Investigation", claimId: options.newClaimId, reason: WRONG })
+      doc.body.innerHTML = `${nav}<p>Your SAFE-T claim has been submitted.</p>`
+    }, true))
+  }
+
+  const browser = {
+    profileDirectory: "SYN-profile",
+    connectToPage: async () => undefined,
+    send: async () => undefined,
+    navigate: async (url: string) => {
+      state.visited.push(new URL(url).pathname)
+      W.happyDOM.setURL(url)
+      if (options.signedOut) doc.body.innerHTML = "<a href='/ap/signin'>Log in</a> Start selling"
+      else if (url.startsWith(SAFET_WIZARD_URL)) showChannel()
+      else showList()
+    },
+    evaluate: async <T,>(script: string) => W.eval(script) as T,
+    captureScreenshot: async (output: string) => output,
+    detectCaptchaOrOtp: async () => ({ challengeDetected: false }),
+    // One timer tick per wait, so the page's own delayed answers can arrive between reads.
+    delay: () => new Promise<void>((resolve) => setTimeout(resolve, 0)),
+    humanType: async () => { throw new Error("the SAFE-T filer types through page scripts") },
+    humanClick: async () => { throw new Error("the SAFE-T filer clicks through page scripts") },
+    clickByTextIncludes: async () => false,
+    clickByExactText: async () => false,
+    clickVisibleLabel: async () => false,
+    clickLabelInDom: async () => ({ clicked: false, href: "" }),
+    uploadViaChooser: async () => false,
+    setFileInputFiles: async (selector: string, files: string[]) => {
+      const input = doc.querySelector(selector)
+      if (!input || files.length !== 1) return false
+      state.uploads.push(path.basename(files[0]))
+      if (!options.photoNeverShows) {
+        const img = doc.createElement("img")
+        img.setAttribute("src", `blob:${files[0]}`)
+        doc.querySelector(".thumbs")!.appendChild(img)
+        enable("Next", true)
+      }
+      return true
+    },
+    close: async () => undefined,
+  } as unknown as SupplierBrowserApi
+  return { browser, state, doc }
+}
+
+function filer(site: ReturnType<typeof amazonSite>, job: JobExecutionBundle, recorded: (checkpoint: string) => boolean = () => true) {
+  const checkpoints: string[] = []
+  const automation = new AmazonAutomation(site.browser, job, PHOTOS, "/SYN-work")
+  automation.setProgressReporter(async (checkpoint) => {
+    checkpoints.push(checkpoint)
+    if (!recorded(checkpoint)) throw new Error("SYN: server did not record it")
+  })
+  return { automation, checkpoints }
+}
+
+const ELIGIBLE: Found = { orderId: ORDER, items: [{ title: TITLE, max: 1 }] }
+
+describe("Amazon SAFE-T filer on the live wizard's shape", () => {
+  it("files a wrong-item claim: Tracking ID lookup, the item, reasons, each photo, the text, then reads the SAFE-T Claim ID", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID })
+    const { automation, checkpoints } = filer(site, makeJob(false))
+    const result = await automation.execute("prepare")
+    assert.equal(result.stage, "completed", result.manualActionReason)
+    assert.equal(result.marketplaceClaimId, NEW_ID)
+    assert.equal(site.state.submitted, 1)
+    assert.deepEqual(site.state.uploads, ["contents-1.jpg", "contents-2.jpg", "label-1.jpg"], "every photo, one at a time, contents first")
+    assert.ok(checkpoints.indexOf("submitting_clicked") > checkpoints.indexOf("details_filled"), "the submit step is recorded after filling")
+    assert.equal(checkpoints.at(-1), "ticket_extracted")
+    assert.deepEqual(site.state.searches, [ORDER, ORDER], "the list is searched before filing and after Submit")
   })
 
-  it("returns null for unknown or empty issue codes to pause for manual review", () => {
-    assert.equal(resolveAmazonIssueLabel("unknown_code"), null)
-    assert.equal(resolveAmazonIssueLabel(""), null)
-    assert.equal(resolveAmazonIssueLabel("  "), null)
+  it("an account that needs approval stops on the summary: everything filled, the declaration not ticked, nothing submitted", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE } })
+    const { automation } = filer(site, makeJob(true))
+    const result = await automation.execute("prepare")
+    assert.equal(result.stage, "prepared")
+    assert.equal(site.state.submitted, 0)
+    const area = site.doc.querySelector("kat-textarea") as any
+    assert.equal(area.value, amazonClaimText({ orderId: ORDER, sku: SKU, awb: AWB, shippedItem: TITLE }))
+    assert.equal((site.doc.querySelector("kat-checkbox.declaration") as any).checked, false)
   })
 
-  it("covers exactly the five app-mapped codes", () => {
-    assert.deepEqual(Object.keys(AMAZON_SAFE_T_ISSUE_LABELS).sort(), [
-      "damaged_return",
-      "missing_items",
-      "used_product",
-      "wrong_barcode_rto",
-      "wrong_return",
+  // The list shows no AWB, so a listed claim cannot be tied to this return: another return of the same order, or the
+  // denied claim a Reclaim follows, would otherwise be recorded as this one.
+  for (const [what, row] of [
+    ["a claim with this claim's reason", { orderId: ORDER, status: "Granted", claimId: "9990000000002-1-1", reason: WRONG }],
+    ["a denied claim (a Reclaim)", { orderId: ORDER, status: "Denied", claimId: "9990000000003-1-1", reason: WRONG }],
+    ["a claim with another reason", { orderId: ORDER, status: "Granted", claimId: "9990000000004-1-1", reason: "Not received in original condition" }],
+  ] as const) {
+    it(`${what} already listed for the order stops for a person: never taken as this one, never filed again`, async () => {
+      const site = amazonSite({ list: [row], byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID })
+      const result = await filer(site, makeJob(false)).automation.execute("prepare")
+      assert.equal(result.stage, "manual_intervention_required")
+      assert.equal(result.checkpoint, "safet_claims_existing")
+      assert.equal(result.marketplaceClaimId, undefined)
+      assert.match(String(result.manualActionReason), new RegExp(row.claimId))
+      assert.equal(site.state.submitted, 0)
+      assert.ok(!site.state.visited.includes("/safet-claims/create-v2"), "the wizard is never opened")
+    })
+  }
+
+  it("a list still loading is never read as 'no claim yet': nothing is filed", async () => {
+    const site = amazonSite({ listNeverSettles: true, byTracking: { [AWB]: ELIGIBLE } })
+    const result = await filer(site, makeJob(false)).automation.execute("prepare")
+    assert.equal(result.stage, "failed")
+    assert.equal(result.checkpoint, "safet_list_unreadable")
+    assert.ok(!site.state.visited.includes("/safet-claims/create-v2"))
+  })
+
+  for (const note of ["Seller needs to be debited to be eligible to file SAFE-T claim", "Order is not eligible for SAFE-T claim since your account has not yet been charged a refund for this item"]) {
+    it(`Amazon not having charged the refund yet is a wait, not a refusal ("${note.slice(0, 30)}…")`, async () => {
+      const site = amazonSite({ byTracking: { [AWB]: { orderId: ORDER, items: [{ title: TITLE, eligible: false, note }] } } })
+      const result = await filer(site, makeJob(false)).automation.execute("prepare")
+      assert.equal(result.stage, "not_eligible")
+      assert.equal(result.checkpoint, "awaiting_refund_debit")
+      assert.equal(site.state.submitted, 0)
+    })
+  }
+
+  it("an AWB that opens another order stops for a person; nothing is filed", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: { orderId: OTHER_ORDER, items: [{ title: TITLE }] } } })
+    const result = await filer(site, makeJob(false)).automation.execute("prepare")
+    assert.equal(result.checkpoint, "order_mismatch")
+    assert.equal(site.state.submitted, 0)
+  })
+
+  it("when Amazon finds nothing for the AWB, the Order ID is tried once", async () => {
+    const site = amazonSite({ byOrder: { [ORDER]: ELIGIBLE }, newClaimId: NEW_ID })
+    const result = await filer(site, makeJob(false)).automation.execute("prepare")
+    assert.equal(result.stage, "completed", result.manualActionReason)
+    assert.equal(result.marketplaceClaimId, NEW_ID)
+  })
+
+  it("an order with two items waits for a person to pick the item", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: { orderId: ORDER, items: [{ title: TITLE }, { title: `${TITLE} SYN second` }] } } })
+    const result = await filer(site, makeJob(false)).automation.execute("prepare")
+    assert.equal(result.checkpoint, "item_ambiguous")
+    assert.equal(site.state.submitted, 0)
+  })
+
+  it("a damaged, used or missing-part claim is not filed until its SAFE-T sub-reason is recorded", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE } })
+    const result = await filer(site, makeJob(false, { marketplaceIssueCode: "damaged_return" })).automation.execute("prepare")
+    assert.equal(result.checkpoint, "reason_unmapped")
+    assert.deepEqual(site.state.visited, [], "no page is opened")
+  })
+
+  it("a photo that never shows stops the claim before Submit", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE }, photoNeverShows: true })
+    const result = await filer(site, makeJob(false)).automation.execute("prepare")
+    assert.equal(result.checkpoint, "photo_not_shown")
+    assert.equal(site.state.submitted, 0)
+  })
+
+  it("Submit is never pressed when the server did not record the submit step", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID })
+    const result = await filer(site, makeJob(false), (checkpoint) => checkpoint !== "submitting_clicked").automation.execute("prepare")
+    assert.equal(result.checkpoint, "submit_not_recorded")
+    assert.equal(site.state.submitted, 0)
+  })
+
+  it("an approved run does not press Submit either when the server refuses the submit step (the claim was resolved by hand)", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID })
+    const result = await filer(site, makeJob(true), (checkpoint) => checkpoint !== "submitting_clicked").automation.execute("submit")
+    assert.equal(result.checkpoint, "submit_not_recorded")
+    assert.equal(site.state.submitted, 0)
+  })
+
+  it("an approved run fills the claim again, ticks the declaration and submits", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID })
+    const result = await filer(site, makeJob(true)).automation.execute("submit")
+    assert.equal(result.stage, "completed", result.manualActionReason)
+    assert.equal(result.marketplaceClaimId, NEW_ID)
+    assert.equal(site.state.submitted, 1)
+  })
+
+  it("a submitted claim that the list does not show yet goes to a person, who records it", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE } })
+    const result = await filer(site, makeJob(false)).automation.execute("prepare")
+    assert.equal(site.state.submitted, 1)
+    assert.equal(result.stage, "manual_intervention_required")
+    assert.equal(result.checkpoint, "ticket_id_missing")
+  })
+
+  it("a signed-out Seller Central asks a person to sign in", async () => {
+    const site = amazonSite({ signedOut: true })
+    const result = await filer(site, makeJob(false)).automation.execute("prepare")
+    assert.equal(result.loginRequired, true)
+    assert.equal(result.checkpoint, "login_required")
+  })
+
+  it("reads a filed claim's state from Manage SAFE-T Claims by its SAFE-T Claim ID", async () => {
+    const site = amazonSite({ list: [{ orderId: ORDER, status: "Granted", claimId: NEW_ID, reason: WRONG }] })
+    const status = await filer(site, makeJob(false)).automation.checkClaimStatus(NEW_ID)
+    assert.deepEqual(status, { supported: true, statusText: "Granted", normalizedStatus: "approved", note: `Order ${ORDER}, ${WRONG}` })
+    const missing = await filer(amazonSite({}), makeJob(false)).automation.checkClaimStatus(NEW_ID)
+    assert.equal(missing.supported && missing.statusText, "")
+  })
+})
+
+describe("Amazon SAFE-T helpers", () => {
+  it("writes the wrong-item text from verified facts, within 1,000 characters, signed by the team", () => {
+    const text = amazonClaimText({ orderId: ORDER, sku: SKU, awb: AWB, shippedItem: TITLE })
+    assert.equal(
+      text,
+      `The return for Amazon order ${ORDER} (SKU ${SKU}, AWB ${AWB}) contained a different item from the one shipped. The item shipped was ${TITLE}. The attached photos show the returned contents and the shipping label.\n${AMAZON_SIGN_OFF}`,
+    )
+    assert.ok(!amazonClaimText({ orderId: ORDER, sku: SKU, awb: "", shippedItem: TITLE }).includes("AWB"), "no AWB phrase without an AWB")
+    const long = amazonClaimText({ orderId: ORDER, sku: SKU, awb: AWB, shippedItem: "SYN ".repeat(400) })
+    assert.ok(long.length <= AMAZON_DESCRIPTION_LIMIT, `${long.length} characters`)
+    assert.ok(long.endsWith(AMAZON_SIGN_OFF))
+  })
+
+  it("reads claims from the list's text", () => {
+    const text = `Order ID: ${ORDER}\tTue, Dec 08, 2026, 01:31 pm\tGranted\nProduct:\t${TITLE}\nQuantity:\t1\nSAFE-T Claim ID:\t${NEW_ID}\nReason:\tNot received in original condition\nSee more\nOrder ID: ${OTHER_ORDER}\tTue, Dec 08, 2026, 01:27 pm\tAwaiting Seller Response\nProduct:\tSYN other\nQuantity:\t2\nSAFE-T Claim ID:\t9990000000004-1-1\nReason:\t${WRONG}\n`
+    assert.deepEqual(parseSafeTList(text), [
+      { orderId: ORDER, status: "Granted", claimId: NEW_ID, reason: "Not received in original condition" },
+      { orderId: OTHER_ORDER, status: "Awaiting Seller Response", claimId: "9990000000004-1-1", reason: WRONG },
     ])
   })
-})
 
-describe("Amazon SAFE-T upload field mapping", () => {
-  it("respects the 2/2/1 portal limits", () => {
-    assert.deepEqual(AMAZON_SAFE_T_LIMITS, {
-      return_contents: 2,
-      return_package_with_shipping_label: 2,
-      item_serial_number: 1,
-    })
-  })
-
-  it("maps portal field names to the three categories", () => {
-    assert.equal(resolveAmazonUploadField("photograph of the contents of the return"), "return_contents")
-    assert.equal(
-      resolveAmazonUploadField("photograph of the returned package with the shipping label affixed"),
-      "return_package_with_shipping_label",
-    )
-    assert.equal(resolveAmazonUploadField("serial number of the item"), "item_serial_number")
-  })
-
-  it("prefers the package category over contents when both words appear", () => {
-    assert.equal(
-      resolveAmazonUploadField("return package with shipping label + contents note"),
-      "return_package_with_shipping_label",
-    )
-    assert.equal(resolveAmazonUploadField("item serial"), "item_serial_number")
-  })
-
-  it("returns null for ambiguous label/package wording without shipping context", () => {
-    assert.equal(resolveAmazonUploadField("product-label-upload"), null)
-    assert.equal(resolveAmazonUploadField("label-upload"), null)
-    assert.equal(resolveAmazonUploadField("package-photo"), null)
-    assert.equal(resolveAmazonUploadField("waybill-image"), null)
-  })
-
-  it("returns null for unrecognized inputs so wrong evidence is never filed", () => {
-    assert.equal(resolveAmazonUploadField(""), null)
-    assert.equal(resolveAmazonUploadField("invoice-pdf-upload"), null)
-    assert.equal(resolveAmazonUploadField("gst-invoice"), null)
-    assert.equal(resolveAmazonUploadField("evidence-upload-2"), null, "generic evidence terms must not guess contents")
-    assert.equal(resolveAmazonUploadField("product-photo-1"), null, "generic photo terms must not guess contents")
-  })
-})
-
-describe("Amazon SAFE-T early blocker detection", () => {
-  it("flags returns that are not eligible or already claimed", () => {
-    assert.ok(detectAmazonEarlyBlocker("This return is not eligible for SAFE-T reimbursement"))
-    assert.ok(detectAmazonEarlyBlocker("A SAFE-T claim was already raised for this order"))
-    assert.ok(detectAmazonEarlyBlocker("Return not delivered yet"))
-  })
-
-  it("returns null for ordinary portal text", () => {
-    assert.equal(detectAmazonEarlyBlocker("Order 402-1234567-8901234 delivered on 2026-11-20"), null)
-    assert.equal(detectAmazonEarlyBlocker(""), null)
-  })
-})
-
-describe("Amazon SAFE-T Claim ID extraction", () => {
-  const orderNumber = "4021234567890"
-
-  it("extracts labelled claim and case IDs", () => {
-    assert.equal(
-      extractAmazonClaimId("https://sellercentral.amazon.in", "Your SAFE-T claim has been submitted. Claim ID: AMZN-44556677. We will investigate.", orderNumber),
-      "AMZN-44556677",
-    )
-    assert.equal(
-      extractAmazonClaimId("https://sellercentral.amazon.in", "Case ID: 88221100 created for order 4021234567890.", orderNumber),
-      "88221100",
-    )
-  })
-
-  it("ignores the order number itself when looking for digit runs", () => {
-    const text = `Order ${orderNumber} SAFE-T claim submitted. Claim ID: 77001122.`
-    assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in", text, orderNumber), "77001122")
-  })
-
-  it("extracts a labelled ID from the confirmation URL", () => {
-    assert.equal(
-      extractAmazonClaimId("https://sellercentral.amazon.in/case/claim-id:AMZN-99881122/confirmation", "Claim submitted.", orderNumber),
-      "AMZN-99881122",
-    )
-    assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in/cases/12345", "Submitted.", orderNumber), null)
-  })
-
-  it("returns null when no labelled ID is present", () => {
-    assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in", "Claim submitted successfully.", orderNumber), null)
-    assert.equal(extractAmazonClaimId("https://sellercentral.amazon.in", "", orderNumber), null)
-  })
-})
-
-describe("Amazon SAFE-T Claim ID freshness", () => {
-  it("accepts an ID present in neither pre-submit text nor URL", () => {
-    assert.equal(isFreshAmazonClaimId("AMZN-44556677", "SAFE-T form", "https://sellercentral.amazon.in/form"), true)
-  })
-
-  it("rejects an ID already in the pre-submit page text (stale case ID)", () => {
-    assert.equal(isFreshAmazonClaimId("AMZN-44556677", "Existing case AMZN-44556677", "https://sellercentral.amazon.in/form"), false)
-  })
-
-  it("rejects an ID already in the pre-submit URL even when absent from page text", () => {
-    assert.equal(isFreshAmazonClaimId("AMZN-44556677", "SAFE-T form", "https://sellercentral.amazon.in/case/AMZN-44556677"), false)
-  })
-
-  it("returns false for a missing candidate", () => {
-    assert.equal(isFreshAmazonClaimId(null, "SAFE-T form", "https://sellercentral.amazon.in/form"), false)
-  })
-})
-
-describe("Amazon SAFE-T order verification", () => {
-  it("verifies a page naming the job order", () => {
-    assert.equal(isAmazonOrderVerified("Order 403-7281901-3315502 Shipped", "403-7281901-3315502"), true)
-  })
-
-  it("fails for a different order, empty page, or empty order number", () => {
-    assert.equal(isAmazonOrderVerified("Order 403-9999999-1111111 Shipped", "403-7281901-3315502"), false)
-    assert.equal(isAmazonOrderVerified("", "403-7281901-3315502"), false)
-    assert.equal(isAmazonOrderVerified("Order 403-7281901-3315502", ""), false)
-    assert.equal(isAmazonOrderVerified("Order 403-7281901-3315502", "   "), false)
-  })
-
-  it("binds the SAFE-T trigger to its closest row naming the order", () => {
-    const script = amazonOrderBoundTriggerScript("403-7281901-3315502")
-    assert.ok(script.includes("403-7281901-3315502"))
-    assert.ok(script.includes("safe-t"))
-    assert.ok(script.includes("closest"))
-    assert.ok(!script.includes("parentElement"), "no generic ancestor walk that tbody/table could satisfy")
-  })
-
-  it("scopes the form order check to the opened form/dialog", () => {
-    const script = amazonFormTextScript()
-    assert.ok(script.includes('[role="dialog"]'))
-    assert.ok(script.includes("form"))
-  })
-
-  it("keeps the generic textarea as the last description candidate", () => {
-    assert.equal(AMAZON_DESCRIPTION_SELECTORS[AMAZON_DESCRIPTION_SELECTORS.length - 1], "textarea")
-    assert.ok(AMAZON_DESCRIPTION_SELECTORS[0].includes("description"))
-  })
-
-  it("probes visible fields inside the form for the description", () => {
-    const script = amazonDescriptionValueScript("textarea")
-    assert.ok(script.includes('[role="dialog"]'))
-    assert.ok(script.includes("return null"))
-  })
-
-  it("scopes the submit click to the order-verified form", () => {
-    const script = amazonSubmitClickScript("403-7281901-3315502")
-    assert.ok(script.includes("403-7281901-3315502"))
-    assert.ok(script.includes("scope.querySelectorAll"))
-  })
-
-  it("lists empty required controls including radios and checkboxes before submit", () => {
-    const script = amazonRequiredFieldsScript()
-    assert.ok(script.includes("aria-required"))
-    assert.ok(script.includes("radio"))
-    assert.ok(script.includes("checkbox"))
-    assert.ok(script.includes("file"))
-  })
-
-  it("re-verifies the order when the submit scope falls back to the document", () => {
-    const script = amazonSubmitClickScript("403-7281901-3315502")
-    assert.ok(script.includes("document.body"))
-  })
-
-  it("enumerates upload inputs only inside the verified form with stable slots", () => {
-    const script = amazonFileInputsScript()
-    assert.ok(script.includes('[role="dialog"]'))
-    assert.ok(script.includes("scope.querySelectorAll"))
-    assert.ok(script.includes("data-amazon-slot"))
-  })
-
-  it("selects the issue inside the verified form only", () => {
-    const script = amazonIssueSelectScript("Wrong / Different Item Returned")
-    assert.ok(script.includes('[role="dialog"]'))
-    assert.ok(script.includes("scope.querySelectorAll"))
-    assert.ok(script.includes("sel.value === matches[0].value"))
-  })
-
-  it("checks how many files an upload input actually holds", () => {
-    const script = amazonAcceptedFilesScript("input[type=file]")
-    assert.ok(script.includes("files"))
-  })
-})
-
-describe("Amazon SAFE-T description verification", () => {
-  it("accepts a field holding the intended text", () => {
-    assert.equal(isAmazonDescriptionVerified("Team, Order ID: 403-7281901-3315502", "Team, Order ID: 403-7281901-3315502"), true)
-    assert.equal(isAmazonDescriptionVerified(" prefix Team, Order ID: 403-7281901-3315502 suffix", "Team, Order ID: 403-7281901-3315502"), true)
-  })
-
-  it("fails for blank fields or mismatched text (unrelated textarea)", () => {
-    assert.equal(isAmazonDescriptionVerified("", "Team, Order ID: 1"), false)
-    assert.equal(isAmazonDescriptionVerified("   ", "Team, Order ID: 1"), false)
-    assert.equal(isAmazonDescriptionVerified("Type a search term", "Team, Order ID: 1"), false)
-    assert.equal(isAmazonDescriptionVerified("Team, Order ID: 1", ""), false)
+  it("maps SAFE-T's claim states and its two not-charged-yet wordings", () => {
+    assert.deepEqual(["Granted", "Denied", "Under Investigation", "Awaiting Seller Response", "SYN"].map(normalizeSafeTStatus), ["approved", "rejected", "under_review", "under_review", ""])
+    assert.ok(AMAZON_NOT_DEBITED.test("Seller needs to be debited to be eligible to file SAFE-T claim"))
+    assert.ok(AMAZON_NOT_DEBITED.test("Order is not eligible for SAFE-T claim since your account has not yet been charged a refund for this"))
+    assert.ok(!AMAZON_NOT_DEBITED.test("Order is not eligible for SAFE-T claim: claim window closed"))
   })
 })
