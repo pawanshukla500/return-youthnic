@@ -10,6 +10,9 @@ import {
   AMAZON_SIGN_OFF,
   AmazonAutomation,
   amazonClaimText,
+  amazonDamageText,
+  amazonMissingText,
+  amazonSubReason,
   normalizeSafeTStatus,
   parseSafeTList,
   SAFET_LIST_URL,
@@ -136,7 +139,7 @@ function amazonSite(options: SiteOptions) {
   })
   W.customElements.define("kat-button", class extends W.HTMLElement {})
 
-  const state = { claims: [...(options.list || [])], found: null as Found | null, submitted: 0, uploads: [] as string[], visited: [] as string[], searches: [] as string[] }
+  const state = { claims: [...(options.list || [])], found: null as Found | null, submitted: 0, uploads: [] as string[], visited: [] as string[], searches: [] as string[], picked: [] as string[] }
   const nav = '<div id="sc-navbar-container">Menu SYN-Store India<nav style="display:none"><a href="/sign-out">Log out</a></nav></div>'
   const button = (label: string, onClick: () => void, disabled = false) => {
     const b = doc.createElement("kat-button")
@@ -234,9 +237,11 @@ function amazonSite(options: SiteOptions) {
     doc.body.appendChild(button("Next", showReason, true))
   }
 
+  // Every sub-reason SAFE-T offered live on 2026-12-12 under these three reasons.
   const SUBS: Record<string, Array<{ name: string; value: string }>> = {
     NOCOT: [{ name: "Different item received", value: "NOCOT-a" }, { name: "Empty box received", value: "NOCOT-b" }],
-    ADMGD: [{ name: "Product heavily damaged", value: "ADMGD-a" }],
+    ADMGD: ["a", "b", "c", "d", "e", "f"].map((x) => ({ name: `SYN damage ${x}`, value: `ADMGD-${x}` })),
+    MSNG: ["a", "b", "c"].map((x) => ({ name: `SYN missing ${x}`, value: `MSNG-${x}` })),
   }
   const showReason = () => {
     doc.body.innerHTML = `${nav}<h1>File a SAFE-T Claim</h1><p>File a SAFE-T Claim for B0SYNTEST1</p>`
@@ -246,10 +251,10 @@ function amazonSite(options: SiteOptions) {
     const sub = doc.createElement("kat-dropdown") as any
     sub.setAttribute("placeholder", "Select Claim Sub-Reason")
     doc.body.append(reason, sub)
-    reason.options = [{ name: "I received damaged/ used item", value: "ADMGD" }, { name: WRONG, value: "NOCOT" }]
+    reason.options = [{ name: "I received damaged/ used item", value: "ADMGD" }, { name: WRONG, value: "NOCOT" }, { name: "I received item with missing parts/ accessories or incorrect quantity", value: "MSNG" }]
     reason.addEventListener("change", () => { sub.options = SUBS[reason.value] || []; sub.value = ""; enable("Next", false) })
     sub.addEventListener("change", () => enable("Next", Boolean(reason.value && sub.value)))
-    doc.body.appendChild(button("Next", showPhotos, true))
+    doc.body.appendChild(button("Next", () => { state.picked = [reason.value, sub.value]; showPhotos() }, true))
   }
 
   const showPhotos = () => {
@@ -319,6 +324,14 @@ function filer(site: ReturnType<typeof amazonSite>, job: JobExecutionBundle, rec
 }
 
 const ELIGIBLE: Found = { orderId: ORDER, items: [{ title: TITLE, max: 1 }] }
+const DAMAGE = { subReason: "ADMGD-b", observedCondition: "SYN scratch across the front panel.", missingParts: [], amount: "", amountBasis: "" }
+const MISSING = {
+  subReason: "MSNG-a",
+  observedCondition: "",
+  missingParts: [{ part: "SYN-Dupatta", quantity: 1, amount: "350.00" }, { part: "SYN-Bottom", quantity: 2, amount: "200.50" }],
+  amount: "550.50",
+  amountBasis: "the price per part set for these components",
+}
 
 describe("Amazon SAFE-T filer on the live wizard's shape", () => {
   it("files a wrong-item claim: Tracking ID lookup, the item, reasons, each photo, the text, then reads the SAFE-T Claim ID", async () => {
@@ -403,11 +416,62 @@ describe("Amazon SAFE-T filer on the live wizard's shape", () => {
     assert.equal(site.state.submitted, 0)
   })
 
-  it("a damaged, used or missing-part claim is not filed until its SAFE-T sub-reason is recorded", async () => {
+  for (const [what, claim] of [
+    ["a damaged return with no damage option", { marketplaceIssueCode: "damaged_return" }],
+    ["a used return with no observed condition", { marketplaceIssueCode: "used_product", safeT: { ...DAMAGE, observedCondition: " " } }],
+    ["a damaged return with a missing-part sub-reason", { marketplaceIssueCode: "damaged_return", safeT: { ...DAMAGE, subReason: "MSNG-a" } }],
+    ["a missing-part return with no parts", { marketplaceIssueCode: "missing_items", safeT: { ...MISSING, missingParts: [] } }],
+    ["a missing-part return with no amount", { marketplaceIssueCode: "missing_items", safeT: { ...MISSING, amount: "" } }],
+    ["a missing-part return with no basis", { marketplaceIssueCode: "missing_items", safeT: { ...MISSING, amountBasis: "" } }],
+  ] as Array<[string, Partial<JobExecutionBundle["claim"]>]>) {
+    it(`${what} is not filed: a person records it on the phone, and no page is opened`, async () => {
+      const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE } })
+      const result = await filer(site, makeJob(false, claim)).automation.execute("prepare")
+      assert.equal(result.checkpoint, "safet_details_missing")
+      assert.deepEqual(site.state.visited, [])
+    })
+  }
+
+  it("an issue with no SAFE-T reason still waits for a person", async () => {
     const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE } })
-    const result = await filer(site, makeJob(false, { marketplaceIssueCode: "damaged_return" })).automation.execute("prepare")
+    const result = await filer(site, makeJob(false, { marketplaceIssueCode: "wrong_barcode_rto" })).automation.execute("prepare")
     assert.equal(result.checkpoint, "reason_unmapped")
-    assert.deepEqual(site.state.visited, [], "no page is opened")
+    assert.deepEqual(site.state.visited, [])
+  })
+
+  for (const [issue, sub] of [["damaged_return", "ADMGD-b"], ["used_product", "ADMGD-f"]] as const) {
+    it(`files a ${issue.replace("_", " ")} claim under ADMGD with the phone's damage option ${sub} and the damage text`, async () => {
+      const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID })
+      const result = await filer(site, makeJob(false, { marketplaceIssueCode: issue, safeT: { ...DAMAGE, subReason: sub } })).automation.execute("prepare")
+      assert.equal(result.stage, "completed", result.manualActionReason)
+      assert.equal(result.marketplaceClaimId, NEW_ID)
+      assert.deepEqual(site.state.picked, ["ADMGD", sub])
+      assert.equal(site.state.submitted, 1)
+    })
+  }
+
+  it("prepares a missing-part claim under MSNG-a with the parts, amount and basis, for one unit", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE } })
+    const result = await filer(site, makeJob(true, { marketplaceIssueCode: "missing_items", affectedQuantity: 3, safeT: MISSING })).automation.execute("prepare")
+    assert.equal(result.stage, "prepared", result.manualActionReason)
+    assert.deepEqual(site.state.picked, ["MSNG", "MSNG-a"])
+    assert.equal((site.doc.querySelector("kat-textarea") as any).value, amazonMissingText({ orderId: ORDER, sku: SKU, awb: AWB, parts: MISSING.missingParts, amount: MISSING.amount, basis: MISSING.amountBasis }))
+    assert.equal(site.state.submitted, 0)
+  })
+
+  it("a missing-part claim on an order that allows more than one unit waits for a person to set the quantity", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: { orderId: ORDER, items: [{ title: TITLE, max: 2 }] } } })
+    const result = await filer(site, makeJob(false, { marketplaceIssueCode: "missing_items", safeT: MISSING })).automation.execute("prepare")
+    assert.equal(result.checkpoint, "item_quantity_unclear")
+    assert.equal(site.state.submitted, 0)
+  })
+
+  it("a claim text over 1,000 characters is never cut: it goes to a person before the declaration", async () => {
+    const parts = Array.from({ length: 20 }, (_, i) => ({ part: `SYN long component name number ${i} `.padEnd(80, "x"), quantity: 1, amount: "" }))
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID })
+    const result = await filer(site, makeJob(false, { marketplaceIssueCode: "missing_items", safeT: { ...MISSING, missingParts: parts } })).automation.execute("prepare")
+    assert.equal(result.checkpoint, "description_too_long")
+    assert.equal(site.state.submitted, 0)
   })
 
   it("a photo that never shows stops the claim before Submit", async () => {
@@ -474,6 +538,25 @@ describe("Amazon SAFE-T helpers", () => {
     const long = amazonClaimText({ orderId: ORDER, sku: SKU, awb: AWB, shippedItem: "SYN ".repeat(400) })
     assert.ok(long.length <= AMAZON_DESCRIPTION_LIMIT, `${long.length} characters`)
     assert.ok(long.endsWith(AMAZON_SIGN_OFF))
+  })
+
+  it("writes the damaged and missing-part texts of the owner's document, amounts with two decimals", () => {
+    assert.equal(
+      amazonDamageText({ orderId: ORDER, sku: SKU, awb: AWB, condition: " SYN torn\nseam. ", subReason: "ADMGD-a" }),
+      `The return for Amazon order ${ORDER} (SKU ${SKU}, AWB ${AWB}) showed SYN torn seam. The selected sub-reason is Product heavily damaged. The attached photos show the observed condition and shipping label.\n${AMAZON_SIGN_OFF}`,
+    )
+    assert.equal(
+      amazonMissingText({ orderId: ORDER, sku: SKU, awb: "", parts: [{ part: "SYN-Top", quantity: 1, amount: "350" }, { part: "SYN-Belt", quantity: 2, amount: "" }], amount: "350.5", basis: "SYN basis." }),
+      `The return for Amazon order ${ORDER} (SKU ${SKU}) is missing SYN-Top x1 (INR 350.00), SYN-Belt x2. We request INR 350.50 for the missing components, based on SYN basis. The attached photos show the contents received and the shipping label.\n${AMAZON_SIGN_OFF}`,
+    )
+  })
+
+  it("takes a wrong item's fixed sub-reason and the phone's for the others", () => {
+    assert.deepEqual(amazonSubReason("wrong_return", undefined), { subReason: "NOCOT-a", problem: "" })
+    assert.deepEqual(amazonSubReason("used_product", DAMAGE), { subReason: "ADMGD-b", problem: "" })
+    assert.deepEqual(amazonSubReason("missing_items", MISSING), { subReason: "MSNG-a", problem: "" })
+    assert.deepEqual(amazonSubReason("missing_items", { ...MISSING, subReason: "MSNG-z" }), { subReason: "", problem: "the SAFE-T sub-reason" })
+    assert.deepEqual(amazonSubReason("damaged_return", undefined), { subReason: "", problem: "the damage option, the observed condition" })
   })
 
   it("reads claims from the list's text", () => {

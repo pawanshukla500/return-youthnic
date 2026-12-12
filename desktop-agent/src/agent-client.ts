@@ -169,6 +169,18 @@ export type JobExecutionBundle = {
      * Servers before 1.3.71 send none.
      */
     partialReturn?: { amount: string; parts: string; problem: string }
+    /**
+     * Amazon SAFE-T details recorded on the phone (server amazon-safet.ts, 1.3.85): the sub-reason (ADMGD-a…f for a
+     * damaged or used return, MSNG-a for missing parts), the observed condition, each missing part with its quantity and
+     * amount ("350.00", or "" when only the total is known), the INR total and its basis. Older servers send none.
+     */
+    safeT?: {
+      subReason: string
+      observedCondition: string
+      missingParts: Array<{ part: string; quantity: number; amount: string }>
+      amount: string
+      amountBasis: string
+    }
     /** Flipkart: the uploaded "OBD Remarks" saved with the scan and the server's OBD check of the issues against them. */
     obdRemarks?: string
     obdCheck?: string
