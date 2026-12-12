@@ -20,8 +20,7 @@ import {
   approveJobForSubmission,
   listAutomationAgents,
   listAutomationJobs,
-  scopeAgentTaskInfo,
-} from "../claim-automation-service.js"
+  scopeAgentTaskInfo, POLICY_REJECTION_REASON } from "../claim-automation-service.js"
 import { ServiceError } from "../register-service.js"
 import type pg from "pg"
 
@@ -57,6 +56,7 @@ function fakePool(job: Record<string, unknown> = {}) {
           rowCount: 1,
         }
       }
+      if (sql.includes("FROM claim_tickets WHERE receipt_scan_id")) return { rows: [{ id: 501, ticket_code: `CLM-${job.claim_id}`, status: "Draft" }], rowCount: 1 }
       return { rows: [], rowCount: 0 }
     },
     release: () => undefined,
@@ -292,14 +292,17 @@ test("job progress: a claim the marketplace refused by its own policy is Rejecte
   const { pool, queries } = fakePool({ claim_id: 70, receipt_scan_id: 700 })
   await updateJobProgress(pool, 7, { stage: "not_eligible", checkpoint: "refused_by_policy", logMessage: refusal, manualActionReason: refusal }, 9)
 
+  // Owner, 2026-12-12: no ticket ("NULL"), and the reason is the forward team's packaging mistake; Meesho's words are kept.
   const claimUpdate = queries.find((q) => q.sql.includes("UPDATE claims"))!
   assert.match(claimUpdate.sql, /status = 'rejected'/)
   assert.match(claimUpdate.sql, /\nRejected: /)
-  assert.deepEqual(claimUpdate.params, [7, refusal])
+  const note = `${POLICY_REJECTION_REASON}. Ticket ID: NULL. Meesho: ${refusal}`
+  assert.deepEqual(claimUpdate.params, [70, note])
   const history = queries.find((q) => q.sql.includes("INSERT INTO claim_status_history"))!
-  assert.deepEqual(history.params, [7, "rejected", refusal])
-  const ticket = queries.find((q) => q.sql.includes("FROM claim_tickets"))!
-  assert.deepEqual(ticket.params, [700, "CLM-70"], "the register ticket of this claim's own scan follows")
+  assert.deepEqual(history.params, [7, "rejected", note])
+  assert.deepEqual(queries.find((q) => q.sql.includes("SET manual_action_reason = $2 WHERE id = $1"))!.params, [7, note], "the claim's details say it too")
+  const ticket = queries.find((q) => q.sql.startsWith("UPDATE claim_tickets"))!
+  assert.deepEqual(ticket.params, [501, "NULL-700", POLICY_REJECTION_REASON], "the register ticket of this claim's own scan says NULL")
   assert.equal(queries.some((q) => q.sql.includes("claim_media")), false, "its evidence is kept: it was never filed")
 
   // Only the refused order itself: any other checkpoint of a not-eligible order, or a stop after Submit, stays with a person.

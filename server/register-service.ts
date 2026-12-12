@@ -10,7 +10,7 @@
 
 import type pg from "pg"
 import { istDay } from "./dates.js"
-import { formatCount, formatDay, formatScanTime, headerDateLabel, percentOf } from "./format.js"
+import { formatCount, formatDay, formatScanTime, headerDateLabel, percentOf, shownTicketSql } from "./format.js"
 import { syncIronRecordsForScan } from "./iron.js"
 import { syncScanToReturnTracking } from "./return-tracking.js"
 import { masterSkusForListings } from "./lookup-import.js"
@@ -1644,7 +1644,7 @@ const REGISTER_UNION_SQL = `
         'qty', x.qty,
         'notes', x.notes,
         'ticketId', ct.id,
-        'ticketCode', ct.ticket_code,
+        'ticketCode', ${shownTicketSql("ct.ticket_code")},
         'ticketStatus', ct.status,
         'rejectionReason', ct.rejection_reason,
         'operational', COALESCE(c.is_operational, false)
@@ -1714,7 +1714,7 @@ const REGISTER_UNION_SQL = `
       'qty', eri.qty,
       'notes', COALESCE(rs.notes, ''),
       'ticketId', ct.id,
-      'ticketCode', ct.ticket_code,
+      'ticketCode', ${shownTicketSql("ct.ticket_code")},
       'ticketStatus', ct.status,
       'rejectionReason', ct.rejection_reason
     ))

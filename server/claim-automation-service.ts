@@ -2,7 +2,7 @@ import crypto from "node:crypto"
 import type pg from "pg"
 import { accountCondition, scopeFor, type AccountScope } from "./access.js"
 import { ServiceError, savedScansFor, type Actor } from "./register-service.js"
-import { createFollowUpForJob, flipkartTicketError, isFlipkartClaimId, syncClaimTicketFromFollowUp } from "./claim-follow-up-service.js"
+import { createFollowUpForJob, flipkartTicketError, isFlipkartClaimId } from "./claim-follow-up-service.js"
 import {
   claimDescriptionError,
   claimReasonError,
@@ -407,6 +407,156 @@ export const SUBMIT_CLICKED_CHECKPOINT = "submitting_clicked"
  * for it (Meesho, owner 2026-12-10): the claim is Rejected with the marketplace's words instead of waiting for a person.
  */
 export const POLICY_REFUSED_CHECKPOINT = "refused_by_policy"
+
+/**
+ * Meesho refuses a claim when the order's package and label were not linked when it was shipped: such a claim can never
+ * be filed, so it is Rejected with this reason and no ticket ("NULL" in the Return Register) (owner, 2026-12-12).
+ */
+export const POLICY_REJECTION_REASON = "Package And Label Not Linked - Forward Team Mistake"
+const MEESHO_POLICY_REFUSAL = /packaging policy\b.*\bnot eligible|RTO claims policy\b.*\bcan only be raised/i
+// The stops in which Meesho kept its form open, so it took nothing: the desktop's refusal, the form left open after
+// Submit, and the "not eligible" line under the AWB before Submit. A form Meesho closed may have been accepted.
+const FORM_KEPT_OPEN = /^(Meesho refused this claim:|Meesho kept the claim form open|Not eligible on Meesho:)/i
+// Words of a stop in which a ticket may exist for the sub order: then a person checks My Tickets first.
+const TICKET_MAY_EXIST = /My Tickets lists|did not take effect|Meesho lists \d+ new tickets/i
+
+/** Whether a reported stop is Meesho's packaging (or RTO packaging) refusal of a claim it took nothing for. */
+export function refusedUnderPolicy(marketplace: string, stage: string, checkpoint: string, reason: string): boolean {
+  if (stage === "not_eligible" && checkpoint === POLICY_REFUSED_CHECKPOINT) return true
+  return /meesho/i.test(marketplace) && ["manual_intervention_required", "not_eligible"].includes(stage) &&
+    FORM_KEPT_OPEN.test(reason.trim()) && MEESHO_POLICY_REFUSAL.test(reason) && !TICKET_MAY_EXIST.test(reason)
+}
+
+/** A claim that holds a marketplace ticket from an earlier filing (a Reclaim) goes to a person, whatever Meesho said. */
+async function holdsTicket(client: pg.PoolClient, claimId: number, scanId: number | null): Promise<boolean> {
+  const res = await client.query(
+    `SELECT EXISTS (SELECT 1 FROM claim_automation_jobs WHERE claim_id = $1 AND stage = 'completed' AND btrim(marketplace_claim_id) <> '')
+         OR EXISTS (SELECT 1 FROM claim_tickets WHERE receipt_scan_id = $2 AND ticket_code !~* '^(CLM|NULL)-[0-9-]+$') AS held`,
+    [claimId, scanId ?? 0],
+  )
+  return Boolean(res.rows[0]?.held)
+}
+
+/**
+ * Rejects a claim the marketplace refused under its packaging policy: claim Rejected with the owner's reason, the
+ * register ticket "NULL" (stored as NULL-<scan id>, as ticket codes are unique) and Rejected, and the job's reason
+ * (shown in the claim's details) the same. Never filed, so its evidence is kept.
+ */
+async function rejectUnderPolicy(client: pg.PoolClient, claimId: number, jobId: number, scanId: number | null, words: string): Promise<void> {
+  const note = policyNote(words)
+  await client.query(
+    `UPDATE claims SET status = 'rejected', remarks = COALESCE(remarks, '') || '\nRejected: ' || $2, updated_at = now() WHERE id = $1`,
+    [claimId, note],
+  )
+  await client.query("UPDATE claim_automation_jobs SET manual_action_reason = $2 WHERE id = $1", [jobId, note])
+  // The desktop opens a "manual filing needed" task before it reports a stop: nothing is left to do for this claim.
+  await client.query(
+    `UPDATE operator_tasks SET status = 'resolved', resolved_at = now(), updated_at = now(),
+       history = history || jsonb_build_array(jsonb_build_object('at', now(), 'by', 'server', 'note', $2::text))
+     WHERE claim_id = $1 AND status = 'open'`,
+    [claimId, `Closed: ${POLICY_REJECTION_REASON}. The claim is Rejected.`],
+  )
+  if (scanId) await nullRegisterTicket(client, scanId)
+}
+
+/** The owner's reason, "Ticket ID: NULL", then Meesho's own words. */
+function policyNote(words: string): string {
+  const meesho = words.replace(/^Meesho refused this claim:\s*/i, "")
+  return `${POLICY_REJECTION_REASON}. Ticket ID: NULL. Meesho: ${meesho}`.slice(0, 1000)
+}
+
+async function nullRegisterTicket(client: pg.PoolClient, scanId: number): Promise<void> {
+  const code = `NULL-${scanId}`
+  const found = (await client.query(
+    "SELECT id, ticket_code, status FROM claim_tickets WHERE receipt_scan_id = $1 ORDER BY id DESC LIMIT 1 FOR UPDATE",
+    [scanId],
+  )).rows[0]
+  // A marketplace ticket on this scan is never replaced (it belongs to an earlier filing).
+  if (found && !PLACEHOLDER_TICKET.test(String(found.ticket_code))) return
+  if (found && found.ticket_code === code && found.status === "Rejected") return
+  // A scan with no ticket gets one linked to its issue first, so the Return Register shows it.
+  const ticketId = found
+    ? Number(found.id)
+    : await syncClaimTicketToRegister(client, { receiptScanId: scanId, ticketCode: code, status: "Draft", notes: POLICY_REJECTION_REASON })
+  if (!ticketId) return
+  // Status and reason in one statement: a Rejected ticket must have its reason.
+  await client.query(
+    "UPDATE claim_tickets SET ticket_code = $2, status = 'Rejected', rejection_reason = $3, updated_at = now() WHERE id = $1",
+    [ticketId, code, POLICY_REJECTION_REASON],
+  )
+  await client.query(
+    "INSERT INTO claim_ticket_history (claim_ticket_id, from_status, to_status, reason, changed_by) VALUES ($1, $2, 'Rejected', $3, NULL)",
+    [ticketId, found ? String(found.status) : "Draft", `${POLICY_REJECTION_REASON}. No ticket (was ${found ? found.ticket_code : "none"}).`],
+  )
+}
+
+/**
+ * Finishes, as the owner decided, the Meesho packaging refusals that predate this rule: claims an older desktop left
+ * waiting for a person, and claims the server rejected with Meesho's words and a CLM- ticket. A claim holding a ticket
+ * from an earlier filing, or rejected by a person, is left alone. Runs at server start; returns the claim ids changed.
+ */
+export async function rejectRefusedByPolicy(db: pg.Pool): Promise<number[]> {
+  const rows = (await db.query(
+    `SELECT DISTINCT ON (c.id) c.id AS claim_id, c.status, c.receipt_scan_id, j.id AS job_id, j.stage, j.checkpoint,
+            COALESCE(NULLIF(j.manual_action_reason, ''), j.failure_reason, '') AS reason, COALESCE(m.name, '') AS marketplace,
+            COALESCE((SELECT ct.ticket_code FROM claim_tickets ct WHERE ct.receipt_scan_id = c.receipt_scan_id ORDER BY ct.id DESC LIMIT 1), '') AS ticket_code,
+            (SELECT h.changed_by IS NULL AND h.to_status = 'rejected' FROM claim_status_history h WHERE h.claim_id = c.id ORDER BY h.id DESC LIMIT 1) AS rejected_by_server
+     FROM claims c
+     JOIN marketplaces m ON m.id = c.marketplace_id
+     JOIN claim_automation_jobs j ON j.claim_id = c.id
+     WHERE m.name ILIKE '%meesho%' AND c.status IN ('manual_action_required', 'rejected')
+     ORDER BY c.id, j.id DESC`,
+  )).rows
+  const changed: number[] = []
+  for (const row of rows) {
+    const reason = String(row.reason || "")
+    const waiting = row.status === "manual_action_required" &&
+      refusedUnderPolicy(String(row.marketplace), String(row.stage), String(row.checkpoint || ""), reason)
+    // Rejected by the server with Meesho's words since 1.3.73 (its stored checkpoint is the Submit marker).
+    const rejectedEarlier = row.status === "rejected" && row.stage === "not_eligible" && row.rejected_by_server === true &&
+      /^Meesho refused this claim:/i.test(reason) && /^CLM-/i.test(String(row.ticket_code))
+    if (!waiting && !rejectedEarlier) continue
+    const claimId = Number(row.claim_id)
+    const scanId = row.receipt_scan_id ? Number(row.receipt_scan_id) : null
+    const client = await db.connect()
+    try {
+      await client.query("BEGIN")
+      const now = await client.query(
+        `SELECT j.stage, c.status FROM claim_automation_jobs j JOIN claims c ON c.id = j.claim_id
+         WHERE j.id = $1 AND NOT EXISTS (SELECT 1 FROM claim_automation_jobs n WHERE n.claim_id = j.claim_id AND n.id > j.id)
+         FOR UPDATE OF j, c`,
+        [row.job_id],
+      )
+      if (!now.rows[0] || now.rows[0].status !== row.status || now.rows[0].stage !== row.stage || (await holdsTicket(client, claimId, scanId))) {
+        await client.query("ROLLBACK")
+        continue
+      }
+      await client.query(
+        `UPDATE claim_automation_jobs SET stage = 'not_eligible', next_retry_at = NULL, lease_expires_at = NULL,
+           marketplace_claim_id = '', completed_at = NULL, updated_at = now() WHERE id = $1`,
+        [row.job_id],
+      )
+      await client.query(
+        "INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by) VALUES ($1, $2, 'rejected', $3, NULL)",
+        [claimId, row.status, policyNote(reason)],
+      )
+      await rejectUnderPolicy(client, claimId, Number(row.job_id), scanId, reason)
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES (NULL, 'claim.policy_rejected', 'claim', $1, $2::jsonb)`,
+        [String(claimId), JSON.stringify({ jobId: Number(row.job_id), from: row.status, reason: POLICY_REJECTION_REASON, meesho: reason.slice(0, 500) })],
+      )
+      await client.query("COMMIT")
+      changed.push(claimId)
+    } catch (error) {
+      await client.query("ROLLBACK")
+      throw error
+    } finally {
+      client.release()
+    }
+  }
+  return changed
+}
 
 /**
  * Marketplace names (lower case) whose ready claims the desktop files: CLAIM_AUTOMATION_MARKETPLACES, comma separated.
@@ -1233,9 +1383,10 @@ export async function updateJobProgress(
     await client.query("BEGIN")
     const currentJob = await client.query(
       `SELECT j.attempts, j.max_attempts, j.stage, j.agent_id, j.lease_expires_at, j.checkpoint, c.marketplace_id,
-              c.id AS claim_id, c.receipt_scan_id
+              c.id AS claim_id, c.receipt_scan_id, COALESCE(m.name, '') AS marketplace
        FROM claim_automation_jobs j
        JOIN claims c ON c.id = j.claim_id
+       LEFT JOIN marketplaces m ON m.id = c.marketplace_id
        WHERE j.id = $1
        FOR UPDATE OF j`,
       [jobId],
@@ -1259,6 +1410,14 @@ export async function updateJobProgress(
     const attempts = Number(currentJob.rows[0].attempts || 0)
     const maxAttempts = Number(currentJob.rows[0].max_attempts || 3)
     const rawReason = String(data.manualActionReason || data.logMessage || "Desktop automation attempt failed.").trim()
+    // Meesho's packaging refusal is final whatever stop the desktop reported it with (owner, 2026-12-12), unless the claim
+    // holds a ticket from an earlier filing: then a person checks My Tickets.
+    if (refusedUnderPolicy(String(currentJob.rows[0].marketplace), data.stage, data.checkpoint || "", rawReason)) {
+      const { claim_id: heldClaim, receipt_scan_id: heldScan } = currentJob.rows[0]
+      data = (await holdsTicket(client, Number(heldClaim), heldScan ? Number(heldScan) : null))
+        ? { ...data, checkpoint: "policy_refusal_ticket_held", manualActionReason: `${rawReason} This claim holds a ticket from an earlier filing, so it was not rejected: check it on My Tickets.` }
+        : { ...data, stage: "not_eligible", checkpoint: POLICY_REFUSED_CHECKPOINT }
+    }
     // Submit may already have been pressed (the marker, or an approved submission lease): a retry could file the same
     // claim twice, so a person checks the portal. The desktop's crash report carries its own checkpoint, so the stored
     // marker counts too.
@@ -1357,7 +1516,9 @@ export async function updateJobProgress(
          FROM claims c
          JOIN claim_automation_jobs j ON j.claim_id = c.id
          WHERE j.id = $1 AND c.status <> $2`,
-        [jobId, targetClaimStatus, finalManualReason || data.logMessage || `Desktop automation entered ${storedStage}.`],
+        [jobId, targetClaimStatus, refusedByPolicy
+          ? policyNote(finalManualReason || rawReason)
+          : finalManualReason || data.logMessage || `Desktop automation entered ${storedStage}.`],
       )
     }
     if (storedStage === "prepared") {
@@ -1371,14 +1532,9 @@ export async function updateJobProgress(
         [jobId, finalManualReason || "Marketplace portal requires manual intervention"],
       )
     } else if (refusedByPolicy) {
-      // Never filed, so its evidence is kept (nothing here purges it) and a person can still send it again with Reclaim.
-      const refusal = finalManualReason || "The marketplace refused this claim under its policy"
-      await client.query(
-        `UPDATE claims SET status = 'rejected', remarks = COALESCE(remarks, '') || '\nRejected: ' || $2, updated_at = now() WHERE id = (SELECT claim_id FROM claim_automation_jobs WHERE id = $1)`,
-        [jobId, refusal],
-      )
+      // Never filed, so its evidence is kept (nothing here purges it).
       const { claim_id: claimId, receipt_scan_id: scanId } = currentJob.rows[0]
-      await syncClaimTicketFromFollowUp(client, Number(scanId), `CLM-${claimId}`, "rejected", refusal, refusal)
+      await rejectUnderPolicy(client, Number(claimId), jobId, scanId ? Number(scanId) : null, finalManualReason || rawReason)
     } else if (storedStage === "not_eligible") {
       // The marketplace refused the order (for example Meesho's packaging policy). It is not claimed; the claim stays
       // for manual review, and the job is not picked up again unless someone retries it.
@@ -1432,8 +1588,8 @@ export function mapToReceiptIssueCategory(codeOrReason?: string): { code: string
   return { code: "wrong_product", label: "Wrong product" }
 }
 
-/** The register's placeholder ticket (CLM-<claim id>) before a claim is filed. */
-export const PLACEHOLDER_TICKET = /^CLM-[0-9-]+$/i
+/** The register's placeholder ticket (CLM-<claim id>) before a claim is filed, or NULL-<scan id> when it never can be. */
+export const PLACEHOLDER_TICKET = /^(CLM|NULL)-[0-9-]+$/i
 
 export async function syncClaimTicketToRegister(
   dbOrClient: pg.Pool | pg.PoolClient,

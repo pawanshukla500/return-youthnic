@@ -12,6 +12,7 @@ import type pg from "pg"
 import { accountCondition, allowsAccount, type AccountScope } from "./access.js"
 import { ServiceError, type Actor } from "./register-service.js"
 import { deleteFromFirebaseStorage, isFirebaseConfigured } from "./firebase-storage.js"
+import { shownTicketSql } from "./format.js"
 import { addDays, istDate, normalizeMeeshoPacketState, prepareMeeshoClaim } from "./meesho-claims.js"
 
 export const CLAIM_STATUSES = [
@@ -869,7 +870,7 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
             COALESCE(c.approved_amount, 0) AS approved_amount,
             COALESCE(c.paid_amount, 0) AS paid_amount,
             c.payout_reference, c.payout_date,
-            COALESCE((SELECT ct.ticket_code FROM claim_tickets ct WHERE ct.receipt_scan_id = c.receipt_scan_id ORDER BY ct.id DESC LIMIT 1), '') AS register_ticket_code,
+            COALESCE((SELECT ${shownTicketSql("ct.ticket_code")} FROM claim_tickets ct WHERE ct.receipt_scan_id = c.receipt_scan_id ORDER BY ct.id DESC LIMIT 1), '') AS register_ticket_code,
             CASE WHEN c.claim_due_date IS NULL THEN NULL
                  ELSE c.claim_due_date - (now() AT TIME ZONE 'Asia/Kolkata')::date END AS days_remaining
      FROM claims c

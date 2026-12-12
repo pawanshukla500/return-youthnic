@@ -56,6 +56,7 @@ import { mountClaimsRoutes } from "./claims-routes.js"
 import { mountClaimAutomationRoutes } from "./claim-automation-routes.js"
 import { makeRequireUser, scopeOfRow, userSelect, type SessionRequest, type UserRow } from "./session-user.js"
 import { enrollUntrackedClaims } from "./claim-follow-up-service.js"
+import { rejectRefusedByPolicy } from "./claim-automation-service.js"
 import { mountReturnTrackingRoutes } from "./return-tracking-routes.js"
 import { attachLiveServer, closeLiveServer } from "./live.js"
 import type { IncomingMessage } from "node:http"
@@ -1055,6 +1056,11 @@ initDatabase()
       enrollUntrackedClaims(getPool())
         .then((count) => console.log(`[Follow-ups] Enrolled ${count} untracked open claim(s) for ticket tracking.`))
         .catch((err) => console.error("[Follow-up Enrollment Error]", err instanceof Error ? err.message : err))
+
+      // Meesho claims refused under its packaging policy on an older desktop still wait for a person: finish them.
+      rejectRefusedByPolicy(getPool())
+        .then((ids) => { if (ids.length) console.log(`[Claims] Rejected ${ids.length} claim(s) Meesho refused under its packaging policy: ${ids.join(", ")}`) })
+        .catch((err) => console.error("[Policy Rejection Error]", err instanceof Error ? err.message : err))
 
       // Background worker for idempotent Resend email reports, OMSGuru daily updates, and payment sync (checked every 60s)
       schedulerInterval = setInterval(() => {

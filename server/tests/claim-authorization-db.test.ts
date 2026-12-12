@@ -38,7 +38,9 @@ import {
   approveJobForSubmission,
   completeJobSubmission,
   createOrQueueAutomationJob,
+  POLICY_REJECTION_REASON,
   pollNextAutomationJob,
+  rejectRefusedByPolicy,
   retryAutomationJob,
   updateExistingClaimForSubmission,
   updateJobProgress,
@@ -50,7 +52,7 @@ import {
   teachClaimStatus,
   trackClaimTicket,
 } from "../claim-follow-up-service.js"
-import { purgeFiledClaimEvidence, updateClaimStatus } from "../claims-service.js"
+import { getClaim, purgeFiledClaimEvidence, updateClaimStatus } from "../claims-service.js"
 import { ServiceError, type Actor } from "../register-service.js"
 import type { AccountScope } from "../access.js"
 
@@ -330,9 +332,11 @@ test("db: a policy refusal rejects the claim and its register ticket, keeps the 
   await updateJobProgress(pool, jobId, { stage: "not_eligible", checkpoint: "refused_by_policy", logMessage: reason, manualActionReason: reason }, agent1)
 
   assert.equal((await claimRow(claimId)).status, "rejected")
-  assert.deepEqual((await statusHistory(claimId)).at(-1), { from_status: "ready_for_claim", to_status: "rejected", reason })
-  const ticket = (await pool.query(`SELECT status, rejection_reason FROM claim_tickets WHERE receipt_scan_id = $1`, [scanId])).rows[0]
-  assert.deepEqual(ticket, { status: "Rejected", rejection_reason: reason })
+  assert.deepEqual((await statusHistory(claimId)).at(-1), { from_status: "ready_for_claim", to_status: "rejected", reason: `${POLICY_REJECTION_REASON}. Ticket ID: NULL. Meesho: ${reason}` })
+  // No ticket: the register shows "NULL" with the owner's reason (stored NULL-<scan>, as ticket codes are unique).
+  const ticket = (await pool.query(`SELECT ticket_code, status, rejection_reason FROM claim_tickets WHERE receipt_scan_id = $1`, [scanId])).rows[0]
+  assert.deepEqual(ticket, { ticket_code: `NULL-${scanId}`, status: "Rejected", rejection_reason: POLICY_REJECTION_REASON })
+  assert.equal((await getClaim(pool, scope, claimId)).registerTicketCode, "NULL")
   assert.equal((await pool.query(`SELECT is_active FROM claim_media WHERE claim_id = $1`, [claimId])).rows[0].is_active, true)
   assert.equal((await jobRow(jobId)).stage, "not_eligible")
   assert.equal(await pollNextAutomationJob(pool, agentUuid1, scope), null, "a refused claim is never filed again by itself")
@@ -352,6 +356,101 @@ test("db: a policy refusal rejects the claim and its register ticket, keeps the 
   assert.equal(await purgeFiledClaimEvidence(pool, claimId, supervisor.id, async () => true), 1, "once filed, its evidence goes as usual")
   const filed = (await pool.query(`SELECT status, rejection_reason FROM claim_tickets WHERE receipt_scan_id = $1`, [scanId])).rows[0]
   assert.deepEqual(filed, { status: "Raised", rejection_reason: "" }, "the register no longer shows the refusal")
+})
+
+const PACKAGING = "As Per Meesho's Packaging policy, orders returned by users, not scanned and shipped in barcoded packaging sold by Meesho recommended vendors, are not eligible for Wrong/Damaged/Missing/Used Claims."
+const formOpen = (sub: string) => `Meesho kept the claim form open after Submit and raised no ticket, so My Tickets was not searched. Check the open browser and My Tickets for sub order ${sub} before retrying. Meesho showed after Submit: "${PACKAGING}"`
+
+async function refusedClaim(label: string): Promise<{ claimId: number; jobId: number; scanId: number }> {
+  const claimId = await makeClaim(label)
+  const jobId = await makeJob(claimId, await makeCredential(`${label}-ACCT`, false), "queued")
+  const scanId = Number((await pool.query(`SELECT receipt_scan_id FROM claims WHERE id = $1`, [claimId])).rows[0].receipt_scan_id)
+  await pool.query(`INSERT INTO claim_tickets (receipt_scan_id, ticket_code, status, rejection_reason, created_by) VALUES ($1, $2, 'Draft', '', $3)`, [scanId, `CLM-${claimId}`, supervisor.id])
+  return { claimId, jobId, scanId }
+}
+
+// What the desktop reports for one stop, through the live sequence: lease, the Submit marker, then the stop.
+async function report(jobId: number, stage: string, checkpoint: string, reason: string): Promise<void> {
+  assert.ok(await pollNextAutomationJob(pool, agentUuid1, scope))
+  await updateJobProgress(pool, jobId, { stage: "filling_form", checkpoint: "submitting_clicked", logMessage: "SYN-pressing" }, agent1)
+  await updateJobProgress(pool, jobId, { stage, checkpoint, logMessage: "SYN", manualActionReason: reason }, agent1)
+}
+
+const ticketOf = async (scanId: number) => (await pool.query(`SELECT ticket_code, status, rejection_reason FROM claim_tickets WHERE receipt_scan_id = $1`, [scanId])).rows[0]
+const nullTicket = (scanId: number) => ({ ticket_code: `NULL-${scanId}`, status: "Rejected", rejection_reason: POLICY_REJECTION_REASON })
+
+test("db: Meesho's packaging refusal with the form kept open is Rejected with ticket NULL; anything that may hold a ticket waits", { skip: skip || false }, async () => {
+  const refused = await refusedClaim("PKG-STOP")
+  await pool.query(`INSERT INTO operator_tasks (claim_id, marketplace_id, marketplace, kind, title) VALUES ($1, $2, 'Meesho', 'operator_action', 'SYN manual filing needed')`, [refused.claimId, meeshoId])
+  await report(refused.jobId, "manual_intervention_required", "ticket_id_missing", formOpen("SYN-1"))
+  assert.equal((await pool.query("SELECT status FROM operator_tasks WHERE claim_id = $1", [refused.claimId])).rows[0].status, "resolved", "nothing is left to do")
+  assert.equal((await claimRow(refused.claimId)).status, "rejected")
+  assert.equal((await jobRow(refused.jobId)).stage, "not_eligible")
+  assert.match(String((await statusHistory(refused.claimId)).at(-1)!.reason), new RegExp(`^${POLICY_REJECTION_REASON}\\. Ticket ID: NULL\\. Meesho: `))
+  assert.deepEqual(await ticketOf(refused.scanId), nullTicket(refused.scanId))
+  assert.equal((await getClaim(pool, scope, refused.claimId)).registerTicketCode, "NULL")
+  assert.match(String((await pool.query("SELECT manual_action_reason FROM claim_automation_jobs WHERE id = $1", [refused.jobId])).rows[0].manual_action_reason), /^Package And Label Not Linked - Forward Team Mistake\. Ticket ID: NULL\./)
+
+  // Before Submit too: Meesho's "not eligible" line under the AWB.
+  const early = await refusedClaim("PKG-EARLY")
+  assert.ok(await pollNextAutomationJob(pool, agentUuid1, scope))
+  await updateJobProgress(pool, early.jobId, { stage: "not_eligible", checkpoint: "not_eligible", logMessage: "SYN", manualActionReason: `Not eligible on Meesho: ${PACKAGING}` }, agent1)
+  assert.equal((await claimRow(early.claimId)).status, "rejected")
+
+  // Meesho closed the form (it may have taken the claim), or My Tickets lists a ticket: a person checks.
+  for (const [label, words] of [
+    ["PKG-CLOSED", `Meesho did not raise the ticket: Please wait, upload failed Meesho showed after Submit: "${PACKAGING}"`],
+    ["PKG-CLOSED-2", `Meesho form closed but My Tickets showed no new ticket for sub order SYN-3. Check the open browser or My Tickets before retrying. Meesho showed after Submit: "${PACKAGING}"`],
+    ["PKG-LISTED", `Meesho refused this claim, but My Tickets lists ticket 796798529641 (issue Wrong return, Open) for sub order SYN-2; check it. Meesho showed after Submit: "${PACKAGING}"`],
+  ] as const) {
+    const waiting = await refusedClaim(label)
+    await report(waiting.jobId, "manual_intervention_required", "ticket_id_missing", words)
+    assert.equal((await claimRow(waiting.claimId)).status, "manual_action_required", label)
+    assert.equal((await ticketOf(waiting.scanId)).ticket_code, `CLM-${waiting.claimId}`, label)
+  }
+
+  // A Reclaim of a claim Meesho already gave a ticket: never rejected by itself, and the ticket stays.
+  const filed = await refusedClaim("PKG-RECLAIM")
+  await pool.query("UPDATE claim_automation_jobs SET stage = 'completed', marketplace_claim_id = '796700000001', completed_at = now() WHERE id = $1", [filed.jobId])
+  await pool.query("UPDATE claims SET status = 'reclaim' WHERE id = $1", [filed.claimId])
+  const again = await makeJob(filed.claimId, await makeCredential("PKG-RECLAIM-2", false), "queued")
+  await report(again, "not_eligible", "refused_by_policy", `Meesho refused this claim: "${PACKAGING}" My Tickets shows no ticket for sub order SYN-4.`)
+  assert.equal((await claimRow(filed.claimId)).status, "manual_action_required")
+  assert.match(String((await pool.query("SELECT manual_action_reason FROM claim_automation_jobs WHERE id = $1", [again])).rows[0].manual_action_reason), /holds a ticket from an earlier filing/)
+})
+
+test("db: start-up finishes the packaging refusals made before this rule, once, and leaves a person's decision alone", { skip: skip || false }, async () => {
+  // Left waiting by a desktop before 1.3.74.
+  const waiting = await refusedClaim("PKG-OLD")
+  await pool.query(`UPDATE claim_automation_jobs SET stage = 'manual_intervention_required', checkpoint = 'submitting_clicked', manual_action_reason = $2 WHERE id = $1`, [waiting.jobId, formOpen("SYN-5")])
+  await pool.query(`UPDATE claims SET status = 'manual_action_required' WHERE id = $1`, [waiting.claimId])
+  // Rejected by a 1.3.73 server: Meesho's words, the Submit marker kept as the checkpoint, the CLM- ticket Rejected.
+  const meesho = `Meesho refused this claim: "${PACKAGING}" My Tickets shows no ticket for sub order SYN-6.`
+  const earlier = await refusedClaim("PKG-EARLIER")
+  await pool.query(`UPDATE claim_automation_jobs SET stage = 'not_eligible', checkpoint = 'submitting_clicked', manual_action_reason = $2 WHERE id = $1`, [earlier.jobId, meesho])
+  await pool.query(`UPDATE claims SET status = 'rejected' WHERE id = $1`, [earlier.claimId])
+  await pool.query(`INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by) VALUES ($1, 'ready_for_claim', 'rejected', $2, NULL)`, [earlier.claimId, meesho])
+  await pool.query(`UPDATE claim_tickets SET status = 'Rejected', rejection_reason = $2 WHERE receipt_scan_id = $1`, [earlier.scanId, meesho])
+  // The same, but a person rejected it: their decision stays.
+  const person = await refusedClaim("PKG-PERSON")
+  await pool.query(`UPDATE claim_automation_jobs SET stage = 'not_eligible', manual_action_reason = $2 WHERE id = $1`, [person.jobId, meesho])
+  await pool.query(`UPDATE claims SET status = 'rejected' WHERE id = $1`, [person.claimId])
+  await pool.query(`INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by) VALUES ($1, 'manual_action_required', 'rejected', 'SYN-person', $2)`, [person.claimId, supervisor.id])
+  // Another stop.
+  const other = await refusedClaim("PKG-OTHER")
+  await pool.query(`UPDATE claim_automation_jobs SET stage = 'manual_intervention_required', manual_action_reason = 'SYN Meesho login needs an OTP' WHERE id = $1`, [other.jobId])
+  await pool.query(`UPDATE claims SET status = 'manual_action_required' WHERE id = $1`, [other.claimId])
+
+  const mine = [waiting, earlier, person, other].map((c) => c.claimId)
+  assert.deepEqual((await rejectRefusedByPolicy(pool)).filter((id) => mine.includes(id)).sort(), [waiting.claimId, earlier.claimId].sort())
+  for (const { claimId, scanId } of [waiting, earlier]) {
+    assert.equal((await claimRow(claimId)).status, "rejected")
+    assert.deepEqual(await ticketOf(scanId), nullTicket(scanId))
+    assert.match(String((await statusHistory(claimId)).at(-1)!.reason), new RegExp(`^${POLICY_REJECTION_REASON}\\. Ticket ID: NULL`))
+  }
+  assert.equal((await ticketOf(person.scanId)).ticket_code, `CLM-${person.claimId}`)
+  assert.equal((await claimRow(other.claimId)).status, "manual_action_required")
+  assert.deepEqual((await rejectRefusedByPolicy(pool)).filter((id) => mine.includes(id)), [], "a second start changes nothing")
 })
 
 test("db: an auto-submit account completes from a live prepare lease", { skip: skip || false }, async () => {

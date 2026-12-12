@@ -74,3 +74,6 @@ export function formatInr(value: number): string {
     maximumFractionDigits: 2,
   }).format(value)
 }
+
+/** A register ticket as people see it: a claim that can never be filed has ticket "NULL" (stored as NULL-<scan id>). */
+export const shownTicketSql = (column: string): string => `CASE WHEN ${column} ~* '^NULL-[0-9-]+$' THEN 'NULL' ELSE ${column} END`
