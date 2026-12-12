@@ -644,10 +644,12 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
             title: `${bundle.marketplace}: manual filing needed for claim #${bundle.claimId}`,
             note: result.manualActionReason || "This claim needs manual review; remaining queue continues.",
           })
+          // A portal page that would not work stops an approved claim for a person; the panel still waits before its next.
           markPanelResult(
             panelKey,
-            "claim_manual",
+            result.portalDown ? "failed" : "claim_manual",
             result.manualActionReason || "Manual filing required for this claim; continuing queue.",
+            { portalDown: result.portalDown },
           )
           await client.updateProgress(jobHeader.jobId, {
             stage: "manual_intervention_required",
@@ -662,7 +664,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
         // A portal hiccup before Submit: the server queues the job again with backoff until its attempts run out.
         const progress = settledJobProgress(result)!
         logger.warn(`Job #${jobHeader.jobId} stopped at ${progress.checkpoint}; it is queued again.`)
-        markPanelResult(panelKey, "failed", progress.logMessage)
+        markPanelResult(panelKey, "failed", progress.logMessage, { portalDown: result.portalDown })
         await client.updateProgress(jobHeader.jobId, progress)
       } else if (result.stage === "not_eligible") {
         logger.warn(`Job #${jobHeader.jobId} is not eligible for a claim${result.checkpoint === "refused_by_policy" ? "; the marketplace's policy is final" : ". Kept for manual review"}; moving to the next job.`)

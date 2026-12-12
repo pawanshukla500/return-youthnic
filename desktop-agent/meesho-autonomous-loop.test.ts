@@ -248,6 +248,29 @@ describe("Meesho autonomous claim loop hardening", () => {
     for (const root of tempRoots) fs.rmSync(root, { recursive: true, force: true })
   })
 
+  it("a click made while a person has the window in front sends only mouse events Electron accepts", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-native-click-"))
+    tempRoots.push(tmpDir)
+    // Electron's MouseInputEvent types; it throws "Invalid event object" for any other name.
+    const electronTypes = new Set(["mouseDown", "mouseUp", "mouseEnter", "mouseLeave", "contextMenu", "mouseWheel", "mouseMove"])
+    const sent: string[] = []
+    const window = {}
+    const mockContents = {
+      isDestroyed: () => false,
+      executeJavaScript: async () => ({ x: 400, y: 300, w: 80, h: 30 }),
+      sendInputEvent: (event: { type: string }) => {
+        if (!electronTypes.has(event.type)) throw new Error("Invalid event object")
+        sent.push(event.type)
+      },
+    }
+    const electron = { BrowserWindow: { getFocusedWindow: () => window, fromWebContents: () => window } }
+    const browser = new NativeSupplierBrowser(electron as never, { panelKey: "flipkart", profileDir: tmpDir })
+    ;(browser as unknown as { view: { webContents: unknown } }).view = { webContents: mockContents }
+    ;(browser as unknown as { delay: (ms: number) => Promise<void> }).delay = async () => {}
+    assert.equal(await browser.humanClick("#syn-button"), true)
+    assert.deepEqual(sent, ["mouseMove", "mouseMove", "mouseDown", "mouseUp"])
+  })
+
   it("NativeSupplierBrowser tolerates ERR_ABORTED (-3) redirects and UnknownVizError screenshot failures, and fast-types long text", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-native-resilience-"))
     tempRoots.push(tmpDir)

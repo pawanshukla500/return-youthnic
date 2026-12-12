@@ -503,12 +503,16 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     // A portal hiccup before Submit: "failed" makes the server queue the job again with backoff until its attempts run
     // out (never once submitting_clicked is recorded, which the server checks too). An approved run holds the
     // submitting lease, where the server reads any failure as "after Submit", so it stops for a person instead.
-    const retryLater = async (checkpoint: string, reason: string): Promise<MarketplaceAutomationResult> =>
-      action === "submit"
-        ? stop(checkpoint, reason.replace("The claim is tried again shortly.", "Retry this claim."))
-        : { ...(await stop(checkpoint, reason)), stage: "failed" }
+    // portalDown: Seller Hub's page itself would not work, so the panel waits before its next claim; one bad hour on
+    // Flipkart then no longer spends every claim's attempts within minutes (two claims on 2026-12-11).
+    const retryLater = async (checkpoint: string, reason: string, portalDown = false): Promise<MarketplaceAutomationResult> => ({
+      ...(action === "submit"
+        ? await stop(checkpoint, reason.replace("The claim is tried again shortly.", "Retry this claim."))
+        : { ...(await stop(checkpoint, reason)), stage: "failed" as const }),
+      ...(portalDown && { portalDown }),
+    })
     if (!(await this.closeClaimPanel())) {
-      return retryLater("claim_panel_stuck", "A Raise New SPF Claim panel from an earlier claim would not close. The claim is tried again shortly.")
+      return retryLater("claim_panel_stuck", "A Raise New SPF Claim panel from an earlier claim would not close. The claim is tried again shortly.", true)
     }
     // A claim that is on Flipkart is recorded by its Incident ID, never its Claim ID; without one it goes to a person.
     const recordFiled = async (claimId: string, status: string, checkpoint: string, screenshotPath?: string): Promise<MarketplaceAutomationResult> => {
@@ -529,14 +533,15 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     // Step 1: one SPF claim per return. A claim Flipkart already holds for this tracking ID is never raised again.
     const existingText = await this.searchSpfClaims(trackingId)
     if (existingText === null) {
-      return retryLater("spf_search_unsettled", `Flipkart's SPF Claims search for tracking ID ${trackingId} did not settle, so it is not known whether a claim exists. The claim is tried again shortly.`)
+      return retryLater("spf_search_unsettled", `Flipkart's SPF Claims search for tracking ID ${trackingId} did not settle, so it is not known whether a claim exists. The claim is tried again shortly.`, true)
     }
     const existing = readFlipkartSpfSearch(existingText)
     if (existing.found === "unreadable") {
       // An unreadable SPF page is most often a session that ended: sign in again (or hold for a person) before retrying.
-      const relogin = await completePortalLogin(this.browser, { ...loginInput, waitMs: 8000 })
-      if (!relogin.ok) return loginStop(relogin.message)
-      return retryLater("spf_page_unreadable", "The Flipkart SPF Claims page did not load its status counts. The claim is tried again shortly.")
+      // A page that will not even answer the login check is a portal that is down too, not a crashed claim.
+      const relogin = await completePortalLogin(this.browser, { ...loginInput, waitMs: 8000 }).catch(() => null)
+      if (relogin && !relogin.ok) return loginStop(relogin.message)
+      return retryLater("spf_page_unreadable", "The Flipkart SPF Claims page did not load its status counts. The claim is tried again shortly.", true)
     }
     if (existing.found !== "none") {
       // A claim for this very item (an earlier run that filed it but could not report back, or one raised by hand) is
@@ -726,7 +731,12 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
    */
   private async searchSpfClaims(trackingId: string): Promise<string | null> {
     await this.browser.navigate(flipkartSpfClaimUrl(""))
-    if (!(await this.waitForSelector(SPF_SEARCH_INPUT, 15000))) return ""
+    if (!(await this.waitForSelector(SPF_SEARCH_INPUT, 15000))) {
+      // Seller Hub is one page: opening it again only changes the address, so a page stuck mid-load stays stuck until
+      // it is reloaded (the SPF page had no search box for an hour on 2026-12-11).
+      await this.browser.evaluate("location.reload()").catch(() => undefined)
+      if (!(await this.waitForSelector(SPF_SEARCH_INPUT, 15000))) return ""
+    }
     // Never type the search while a claim panel holds the focus: it would land in that claim's description.
     if (!(await this.closeClaimPanel())) return ""
     // The whole account's counts, once loaded: a search result only counts when it differs from them.

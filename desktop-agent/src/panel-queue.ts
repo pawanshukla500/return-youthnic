@@ -55,12 +55,12 @@ export const PANEL_COOLDOWN_MS = 30 * 60_000
 /** The job behind a "prepared" hold, so the hold can end with it. */
 export type PreparedJob = { jobId: number; trackingId: string }
 
-const runtime = new Map<string, { state: PanelRuntimeState; reloginRequired: boolean; activeJobId: number | null; preparedJob: PreparedJob | null; consecutiveErrors: number; cooldownUntil: number; lastResult: string | null; lastResultAt: string | null }>()
+const runtime = new Map<string, { state: PanelRuntimeState; reloginRequired: boolean; activeJobId: number | null; preparedJob: PreparedJob | null; consecutiveErrors: number; portalDownStreak: number; cooldownUntil: number; lastResult: string | null; lastResultAt: string | null }>()
 
 function runtimeFor(key: string) {
   let r = runtime.get(key)
   if (!r) {
-    r = { state: "idle", reloginRequired: false, activeJobId: null, preparedJob: null, consecutiveErrors: 0, cooldownUntil: 0, lastResult: null, lastResultAt: null }
+    r = { state: "idle", reloginRequired: false, activeJobId: null, preparedJob: null, consecutiveErrors: 0, portalDownStreak: 0, cooldownUntil: 0, lastResult: null, lastResultAt: null }
     runtime.set(key, r)
   }
   // A cooled-down panel's queued jobs are skipped when polling, so no success
@@ -83,11 +83,13 @@ export function markPanelResult(
   panelKey: string,
   outcome: "completed" | "prepared" | "manual_action" | "not_eligible" | "claim_manual" | "failed",
   detail?: string,
-  options?: { loginRequired?: boolean; job?: PreparedJob },
+  options?: { loginRequired?: boolean; job?: PreparedJob; portalDown?: boolean },
 ): void {
   const r = runtimeFor(panelKey)
   r.activeJobId = null
   r.lastResultAt = new Date().toISOString()
+  // Only a portal that keeps failing lengthens its wait; anything else it answers (a claim's own failure too) ends the streak.
+  r.portalDownStreak = outcome === "failed" && options?.portalDown ? r.portalDownStreak + 1 : 0
   if (outcome === "completed" || outcome === "not_eligible" || outcome === "claim_manual") {
     r.consecutiveErrors = 0
     r.reloginRequired = false
@@ -112,9 +114,12 @@ export function markPanelResult(
     // After 3 straight failures the panel cools down for PANEL_COOLDOWN_MS so a
     // broken portal layout does not spin the worker or spend every queued job's
     // attempts; other panels keep filing.
-    if (r.consecutiveErrors >= 3) {
+    // A portal page that would not work at all cools the panel down at once: the next claim would meet it too. Each
+    // time it is still down the wait doubles (30, 60, 120 min, at most 4 h), so a claim's three attempts outlast an
+    // outage like the 70 minutes of 2026-12-11 instead of being spent inside it.
+    if (r.consecutiveErrors >= 3 || options?.portalDown) {
       r.state = "cooldown"
-      r.cooldownUntil = Date.now() + PANEL_COOLDOWN_MS
+      r.cooldownUntil = Date.now() + PANEL_COOLDOWN_MS * Math.min(8, 2 ** Math.max(0, r.portalDownStreak - 1))
     } else {
       r.state = "idle"
     }
@@ -129,6 +134,7 @@ export function clearPanelHold(panelKey: string): void {
     r.state = "idle"
     // Rejoin starts the count again, or one more failure would cool the panel down at once.
     r.consecutiveErrors = 0
+    r.portalDownStreak = 0
   }
   r.reloginRequired = false
   r.activeJobId = null

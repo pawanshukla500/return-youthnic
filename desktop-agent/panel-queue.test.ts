@@ -119,6 +119,39 @@ describe("panel-wise continuous claim queue", () => {
     assert.deepEqual(marketplacesToSkip(), ["Myntra VB", "Ajio"])
   })
 
+  it("a portal page that would not work cools the panel down at once; a claim's own failure does not", () => {
+    resetPanelRuntime()
+    markPanelResult("flipkart", "failed", "SYN claim-specific hiccup")
+    assert.equal(getPanelRuntimeState("flipkart"), "idle")
+    markPanelResult("flipkart", "failed", "SYN SPF page had no search box", { portalDown: true })
+    assert.equal(getPanelRuntimeState("flipkart"), "cooldown")
+    assert.deepEqual(marketplacesToSkip(), ["Flipkart"])
+    markPanelResult("meesho", "failed", "SYN", { portalDown: false })
+    assert.equal(getPanelRuntimeState("meesho"), "idle")
+  })
+
+  it("a portal that is still down after its cooldown waits twice as long each time, and filing again ends that", (t) => {
+    resetPanelRuntime()
+    t.mock.timers.enable({ apis: ["Date"], now: 0 })
+    const down = () => markPanelResult("flipkart", "failed", "SYN no search box", { portalDown: true })
+    // The panel is cooling down until just before `minutes`, and ready at `minutes`.
+    const waits = (minutes: number) => {
+      t.mock.timers.tick(minutes * 60_000 - 1)
+      assert.equal(getPanelRuntimeState("flipkart"), "cooldown", `still waiting before ${minutes} min`)
+      t.mock.timers.tick(1)
+      assert.equal(getPanelRuntimeState("flipkart"), "idle", `ready after ${minutes} min`)
+    }
+    down(); waits(30)
+    down(); waits(60)
+    down(); waits(120)
+    markPanelResult("flipkart", "completed", "Filed")
+    down(); waits(30)
+    down(); waits(60)
+    // A claim's own failure means the page answered: the next outage starts again at 30 min.
+    markPanelResult("flipkart", "failed", "SYN claim's own hiccup")
+    down(); waits(30)
+  })
+
   it("Rejoin rotation clears a cooldown's error count, so one more failure does not cool it down again", () => {
     resetPanelRuntime()
     for (let i = 0; i < 3; i++) markPanelResult("meesho", "failed", `SYN-boom-${i}`)
