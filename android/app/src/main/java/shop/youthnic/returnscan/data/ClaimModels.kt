@@ -237,6 +237,22 @@ data class ExistingClaimSummary(
     }
 }
 
+/** One missing part an Amazon SAFE-T claim is filed with: the bench scan's part, its quantity and Admin amount ("350.00", "" when unpriced). */
+data class SafetPart(val part: String, val quantity: Int, val amount: String)
+
+/** The lookup's `safetMissing` for an Amazon return (server amazonMissingParts): its parts, total, and why it cannot be filed. */
+data class SafetMissing(val parts: List<SafetPart>, val amount: String, val problem: String) {
+    companion object {
+        fun fromJson(json: JSONObject): SafetMissing {
+            val arr = json.optJSONArray("parts") ?: JSONArray()
+            val parts = (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.let { SafetPart(it.optString("part"), it.optInt("quantity"), it.optString("amount")) }
+            }
+            return SafetMissing(parts, json.optString("amount"), json.optString("problem"))
+        }
+    }
+}
+
 data class ClaimReturnLookup(
     val found: Boolean = true,
     val scanId: Int? = null,
@@ -266,7 +282,9 @@ data class ClaimReturnLookup(
     val existingClaim: ExistingClaimSummary? = null,
     val items: List<ClaimProductItem> = emptyList(),
     val templates: List<ClaimTemplate> = emptyList(),
-    val standardReasons: List<ClaimStandardReason> = emptyList()
+    val standardReasons: List<ClaimStandardReason> = emptyList(),
+    /** Amazon only: the missing parts at their Admin prices a missing-part SAFE-T claim is filed with. */
+    val safetMissing: SafetMissing? = null
 ) {
     companion object {
         fun fromJson(json: JSONObject): ClaimReturnLookup {
@@ -337,7 +355,8 @@ data class ClaimReturnLookup(
                 existingClaim = existing,
                 items = itemsList,
                 templates = templatesList,
-                standardReasons = reasonsList
+                standardReasons = reasonsList,
+                safetMissing = json.optJSONObject("safetMissing")?.let { SafetMissing.fromJson(it) }
             )
         }
     }

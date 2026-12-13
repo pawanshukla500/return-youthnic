@@ -41,6 +41,31 @@ class CameraTuningTest {
     }
 
     @Test
+    fun steadyVideoFpsPrefersAFixed30() {
+        // The API 30 emulator's list; a LEGACY camera's quirk would otherwise pick 5-30.
+        assertEquals(30 to 30, CameraTuning.steadyVideoFpsRange(listOf(15 to 15, 5 to 30, 15 to 30, 30 to 30)))
+        assertEquals(30 to 30, CameraTuning.steadyVideoFpsRange(listOf(7 to 30, 30 to 30, 60 to 60)))
+    }
+
+    @Test
+    fun steadyVideoFpsTakesTheHighestFloorWithoutAFixed30() {
+        assertEquals(24 to 24, CameraTuning.steadyVideoFpsRange(listOf(7 to 30, 15 to 30, 24 to 24)))
+        assertEquals(15 to 30, CameraTuning.steadyVideoFpsRange(listOf(7 to 30, 15 to 30)))
+    }
+
+    @Test
+    fun steadyVideoFpsKeepsTheCameraOwnUnits() {
+        // Some LEGACY cameras list fps x1000; the request must use the camera's own numbers.
+        assertEquals(30000 to 30000, CameraTuning.steadyVideoFpsRange(listOf(7000 to 30000, 30000 to 30000)))
+    }
+
+    @Test
+    fun steadyVideoFpsLeavesCameraXChoiceWhenNothingFits() {
+        assertNull(CameraTuning.steadyVideoFpsRange(listOf(60 to 60, 30 to 60)))
+        assertNull(CameraTuning.steadyVideoFpsRange(emptyList()))
+    }
+
+    @Test
     fun testDescribe() {
         val text = CameraTuning.describe(1280, 720, 15 to 24)
         assertEquals("1280×720 · up to 24 fps", text)
