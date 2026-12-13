@@ -25,13 +25,24 @@ pages read on 2026-12-12: it first searches Manage SAFE-T Claims for the order
 (any claim already listed stops for a person: the list shows no AWB, so it
 cannot be tied to this return), looks the return up by Tracking ID (the Order
 ID once if Amazon finds nothing), refuses an order other than the claim's,
-ticks the only item (an order with two items goes to a person), chooses
-"I received different item/ empty box → Different item received", uploads
-every photo one at a time, writes the text signed "Return Team VB EXPORT",
-stops before Submit on an account that needs approval, and reads the new SAFE-T
-Claim ID back from the list. Only wrong-item claims are filed: damaged, used and
-missing-part claims wait for a person until the phone records the SAFE-T
-sub-reason. Amazon's SAFE-T takes no claim until Amazon has charged the buyer's
+ticks the only item (an order with two items goes to a person), chooses the
+claim reason by the claim's issue, uploads every photo one at a time, writes
+the text signed "Return Team VB EXPORT", stops before Submit on an account that
+needs approval, and reads the new SAFE-T Claim ID back from the list. A wrong
+item files "I received different item/ empty box → Different item received".
+Since desktop 1.3.87 (server 1.3.86, phone in PR #206) a damaged or used return
+files "I received damaged/ used item" with the damage option the phone recorded
+(`ADMGD-a`…`f`) and the observed condition, and a missing-part return files
+"I received item with missing parts/ accessories or incorrect quantity →
+Missing parts/ accessories/ components" (`MSNG-a`) with the bench scan's
+missing parts, each at its price under Admin → Missing-item sub-issues (owner,
+2026-12-12), the INR total with two decimals, "based on the price per part set
+for these components", for one unit (an order that allows more units goes to a
+person). The details come in the job bundle's `claim.safeT`; the server never
+makes such a claim `ready_for_claim` without them (a part with no Admin price
+holds it), and the desktop stops with `safet_details_missing` if one reaches
+it. A claim text over 1,000 characters is never cut: it goes to a person.
+Amazon's SAFE-T takes no claim until Amazon has charged the buyer's
 refund to the seller ("Seller needs to be debited…"): an Amazon job that
 reports this (`not_eligible`, checkpoint `awaiting_refund_debit`) goes back in
 the queue for 12 hours without using an attempt (server 1.3.83), and one whose
