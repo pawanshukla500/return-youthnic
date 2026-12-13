@@ -40,11 +40,16 @@ export function partialReturnAmount(rows: MissingPartRow[], orderLineId: string)
   return { amount: paise % 100 ? (paise / 100).toFixed(2) : String(paise / 100), parts, problem: "" }
 }
 
-/**
- * The disputed amount for a claim's order line, from its bench scan. A part removed in Admin keeps its row but gives no
- * amount. Rows with no part on them are the register sync's (syncClaimTicketToRegister), not something the bench saw.
- */
+/** The disputed amount for a claim's order line, from its bench scan. A part removed in Admin keeps its row but gives no amount. */
 export async function loadPartialReturn(db: pg.Pool | pg.PoolClient, scanId: number, orderLineId: string): Promise<PartialReturn> {
+  return partialReturnAmount(await loadMissingPartRows(db, scanId), orderLineId)
+}
+
+/**
+ * Every missing part the bench scan recorded, with its order line and its amount in Admin (null option: removed in
+ * Admin). Rows with no part on them are the register sync's (syncClaimTicketToRegister), not something the bench saw.
+ */
+export async function loadMissingPartRows(db: pg.Pool | pg.PoolClient, scanId: number): Promise<MissingPartRow[]> {
   const result = await db.query<MissingPartRow>(
     `SELECT line.order_item_id AS order_line_id, line.expected_qty AS line_units, issue.sub_issue_label AS label,
             issue.qty AS units, option.id AS option_id, option.claim_amount::text AS claim_amount
@@ -56,5 +61,5 @@ export async function loadPartialReturn(db: pg.Pool | pg.PoolClient, scanId: num
      ORDER BY line.line_no, issue.id`,
     [scanId],
   )
-  return partialReturnAmount(result.rows, orderLineId)
+  return result.rows
 }

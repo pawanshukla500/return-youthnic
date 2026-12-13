@@ -209,6 +209,9 @@ test("[synthetic] lookupReturnForClaim returns tailored reasons, TAT, and active
         if (sql.includes("FROM receipt_scan_items rsi")) {
           return { rows: [{ id: 1, order_item_id: `SYN-SUB-${mkt.id}`, product_name: "SYN", return_type: "Customer Return", category_code: "damaged_product", sub_issue_label: null, qty: 1, claim_amount: 0 }] }
         }
+        if (sql.includes("FROM receipt_scan_items line")) {
+          return { rows: [] }
+        }
         if (sql.includes("SELECT t.id FROM claim_templates t")) {
           return { rows: [{ id: 70 + mkt.id }] }
         }
@@ -252,6 +255,8 @@ test("[synthetic] lookupReturnForClaim returns tailored reasons, TAT, and active
     assert.equal(result.detectedIssueCode, "damaged_return")
     assert.equal(result.standardReasons[0]?.code, "damaged_return")
     assert.ok(result.standardReasons[0]?.suggestedTitle.includes(mkt.expectedTitle))
+    // Only Amazon carries the missing parts a SAFE-T claim is filed with (here none were recorded at the bench).
+    assert.equal(result.safetMissing?.problem.startsWith("The bench scan records no missing part"), mkt.name === "Amazon" ? true : undefined, mkt.name)
   }
 })
 
