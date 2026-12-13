@@ -146,6 +146,7 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
           shippedDate: parsedShippedDate,
           sku: text(body.sku),
           missingAmount: Number(body.missingAmount) || 0,
+          safeTBody: body,
         })
         claim = result.claim
         updated = true
@@ -166,6 +167,7 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
           packetId: text(body.packetId),
           missingAmount: Number(body.missingAmount) || 0,
           subOrderId: text(body.subOrderId),
+          safeTBody: body,
         })
 
         // Only overwrite packet_state_snapshot when the caller explicitly supplied a
@@ -179,8 +181,8 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
         await db.query(
           `UPDATE claims
            SET customer_name_snapshot = COALESCE(NULLIF($2, ''), customer_name_snapshot),
-               total_price_snapshot = COALESCE(NULLIF($3, 0), total_price_snapshot),
-               claim_amount = COALESCE(NULLIF($11, 0), NULLIF($3, 0), claim_amount),
+               total_price_snapshot = COALESCE(NULLIF($3::numeric, 0), total_price_snapshot),
+               claim_amount = COALESCE(NULLIF($11::numeric, 0), NULLIF($3::numeric, 0), claim_amount),
                shipped_date = COALESCE($4::date, shipped_date),
                sku_snapshot = COALESCE(NULLIF($5, ''), sku_snapshot),
                packet_id_snapshot = COALESCE(NULLIF($6, ''), packet_id_snapshot),

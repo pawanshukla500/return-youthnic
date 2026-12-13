@@ -1,7 +1,7 @@
 import crypto from "node:crypto"
 import type pg from "pg"
 import { accountCondition, scopeFor, type AccountScope } from "./access.js"
-import { ServiceError, savedScansFor, type Actor } from "./register-service.js"
+import { ServiceError, savedScansFor, writeAudit, type Actor } from "./register-service.js"
 import { createFollowUpForJob, flipkartTicketError, isFlipkartClaimId } from "./claim-follow-up-service.js"
 import {
   claimDescriptionError,
@@ -25,9 +25,10 @@ import {
   normalizeMeeshoPacketState,
   prepareMeeshoClaim,
 } from "./meesho-claims.js"
-import { loadPartialReturn, type PartialReturn } from "./partial-return.js"
+import { loadMissingPartRows, loadPartialReturn, type PartialReturn } from "./partial-return.js"
 import { claimWithTicket, isMyntraTicket, lockOrder, MYNTRA_TICKET_ERROR, saveSpfTicket } from "./return-tracking.js"
 import { OBD_ISSUE_FAMILIES } from "./register-rules.js"
+import { amazonSafeTFromRow, amazonSafeTMissing, isAmazonMarketplace, AMAZON_MISSING_SUB_REASON, amazonMissingParts, amazonSafeTFor, saveAmazonSafeT, SAFET_COLUMNS, type AmazonSafeT } from "./amazon-safet.js"
 
 // AES-256-GCM encryption for marketplace portal credentials. Production must provide a unique key; there is no
 // source-code fallback because that would make every installation's encrypted supplier password recoverable.
@@ -334,6 +335,7 @@ export async function listMarketplaceCredentials(
   autoPrepare: boolean
   isActive: boolean
   lastLoginAt: string | null
+  updatedAt: string | null
 }>> {
   const params: unknown[] = []
   const scopeCondition = accountCondition(scope, "mc.marketplace_id", params)
@@ -341,7 +343,7 @@ export async function listMarketplaceCredentials(
   const res = await db.query(
     `SELECT mc.id, mc.marketplace_id, m.name AS marketplace_name, mc.account_name,
             mc.portal_url, mc.username_encrypted, mc.automation_mode,
-            mc.require_approval_before_submit, mc.auto_prepare, mc.is_active, mc.last_login_at
+            mc.require_approval_before_submit, mc.auto_prepare, mc.is_active, mc.last_login_at, mc.updated_at
      FROM marketplace_credentials mc
      LEFT JOIN marketplaces m ON m.id = mc.marketplace_id
      WHERE mc.is_active = true AND (${scopeCondition} OR mc.marketplace_id IS NULL)
@@ -363,6 +365,7 @@ export async function listMarketplaceCredentials(
       autoPrepare: Boolean(r.auto_prepare),
       isActive: Boolean(r.is_active),
       lastLoginAt: r.last_login_at instanceof Date ? r.last_login_at.toISOString() : null,
+      updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : null,
     }
   })
 }
@@ -614,6 +617,18 @@ export function defaultMarketplacePortalUrl(accountName: string): string {
   return "https://supplier.meesho.com/panel/v3/new/root/login"
 }
 
+// The account settings a save records from/to in its audit row. The login ID and password are recorded only as changed
+// or not, never a value or its ciphertext (AGENTS.md rule 8).
+const AUDITED_CREDENTIAL_COLUMNS = {
+  accountName: "account_name",
+  marketplaceId: "marketplace_id",
+  portalUrl: "portal_url",
+  automationMode: "automation_mode",
+  requireApprovalBeforeSubmit: "require_approval_before_submit",
+  autoPrepare: "auto_prepare",
+} as const
+const AUDITED_CREDENTIAL_SELECT = `id, ${Object.values(AUDITED_CREDENTIAL_COLUMNS).join(", ")}, username_encrypted, password_encrypted`
+
 export async function saveMarketplaceCredential(
   db: pg.Pool,
   actor: Actor,
@@ -636,78 +651,110 @@ export async function saveMarketplaceCredential(
   const userEnc = data.username ? encryptSecret(data.username.trim()) : undefined
   const passEnc = data.password ? encryptSecret(data.password.trim()) : undefined
 
-  let targetId = data.id
-  if (!targetId) {
-    const existing = await db.query(
-      `SELECT id FROM marketplace_credentials 
-       WHERE is_active = true AND (
-         (marketplace_id IS NOT NULL AND marketplace_id = $1)
-         OR LOWER(account_name) = LOWER($2)
-       ) LIMIT 1`,
-      [data.marketplaceId || null, name],
-    )
-    if (existing.rows.length > 0) {
-      targetId = Number(existing.rows[0].id)
-    }
-  }
-
-  if (targetId) {
-    const setClauses: string[] = ["account_name = $1", "portal_url = $2", "updated_at = now()"]
-    const params: unknown[] = [name, portalUrl]
-
-    if (data.marketplaceId !== undefined) {
-      params.push(data.marketplaceId)
-      setClauses.push(`marketplace_id = $${params.length}`)
-    }
-    if (userEnc !== undefined) {
-      params.push(userEnc)
-      setClauses.push(`username_encrypted = $${params.length}`)
-    }
-    if (passEnc !== undefined) {
-      params.push(passEnc)
-      setClauses.push(`password_encrypted = $${params.length}`)
-    }
-    if (data.automationMode !== undefined) {
-      params.push(data.automationMode)
-      setClauses.push(`automation_mode = $${params.length}`)
-    }
-    if (data.requireApprovalBeforeSubmit !== undefined) {
-      params.push(data.requireApprovalBeforeSubmit)
-      setClauses.push(`require_approval_before_submit = $${params.length}`)
-    }
-    if (data.autoPrepare !== undefined) {
-      params.push(data.autoPrepare)
-      setClauses.push(`auto_prepare = $${params.length}`)
+  const client = await db.connect()
+  try {
+    await client.query("BEGIN")
+    let targetId = data.id
+    if (!targetId) {
+      const existing = await client.query(
+        `SELECT id FROM marketplace_credentials
+         WHERE is_active = true AND (
+           (marketplace_id IS NOT NULL AND marketplace_id = $1)
+           OR LOWER(account_name) = LOWER($2)
+         ) LIMIT 1`,
+        [data.marketplaceId || null, name],
+      )
+      if (existing.rows.length > 0) {
+        targetId = Number(existing.rows[0].id)
+      }
     }
 
-    params.push(targetId)
-    await db.query(
-      `UPDATE marketplace_credentials SET ${setClauses.join(", ")} WHERE id = $${params.length}`,
-      params,
-    )
-    return targetId
-  } else {
-    const res = await db.query(
-      `INSERT INTO marketplace_credentials (
-        marketplace_id, account_name, portal_url, username_encrypted, password_encrypted,
-        automation_mode, require_approval_before_submit, auto_prepare
-       )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       RETURNING id`,
-      [
-        data.marketplaceId || null,
-        name,
-        portalUrl,
-        userEnc || "",
-        passEnc || "",
-        data.automationMode || "assisted",
-        data.requireApprovalBeforeSubmit !== undefined
-          ? data.requireApprovalBeforeSubmit
-          : defaultRequireApprovalBeforeSubmit(name),
-        data.autoPrepare !== false,
-      ],
-    )
-    return Number(res.rows[0].id)
+    let previous: Record<string, unknown> | undefined
+    let saved: Record<string, unknown>
+    if (targetId) {
+      // Locked so the audit's "from" values are the ones this save replaces.
+      previous = (await client.query(`SELECT ${AUDITED_CREDENTIAL_SELECT} FROM marketplace_credentials WHERE id = $1 FOR UPDATE`, [targetId])).rows[0]
+      if (!previous) throw new ServiceError(404, "Marketplace account not found.")
+      const setClauses: string[] = ["account_name = $1", "portal_url = $2", "updated_at = now()"]
+      const params: unknown[] = [name, portalUrl]
+
+      if (data.marketplaceId !== undefined) {
+        params.push(data.marketplaceId)
+        setClauses.push(`marketplace_id = $${params.length}`)
+      }
+      if (userEnc !== undefined) {
+        params.push(userEnc)
+        setClauses.push(`username_encrypted = $${params.length}`)
+      }
+      if (passEnc !== undefined) {
+        params.push(passEnc)
+        setClauses.push(`password_encrypted = $${params.length}`)
+      }
+      if (data.automationMode !== undefined) {
+        params.push(data.automationMode)
+        setClauses.push(`automation_mode = $${params.length}`)
+      }
+      if (data.requireApprovalBeforeSubmit !== undefined) {
+        params.push(data.requireApprovalBeforeSubmit)
+        setClauses.push(`require_approval_before_submit = $${params.length}`)
+      }
+      if (data.autoPrepare !== undefined) {
+        params.push(data.autoPrepare)
+        setClauses.push(`auto_prepare = $${params.length}`)
+      }
+
+      params.push(targetId)
+      saved = (await client.query(
+        `UPDATE marketplace_credentials SET ${setClauses.join(", ")} WHERE id = $${params.length} RETURNING ${AUDITED_CREDENTIAL_SELECT}`,
+        params,
+      )).rows[0]
+    } else {
+      saved = (await client.query(
+        `INSERT INTO marketplace_credentials (
+          marketplace_id, account_name, portal_url, username_encrypted, password_encrypted,
+          automation_mode, require_approval_before_submit, auto_prepare
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         RETURNING ${AUDITED_CREDENTIAL_SELECT}`,
+        [
+          data.marketplaceId || null,
+          name,
+          portalUrl,
+          userEnc || "",
+          passEnc || "",
+          data.automationMode || "assisted",
+          data.requireApprovalBeforeSubmit !== undefined
+            ? data.requireApprovalBeforeSubmit
+            : defaultRequireApprovalBeforeSubmit(name),
+          data.autoPrepare !== false,
+        ],
+      )).rows[0]
+    }
+
+    // A new account records every setting it was created with (from null).
+    const changes: Record<string, { from: unknown; to: unknown }> = {}
+    for (const [key, column] of Object.entries(AUDITED_CREDENTIAL_COLUMNS)) {
+      const from = previous ? previous[column] : null
+      if (from !== saved[column]) changes[key] = { from, to: saved[column] }
+    }
+    // Compared in plain text because every encryption uses a new IV; only yes or no leaves this function.
+    const loginChanged = (typed: string | undefined, column: string): boolean =>
+      Boolean(typed) && decryptSecret(String(previous?.[column] ?? "")) !== String(typed).trim()
+    const id = Number(saved.id)
+    await writeAudit(client, actor.id, "claim.credential_saved", "marketplace_credential", String(id), {
+      accountName: name,
+      created: !previous,
+      changes,
+      usernameChanged: loginChanged(data.username, "username_encrypted"),
+      passwordChanged: loginChanged(data.password, "password_encrypted"),
+    })
+    await client.query("COMMIT")
+    return id
+  } catch (error) {
+    await client.query("ROLLBACK")
+    throw error
+  } finally {
+    client.release()
   }
 }
 
@@ -1226,6 +1273,8 @@ export async function getJobExecutionBundle(
     affectedQuantity: number
     /** Myntra missing_items claims: the "Partial Return" disputed amount for the claim's order line (partial-return.ts). */
     partialReturn?: PartialReturn
+    /** Amazon: the SAFE-T sub-reason, observed condition, missing parts, INR amount and its basis (amazon-safet.ts). */
+    safeT?: AmazonSafeT
     /** Flipkart: the "OBD Remarks" saved with the scan and the server's OBD check (advisory; the desktop decides). */
     obdRemarks: string
     obdCheck: string
@@ -1248,7 +1297,7 @@ export async function getJobExecutionBundle(
             mc.auth_state, mc.automation_mode, mc.require_approval_before_submit,
             c.claim_reason, c.claim_title, c.claim_description, c.claim_content, c.remarks,
             c.sub_order_id_snapshot, c.awb_snapshot, c.packet_id_snapshot, c.customer_name_snapshot,
-            c.total_price_snapshot, c.sku_snapshot, c.packet_state_snapshot, c.marketplace_issue_code,
+            c.total_price_snapshot, c.sku_snapshot, c.packet_state_snapshot, c.marketplace_issue_code, ${SAFET_COLUMNS},
             COALESCE(
               NULLIF(c.return_type_snapshot, ''),
               NULLIF((SELECT string_agg(DISTINCT btrim(rsi.return_type), ', ') FROM receipt_scan_items rsi WHERE rsi.receipt_scan_id = c.receipt_scan_id AND btrim(rsi.return_type) <> ''), ''),
@@ -1340,6 +1389,7 @@ export async function getJobExecutionBundle(
       missingComponents: issueRes.rows[0]?.missing_components ?? [],
       affectedQuantity: Number(issueRes.rows[0]?.affected_quantity || 0),
       ...(partialReturn ? { partialReturn } : {}),
+      ...(isAmazonMarketplace(String(row.marketplace)) ? { safeT: amazonSafeTFromRow(row) } : {}),
       obdRemarks: String(row.obd_remarks_snapshot || ""),
       obdCheck: String(row.obd_check || "not_applicable"),
     },
@@ -2432,6 +2482,8 @@ export type ClaimReturnLookupResult = {
     amount: number
   }>
   missingAmount: number
+  /** Amazon: the parts, amount and any problem a missing-part SAFE-T claim is saved with (amazonMissingParts). */
+  safetMissing?: { parts: Array<{ part: string; quantity: number; amount: string }>; amount: string; problem: string }
   existingClaim: {
     id: number
     status: string
@@ -2901,6 +2953,8 @@ export async function lookupReturnForClaim(
   const subOrderId = scannedSubOrderId || items[0]?.subOrderId || orderId
   const packetId = String(row.flyer_id || "NA")
   const missingAmount = missingItems.reduce((acc, it) => acc + it.amount, 0)
+  // Amazon: the phone shows exactly what a missing-part claim is filed with, and blocks it with the same problem.
+  const safetMissing = row.scan_id && isAmazonMarketplace(marketplaceName) ? amazonMissingParts(await loadMissingPartRows(db, Number(row.scan_id))) : undefined
 
   // Turnaround Time (TAT) Calculation per marketplace (Meesho/Myntra/Ajio: 7 days, Flipkart: 14 days, Amazon: 15 days)
   const receivedAtVal = row.scanned_at || new Date()
@@ -3037,6 +3091,7 @@ export async function lookupReturnForClaim(
     overdue,
     missingItems,
     missingAmount,
+    ...(safetMissing ? { safetMissing } : {}),
     existingClaim: row.claim_id
       ? {
           id: Number(row.claim_id),
@@ -3105,6 +3160,8 @@ export async function updateExistingClaimForSubmission(
     shippedDate?: string | null
     sku?: string
     missingAmount?: number
+    /** The request body: an Amazon claim's SAFE-T details are read from it (amazon-safet.ts). */
+    safeTBody?: Record<string, unknown>
   },
 ): Promise<{ claim: Awaited<ReturnType<typeof getClaim>>; updatedIssue: boolean; requeued: boolean; alreadyFiled: boolean }> {
   const client = await db.connect()
@@ -3123,7 +3180,7 @@ export async function updateExistingClaimForSubmission(
               c.marketplace_issue_code, c.marketplace_issue_label,
               c.packet_state_snapshot, c.packet_id_snapshot,
               c.sub_order_id_snapshot, c.awb_snapshot,
-              c.missing_item_amount, c.total_price_snapshot, c.claim_amount,
+              c.total_price_snapshot, c.claim_amount, ${SAFET_COLUMNS},
               m.name AS marketplace
        FROM claims c
        JOIN marketplaces m ON m.id = c.marketplace_id
@@ -3188,7 +3245,7 @@ export async function updateExistingClaimForSubmission(
       await client.query(
         `UPDATE claims
          SET customer_name_snapshot = COALESCE(NULLIF($2, ''), customer_name_snapshot),
-             total_price_snapshot = COALESCE(NULLIF($3, 0), total_price_snapshot),
+             total_price_snapshot = COALESCE(NULLIF($3::numeric, 0), total_price_snapshot),
              shipped_date = COALESCE($4::date, shipped_date),
              sku_snapshot = COALESCE(NULLIF($5, ''), sku_snapshot),
              packet_id_snapshot = COALESCE(NULLIF($6, ''), packet_id_snapshot),
@@ -3213,7 +3270,10 @@ export async function updateExistingClaimForSubmission(
       return { claim: await getClaim(db, scope, claimId), updatedIssue: false, requeued: false, alreadyFiled: true }
     }
 
-    if (LEASED_JOB_STAGES.has(jobStage) && leaseValid && issueFieldsChanged) {
+    // An Amazon claim's SAFE-T details are part of its issue: a desktop filing it must not have them change underneath.
+    const sentSafeT = isAmazonMarketplace(mktName) ? await amazonSafeTFor(client, scanId, reqIssueCode || prevIssueCode, input.safeTBody ?? {}) : null
+    const safeTChanged = sentSafeT !== null && JSON.stringify({ ...sentSafeT, amount: "" }) !== JSON.stringify({ ...amazonSafeTFromRow(row), amount: "" })
+    if (LEASED_JOB_STAGES.has(jobStage) && leaseValid && (issueFieldsChanged || safeTChanged)) {
       throw new ServiceError(
         409,
         `Desktop automation is currently submitting Claim #${claimId}. Wait for it to settle before changing the issue.`,
@@ -3233,6 +3293,7 @@ export async function updateExistingClaimForSubmission(
     let nextSubOrderId = (input.subOrderId || "").trim() || String(row.sub_order_id_snapshot || "")
     const nextAwb = (input.awb || "").trim() || String(row.awb_snapshot || "")
     let nextMissingAmount = Number(input.missingAmount) || Number(row.missing_item_amount || 0)
+    if (sentSafeT?.subReason === AMAZON_MISSING_SUB_REASON) nextMissingAmount = Number(sentSafeT.amount) || 0
 
     if (mktLower === "meesho" && (reqIssueCode || issueFieldsChanged || input.packetState || input.packetId)) {
       const prepared = await prepareMeeshoClaim(client, scope, scanId, nextIssueCode, {
@@ -3276,9 +3337,13 @@ export async function updateExistingClaimForSubmission(
        GROUP BY f.id, f.min_count`,
       [claimId, Number(row.claim_template_id), mktName],
     )
+    // An Amazon claim's SAFE-T details are saved first, so a damaged or missing-part claim without them is not ready.
+    if (sentSafeT) await saveAmazonSafeT(client, claimId, sentSafeT)
+    const safeT = { ...(sentSafeT ?? amazonSafeTFromRow(row)), amount: nextMissingAmount > 0 ? nextMissingAmount.toFixed(2) : "" }
     const evidenceComplete =
       mediaCheck.rows.length > 0 &&
-      mediaCheck.rows.every((m) => Number(m.uploaded_count) >= Math.max(1, Number(m.min_count)))
+      mediaCheck.rows.every((m) => Number(m.uploaded_count) >= Math.max(1, Number(m.min_count))) &&
+      amazonSafeTMissing(mktName, nextIssueCode, safeT).length === 0
 
     const requeueableStatuses = new Set(["waiting_for_approval", "failed", "manual_action_required", "processing"])
     // Submit may already have filed it: the claim stays with the operator (not "ready") until Retry.
@@ -3302,8 +3367,8 @@ export async function updateExistingClaimForSubmission(
            marketplace_issue_label = $6,
            status = $7,
            customer_name_snapshot = COALESCE(NULLIF($8, ''), customer_name_snapshot),
-           total_price_snapshot = COALESCE(NULLIF($9, 0), total_price_snapshot),
-           claim_amount = COALESCE(NULLIF($10, 0), claim_amount),
+           total_price_snapshot = COALESCE(NULLIF($9::numeric, 0), total_price_snapshot),
+           claim_amount = COALESCE(NULLIF($10::numeric, 0), claim_amount),
            shipped_date = COALESCE($11::date, shipped_date),
            sku_snapshot = COALESCE(NULLIF($12, ''), sku_snapshot),
            packet_id_snapshot = COALESCE(NULLIF($13, ''), packet_id_snapshot),
