@@ -6,6 +6,7 @@ import {
 } from "./base-automation.js"
 import { isPortalLoggedIn, READ_PORTAL_PAGE_SCRIPT } from "../portal-login.js"
 import { logger } from "../logger.js"
+import type { JobExecutionBundle } from "../agent-client.js"
 
 /*
  * Amazon Seller Central India SAFE-T claims, built from the live pages read with the owner's sign-in on 2026-12-12
@@ -21,9 +22,49 @@ import { logger } from "../logger.js"
 export const SAFET_LIST_URL = "https://sellercentral.amazon.in/safet-claims"
 export const SAFET_WIZARD_URL = "https://sellercentral.amazon.in/safet-claims/create-v2"
 
-/** Claim issue code → Amazon's live reason and sub-reason values. A code with no verified pair waits for a person. */
-export const AMAZON_SAFE_T_REASONS: Record<string, { reason: string; subReason: string; label: string }> = {
-  wrong_return: { reason: "NOCOT", subReason: "NOCOT-a", label: "I received different item/ empty box → Different item received" },
+/**
+ * Claim issue code → Amazon's live claim reason. A wrong item always files "Different item received"; the sub-reason of a
+ * damaged, used or missing-part return is the one the phone recorded (the job bundle's safeT). Other codes wait for a person.
+ */
+export const AMAZON_SAFE_T_REASONS: Record<string, { reason: string; label: string; subReason?: string }> = {
+  wrong_return: { reason: "NOCOT", subReason: "NOCOT-a", label: "I received different item/ empty box" },
+  damaged_return: { reason: "ADMGD", label: "I received damaged/ used item" },
+  used_product: { reason: "ADMGD", label: "I received damaged/ used item" },
+  missing_items: { reason: "MSNG", label: "I received item with missing parts/ accessories or incorrect quantity" },
+}
+
+/** The sub-reasons the desktop files, as Amazon labels them (live values, read on 2026-12-12; owner's document §3). */
+export const AMAZON_SUB_REASONS: Record<string, string> = {
+  "NOCOT-a": "Different item received",
+  "ADMGD-a": "Product heavily damaged",
+  "ADMGD-b": "Product with minor damaged/dents/scratches",
+  "ADMGD-c": "Only product packaging damaged",
+  "ADMGD-d": "Item received with open seal",
+  "ADMGD-e": "Mildly used product received",
+  "ADMGD-f": "Heavily used product received",
+  "MSNG-a": "Missing parts/ accessories/ components",
+}
+
+type SafeT = NonNullable<JobExecutionBundle["claim"]["safeT"]>
+
+/**
+ * The sub-reason this claim files under, or why it cannot be filed yet: a damaged or used return needs one of the six
+ * damage options and the observed condition; a missing-part return its parts, the INR amount and its basis.
+ */
+export function amazonSubReason(issueCode: string, safeT: SafeT | undefined): { subReason: string; problem: string } {
+  const mapping = AMAZON_SAFE_T_REASONS[issueCode]
+  if (!mapping) return { subReason: "", problem: "" }
+  if (mapping.subReason) return { subReason: mapping.subReason, problem: "" }
+  const sub = String(safeT?.subReason || "").trim()
+  const missing: string[] = []
+  if (!sub.startsWith(`${mapping.reason}-`) || !AMAZON_SUB_REASONS[sub]) missing.push(mapping.reason === "ADMGD" ? "the damage option" : "the SAFE-T sub-reason")
+  if (mapping.reason === "ADMGD" && !String(safeT?.observedCondition || "").trim()) missing.push("the observed condition")
+  if (mapping.reason === "MSNG") {
+    if (!safeT?.missingParts?.length) missing.push("the missing parts with quantity")
+    if (!(Number(safeT?.amount) > 0)) missing.push("the INR amount")
+    if (!String(safeT?.amountBasis || "").trim()) missing.push("what the amount is based on")
+  }
+  return missing.length ? { subReason: "", problem: missing.join(", ") } : { subReason: sub, problem: "" }
 }
 
 /** Amazon's evidence slots, in upload order: what came back, then the label, then a serial number if one was taken. */
@@ -46,6 +87,26 @@ export function amazonClaimText(input: { orderId: string; sku: string; awb: stri
   const room = AMAZON_DESCRIPTION_LIMIT - head.length - tail.length - " The item shipped was .".length
   const item = shipped ? ` The item shipped was ${shipped.length > room ? `${shipped.slice(0, Math.max(0, room - 1))}…` : shipped}.` : ""
   return `${head}${item}${tail}`
+}
+
+const idsPhrase = (sku: string, awb: string): string => {
+  const ids = [sku && `SKU ${sku}`, awb && `AWB ${awb}`].filter(Boolean).join(", ")
+  return ids ? ` (${ids})` : ""
+}
+
+const sentence = (text: string): string => text.replace(/\s+/g, " ").trim().replace(/[.\s]+$/, "")
+
+/** The additional information for a damaged or used return (owner's document §6); the AWB phrase is left out without one. */
+export function amazonDamageText(input: { orderId: string; sku: string; awb: string; condition: string; subReason: string }): string {
+  return `The return for Amazon order ${input.orderId}${idsPhrase(input.sku, input.awb)} showed ${sentence(input.condition)}. The selected sub-reason is ${AMAZON_SUB_REASONS[input.subReason] || input.subReason}. The attached photos show the observed condition and shipping label.\n${AMAZON_SIGN_OFF}`
+}
+
+/** The additional information for a missing-part return (§6): each part with its quantity, amounts with two decimals. */
+export function amazonMissingText(input: { orderId: string; sku: string; awb: string; parts: SafeT["missingParts"]; amount: string; basis: string }): string {
+  const parts = input.parts
+    .map((p) => `${sentence(p.part)} x${p.quantity}${Number(p.amount) > 0 ? ` (INR ${Number(p.amount).toFixed(2)})` : ""}`)
+    .join(", ")
+  return `The return for Amazon order ${input.orderId}${idsPhrase(input.sku, input.awb)} is missing ${parts}. We request INR ${Number(input.amount).toFixed(2)} for the missing components, based on ${sentence(input.basis)}. The attached photos show the contents received and the shipping label.\n${AMAZON_SIGN_OFF}`
 }
 
 export type SafeTListRow = { orderId: string; status: string; claimId: string; reason: string }
@@ -323,13 +384,22 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     const claim = this.job.claim
     const orderId = String(claim.orderNumber || "").trim()
     const awb = String(claim.trackingId || "").trim()
-    const mapping = AMAZON_SAFE_T_REASONS[String(claim.marketplaceIssueCode || "").trim()]
+    const issueCode = String(claim.marketplaceIssueCode || "").trim()
+    const mapping = AMAZON_SAFE_T_REASONS[issueCode]
     if (!mapping) {
       return this.manual(
         "reason_unmapped",
-        `Claim issue "${claim.marketplaceIssueCode || "missing"}" has no verified SAFE-T reason and sub-reason yet (only a wrong item is filed automatically: damaged, used and missing-part claims need the damage option or the missing parts recorded on the phone). File it by hand.`,
+        `Claim issue "${issueCode || "missing"}" has no SAFE-T reason (wrong, damaged, used and missing-part returns are filed automatically). File it by hand.`,
       )
     }
+    const { subReason, problem } = amazonSubReason(issueCode, claim.safeT)
+    if (problem) {
+      const where = mapping.reason === "MSNG"
+        ? "record the missing parts on the bench scan and their prices under Admin → Missing-item sub-issues"
+        : "choose the damage option and describe the condition on the phone's Amazon claim screen"
+      return this.manual("safet_details_missing", `This ${issueCode.replace(/_/g, " ")} claim has no ${problem} recorded: ${where}, then send the claim again from the phone.`)
+    }
+    const reasonLabel = `${mapping.label} → ${AMAZON_SUB_REASONS[subReason]}`
     if (!/^\d{3}-\d{7}-\d{7}$/.test(orderId)) {
       return this.manual("order_id_missing", `The claim has no Amazon Order ID ("${orderId || "blank"}"), so SAFE-T cannot be checked for it.`)
     }
@@ -405,7 +475,13 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       return this.manual("item_ambiguous", `Order ${orderId} has ${items.rows.length} items on SAFE-T and the claim does not say which one Amazon lists as its SKU ${claim.sku || "(none)"}. Tick the right item and file it by hand.`, await this.shot("items"))
     }
     const row = eligible[0]
-    const quantity = Math.max(1, Math.round(Number(claim.affectedQuantity) || 1))
+    // A missing-part claim counts parts, not units: it claims one unit only when SAFE-T shows Max Allowed 1 (an
+    // unreadable Max Allowed reads as 0 and is not taken as one unit).
+    if (mapping.reason === "MSNG" && row.max !== 1) {
+      const allows = row.max > 1 ? `allows ${row.max} units` : "shows no Max Allowed"
+      return this.manual("item_quantity_unclear", `Order ${orderId} ${allows} on SAFE-T and the claim records missing parts, not how many units they came from. Enter the quantity and file it by hand.`, await this.shot("items"))
+    }
+    const quantity = mapping.reason === "MSNG" ? 1 : Math.max(1, Math.round(Number(claim.affectedQuantity) || 1))
     if (row.max && quantity > row.max) {
       return this.manual("quantity_over_max", `The claim is for ${quantity} units but SAFE-T allows ${row.max} for order ${orderId}.`, await this.shot("items"))
     }
@@ -422,15 +498,15 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     }
     const asin = (await this.pageText()).match(/File a SAFE-T Claim for (\w{10})\b/)?.[1] || ""
     await this.browser.evaluate(katPickScript(reasonDropdown, mapping.reason)).catch(() => false)
-    const sub = await this.waitFor<{ value: string; options: string[] } | null>(katDropdownScript(subDropdown), 10, (v) => Boolean(v?.options.includes(mapping.subReason)))
-    if (!sub) return this.manual("sub_reason_missing", `SAFE-T did not offer the sub-reason for "${mapping.label}".`, await this.shot("reason"))
-    await this.browser.evaluate(katPickScript(subDropdown, mapping.subReason)).catch(() => false)
-    const chosen = await this.waitFor<{ value: string } | null>(katDropdownScript(subDropdown), 5, (v) => v?.value === mapping.subReason)
+    const sub = await this.waitFor<{ value: string; options: string[] } | null>(katDropdownScript(subDropdown), 10, (v) => Boolean(v?.options.includes(subReason)))
+    if (!sub) return this.manual("sub_reason_missing", `SAFE-T did not offer the sub-reason "${reasonLabel}".`, await this.shot("reason"))
+    await this.browser.evaluate(katPickScript(subDropdown, subReason)).catch(() => false)
+    const chosen = await this.waitFor<{ value: string } | null>(katDropdownScript(subDropdown), 5, (v) => v?.value === subReason)
     const reasonNow = await this.browser.evaluate<{ value: string } | null>(katDropdownScript(reasonDropdown)).catch(() => null)
     if (!chosen || reasonNow?.value !== mapping.reason || !(await this.press("Next"))) {
-      return this.manual("reason_not_set", `SAFE-T's reason could not be set to "${mapping.label}".`, await this.shot("reason"))
+      return this.manual("reason_not_set", `SAFE-T's reason could not be set to "${reasonLabel}".`, await this.shot("reason"))
     }
-    await this.reportCheckpoint("reason_selected", `SAFE-T: order ${orderId}${asin ? `, ASIN ${asin}` : ""}, quantity ${quantity}, ${mapping.label}.`)
+    await this.reportCheckpoint("reason_selected", `SAFE-T: order ${orderId}${asin ? `, ASIN ${asin}` : ""}, quantity ${quantity}, ${reasonLabel}.`)
 
     // 6. Photos, one at a time; each must show in the photo box before the next.
     if ((await this.waitFor<number>(photoCountScript(), 20, (n) => n >= 0)) === null) {
@@ -449,8 +525,16 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     if (!(await this.press("Next", 20))) return this.manual("photos_next_disabled", "SAFE-T kept Next disabled after the photos were attached.", await this.shot("photos"))
 
     // 7. Summary: additional information, then the declaration and Submit.
-    const shippedItem = items.rows[row.index]?.title || ""
-    const text = amazonClaimText({ orderId, sku: String(claim.sku || "").trim(), awb, shippedItem })
+    const sku = String(claim.sku || "").trim()
+    const safeT = claim.safeT
+    const text =
+      mapping.reason === "ADMGD" && safeT ? amazonDamageText({ orderId, sku, awb, condition: safeT.observedCondition, subReason })
+      : mapping.reason === "MSNG" && safeT ? amazonMissingText({ orderId, sku, awb, parts: safeT.missingParts, amount: safeT.amount, basis: safeT.amountBasis })
+      : amazonClaimText({ orderId, sku, awb, shippedItem: items.rows[row.index]?.title || "" })
+    // Facts are never cut to fit: a text over Amazon's limit goes to a person.
+    if (text.length > AMAZON_DESCRIPTION_LIMIT) {
+      return this.manual("description_too_long", `The claim text is ${text.length} characters, over SAFE-T's ${AMAZON_DESCRIPTION_LIMIT}. Shorten the recorded details and file it by hand.`, await this.shot("summary"))
+    }
     const filled = await this.waitFor<string>(additionalInfoScript(text), 20, (v) => typeof v === "string")
     if (filled !== text) return this.manual("description_not_filled", "SAFE-T's additional-information box did not take the claim text.", await this.shot("summary"))
     const summary = await this.pageText()
@@ -462,7 +546,7 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       return this.manual("declaration_missing", "SAFE-T's declaration box was not found on the summary.", await this.shot("summary"))
     }
     const prepared = await this.shot("prepared")
-    await this.reportCheckpoint("details_filled", `SAFE-T claim filled for order ${orderId}: ${mapping.label}, quantity ${quantity}, ${photos.length} photos.`)
+    await this.reportCheckpoint("details_filled", `SAFE-T claim filled for order ${orderId}: ${reasonLabel}, quantity ${quantity}, ${photos.length} photos.`)
     if (action === "prepare" && this.job.requireApprovalBeforeSubmit) {
       logger.info(`Amazon SAFE-T claim prepared for Job #${this.job.jobId}. Awaiting operator review.`)
       return { success: true, stage: "prepared", screenshotPath: prepared, checkpoint: "details_filled" }
