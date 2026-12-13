@@ -475,9 +475,11 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       return this.manual("item_ambiguous", `Order ${orderId} has ${items.rows.length} items on SAFE-T and the claim does not say which one Amazon lists as its SKU ${claim.sku || "(none)"}. Tick the right item and file it by hand.`, await this.shot("items"))
     }
     const row = eligible[0]
-    // A missing-part claim counts parts, not units: it claims the one unit unless the order allows more.
-    if (mapping.reason === "MSNG" && row.max > 1) {
-      return this.manual("item_quantity_unclear", `Order ${orderId} allows ${row.max} units on SAFE-T and the claim records missing parts, not how many units they came from. Enter the quantity and file it by hand.`, await this.shot("items"))
+    // A missing-part claim counts parts, not units: it claims one unit only when SAFE-T shows Max Allowed 1 (an
+    // unreadable Max Allowed reads as 0 and is not taken as one unit).
+    if (mapping.reason === "MSNG" && row.max !== 1) {
+      const allows = row.max > 1 ? `allows ${row.max} units` : "shows no Max Allowed"
+      return this.manual("item_quantity_unclear", `Order ${orderId} ${allows} on SAFE-T and the claim records missing parts, not how many units they came from. Enter the quantity and file it by hand.`, await this.shot("items"))
     }
     const quantity = mapping.reason === "MSNG" ? 1 : Math.max(1, Math.round(Number(claim.affectedQuantity) || 1))
     if (row.max && quantity > row.max) {

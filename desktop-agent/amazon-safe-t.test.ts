@@ -459,12 +459,14 @@ describe("Amazon SAFE-T filer on the live wizard's shape", () => {
     assert.equal(site.state.submitted, 0)
   })
 
-  it("a missing-part claim on an order that allows more than one unit waits for a person to set the quantity", async () => {
-    const site = amazonSite({ byTracking: { [AWB]: { orderId: ORDER, items: [{ title: TITLE, max: 2 }] } } })
-    const result = await filer(site, makeJob(false, { marketplaceIssueCode: "missing_items", safeT: MISSING })).automation.execute("prepare")
-    assert.equal(result.checkpoint, "item_quantity_unclear")
-    assert.equal(site.state.submitted, 0)
-  })
+  for (const [what, max] of [["allows more than one unit", 2], ["shows no Max Allowed", 0]] as const) {
+    it(`a missing-part claim on an order that ${what} waits for a person to set the quantity`, async () => {
+      const site = amazonSite({ byTracking: { [AWB]: { orderId: ORDER, items: [{ title: TITLE, max }] } } })
+      const result = await filer(site, makeJob(false, { marketplaceIssueCode: "missing_items", safeT: MISSING })).automation.execute("prepare")
+      assert.equal(result.checkpoint, "item_quantity_unclear")
+      assert.equal(site.state.submitted, 0)
+    })
+  }
 
   it("a claim text over 1,000 characters is never cut: it goes to a person before the declaration", async () => {
     const parts = Array.from({ length: 20 }, (_, i) => ({ part: `SYN long component name number ${i} `.padEnd(80, "x"), quantity: 1, amount: "" }))
