@@ -11,6 +11,7 @@
 import type pg from "pg"
 import { accountCondition, allowsAccount, type AccountScope } from "./access.js"
 import { ServiceError, type Actor } from "./register-service.js"
+import { amazonSafeTFromRow, amazonSafeTMissing, isAmazonMarketplace, AMAZON_MISSING_SUB_REASON, amazonSafeTFor, saveAmazonSafeT, SAFET_COLUMNS } from "./amazon-safet.js"
 import { deleteFromFirebaseStorage, isFirebaseConfigured } from "./firebase-storage.js"
 import { shownTicketSql } from "./format.js"
 import { addDays, istDate, normalizeMeeshoPacketState, prepareMeeshoClaim } from "./meesho-claims.js"
@@ -864,7 +865,7 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
             COALESCE(NULLIF(rs.order_number_snapshot, ''), er.order_number, NULLIF(c.spf_order_id, ''), rt.order_id) AS order_number,
             c.marketplace_issue_code, c.marketplace_issue_label, c.sub_order_id_snapshot,
             c.packet_state_snapshot, c.packet_id_snapshot, c.return_type_snapshot,
-            c.received_date, c.claim_due_date, c.missing_item_amount,
+            c.received_date, c.claim_due_date, ${SAFET_COLUMNS},
             COALESCE(c.total_price_snapshot, 0) AS total_price,
             COALESCE(NULLIF(c.claim_amount, 0), c.total_price_snapshot, 0) AS claim_amount,
             COALESCE(c.approved_amount, 0) AS approved_amount,
@@ -928,6 +929,7 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
   const missingEvidence = requiredFields
     .filter((field: Record<string, unknown>) => (activeCounts.get(String(field.field_key)) || 0) < Number(field.min_count))
     .map((field: Record<string, unknown>) => String(field.field_label))
+  missingEvidence.push(...amazonSafeTMissing(String(row.marketplace || ""), String(row.marketplace_issue_code || ""), amazonSafeTFromRow(row)))
 
   return {
     id: Number(row.id),
@@ -1068,6 +1070,8 @@ export async function createClaim(
     packetId?: string
     missingAmount?: number
     subOrderId?: string
+    /** The request body: an Amazon claim's SAFE-T details are read from it (amazon-safet.ts). */
+    safeTBody?: Record<string, unknown>
   },
 ): Promise<ClaimDetail> {
   const remarksErr = claimRemarksError(input.remarks)
@@ -1153,6 +1157,12 @@ export async function createClaim(
     const existing = await client.query("SELECT id FROM claims WHERE receipt_scan_id = $1", [input.receiptScanId])
     if (existing.rows[0]) throw new ServiceError(409, "A claim already exists for this scanned return.")
 
+    // Amazon: a missing-part claim's amount is its bench parts at their Admin prices, never the phone's figure.
+    const safeT = isAmazonMarketplace(String(scan.marketplace || ""))
+      ? await amazonSafeTFor(client, input.receiptScanId, marketplaceIssueCode, input.safeTBody ?? {})
+      : null
+    if (safeT?.subReason === AMAZON_MISSING_SUB_REASON) missingAmount = Number(safeT.amount) || 0
+
     const result = await client.query<{ id: number }>(
       `INSERT INTO claims
         (receipt_scan_id, marketplace_id, claim_template_id, claim_reason, claim_title, claim_description, remarks,
@@ -1185,6 +1195,7 @@ export async function createClaim(
       ],
     )
     const claimId = result.rows[0].id
+    if (safeT) await saveAmazonSafeT(client, claimId, safeT)
 
     // First status history entry.
     await client.query(
@@ -1681,6 +1692,11 @@ async function evidenceReadiness(
   const missing = result.rows
     .filter((row) => Number(row.uploaded_count) < Number(row.min_count))
     .map((row) => String(row.field_label))
+  const claim = (await client.query(
+    `SELECT m.name AS marketplace, c.marketplace_issue_code, ${SAFET_COLUMNS} FROM claims c JOIN marketplaces m ON m.id = c.marketplace_id WHERE c.id = $1`,
+    [claimId],
+  )).rows[0]
+  if (claim) missing.push(...amazonSafeTMissing(String(claim.marketplace), String(claim.marketplace_issue_code || ""), amazonSafeTFromRow(claim)))
   return { complete: result.rows.length > 0 && missing.length === 0, missing }
 }
 

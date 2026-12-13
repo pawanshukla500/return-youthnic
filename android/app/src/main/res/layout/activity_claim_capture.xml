@@ -613,6 +613,28 @@
                     android:textSize="14sp"
                     android:visibility="gone" />
 
+                <!-- Amazon SAFE-T: one of Amazon's six damage options for a damaged or used return (AmazonSafeT). -->
+                <Spinner
+                    android:id="@+id/spinnerAmazonDamage"
+                    android:layout_width="match_parent"
+                    android:layout_height="50dp"
+                    android:layout_marginTop="6dp"
+                    android:background="@drawable/bg_round_card"
+                    android:contentDescription="Amazon damage option"
+                    android:visibility="gone" />
+
+                <!-- Amazon SAFE-T: the bench scan's missing parts at their Admin prices, as the claim is filed (read-only). -->
+                <TextView
+                    android:id="@+id/tvAmazonMissing"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:background="@drawable/bg_round_card"
+                    android:padding="10dp"
+                    android:textColor="@color/text_primary"
+                    android:textSize="14sp"
+                    android:visibility="gone" />
+
                 <EditText
                     android:id="@+id/etDamageDetails"
                     android:layout_width="match_parent"

@@ -753,6 +753,23 @@ test("getJobExecutionBundle: a Myntra missing-parts claim carries the disputed a
   assert.equal((await bundleFor("Meesho", "missing_items")).claim.partialReturn, undefined, "older jobs and other marketplaces keep their shape")
 })
 
+test("getJobExecutionBundle: an Amazon claim carries its SAFE-T details; other marketplaces carry none", async () => {
+  const bundleFor = (marketplace: string) => getJobExecutionBundle({
+    query: async (sql: string) => {
+      if (sql.includes("FROM claim_automation_jobs j")) {
+        return { rows: [{
+          job_id: 9, claim_id: 10, stage: "queued", claim_status: "ready_for_claim", marketplace, account_name: marketplace, username_encrypted: "", password_encrypted: "",
+          claim_reason: "SYN damaged", order_number: "SYN-408-1", tracking_id: "SYN-AWB-9", marketplace_issue_code: "damaged_return", receipt_scan_id: 79,
+          safet_sub_reason: "ADMGD-d", observed_condition: "SYN seal open", missing_parts: [], missing_item_amount: "0.00", amount_basis: "",
+        }] }
+      }
+      return { rows: [] }
+    },
+  } as unknown as pg.Pool, 9)
+  assert.deepEqual((await bundleFor("Amazon")).claim.safeT, { subReason: "ADMGD-d", observedCondition: "SYN seal open", missingParts: [], amount: "", amountBasis: "" })
+  assert.equal("safeT" in (await bundleFor("Flipkart")).claim, false)
+})
+
 test("single worker (C3): the poll locks first, and an agent that is not the active one gets no job", async () => {
   const queries: Array<{ sql: string; params: unknown[] }> = []
   let activeId = 8

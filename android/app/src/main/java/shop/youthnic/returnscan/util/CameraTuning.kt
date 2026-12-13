@@ -54,6 +54,19 @@ object CameraTuning {
             .sortedWith(compareByDescending<Pair<Int, Int>> { it.second }.thenBy { it.first })
             .firstOrNull()
 
+    /**
+     * The steadiest frame-rate range a camera lists for evidence video: a fixed 30 fps where offered, else the range with
+     * the highest floor up to 30. It comes back in the camera's own units: some LEGACY cameras list fps x1000.
+     */
+    fun steadyVideoFpsRange(ranges: List<Pair<Int, Int>>): Pair<Int, Int>? {
+        fun fps(value: Int) = if (value >= 1000) value / 1000 else value
+        return ranges
+            .filter { (lower, upper) -> lower <= upper && fps(upper) <= VIDEO_FPS }
+            .maxWithOrNull(compareBy<Pair<Int, Int>>({ fps(it.first) }, { fps(it.second) }))
+    }
+
+    private const val VIDEO_FPS = 30
+
     fun describe(width: Int, height: Int, fps: Pair<Int, Int>?): String {
         val long = maxOf(width, height)
         val short = minOf(width, height)
