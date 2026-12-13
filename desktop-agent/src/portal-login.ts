@@ -365,6 +365,16 @@ export const LOGIN_CHALLENGE_SCRIPT = `/*ra:login-challenge*/(() => {
   return ['verify you are human', 'enter the characters', 'enter otp', 'enter the otp', 'verification code', 'one-time pass', 'enter the code'].find((needle) => text.includes(needle)) || '';
 })()`
 
+/**
+ * True while a person is signing in on the page: a code or captcha to answer, or a password box they have typed into.
+ * A claim or ticket check would adopt that live tab and reload the login page, losing the code (owner, 2026-12-13:
+ * Meesho kept asking for OTPs). An untouched login page is false, so the bot may still sign the panel in itself.
+ */
+export const SIGN_IN_IN_PROGRESS_SCRIPT = `(() => {
+  if (${LOGIN_CHALLENGE_SCRIPT}) return true;
+  return Array.from(document.querySelectorAll('input[type="password"]')).some((el) => Boolean(el.value) && el.getBoundingClientRect().width > 0);
+})()`
+
 async function evaluateText(browser: SupplierBrowserApi, script: string): Promise<string> {
   const value = await browser.evaluate<unknown>(script).catch(() => "")
   return typeof value === "string" ? value.trim() : ""

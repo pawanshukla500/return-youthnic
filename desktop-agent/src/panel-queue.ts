@@ -187,10 +187,13 @@ async function releaseSettledHolds(client: Pick<HeldPanelClient<unknown>, "getRe
   }
 }
 
-/** The engine's job poll: asks the backend for work, skipping held and cooling-down panels. */
-export async function pollJobSkippingHeldPanels<T>(client: HeldPanelClient<T>): Promise<T> {
+/**
+ * The engine's job poll: asks the backend for work, skipping held and cooling-down panels, plus `alsoSkip` (marketplace
+ * names whose live tab a person is signing in on right now).
+ */
+export async function pollJobSkippingHeldPanels<T>(client: HeldPanelClient<T>, alsoSkip: readonly string[] = []): Promise<T> {
   await releaseSettledHolds(client)
-  return client.pollJob(marketplacesToSkip())
+  return client.pollJob([...new Set([...marketplacesToSkip(), ...alsoSkip])])
 }
 
 /** Current runtime state for a panel. */

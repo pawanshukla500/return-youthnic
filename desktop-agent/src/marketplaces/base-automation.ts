@@ -124,12 +124,13 @@ export abstract class BaseMarketplaceAutomation {
   protected async waitForContent(timeoutMs = 15000): Promise<boolean> {
     const start = Date.now()
     while (Date.now() - start < timeoutMs) {
+      // A page still loading (a reload or a redirect) can make the read time out: that is "not ready yet", not a failure.
       const ready = await this.browser.evaluate<boolean>(`
         (() => {
           const text = document.body ? document.body.innerText.trim() : '';
           return text.length > 40;
         })()
-      `)
+      `).catch(() => false)
       if (ready) return true
       await new Promise((resolve) => setTimeout(resolve, 500))
     }

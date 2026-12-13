@@ -213,3 +213,23 @@ describe("evidence download time limit", () => {
     assert.equal(evidenceDownloadTimeoutMs(2 * 1024 * 1024 * 1024), 600_000, "never past 10 minutes")
   })
 })
+
+describe("evidence prune", () => {
+  it("removes a day-old claim folder and a day-old ticket-check folder, and keeps a fresh one", async () => {
+    const make = (name: string, hoursOld: number) => {
+      const dir = path.join(workDir, name)
+      fs.mkdirSync(dir, { recursive: true })
+      fs.writeFileSync(path.join(dir, "SYN.jpg"), "SYN")
+      const when = new Date(Date.now() - hoursOld * 60 * 60_000)
+      fs.utimesSync(dir, when, when)
+      return dir
+    }
+    const oldClaim = make("claim-990001", 30)
+    const oldCheck = make("follow-up-990002", 30)
+    const freshClaim = make("claim-990003", 1)
+    await client().pruneOldEvidenceFiles()
+    assert.equal(fs.existsSync(oldClaim), false, "a day-old claim folder goes")
+    assert.equal(fs.existsSync(oldCheck), false, "a day-old ticket-check folder goes")
+    assert.equal(fs.existsSync(freshClaim), true, "a running claim's folder stays")
+  })
+})

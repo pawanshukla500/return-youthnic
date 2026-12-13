@@ -1197,6 +1197,14 @@ async function elementCenter(
   return { x: Math.round(rect.x), y: Math.round(rect.y) }
 }
 
+/**
+ * NativeSupplierBrowser instances driving each view. A run whose watchdog fired can close after a newer run adopted
+ * its view: the page is closed only when no instance still drives it.
+ */
+const viewDrivers = new WeakMap<object, number>()
+/** Views whose owner closed while a newer run still drove them: the last driver tears them down instead. */
+const orphanedViews = new WeakSet<object>()
+
 export class NativeSupplierBrowser implements SupplierBrowserApi {
   private view: Electron.CrossProcessExports.WebContentsView | null = null
   private host: Electron.CrossProcessExports.BrowserWindow | null = null
@@ -1210,6 +1218,8 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
   private ownsView = false
   /** A background open (options.background) that found no tab row for the panel: close() removes the row again. */
   private dropTabRowOnClose = false
+  /** Whether this instance is counted in viewDrivers for its view. */
+  private counted = false
   /** This instance's will-download handler on the partition session (removed on close; the session outlives the view). */
   private downloadListener: ((event: Electron.Event, item: Electron.DownloadItem) => void) | null = null
 
@@ -1268,6 +1278,7 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
         }
       }
       this.ownedHost = false
+      this.countDriver()
       this.keepRendering(true)
       return
     }
@@ -1312,7 +1323,15 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
       this.host.contentView.addChildView(this.view)
       this.view.setBounds({ x: 0, y: 0, width: 1280, height: 800 })
     }
+    this.countDriver()
     this.keepRendering(true)
+  }
+
+  /** Counts this instance as driving its view, once: the page is closed only when the last driver lets go. */
+  private countDriver(): void {
+    if (!this.view || this.counted) return
+    viewDrivers.set(this.view, (viewDrivers.get(this.view) ?? 0) + 1)
+    this.counted = true
   }
 
   /**
@@ -1914,8 +1933,55 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
     return true
   }
 
+  /**
+   * Owner teardown: detach the view and its popups from the window, drop the tab manager registration, write the
+   * partition's cookies to disk and close the pages. A removed view keeps its page running until its webContents is
+   * closed: one live supplier page per claim and ticket check piled up on the partition (rule 13). Cookies are flushed
+   * first, so a sign-in this run refreshed survives an abrupt stop; the session itself lives on in the partition.
+   */
+  private async teardownView(): Promise<void> {
+    const view = this.view
+    if (!view) return
+    try {
+      supplierViewHost?.removeView(view)
+    } catch {
+      // ignore teardown races
+    }
+    const entry = managedSupplierViews.get(this.options.panelKey)
+    const popups = entry && entry.view === view ? [...entry.popups] : []
+    for (const popup of popups) {
+      try {
+        supplierViewHost?.removeView(popup)
+      } catch {
+        // ignore teardown races
+      }
+    }
+    unregisterSupplierView(this.options.panelKey, view)
+    if (this.host) this.host.contentView.removeChildView(view)
+    try {
+      await (view.webContents as unknown as { session?: { cookies?: { flushStore?: () => Promise<void> } } }).session?.cookies?.flushStore?.()
+    } catch {
+      // a page already gone has nothing left to flush
+    }
+    for (const owned of [...popups, view]) {
+      try {
+        const contents = owned.webContents as unknown as { isDestroyed?: () => boolean; close?: () => void }
+        if (!contents.isDestroyed?.()) contents.close?.()
+      } catch {
+        // ignore teardown races
+      }
+    }
+  }
+
   async close(): Promise<void> {
     this.keepRendering(false)
+    let stillDriven = false
+    if (this.view && this.counted) {
+      const drivers = Math.max(0, (viewDrivers.get(this.view) ?? 1) - 1)
+      viewDrivers.set(this.view, drivers)
+      this.counted = false
+      stillDriven = drivers > 0
+    }
     try {
       if (this.view) {
         // A view the operator moved into its own window (Detach) stays registered there after the job, with its
@@ -1924,30 +1990,18 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
         // on the same partition.
         if (this.ownsView && !detachedTabPanels.has(this.options.panelKey)) {
           this.dropDownloadListener()
-          // Owner teardown: detach the view from the window, drop the tab
-          // manager registration, and release the host window. An adopted
-          // view belongs to whoever created it — the adopter only drops its
-          // reference so the shared view (and its session) survives.
-          try {
-            supplierViewHost?.removeView(this.view)
-          } catch {
-            // ignore teardown races
+          if (stillDriven) {
+            // This run's watchdog fired and a newer run adopted its page: the page is left exactly as it is (shown,
+            // registered, popups open) so the newer run's sign-in or claim carries on; that run tears it down last.
+            orphanedViews.add(this.view)
+          } else {
+            await this.teardownView()
+            if (this.dropTabRowOnClose && activeTabPanelKey !== this.options.panelKey) tabMetadata.delete(this.options.panelKey)
           }
-          const entry = managedSupplierViews.get(this.options.panelKey)
-          if (entry && entry.view === this.view) {
-            for (const popup of entry.popups) {
-              try {
-                supplierViewHost?.removeView(popup)
-              } catch {
-                // ignore teardown races
-              }
-            }
-          }
-          unregisterSupplierView(this.options.panelKey, this.view)
-          if (this.host) {
-            this.host.contentView.removeChildView(this.view)
-          }
-          if (this.dropTabRowOnClose && activeTabPanelKey !== this.options.panelKey) tabMetadata.delete(this.options.panelKey)
+        } else if (!this.ownsView && !stillDriven && orphanedViews.has(this.view) && !detachedTabPanels.has(this.options.panelKey)) {
+          // The owner let go first while this run drove the page: the last driver tears it down.
+          orphanedViews.delete(this.view)
+          await this.teardownView()
         }
       }
     } catch {
@@ -2080,8 +2134,9 @@ export async function evaluateSupplierView<T>(panelKey: string, expression: stri
   const view = managedSupplierViews.get(resolved)?.view
   if (!view) return null
   try {
-    const wc = view.webContents as unknown as { isDestroyed?: () => boolean; executeJavaScript?: (code: string) => Promise<T> }
-    if (wc.isDestroyed?.() || typeof wc.executeJavaScript !== "function") return null
+    const wc = view.webContents as unknown as { isDestroyed?: () => boolean; isCrashed?: () => boolean; executeJavaScript?: (code: string) => Promise<T> }
+    // A crashed page never answers: reading it would leave a pending read behind.
+    if (wc.isDestroyed?.() || wc.isCrashed?.() || typeof wc.executeJavaScript !== "function") return null
     return await wc.executeJavaScript(expression)
   } catch {
     return null

@@ -441,3 +441,110 @@ describe("extractTicketIdFromConfirmation", () => {
     }
   })
 })
+
+describe("Meesho ticket check on a new view (night of 2026-12-11: 15 reads timed out)", () => {
+  // A new native view has no page; reading it waits until the adapter's 20 s timeout. The reader must load the panel first.
+  function blankViewBrowser() {
+    const visited: string[] = []
+    const reads: string[] = []
+    const browser: any = {
+      async navigate(url: string) { visited.push(url) },
+      async evaluate(script: string) {
+        reads.push(script)
+        if (!visited.length) throw new Error("Page evaluate timed out after 20s.")
+        const here = visited[visited.length - 1]
+        if (script.trim() === "window.location.href") return here.includes("/support/ticket/") ? here : "https://supplier.meesho.com/panel/v3/new/experience/SYN-SLUG/home"
+        if (script.includes("hasPassword")) return { text: "Welcome back SYN supplier", hasPassword: false }
+        if (script.includes("text.length > 40")) return true
+        if (script.includes("const selectors")) return ["SYN ticket 98765432101 Status In Progress. Our team is reviewing your claim for this sub order."]
+        return []
+      },
+      async captureScreenshot(output: string) { return output },
+      async detectCaptchaOrOtp() { return { challengeDetected: false } },
+      async humanClick() { return true },
+      async showForManualStep() {},
+      async delay() {},
+    }
+    return { browser, visited, reads }
+  }
+
+  it("opens the panel before its first read and reaches the ticket page", async () => {
+    const { browser, visited } = blankViewBrowser()
+    const automation = new MeeshoAutomation(browser, { jobId: 1, claimId: 1, portalUrl: "", credentials: { username: "", password: "" }, claim: {} } as any, new Map(), os.tmpdir())
+    const res = await automation.checkClaimStatus("98765432101")
+    assert.ok(visited.length > 0, "the panel was opened")
+    assert.ok(visited.some((url) => url.includes("/support/ticket/98765432101")), JSON.stringify(visited))
+    assert.equal(res.supported, true)
+    assert.doesNotMatch(String(res.supported && res.note), /timed out/i)
+  })
+
+  it("waits for a slow redirect after a restart instead of signing in again on a good session", async () => {
+    const visited: string[] = []
+    let hrefReads = 0
+    const login = "https://supplier.meesho.com/panel/v3/new/root/login"
+    const browser: any = {
+      async navigate(url: string) { visited.push(url) },
+      async evaluate(script: string) {
+        if (!visited.length) throw new Error("Page evaluate timed out after 20s.")
+        const here = visited[visited.length - 1]
+        if (script.trim() === "window.location.href") {
+          if (here.includes("/support/ticket/")) return here
+          // The saved session's redirect takes two readings (about 4 s) on a PC that just restarted.
+          return ++hrefReads <= 2 ? login : "https://supplier.meesho.com/panel/v3/new/experience/SYN-SLUG/home"
+        }
+        if (script.includes("hasPassword")) return hrefReads <= 2 ? { text: "SYN loading", hasPassword: false } : { text: "Welcome back SYN supplier", hasPassword: false }
+        if (script.includes("text.length > 40")) return true
+        if (script.includes("const selectors")) return ["SYN ticket 98765432101 Status In Progress. Our team is reviewing your claim for this sub order."]
+        return []
+      },
+      async captureScreenshot(output: string) { return output },
+      async detectCaptchaOrOtp() { return { challengeDetected: false } },
+      async humanClick() { return true },
+      async humanType() { throw new Error("nothing is typed on a good session") },
+      async showForManualStep() {},
+      async delay() {},
+    }
+    const automation = new MeeshoAutomation(browser, { jobId: 1, claimId: 1, portalUrl: "", credentials: { username: "SYN-ID", password: "SYN-PW" }, claim: {} } as any, new Map(), os.tmpdir())
+    const res = await automation.checkClaimStatus("98765432101")
+    assert.equal(visited.filter((url) => url === login).length, 1, `one load of the login address, no second sign-in: ${JSON.stringify(visited)}`)
+    assert.ok(visited.some((url) => url.includes("/support/ticket/98765432101")))
+    assert.equal(res.supported && res.loginRequired, undefined)
+  })
+
+  it("a page whose every read times out ends the redirect wait after about 20 s, not minutes", async () => {
+    // Each read takes the adapter's full 20 s before failing; the clock is moved by that much per read.
+    const realNow = Date.now
+    let now = realNow()
+    Date.now = () => now
+    let hrefReads = 0
+    try {
+      const browser: any = {
+        async navigate() {},
+        async evaluate(script: string) {
+          now += 20_000
+          if (script.trim() === "window.location.href") hrefReads++
+          throw new Error("Page evaluate timed out after 20s.")
+        },
+        async captureScreenshot(output: string) { return output },
+        async detectCaptchaOrOtp() { return { challengeDetected: false } },
+        async humanClick() { return true },
+        async showForManualStep() {},
+        async delay(ms = 0) { now += ms },
+      }
+      const automation = new MeeshoAutomation(browser, { jobId: 1, claimId: 1, portalUrl: "", credentials: { username: "", password: "" }, claim: {} } as any, new Map(), os.tmpdir())
+      await automation.checkClaimStatus("98765432101")
+      assert.ok(hrefReads <= 2, `${hrefReads} address reads before giving up`)
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  it("a page still loading is 'not ready yet' for waitForContent, never a thrown read", async () => {
+    class Probe extends MeeshoAutomation {
+      probe(): Promise<boolean> { return this.waitForContent(20) }
+    }
+    const browser: any = { async evaluate() { throw new Error("Page evaluate timed out after 20s.") }, async delay() {} }
+    const probe = new Probe(browser, { jobId: 1, claimId: 1, portalUrl: "", credentials: { username: "", password: "" }, claim: {} } as any, new Map(), os.tmpdir())
+    assert.equal(await probe.probe(), false)
+  })
+})

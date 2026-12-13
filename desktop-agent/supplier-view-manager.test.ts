@@ -160,7 +160,9 @@ function fakeElectronApi(): FakeElectron {
     url = ""
     loading = false
     downloadListeners = 0
+    flushes = 0
     session = {
+      cookies: { flushStore: async (): Promise<void> => { this.flushes++ } },
       setUserAgent: (): void => undefined,
       on: (event: string): void => {
         if (event === "will-download") this.downloadListeners++
@@ -196,6 +198,13 @@ function fakeElectronApi(): FakeElectron {
     throttled: boolean[] = []
     setBackgroundThrottling(allowed: boolean): void {
       this.throttled.push(allowed)
+    }
+    closed = 0
+    close(): void {
+      this.closed++
+    }
+    isDestroyed(): boolean {
+      return this.closed > 0
     }
   }
   class FakeView {
@@ -310,6 +319,44 @@ describe("native browser view ownership", () => {
     assert.deepEqual(contents.throttled, [false, false, true], "an adopter turns it off for its run and back on after")
     await owner.close()
     assert.deepEqual(contents.throttled.at(-1), true, "idle again once the worker is done")
+    setSupplierViewHost(null)
+  })
+
+  it("a run's own view is closed with its page when the run ends (cookies flushed first); an adopted view lives on", async () => {
+    // Removed-but-open pages kept running on persist:supplier-meesho, one per claim and ticket check (rule 13).
+    const { host } = fakeHost()
+    setSupplierViewHost(host)
+    const electron = fakeElectronApi()
+    const options: SupplierBrowserOptions = { panelKey: "syn-closing", profileDir: "/tmp/syn-profile-5", headless: false, port: 9334 }
+    const owner = new NativeSupplierBrowser(electron, options)
+    await owner.open()
+    const contents = (owner as unknown as { view: { webContents: { closed: number; flushes: number } } }).view.webContents
+    const adopter = new NativeSupplierBrowser(electron, options)
+    await adopter.open()
+    await adopter.close()
+    assert.equal(contents.closed, 0, "an adopter never closes the page it borrowed")
+    await owner.close()
+    assert.equal(contents.closed, 1, "the owner closes its page")
+    assert.ok(contents.flushes >= 1, "after writing the partition's cookies to disk")
+    setSupplierViewHost(null)
+  })
+
+  it("an owner whose watchdog fired leaves the page to the newer run that adopted it; the last one closes it", async () => {
+    const { host } = fakeHost()
+    setSupplierViewHost(host)
+    const electron = fakeElectronApi()
+    const options: SupplierBrowserOptions = { panelKey: "syn-stale", profileDir: "/tmp/syn-profile-6", headless: false, port: 9335 }
+    const staleOwner = new NativeSupplierBrowser(electron, options)
+    await staleOwner.open()
+    const contents = (staleOwner as unknown as { view: { webContents: { closed: number } } }).view.webContents
+    const newer = new NativeSupplierBrowser(electron, options)
+    await newer.open()
+    await staleOwner.close()
+    assert.equal(contents.closed, 0, "the newer run still drives the page")
+    assert.equal(hasSupplierView("syn-stale"), true, "and it stays registered and shown for that run (a sign-in carries on)")
+    await newer.close()
+    assert.equal(contents.closed, 1, "closed once nobody drives it")
+    assert.equal(hasSupplierView("syn-stale"), false, "and unregistered by the last driver")
     setSupplierViewHost(null)
   })
 

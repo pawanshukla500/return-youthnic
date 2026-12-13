@@ -209,6 +209,17 @@ describe("job poll skips held panels (checklist 3.1)", () => {
     }
   }
 
+  it("a panel whose live tab is mid sign-in is skipped by the poll like a held one", async () => {
+    resetPanelRuntime()
+    const meeshoQueued: SynJob = { jobId: 1, marketplace: "Meesho", stage: "queued", leases: 0 }
+    const flipkartQueued: SynJob = { jobId: 2, marketplace: "Flipkart", stage: "queued", leases: 0 }
+    const client = fakeClient([meeshoQueued, flipkartQueued])
+    const first = await pollJobSkippingHeldPanels(client, ["Meesho"])
+    assert.equal(first.job?.jobId, 2, "the claim on the panel being signed in waits")
+    assert.equal(meeshoQueued.leases, 0)
+    assert.deepEqual(client.polls, [["Meesho"]])
+  })
+
   it("a held panel's queued job is never leased while other marketplaces keep flowing", async () => {
     resetPanelRuntime()
     markPanelResult("meesho", "prepared", "Waiting for approval")
