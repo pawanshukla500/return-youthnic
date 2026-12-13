@@ -1353,7 +1353,9 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       // a good session is never recorded signed out. A login form on screen ends the wait at once.
       let panelUrl = ""
       let panelAuth = { text: "", hasPassword: false }
-      for (let i = 0; i < 8; i++) {
+      // Also bounded by time: a page whose every read times out (20 s each) must not hold the check for minutes.
+      const settleBy = Date.now() + 20_000
+      for (let i = 0; i < 8 && Date.now() < settleBy; i++) {
         await this.browser.delay(2000)
         panelUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
         panelAuth = await this.browser.evaluate<{ text: string; hasPassword: boolean }>(`

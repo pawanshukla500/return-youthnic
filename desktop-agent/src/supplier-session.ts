@@ -57,7 +57,8 @@ export function readSessionMarker(sessionDir: string): SessionMarker | null {
       savedAt: parsed.savedAt || null,
       checkedAt: parsed.checkedAt || null,
       valid: typeof parsed.valid === "boolean" ? parsed.valid : null,
-      signedOutSince: parsed.signedOutSince || null,
+      // A marker an older build wrote signed out has no signedOutSince: its last check found it signed out.
+      signedOutSince: parsed.signedOutSince || (parsed.valid === false ? parsed.checkedAt || null : null),
     }
   } catch {
     return null
@@ -98,7 +99,8 @@ export function recordSessionCheck(sessionDir: string, valid: boolean): void {
   try {
     const now = new Date().toISOString()
     // The first signed-out reading of a run is kept; a signed-in one ends the run (JSON drops the undefined).
-    const signedOutSince = valid ? undefined : (marker.valid === false && typeof marker.signedOutSince === "string" && marker.signedOutSince) || now
+    const earlier = marker.valid === false && ((typeof marker.signedOutSince === "string" && marker.signedOutSince) || (typeof marker.checkedAt === "string" && marker.checkedAt))
+    const signedOutSince = valid ? undefined : earlier || now
     fs.writeFileSync(file, JSON.stringify({ ...marker, checkedAt: now, valid, signedOutSince }), "utf8")
   } catch (error) {
     // Not thrown: the sign-in expiry paths call this and must carry on. A signed-out answer that cannot be written

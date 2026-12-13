@@ -511,6 +511,34 @@ describe("Meesho ticket check on a new view (night of 2026-12-11: 15 reads timed
     assert.equal(res.supported && res.loginRequired, undefined)
   })
 
+  it("a page whose every read times out ends the redirect wait after about 20 s, not minutes", async () => {
+    // Each read takes the adapter's full 20 s before failing; the clock is moved by that much per read.
+    const realNow = Date.now
+    let now = realNow()
+    Date.now = () => now
+    let hrefReads = 0
+    try {
+      const browser: any = {
+        async navigate() {},
+        async evaluate(script: string) {
+          now += 20_000
+          if (script.trim() === "window.location.href") hrefReads++
+          throw new Error("Page evaluate timed out after 20s.")
+        },
+        async captureScreenshot(output: string) { return output },
+        async detectCaptchaOrOtp() { return { challengeDetected: false } },
+        async humanClick() { return true },
+        async showForManualStep() {},
+        async delay(ms = 0) { now += ms },
+      }
+      const automation = new MeeshoAutomation(browser, { jobId: 1, claimId: 1, portalUrl: "", credentials: { username: "", password: "" }, claim: {} } as any, new Map(), os.tmpdir())
+      await automation.checkClaimStatus("98765432101")
+      assert.ok(hrefReads <= 2, `${hrefReads} address reads before giving up`)
+    } finally {
+      Date.now = realNow
+    }
+  })
+
   it("a page still loading is 'not ready yet' for waitForContent, never a thrown read", async () => {
     class Probe extends MeeshoAutomation {
       probe(): Promise<boolean> { return this.waitForContent(20) }

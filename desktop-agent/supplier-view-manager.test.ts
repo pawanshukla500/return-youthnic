@@ -353,8 +353,10 @@ describe("native browser view ownership", () => {
     await newer.open()
     await staleOwner.close()
     assert.equal(contents.closed, 0, "the newer run still drives the page")
+    assert.equal(hasSupplierView("syn-stale"), true, "and it stays registered and shown for that run (a sign-in carries on)")
     await newer.close()
     assert.equal(contents.closed, 1, "closed once nobody drives it")
+    assert.equal(hasSupplierView("syn-stale"), false, "and unregistered by the last driver")
     setSupplierViewHost(null)
   })
 

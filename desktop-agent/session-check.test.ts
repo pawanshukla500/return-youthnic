@@ -237,6 +237,13 @@ test("the marker keeps the first signed-out reading of a run, and a sign-in ends
     assert.equal(readSessionMarker(dir)?.signedOutSince, first, "a later signed-out reading keeps the first time")
     recordSessionCheck(dir, true)
     assert.equal(readSessionMarker(dir)?.signedOutSince, null, "signed in again: the run is over")
+    // A marker an older build wrote signed out has no signedOutSince: its last check is when it was found signed out,
+    // so the 24 h wait counts from then, not from the upgrade.
+    const old = new Date(Date.now() - 30 * HOUR).toISOString()
+    fs.writeFileSync(path.join(dir, "return-app-session.json"), JSON.stringify({ accountName: "SYN-Meesho", savedAt: old, checkedAt: old, valid: false }))
+    assert.equal(readSessionMarker(dir)?.signedOutSince, old)
+    recordSessionCheck(dir, false)
+    assert.equal(readSessionMarker(dir)?.signedOutSince, old, "a new signed-out reading keeps the older time")
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }

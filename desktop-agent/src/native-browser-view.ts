@@ -1202,6 +1202,8 @@ async function elementCenter(
  * its view: the page is closed only when no instance still drives it.
  */
 const viewDrivers = new WeakMap<object, number>()
+/** Views whose owner closed while a newer run still drove them: the last driver tears them down instead. */
+const orphanedViews = new WeakSet<object>()
 
 export class NativeSupplierBrowser implements SupplierBrowserApi {
   private view: Electron.CrossProcessExports.WebContentsView | null = null
@@ -1931,6 +1933,46 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
     return true
   }
 
+  /**
+   * Owner teardown: detach the view and its popups from the window, drop the tab manager registration, write the
+   * partition's cookies to disk and close the pages. A removed view keeps its page running until its webContents is
+   * closed: one live supplier page per claim and ticket check piled up on the partition (rule 13). Cookies are flushed
+   * first, so a sign-in this run refreshed survives an abrupt stop; the session itself lives on in the partition.
+   */
+  private async teardownView(): Promise<void> {
+    const view = this.view
+    if (!view) return
+    try {
+      supplierViewHost?.removeView(view)
+    } catch {
+      // ignore teardown races
+    }
+    const entry = managedSupplierViews.get(this.options.panelKey)
+    const popups = entry && entry.view === view ? [...entry.popups] : []
+    for (const popup of popups) {
+      try {
+        supplierViewHost?.removeView(popup)
+      } catch {
+        // ignore teardown races
+      }
+    }
+    unregisterSupplierView(this.options.panelKey, view)
+    if (this.host) this.host.contentView.removeChildView(view)
+    try {
+      await (view.webContents as unknown as { session?: { cookies?: { flushStore?: () => Promise<void> } } }).session?.cookies?.flushStore?.()
+    } catch {
+      // a page already gone has nothing left to flush
+    }
+    for (const owned of [...popups, view]) {
+      try {
+        const contents = owned.webContents as unknown as { isDestroyed?: () => boolean; close?: () => void }
+        if (!contents.isDestroyed?.()) contents.close?.()
+      } catch {
+        // ignore teardown races
+      }
+    }
+  }
+
   async close(): Promise<void> {
     this.keepRendering(false)
     let stillDriven = false
@@ -1948,63 +1990,18 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
         // on the same partition.
         if (this.ownsView && !detachedTabPanels.has(this.options.panelKey)) {
           this.dropDownloadListener()
-          // Owner teardown: detach the view from the window, drop the tab
-          // manager registration, and release the host window. An adopted
-          // view belongs to whoever created it — the adopter only drops its
-          // reference so the shared view (and its session) survives.
-          try {
-            supplierViewHost?.removeView(this.view)
-          } catch {
-            // ignore teardown races
+          if (stillDriven) {
+            // This run's watchdog fired and a newer run adopted its page: the page is left exactly as it is (shown,
+            // registered, popups open) so the newer run's sign-in or claim carries on; that run tears it down last.
+            orphanedViews.add(this.view)
+          } else {
+            await this.teardownView()
+            if (this.dropTabRowOnClose && activeTabPanelKey !== this.options.panelKey) tabMetadata.delete(this.options.panelKey)
           }
-          const entry = managedSupplierViews.get(this.options.panelKey)
-          const popups = entry && entry.view === this.view ? [...entry.popups] : []
-          for (const popup of popups) {
-            try {
-              supplierViewHost?.removeView(popup)
-            } catch {
-              // ignore teardown races
-            }
-          }
-          unregisterSupplierView(this.options.panelKey, this.view)
-          if (this.host) {
-            this.host.contentView.removeChildView(this.view)
-          }
-          // A removed view keeps its page running until its webContents is closed: one live supplier page per claim
-          // and ticket check piled up on the partition (rule 13). The partition's cookies are written to disk first, so
-          // a sign-in this run refreshed survives an abrupt stop; the session itself lives on in the partition. A page a
-          // newer run still drives (this run's watchdog fired) is left to that run.
-          try {
-            await (this.view.webContents as unknown as { session?: { cookies?: { flushStore?: () => Promise<void> } } }).session?.cookies?.flushStore?.()
-          } catch {
-            // a page already gone has nothing left to flush
-          }
-          for (const owned of stillDriven ? popups : [...popups, this.view]) {
-            try {
-              const contents = owned.webContents as unknown as { isDestroyed?: () => boolean; close?: () => void }
-              if (!contents.isDestroyed?.()) contents.close?.()
-            } catch {
-              // ignore teardown races
-            }
-          }
-          if (this.dropTabRowOnClose && activeTabPanelKey !== this.options.panelKey) tabMetadata.delete(this.options.panelKey)
-        } else if (!this.ownsView && !stillDriven && managedSupplierViews.get(this.options.panelKey)?.view !== this.view) {
-          // The owner let go first (its watchdog fired while this run drove the page): the last driver closes it.
-          const contents = this.view.webContents as unknown as {
-            isDestroyed?: () => boolean
-            close?: () => void
-            session?: { cookies?: { flushStore?: () => Promise<void> } }
-          }
-          try {
-            await contents.session?.cookies?.flushStore?.()
-          } catch {
-            // a page already gone has nothing left to flush
-          }
-          try {
-            if (!contents.isDestroyed?.()) contents.close?.()
-          } catch {
-            // ignore teardown races
-          }
+        } else if (!this.ownsView && !stillDriven && orphanedViews.has(this.view) && !detachedTabPanels.has(this.options.panelKey)) {
+          // The owner let go first while this run drove the page: the last driver tears it down.
+          orphanedViews.delete(this.view)
+          await this.teardownView()
         }
       }
     } catch {
