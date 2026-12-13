@@ -1,12 +1,18 @@
 package shop.youthnic.returnscan.ui
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CaptureRequest
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Range
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.core.AspectRatio
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
@@ -23,6 +29,7 @@ import androidx.core.content.ContextCompat
 import com.google.android.material.snackbar.Snackbar
 import shop.youthnic.returnscan.claim.EvidenceUploads
 import shop.youthnic.returnscan.databinding.ActivityClaimVideoBinding
+import shop.youthnic.returnscan.util.CameraTuning
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
@@ -101,7 +108,10 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
                 // VideoCapture.Builder.setTargetAspectRatio: in CameraX 1.3.4 it always throws, which crashed the app.
                 .apply { if (fourByThree) setAspectRatio(AspectRatio.RATIO_4_3) }
                 .build()
-            val capture = VideoCapture.withOutput(recorder)
+            // A camera that cannot say its frame rates still records, at CameraX's own choice.
+            val capture = VideoCapture.Builder(recorder)
+                .apply { runCatching { holdSteadyFps(this, future.get()) } }
+                .build()
             try {
                 val provider = future.get()
                 provider.unbindAll()
@@ -120,6 +130,20 @@ class ClaimVideoCaptureActivity : AppCompatActivity() {
             }
             startRecording(capture)
         }, ContextCompat.getMainExecutor(this))
+    }
+
+    /**
+     * Holds the recording at the back camera's steadiest listed frame-rate range. Through Camera2Interop: on LEGACY
+     * cameras CameraX 1.3.4 ignores setTargetFrameRate and records at the widest range (e.g. 7-30 fps), which a dim
+     * unboxing slows to a few frames a second.
+     */
+    @SuppressLint("UnsafeOptInUsageError")
+    private fun holdSteadyFps(builder: VideoCapture.Builder<Recorder>, provider: ProcessCameraProvider) {
+        val camera = CameraSelector.DEFAULT_BACK_CAMERA.filter(provider.availableCameraInfos).firstOrNull() ?: return
+        val ranges = Camera2CameraInfo.from(camera)
+            .getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: return
+        val (lower, upper) = CameraTuning.steadyVideoFpsRange(ranges.map { it.lower to it.upper }) ?: return
+        Camera2Interop.Extender(builder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(lower, upper))
     }
 
     private fun startRecording(capture: VideoCapture<Recorder>) {
