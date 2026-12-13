@@ -620,12 +620,13 @@ export class AgentBackendClient {
       const maxAgeMs = maxAgeHours * 60 * 60 * 1000
       const entries = await fs.promises.readdir(this.config.workDir, { withFileTypes: true })
       for (const entry of entries) {
-        if (entry.isDirectory() && entry.name.startsWith("claim-")) {
+        // claim-<id>: a claim's media; follow-up-<id>: a ticket check's screenshots (left by builds before 1.3.88).
+        if (entry.isDirectory() && (entry.name.startsWith("claim-") || entry.name.startsWith("follow-up-"))) {
           const fullPath = path.join(this.config.workDir, entry.name)
           const stats = await fs.promises.stat(fullPath)
           if (now - stats.mtimeMs > maxAgeMs) {
             await fs.promises.rm(fullPath, { recursive: true, force: true }).catch(() => undefined)
-            logger.info(`[Prune] Pruned old temporary claim directory: ${entry.name}`)
+            logger.info(`[Prune] Pruned old temporary evidence directory: ${entry.name}`)
           }
         }
       }

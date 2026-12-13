@@ -4,7 +4,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import type { SupplierBrowserApi } from "./src/browser-adapter.ts"
-import { pickSessionCheckPanel, readPortalSession, runSessionCheck, SESSION_CHECK_INTERVAL_MS } from "./src/session-check.ts"
+import { followUpSignInGate, pickSessionCheckPanel, readPortalSession, runSessionCheck, SESSION_CHECK_INTERVAL_MS } from "./src/session-check.ts"
 
 const NOW = Date.parse("2026-12-09T12:00:00.000Z")
 const HOUR = 60 * 60_000
@@ -205,4 +205,15 @@ test("a check that throws frees the profile and reports the error", async () => 
     /SYN browser failed to start/,
   )
   assert.equal(inFlight, false)
+})
+
+test("a ticket check asks a person to sign in only when the bot cannot sign the panel in itself (owner, 2026-12-13)", () => {
+  const gate = (over: Partial<Parameters<typeof followUpSignInGate>[0]>) =>
+    followUpSignInGate({ sessionSaved: false, markerSignedOut: true, loginInMemory: false, automated: true, ...over })
+  assert.equal(gate({ sessionSaved: true }), "check", "a saved session is read")
+  assert.equal(gate({ loginInMemory: true }), "check", "a login in memory is typed by the reader")
+  // After a restart the engine has no login in memory until a claim brings one: the next claim signs Meesho in itself.
+  assert.equal(gate({}), "postpone", "a filing panel found signed out waits for its next claim, no task")
+  assert.equal(gate({ automated: false }), "ask", "a panel the bot never signs in to (Amazon, Ajio) needs a person")
+  assert.equal(gate({ markerSignedOut: false }), "ask", "never signed in on this PC: a person connects it")
 })

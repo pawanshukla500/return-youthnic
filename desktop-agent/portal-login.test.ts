@@ -14,6 +14,7 @@ import {
   portalLoginSavePayload,
   READ_PORTAL_PAGE_SCRIPT,
   REFUSED_LOGIN_SCRIPT,
+  SIGN_IN_IN_PROGRESS_SCRIPT,
   requireApprovalBeforeSubmitForMarketplace,
   secretFromEnvironment,
   takeAutoLoginAttempt,
@@ -77,6 +78,20 @@ test("isPortalLoggedIn: Amazon is signed in when Seller Central's own navigation
   assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/home", "Seller Central Manage Orders Sign out", false, false), false)
   // A password box always wins.
   assert.equal(isPortalLoggedIn("Amazon", "https://sellercentral.amazon.in/amazonsell/business", workspace, true, true), false)
+})
+
+test("SIGN_IN_IN_PROGRESS_SCRIPT: a person answering a code or typing a password is mid sign-in; an untouched login page is not", () => {
+  const read = (html: string, typed?: string) => {
+    const window = new Window({ url: "https://supplier.meesho.com/panel/v3/new/root/login" })
+    ;(window.HTMLElement.prototype as any).getBoundingClientRect = () => ({ width: 100, height: 20, top: 0, left: 0, bottom: 20, right: 100 })
+    window.document.body.innerHTML = html
+    if (typed !== undefined) (window.document.querySelector('input[type="password"]') as any).value = typed
+    return (window as unknown as { eval(code: string): unknown }).eval(SIGN_IN_IN_PROGRESS_SCRIPT)
+  }
+  assert.equal(read('<p>Enter the OTP sent to your phone</p><input name="otp" autocomplete="one-time-code">'), true, "a code prompt")
+  assert.equal(read('<form><input name="emailOrPhone"><input type="password"></form>', "SYN-typed"), true, "a password being typed")
+  assert.equal(read('<form><input name="emailOrPhone"><input type="password"></form>', ""), false, "an untouched login page: the bot may sign in")
+  assert.equal(read("<main>Welcome back SYN Pending Orders</main>"), false, "a signed-in panel")
 })
 
 test("READ_PORTAL_PAGE_SCRIPT reports Seller Central's navigation and its hidden Log out link", () => {

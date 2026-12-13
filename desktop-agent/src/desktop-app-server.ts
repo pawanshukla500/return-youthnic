@@ -14,7 +14,7 @@ import { AgentBackendClient, noteAgentError, setHeartbeatJob } from "./agent-cli
 import { BrowserRunner, findSystemBrowser } from "./browser-runner.js"
 import { getAutomationEngine, isMarketplaceSupported } from "./marketplaces/registry.js"
 import { currentOperator, loginOperator, logoutOperator } from "./operator-session.js"
-import { clearPortalLoginHold, closePortalLoginBrowser, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, READ_PORTAL_PAGE_SCRIPT, requeueMarketplaceJobs, resolvePortalLoginUrl, savedPortalLoginForOperator, savePortalLogin, secretFromAdminApi, testPortalLogin } from "./portal-login.js"
+import { clearPortalLoginHold, closePortalLoginBrowser, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, READ_PORTAL_PAGE_SCRIPT, requeueMarketplaceJobs, SIGN_IN_IN_PROGRESS_SCRIPT, resolvePortalLoginUrl, savedPortalLoginForOperator, savePortalLogin, secretFromAdminApi, testPortalLogin } from "./portal-login.js"
 import {
   activeSupplierTabPanelKey,
   attachSupplierViewForBackground,
@@ -54,7 +54,7 @@ import { isSafeToSubmitBundle } from "./submit-guard.js"
 import { crashedJobProgress, settledJobProgress } from "./job-progress.js"
 import { describeBrowserAdapter, openSupplierBrowser, resolveBrowserAdapterKind, type SupplierBrowserHandle } from "./browser-adapter.js"
 import { profileDirFor, readSessionMarker, readSessionSavedAt, recordSessionCheck, supplierSessionDir, writeSessionMarker } from "./supplier-session.js"
-import { pickSessionCheckPanel, readPortalSession, runSessionCheck } from "./session-check.js"
+import { followUpSignInGate, pickSessionCheckPanel, readPortalSession, runSessionCheck } from "./session-check.js"
 import { aiUsageSnapshot, ASSIST_SYSTEM_PROMPT, buildDiagnosticPrompt, decideFollowUpAssist, loadAiAssistConfig, providerFromConfig, requestAiProposal, validateAiProposal, type AssistanceContext } from "./ai-assistant.js"
 import { findApprovedProcedure, isCacheStale, loadLocalMemory, markSynced, pruneLocalEvents, recordLocalEvent, saveLocalMemory, upsertCachedProcedure } from "./ai-memory-cache.js"
 import type { CachedProcedure } from "./ai-memory-cache.js"
@@ -81,6 +81,27 @@ import { evidenceStreamHeaders, isValidEvidenceClaimId, listEvidenceFiles, resol
 let engineBind: EngineBind | null = null
 let activeServer: http.Server | null = null
 let processedSinceCacheClear = 0
+/** The 24 h evidence prune also runs between jobs, at most hourly: an engine that runs for weeks never restarts (rule 13). */
+let lastEvidencePruneAt = 0
+const EVIDENCE_PRUNE_INTERVAL_MS = 60 * 60_000
+
+/** Whether a person is signing in on the panel's live tab right now (a code to answer or a password typed). */
+async function panelMidSignIn(panelKey: string): Promise<boolean> {
+  if (!hasSupplierView(panelKey)) return false
+  // A live tab always has a page loaded; the race only keeps a page that stopped answering from stalling the poll.
+  const reading = await Promise.race([
+    evaluateSupplierView<boolean>(panelKey, SIGN_IN_IN_PROGRESS_SCRIPT),
+    new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
+  ])
+  return reading === true
+}
+
+/** Marketplaces whose live tab a person is signing in on: no claim may adopt that tab and reload its login page. */
+async function marketplacesMidSignIn(): Promise<string[]> {
+  const names: string[] = []
+  for (const panel of CLAIM_PANELS) if (await panelMidSignIn(panel.key)) names.push(panel.name)
+  return names
+}
 
 let config: AgentConfig = loadAgentConfig()
 let client = new AgentBackendClient(config)
@@ -407,10 +428,17 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
   // the callback clears the flags before the sentinel resolves, and the shared
   // finally below re-runs the same cleanup on both paths.
   const runCycle = async (): Promise<boolean> => {
+    // Between jobs only, so it never removes a folder a running job uses: media left by a claim that ended without
+    // its own clean-up (a lost acknowledgement, a crash, a claim resolved by hand) is gone within a day.
+    if (Date.now() - lastEvidencePruneAt >= EVIDENCE_PRUNE_INTERVAL_MS) {
+      lastEvidencePruneAt = Date.now()
+      await client.pruneOldEvidenceFiles()
+    }
     // Held and cooling-down panels go with the poll, so the server never leases
     // a queued job for them: a dropped lease would cost the job one of its 3
-    // attempts every cycle until it failed (checklist 3.1).
-    const poll = await pollJobSkippingHeldPanels(client)
+    // attempts every cycle until it failed (checklist 3.1). A panel a person is
+    // signing in on goes with it too, so the claim cannot reload their login page.
+    const poll = await pollJobSkippingHeldPanels(client, await marketplacesMidSignIn())
     // Stale check: if the watchdog reset this cycle and a newer one has since
     // started, abandon before consuming the lease — the server lease expires
     // and the job returns to the queue on its own.
@@ -585,16 +613,19 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
         })
       } else if (result.stage === "completed" && result.marketplaceClaimId) {
         unackedTicketId = result.marketplaceClaimId
-        await client.completeJob(jobHeader.jobId, {
-          marketplaceClaimId: result.marketplaceClaimId,
-          screenshotPath: result.screenshotPath,
-          notes: result.notes,
-        })
+        try {
+          await client.completeJob(jobHeader.jobId, {
+            marketplaceClaimId: result.marketplaceClaimId,
+            screenshotPath: result.screenshotPath,
+            notes: result.notes,
+          })
+        } finally {
+          // The claim is filed on the marketplace either way (a lost acknowledgement goes to a person and is never
+          // leased again): its downloaded media goes now, keeping the submission screenshot the job references.
+          await client.cleanClaimEvidenceFiles(bundle.claimId, result.screenshotPath ? [result.screenshotPath] : [])
+        }
         unackedTicketId = ""
         markPanelResult(panelKey, "completed", `Filed · ref ${result.marketplaceClaimId}`)
-        // Clean up local downloaded evidence files so they don't occupy disk space, keeping the
-        // submission screenshot the job references for operator inspection.
-        await client.cleanClaimEvidenceFiles(bundle.claimId, result.screenshotPath ? [result.screenshotPath] : [])
         processedSinceCacheClear += 1
         if (processedSinceCacheClear >= 5) {
           processedSinceCacheClear = 0
@@ -943,18 +974,28 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
     )
 
     const sessionDir = supplierSessionDir(config.userDataDir, followUp.marketplace, resolveBrowserAdapterKind())
-    if (!readSessionSavedAt(sessionDir) && !filingCredentials.has(panelKey)) {
-      const note = `No saved ${followUp.marketplace} sign-in on this PC. Connect the panel from the dashboard.`
+    const automatedPanel = CLAIM_PANELS.find((p) => p.key === panelKey)?.automated === true
+    const gate = followUpSignInGate({
+      sessionSaved: Boolean(readSessionSavedAt(sessionDir)),
+      markerSignedOut: readSessionMarker(sessionDir)?.valid === false,
+      loginInMemory: filingCredentials.has(panelKey),
+      automated: automatedPanel,
+    })
+    if (gate !== "check") {
+      const note = gate === "postpone"
+        ? `The ${followUp.marketplace} panel was signed out at its last check; the ticket check waits until the next claim signs in with the saved login.`
+        : `No saved ${followUp.marketplace} sign-in on this PC. Connect the panel from the dashboard.`
       logger.warn(`Follow-up #${followUp.followUpId}: ${note}`)
       await client.reportFollowUp(followUp.followUpId, { outcome: "login_required", note })
-      lastFollowUpResult = `${followUp.marketplace}: waiting for panel sign-in`
-      await runFollowUpAssist({ followUpId: followUp.followUpId, claimId: followUp.claimId, marketplace: followUp.marketplace, marketplaceClaimId: followUp.marketplaceClaimId, ...assistClientHooks(client, followUp.claimId, followUp.marketplace), outcome: "login_required", note, statusText: "", normalizedStatus: "", statusChanged: false })
+      lastFollowUpResult = gate === "postpone" ? `${followUp.marketplace}: signed out, check postponed` : `${followUp.marketplace}: waiting for panel sign-in`
+      // Only a panel nobody but a person can sign in to asks for one; the bot signs a filing panel in on its next claim.
+      if (gate === "ask") await runFollowUpAssist({ followUpId: followUp.followUpId, claimId: followUp.claimId, marketplace: followUp.marketplace, marketplaceClaimId: followUp.marketplaceClaimId, ...assistClientHooks(client, followUp.claimId, followUp.marketplace), outcome: "login_required", note, statusText: "", normalizedStatus: "", statusChanged: false })
       return true
     }
 
     // A held panel shows a prepared claim waiting for approval, or a sign-in the operator is answering; a ticket
     // check would navigate it away. login_required keeps the follow-up active without spending a check.
-    if (isPanelHeld(panelKey)) {
+    if (isPanelHeld(panelKey) || (await panelMidSignIn(panelKey))) {
       const note = `The ${followUp.marketplace} panel is waiting on the operator; the ticket check runs later.`
       logger.info(`Follow-up #${followUp.followUpId}: ${note}`)
       await client.reportFollowUp(followUp.followUpId, { outcome: "login_required", note })
@@ -1053,11 +1094,16 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
         }
         if (!statusText) {
           const isLoginExpired = result.loginRequired === true || String(result.note || "").toLowerCase().includes("session expired")
+          // With no login in memory (the engine restarted and no claim has run yet) the reader could not sign in; a filing
+          // panel's next claim signs in with its saved login, so the panel is not held and nobody is asked (owner, 2026-12-13).
+          const botSignsInLater = isLoginExpired && !filingCredentials.has(panelKey) && automatedPanel
           if (isLoginExpired) {
-            // The reader already signed in once with the cached login (if any) and read again; a person takes it now.
             recordSessionCheck(supplierSessionDir(config.userDataDir, followUp.marketplace, resolveBrowserAdapterKind()), false)
-            markPanelResult(panelKey, "manual_action", result.note || "Session expired — log in again to continue.", { loginRequired: true })
-            scheduleReloginWatch(panelKey)
+            if (!botSignsInLater) {
+              // The reader already signed in once with the cached login and read again; a person takes it now.
+              markPanelResult(panelKey, "manual_action", result.note || "Session expired — log in again to continue.", { loginRequired: true })
+              scheduleReloginWatch(panelKey)
+            }
           }
           const outcome = isLoginExpired ? "login_required" : "not_found"
           await client.reportFollowUp(followUp.followUpId, {
@@ -1068,7 +1114,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
           lastFollowUpResult = isLoginExpired
             ? `${followUp.marketplace}: session expired — log in again`
             : `${followUp.marketplace}: ticket state not found`
-          await runFollowUpAssist({ followUpId: followUp.followUpId, claimId: followUp.claimId, marketplace: followUp.marketplace, marketplaceClaimId: followUp.marketplaceClaimId, ...assistClientHooks(client, followUp.claimId, followUp.marketplace), outcome, note: result.note || "ticket state not found on panel", statusText: "", normalizedStatus: "", statusChanged: false })
+          if (!botSignsInLater) await runFollowUpAssist({ followUpId: followUp.followUpId, claimId: followUp.claimId, marketplace: followUp.marketplace, marketplaceClaimId: followUp.marketplaceClaimId, ...assistClientHooks(client, followUp.claimId, followUp.marketplace), outcome, note: result.note || "ticket state not found on panel", statusText: "", normalizedStatus: "", statusChanged: false })
         } else {
           const followUpReport = await client.reportFollowUp(followUp.followUpId, {
             outcome: "status_read",
@@ -1085,6 +1131,9 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
         }
       }
     } finally {
+      // Ticket-check screenshots are only reported as a path and nothing reads them later (rule 13): removed first, so
+      // a close() that throws cannot leave them.
+      await fs.promises.rm(path.join(config.workDir, `follow-up-${followUp.followUpId}`), { recursive: true, force: true }).catch(() => undefined)
       await supplierBrowser.close()
     }
     followUpChecksRun += 1

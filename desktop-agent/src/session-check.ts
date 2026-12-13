@@ -32,6 +32,17 @@ export type SessionCheckCandidate = {
   liveView: boolean
 }
 
+/**
+ * What a ticket check does about the panel's sign-in before it opens a browser. "check": there is a saved session or a
+ * login in memory to type. "postpone": a panel the bot signs in to itself was found signed out and the engine has no
+ * login in memory (it restarted): its next claim signs in with the claim's saved login, so nobody is asked and the panel
+ * is not held (owner, 2026-12-13: Meesho asked for a login after every restart). "ask": only a person can sign it in.
+ */
+export function followUpSignInGate(input: { sessionSaved: boolean; markerSignedOut: boolean; loginInMemory: boolean; automated: boolean }): "check" | "postpone" | "ask" {
+  if (input.sessionSaved || input.loginInMemory) return "check"
+  return input.markerSignedOut && input.automated ? "postpone" : "ask"
+}
+
 /** The due panel whose saved session was confirmed longest ago, or null when none is due. */
 export function pickSessionCheckPanel(candidates: readonly SessionCheckCandidate[], now: number = Date.now()): string | null {
   let pick: { key: string; at: number } | null = null

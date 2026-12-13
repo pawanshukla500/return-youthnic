@@ -1934,18 +1934,29 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
             // ignore teardown races
           }
           const entry = managedSupplierViews.get(this.options.panelKey)
-          if (entry && entry.view === this.view) {
-            for (const popup of entry.popups) {
-              try {
-                supplierViewHost?.removeView(popup)
-              } catch {
-                // ignore teardown races
-              }
+          const popups = entry && entry.view === this.view ? [...entry.popups] : []
+          for (const popup of popups) {
+            try {
+              supplierViewHost?.removeView(popup)
+            } catch {
+              // ignore teardown races
             }
           }
           unregisterSupplierView(this.options.panelKey, this.view)
           if (this.host) {
             this.host.contentView.removeChildView(this.view)
+          }
+          // A removed view keeps its page running until its webContents is closed: one live supplier page per claim
+          // and ticket check piled up on the partition (rule 13). The partition's cookies are written to disk first, so
+          // a sign-in this run refreshed survives an abrupt stop; the session itself lives on in the partition.
+          await (this.view.webContents as unknown as { session?: { cookies?: { flushStore?: () => Promise<void> } } }).session?.cookies?.flushStore?.().catch(() => undefined)
+          for (const owned of [...popups, this.view]) {
+            try {
+              const contents = owned.webContents as unknown as { isDestroyed?: () => boolean; close?: () => void }
+              if (!contents.isDestroyed?.()) contents.close?.()
+            } catch {
+              // ignore teardown races
+            }
           }
           if (this.dropTabRowOnClose && activeTabPanelKey !== this.options.panelKey) tabMetadata.delete(this.options.panelKey)
         }

@@ -1346,6 +1346,10 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     const ticketId = (marketplaceClaimId || "").trim()
     if (!ticketId) return { supported: true, statusText: "", note: "Empty marketplace ticket reference; nothing to read." }
     try {
+      // A new view has no page, and reading one waits out the adapter's 20 s timeout (15 checks failed that way on the
+      // night of 2026-12-11): open the panel first. A saved session redirects to its /experience/<slug> address.
+      await this.browser.navigate(resolvePortalLoginUrl("Meesho", this.job.portalUrl))
+      await this.browser.delay(1500)
       let panelUrl = await this.browser.evaluate<string>(`window.location.href`)
       const panelAuth = await this.browser.evaluate<{ text: string; hasPassword: boolean }>(`
         ({ text: (document.body && document.body.innerText) || '', hasPassword: Boolean(document.querySelector('input[type="password"], input[name="password"]')) })
