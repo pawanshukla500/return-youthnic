@@ -478,6 +478,39 @@ describe("Meesho ticket check on a new view (night of 2026-12-11: 15 reads timed
     assert.doesNotMatch(String(res.supported && res.note), /timed out/i)
   })
 
+  it("waits for a slow redirect after a restart instead of signing in again on a good session", async () => {
+    const visited: string[] = []
+    let hrefReads = 0
+    const login = "https://supplier.meesho.com/panel/v3/new/root/login"
+    const browser: any = {
+      async navigate(url: string) { visited.push(url) },
+      async evaluate(script: string) {
+        if (!visited.length) throw new Error("Page evaluate timed out after 20s.")
+        const here = visited[visited.length - 1]
+        if (script.trim() === "window.location.href") {
+          if (here.includes("/support/ticket/")) return here
+          // The saved session's redirect takes two readings (about 4 s) on a PC that just restarted.
+          return ++hrefReads <= 2 ? login : "https://supplier.meesho.com/panel/v3/new/experience/SYN-SLUG/home"
+        }
+        if (script.includes("hasPassword")) return hrefReads <= 2 ? { text: "SYN loading", hasPassword: false } : { text: "Welcome back SYN supplier", hasPassword: false }
+        if (script.includes("text.length > 40")) return true
+        if (script.includes("const selectors")) return ["SYN ticket 98765432101 Status In Progress. Our team is reviewing your claim for this sub order."]
+        return []
+      },
+      async captureScreenshot(output: string) { return output },
+      async detectCaptchaOrOtp() { return { challengeDetected: false } },
+      async humanClick() { return true },
+      async humanType() { throw new Error("nothing is typed on a good session") },
+      async showForManualStep() {},
+      async delay() {},
+    }
+    const automation = new MeeshoAutomation(browser, { jobId: 1, claimId: 1, portalUrl: "", credentials: { username: "SYN-ID", password: "SYN-PW" }, claim: {} } as any, new Map(), os.tmpdir())
+    const res = await automation.checkClaimStatus("98765432101")
+    assert.equal(visited.filter((url) => url === login).length, 1, `one load of the login address, no second sign-in: ${JSON.stringify(visited)}`)
+    assert.ok(visited.some((url) => url.includes("/support/ticket/98765432101")))
+    assert.equal(res.supported && res.loginRequired, undefined)
+  })
+
   it("a page still loading is 'not ready yet' for waitForContent, never a thrown read", async () => {
     class Probe extends MeeshoAutomation {
       probe(): Promise<boolean> { return this.waitForContent(20) }

@@ -209,11 +209,35 @@ test("a check that throws frees the profile and reports the error", async () => 
 
 test("a ticket check asks a person to sign in only when the bot cannot sign the panel in itself (owner, 2026-12-13)", () => {
   const gate = (over: Partial<Parameters<typeof followUpSignInGate>[0]>) =>
-    followUpSignInGate({ sessionSaved: false, markerSignedOut: true, loginInMemory: false, automated: true, ...over })
+    followUpSignInGate({ sessionSaved: false, markerSignedOut: true, loginInMemory: false, automated: true, signedOutForMs: HOUR, ...over })
   assert.equal(gate({ sessionSaved: true }), "check", "a saved session is read")
   assert.equal(gate({ loginInMemory: true }), "check", "a login in memory is typed by the reader")
   // After a restart the engine has no login in memory until a claim brings one: the next claim signs Meesho in itself.
   assert.equal(gate({}), "postpone", "a filing panel found signed out waits for its next claim, no task")
   assert.equal(gate({ automated: false }), "ask", "a panel the bot never signs in to (Amazon, Ajio) needs a person")
   assert.equal(gate({ markerSignedOut: false }), "ask", "never signed in on this PC: a person connects it")
+  // A day with no claim to sign it in (Myntra EJ files nothing): a person is asked after all.
+  assert.equal(gate({ signedOutForMs: 25 * HOUR }), "ask")
+})
+
+test("the marker keeps the first signed-out reading of a run, and a sign-in ends the run", async () => {
+  const fs = await import("node:fs")
+  const os = await import("node:os")
+  const path = await import("node:path")
+  const { readSessionMarker, recordSessionCheck, writeSessionMarker } = await import("./src/supplier-session.ts")
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "SYN-signed-out-"))
+  try {
+    writeSessionMarker(dir, "SYN-Meesho")
+    assert.equal(readSessionMarker(dir)?.signedOutSince, null)
+    recordSessionCheck(dir, false)
+    const first = readSessionMarker(dir)?.signedOutSince
+    assert.ok(first, "the first signed-out reading is kept")
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    recordSessionCheck(dir, false)
+    assert.equal(readSessionMarker(dir)?.signedOutSince, first, "a later signed-out reading keeps the first time")
+    recordSessionCheck(dir, true)
+    assert.equal(readSessionMarker(dir)?.signedOutSince, null, "signed in again: the run is over")
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

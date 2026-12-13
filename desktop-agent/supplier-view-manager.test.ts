@@ -341,6 +341,23 @@ describe("native browser view ownership", () => {
     setSupplierViewHost(null)
   })
 
+  it("an owner whose watchdog fired leaves the page to the newer run that adopted it; the last one closes it", async () => {
+    const { host } = fakeHost()
+    setSupplierViewHost(host)
+    const electron = fakeElectronApi()
+    const options: SupplierBrowserOptions = { panelKey: "syn-stale", profileDir: "/tmp/syn-profile-6", headless: false, port: 9335 }
+    const staleOwner = new NativeSupplierBrowser(electron, options)
+    await staleOwner.open()
+    const contents = (staleOwner as unknown as { view: { webContents: { closed: number } } }).view.webContents
+    const newer = new NativeSupplierBrowser(electron, options)
+    await newer.open()
+    await staleOwner.close()
+    assert.equal(contents.closed, 0, "the newer run still drives the page")
+    await newer.close()
+    assert.equal(contents.closed, 1, "closed once nobody drives it")
+    setSupplierViewHost(null)
+  })
+
   it("ensureSupplierView agrees with an adopted view: one view, reported as existing", async () => {
     const { host } = fakeHost()
     setSupplierViewHost(host)

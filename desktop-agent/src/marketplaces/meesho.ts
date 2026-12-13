@@ -1349,11 +1349,19 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
       // A new view has no page, and reading one waits out the adapter's 20 s timeout (15 checks failed that way on the
       // night of 2026-12-11): open the panel first. A saved session redirects to its /experience/<slug> address.
       await this.browser.navigate(resolvePortalLoginUrl("Meesho", this.job.portalUrl))
-      await this.browser.delay(1500)
-      let panelUrl = await this.browser.evaluate<string>(`window.location.href`)
-      const panelAuth = await this.browser.evaluate<{ text: string; hasPassword: boolean }>(`
-        ({ text: (document.body && document.body.innerText) || '', hasPassword: Boolean(document.querySelector('input[type="password"], input[name="password"]')) })
-      `).catch(() => ({ text: "", hasPassword: false }))
+      // The redirect is slower right after a restart: wait for it (up to ~16 s) before taking the page as signed out, so
+      // a good session is never recorded signed out. A login form on screen ends the wait at once.
+      let panelUrl = ""
+      let panelAuth = { text: "", hasPassword: false }
+      for (let i = 0; i < 8; i++) {
+        await this.browser.delay(2000)
+        panelUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
+        panelAuth = await this.browser.evaluate<{ text: string; hasPassword: boolean }>(`
+          ({ text: (document.body && document.body.innerText) || '', hasPassword: Boolean(document.querySelector('input[type="password"], input[name="password"]')) })
+        `).catch(() => ({ text: "", hasPassword: false }))
+        if (panelAuth.hasPassword) break
+        if (/\/(?:growth|experience)\//.test(panelUrl) && isPortalLoggedIn("Meesho", panelUrl, panelAuth.text, panelAuth.hasPassword)) break
+      }
       let slug = panelUrl.match(/\/(?:growth|experience)\/([^/]+)/)?.[1]
         || this.job.portalUrl.match(/\/(?:growth|experience)\/([^/]+)/)?.[1]
       if (!slug || !isPortalLoggedIn("Meesho", panelUrl, panelAuth.text, panelAuth.hasPassword)) {

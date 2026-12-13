@@ -38,10 +38,21 @@ export type SessionCheckCandidate = {
  * login in memory (it restarted): its next claim signs in with the claim's saved login, so nobody is asked and the panel
  * is not held (owner, 2026-12-13: Meesho asked for a login after every restart). "ask": only a person can sign it in.
  */
-export function followUpSignInGate(input: { sessionSaved: boolean; markerSignedOut: boolean; loginInMemory: boolean; automated: boolean }): "check" | "postpone" | "ask" {
+export function followUpSignInGate(input: {
+  sessionSaved: boolean
+  markerSignedOut: boolean
+  loginInMemory: boolean
+  automated: boolean
+  /** How long the checks have found the panel signed out (0 when unknown). */
+  signedOutForMs: number
+}): "check" | "postpone" | "ask" {
   if (input.sessionSaved || input.loginInMemory) return "check"
-  return input.markerSignedOut && input.automated ? "postpone" : "ask"
+  // A day with no claim to sign it in (a marketplace the server does not file, such as Myntra EJ): a person is asked.
+  return input.markerSignedOut && input.automated && input.signedOutForMs < SIGNED_OUT_POSTPONE_MS ? "postpone" : "ask"
 }
+
+/** How long a signed-out filing panel's ticket checks wait for a claim to sign it in before a person is asked. */
+export const SIGNED_OUT_POSTPONE_MS = 24 * 60 * 60_000
 
 /** The due panel whose saved session was confirmed longest ago, or null when none is due. */
 export function pickSessionCheckPanel(candidates: readonly SessionCheckCandidate[], now: number = Date.now()): string | null {

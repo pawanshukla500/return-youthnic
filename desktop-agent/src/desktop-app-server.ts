@@ -13,6 +13,7 @@ import { logger } from "./logger.js"
 import { AgentBackendClient, noteAgentError, setHeartbeatJob } from "./agent-client.js"
 import { BrowserRunner, findSystemBrowser } from "./browser-runner.js"
 import { getAutomationEngine, isMarketplaceSupported } from "./marketplaces/registry.js"
+import type { MarketplaceAutomationResult } from "./marketplaces/base-automation.js"
 import { currentOperator, loginOperator, logoutOperator } from "./operator-session.js"
 import { clearPortalLoginHold, closePortalLoginBrowser, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, READ_PORTAL_PAGE_SCRIPT, requeueMarketplaceJobs, SIGN_IN_IN_PROGRESS_SCRIPT, resolvePortalLoginUrl, savedPortalLoginForOperator, savePortalLogin, secretFromAdminApi, testPortalLogin } from "./portal-login.js"
 import {
@@ -85,15 +86,28 @@ let processedSinceCacheClear = 0
 let lastEvidencePruneAt = 0
 const EVIDENCE_PRUNE_INTERVAL_MS = 60 * 60_000
 
-/** Whether a person is signing in on the panel's live tab right now (a code to answer or a password typed). */
+/** Panels whose sign-in read has not answered yet: a page that never answers must not collect a new read every poll. */
+const midSignInReads = new Set<string>()
+
+/**
+ * Whether a person is signing in on the panel's live tab right now (a code to answer or a password typed). Such a
+ * panel is put on the visible login hold, never skipped silently: the dashboard says why, and the relogin watch
+ * resumes the panel and re-queues its claims once the sign-in is finished.
+ */
 async function panelMidSignIn(panelKey: string): Promise<boolean> {
-  if (!hasSupplierView(panelKey)) return false
+  if (!hasSupplierView(panelKey) || midSignInReads.has(panelKey)) return false
+  midSignInReads.add(panelKey)
+  const read = evaluateSupplierView<boolean>(panelKey, SIGN_IN_IN_PROGRESS_SCRIPT).finally(() => midSignInReads.delete(panelKey))
   // A live tab always has a page loaded; the race only keeps a page that stopped answering from stalling the poll.
-  const reading = await Promise.race([
-    evaluateSupplierView<boolean>(panelKey, SIGN_IN_IN_PROGRESS_SCRIPT),
-    new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000)),
-  ])
-  return reading === true
+  const reading = await Promise.race([read, new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000))])
+  if (reading !== true) return false
+  if (!isPanelHeld(panelKey)) {
+    const name = panelDisplayName(panelKey)
+    logger.info(`${name}: a sign-in is open on its tab; its claims and ticket checks wait until it is finished.`)
+    markPanelResult(panelKey, "manual_action", `A sign-in is open on the ${name} tab. Finish it there, or close the tab and press Rejoin rotation.`, { loginRequired: true })
+    scheduleReloginWatch(panelKey)
+  }
+  return true
 }
 
 /** Marketplaces whose live tab a person is signing in on: no claim may adopt that tab and reload its login page. */
@@ -587,7 +601,11 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
           return false
         }
       }
-      const result = await engine.execute(action)
+      // Evidence downloads take minutes: a person may have started signing in on the panel's tab since the poll, and
+      // the claim would reload their code page. The claim waits on the login hold and is queued again after it.
+      const result: MarketplaceAutomationResult = (await panelMidSignIn(panelKey))
+        ? { success: false, stage: "manual_intervention_required", loginRequired: true, checkpoint: "login_required", manualActionReason: `A person is signing in on the ${bundle.marketplace} tab; this claim continues once they finish.` }
+        : await engine.execute(action)
 
       // Stale check before reporting: a timed-out body's result must not be
       // written back — the server lease expires and reschedules on its own.
@@ -975,11 +993,14 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
 
     const sessionDir = supplierSessionDir(config.userDataDir, followUp.marketplace, resolveBrowserAdapterKind())
     const automatedPanel = CLAIM_PANELS.find((p) => p.key === panelKey)?.automated === true
+    const marker = readSessionMarker(sessionDir)
+    const signedOutSince = Date.parse(marker?.signedOutSince || "")
     const gate = followUpSignInGate({
       sessionSaved: Boolean(readSessionSavedAt(sessionDir)),
-      markerSignedOut: readSessionMarker(sessionDir)?.valid === false,
+      markerSignedOut: marker?.valid === false,
       loginInMemory: filingCredentials.has(panelKey),
       automated: automatedPanel,
+      signedOutForMs: Number.isNaN(signedOutSince) ? 0 : Date.now() - signedOutSince,
     })
     if (gate !== "check") {
       const note = gate === "postpone"
