@@ -568,6 +568,23 @@ describe("Amazon SAFE-T filer on the live wizard's shape", () => {
     assert.equal(signedOut.supported && signedOut.loginRequired, true)
   })
 
+  // An approved run's lease is 'submitting': a 'failed' there would be read as a stop after Submit, so it stops for a person.
+  for (const [where, options, checkpoint] of [
+    ["Manage SAFE-T Claims", { listShows: "loading" }, "safet_list_unreadable"],
+    ["File a SAFE-T Claim", { wizardShows: "loading", byTracking: { [AWB]: ELIGIBLE } }, "safet_wizard_unreadable"],
+  ] as Array<[string, SiteOptions, string]>) {
+    it(`an approved run on a slow ${where} stops for a person and says nothing was submitted`, async () => {
+      const site = amazonSite(options)
+      const result = await filer(site, makeJob(true)).automation.execute("submit")
+      assert.equal(result.stage, "manual_intervention_required")
+      assert.equal(result.checkpoint, checkpoint)
+      assert.match(String(result.manualActionReason), /Nothing was submitted; retry this claim\./)
+      assert.doesNotMatch(String(result.manualActionReason), /tried again shortly/)
+      assert.equal(result.loginRequired, undefined)
+      assert.equal(site.state.submitted, 0)
+    })
+  }
+
   it("reads a filed claim's state from Manage SAFE-T Claims by its SAFE-T Claim ID", async () => {
     const site = amazonSite({ list: [{ orderId: ORDER, status: "Granted", claimId: NEW_ID, reason: WRONG }] })
     const status = await filer(site, makeJob(false)).automation.checkClaimStatus(NEW_ID)

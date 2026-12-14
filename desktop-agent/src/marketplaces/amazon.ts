@@ -426,12 +426,17 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       checkpoint: "login_required",
       manualActionReason: `Amazon Seller Central asked for a sign-in (${where}). Sign in to Amazon in the Browsers tab and the claim continues automatically.`,
     })
+    // Before Submit only: "failed" is queued again with backoff; an approved run's lease reads any failure as after Submit.
+    const retryLater = (checkpoint: string, reason: string): Stop =>
+      action === "submit"
+        ? { ...this.manual(checkpoint, `${reason} Nothing was submitted; retry this claim.`), portalDown: true }
+        : { success: false, stage: "failed", checkpoint, manualActionReason: `${reason} The claim is tried again shortly.`, portalDown: true }
 
     // 1. Filed already? A claim for this order on the list is recovered, never filed again.
     const before = await this.listClaims(orderId)
     if (before === null) {
       if (await this.signInShown()) return loginStop("Manage SAFE-T Claims")
-      return { success: false, stage: "failed", checkpoint: "safet_list_unreadable", manualActionReason: "Manage SAFE-T Claims did not show its search results; the claim is tried again shortly.", portalDown: true }
+      return retryLater("safet_list_unreadable", "Manage SAFE-T Claims did not show its search results.")
     }
     // The list shows no AWB, so a listed claim cannot be tied to this return (two returns of one order, a Reclaim of a
     // denied claim): any claim on the order stops for a person, who records the right SAFE-T Claim ID. Nothing is filed.
@@ -442,10 +447,10 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     }
 
     // 2. The wizard: fulfilment channel.
-    // A slow page without the navigation falls through to the wizard wait below, which ends as a retried portal stop.
+    // A slow page without the navigation falls through to the wizard wait below, which ends as a portal stop.
     if (!(await this.open(SAFET_WIZARD_URL)) && (await this.signInShown())) return loginStop("File a SAFE-T Claim")
     if (!(await this.waitFor<boolean>(`Boolean(document.querySelector('kat-dropdown.ClaimTypeDropdown'))`, 20))) {
-      return { success: false, stage: "failed", checkpoint: "safet_wizard_unreadable", manualActionReason: "File a SAFE-T Claim did not open; the claim is tried again shortly.", portalDown: true }
+      return retryLater("safet_wizard_unreadable", "File a SAFE-T Claim did not open.")
     }
     await this.browser.evaluate(katPickScript("kat-dropdown.ClaimTypeDropdown", "SAFET")).catch(() => false)
     const channel = await this.waitFor<{ value: string } | null>(katDropdownScript("kat-dropdown.ClaimTypeDropdown"), 5, (v) => v?.value === "SAFET")
