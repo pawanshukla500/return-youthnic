@@ -144,8 +144,11 @@ test("a desktop stop with a new title retitles the claim's open task instead of 
   // The same title again, or a task with no claim, is reused as it is.
   for (const input of [{ claimId: 42, title: open.title as string }, { claimId: 0, marketplace: "Meesho", title: filed }]) {
     const same = fakeDb(handler)
-    await createTask(same.pool, oneAccount, { ...input, kind: "operator_action", source: "worker" })
+    const reused = await createTask(same.pool, oneAccount, { ...input, kind: "operator_action", source: "worker" })
+    assert.equal(reused.id, 12, "the open task itself is returned")
+    assert.equal(reused.title, open.title, "with its title unchanged")
     assert.equal(same.queries.filter((q) => /^UPDATE operator_tasks/.test(q.sql)).length, 0)
+    assert.equal(same.queries.filter((q) => /^INSERT INTO operator_tasks/.test(q.sql)).length, 0, "and no second task is inserted")
   }
 })
 
