@@ -24,7 +24,7 @@ export function trackingKey(marketplace: string, account: string, claimId: numbe
   return `${seg(marketplace)}/${seg(account)}/${claimId}`
 }
 
-type Tracked = { active: boolean; key: string }
+type Tracked = { active: boolean; key: string; claimId: number }
 
 /** Every follow-up in the agent's scope (tracked or stopped), with its Firebase path. */
 async function followUpsInScope(db: pg.Pool, scope: AccountScope, followUpId?: number): Promise<Map<number, Tracked>> {
@@ -46,13 +46,22 @@ async function followUpsInScope(db: pg.Pool, scope: AccountScope, followUpId?: n
   return new Map(
     res.rows.map((row) => [
       Number(row.id),
-      { active: row.is_active === true, key: trackingKey(String(row.marketplace), String(row.account_name), Number(row.claim_id)) },
+      {
+        active: row.is_active === true,
+        key: trackingKey(String(row.marketplace), String(row.account_name), Number(row.claim_id)),
+        claimId: Number(row.claim_id),
+      },
     ]),
   )
 }
 
 async function rtdb(deps: BackupDeps, method: "GET" | "PUT" | "DELETE", path: string, body?: unknown): Promise<unknown> {
-  const access = await (deps.access ?? firebaseDatabaseAccess)().catch(() => null)
+  let access: { databaseUrl: string; accessToken: string } | null
+  try {
+    access = await (deps.access ?? firebaseDatabaseAccess)()
+  } catch {
+    throw new ServiceError(502, "A Firebase token could not be obtained from Google.")
+  }
   if (!access) throw new ServiceError(503, "Firebase is not configured on the server.")
   let res: Response
   try {
@@ -95,17 +104,24 @@ export async function readTrackingBackup(
   } catch (error) {
     return { activeFollowUpIds, entries: null, error: error instanceof Error ? error.message : String(error) }
   }
-  const byPath = new Map([...followUps].map(([id, f]) => [f.key, id]))
+  // Claim ids are unique, so a copy is matched to its follow-up by its claim id; only claims in this scope match, so
+  // another account's copies are never shown. A copy at an older path (the follow-up's account name changed since)
+  // is deleted here: only the copy at the follow-up's current path counts.
+  const byClaim = new Map([...followUps].map(([id, f]) => [f.claimId, { id, key: f.key }]))
   const entries: Record<string, unknown> = {}
+  const moved: string[] = []
   for (const [mk, accounts] of Object.entries(tree && typeof tree === "object" ? (tree as Record<string, unknown>) : {})) {
     for (const [acct, claims] of Object.entries(accounts && typeof accounts === "object" ? (accounts as Record<string, unknown>) : {})) {
       for (const [claimId, entry] of Object.entries(claims && typeof claims === "object" ? (claims as Record<string, unknown>) : {})) {
-        // Only copies at the path of a follow-up in this scope: another account's copies are never shown.
-        const id = byPath.get(`${mk}/${acct}/${claimId}`)
-        if (id !== undefined && entry && typeof entry === "object") entries[String(id)] = entry
+        const followUp = byClaim.get(Number(claimId))
+        if (!followUp || !entry || typeof entry !== "object") continue
+        const path = `${mk}/${acct}/${claimId}`
+        if (path === followUp.key) entries[String(followUp.id)] = entry
+        else moved.push(path)
       }
     }
   }
+  for (const path of moved) await rtdb(deps, "DELETE", `/${path}`).catch(() => undefined)
   return { activeFollowUpIds, entries, error: "" }
 }
 

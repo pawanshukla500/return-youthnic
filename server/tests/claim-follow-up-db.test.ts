@@ -235,6 +235,8 @@ test("the tracking backup is written and read at the server's own path, inside t
   await assert.rejects(() => deleteTrackingEntry(pool, flipkartOnly, meesho.followUpId, firebase.deps), /not found/i, "or deleted")
   await assert.rejects(() => writeTrackingEntry(pool, ALL, meesho.followUpId, [1, 2], firebase.deps), /object/)
 
+  // A copy left at the Meesho ticket's old path (its account name changed) is deleted on read, not shown.
+  firebase.tree.meesho.default = { [String(meesho.claimId)]: { status: "SYN-old path" } }
   // A stale copy of a stopped ticket, and a copy at a path no follow-up has.
   firebase.tree.flipkart[trackingKey("Flipkart", "SYN Flipkart account", stopped.claimId).split("/")[1]][String(stopped.claimId)] = { status: "approved" }
   firebase.tree.amazon = { "syn-other": { "1": { status: "under_review" } } }
@@ -244,6 +246,8 @@ test("the tracking backup is written and read at the server's own path, inside t
   assert.ok(all.entries?.[String(meesho.followUpId)] && all.entries?.[String(flipkart.followUpId)])
   assert.ok(all.entries?.[String(stopped.followUpId)], "a stopped ticket's copy is shown so the desktop deletes it")
   assert.equal(Object.values(all.entries ?? {}).some((e: any) => e.status === "under_review" && !e.followUpId), false, "a copy at no follow-up's path is never shown")
+  assert.equal((all.entries?.[String(meesho.followUpId)] as any).status, "under_review", "the current path's copy counts")
+  assert.equal(firebase.tree.meesho.default[String(meesho.claimId)], undefined, "the old path's copy is gone")
 
   const scoped = await readTrackingBackup(pool, flipkartOnly, firebase.deps)
   assert.equal(scoped.entries?.[String(meesho.followUpId)], undefined, "another account's copy is never shown")
@@ -261,6 +265,8 @@ test("an unreadable backup still gives the tracked list, and no Firebase means a
   assert.equal(read.entries, null, "a body that does not parse is a failed read, never an empty backup")
   assert.match(read.error, /not JSON/)
   assert.ok(read.activeFollowUpIds.includes(tracked.followUpId))
+  const failing = { access: async () => { throw new Error("SYN-google down") } }
+  assert.match((await readTrackingBackup(pool, ALL, failing)).error, /token could not be obtained/)
   const none = { access: async () => null }
   assert.match((await readTrackingBackup(pool, ALL, none)).error, /not configured/)
   await assert.rejects(() => writeTrackingEntry(pool, ALL, tracked.followUpId, { status: "x" }, none), /not configured/)
