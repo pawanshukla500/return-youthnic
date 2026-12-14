@@ -767,7 +767,8 @@ Full server setup, health checks, systemd and Docker are in
 
 - Full auto-filing for Ajio (assisted today; writing
   untested portal scripts would be mock automation). Myntra EJ was switched on,
-  fully automatic, on 2026-12-14 (owner) before its first live claim.
+  fully automatic, on 2026-12-14 (owner); its first six claims were filed live
+  the same morning (below).
 - The desktop does not sign itself in again when a Myntra session expires (the
   portal shows its public landing page): a person signs in in the Browsers tab.
   Its LOGIN page has to be read live before that can be automated.
@@ -788,8 +789,9 @@ Full server setup, health checks, systemd and Docker are in
 - Live filing is proven for Meesho (1.3.59–1.3.63, 2026-12-09) and Flipkart
   (2026-12-07/08) on the warehouse PC, for one Myntra VB claim (2026-12-10) and
   for Amazon one wrong-item claim (2026-12-12) and one damaged claim
-  (2026-12-13). Myntra EJ, Myntra Partial Return, Amazon used and missing-part
-  claims, and Ajio are proven only by tests and read-only runs on the live
+  (2026-12-13), and for Myntra EJ six claims including one Partial Return
+  (2026-12-14, desktop 1.3.89, no approval step). Amazon used and missing-part
+  claims and Ajio are proven only by tests and read-only runs on the live
   pages.
 - The 1.3.88 to 1.3.90 changes are proven by tests, and on the warehouse PC
   only by Flipkart claim 1120's retry on 1.3.89 (2026-12-14), until the PC runs
