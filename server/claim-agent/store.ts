@@ -79,6 +79,10 @@ export async function listUndecidedTickets(db: pg.Pool, scope: AccountScope, lim
             (SELECT jsonb_build_object('statusText', d.status_text, 'action', d.action, 'draftText', d.draft_text, 'at', d.created_at)
              FROM claim_agent_decisions d
              WHERE d.follow_up_id = f.id AND d.check_count < f.check_count AND d.action IN ('reply', 'appeal') AND d.draft_text <> ''
+               -- Only while the request stayed open: a different reading since means the marketplace asked again.
+               AND NOT EXISTS (SELECT 1 FROM claim_agent_decisions x
+                               WHERE x.follow_up_id = f.id AND x.check_count > d.check_count AND x.check_count < f.check_count
+                                 AND lower(btrim(x.status_text)) <> lower(btrim(d.status_text)))
              ORDER BY d.check_count DESC LIMIT 1) AS last_draft
      FROM claim_automation_follow_ups f
      JOIN claims c ON c.id = f.claim_id

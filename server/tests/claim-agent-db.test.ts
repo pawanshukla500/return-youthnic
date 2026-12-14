@@ -186,6 +186,13 @@ test("a reply drafted for an earlier reading rides along with the next reading, 
   assert.equal(second?.lastDraft?.action, "reply")
   assert.equal(second?.lastDraft?.draftText, modelReply.draftText)
   assert.ok(second?.lastDraft?.at)
+  // The ticket read something else in between, then asked again: the earlier draft is not handed back.
+  await storeDecision(pool, ALL, post(followUpId, 2, { ...modelReply, statusText: asked, usage: [] }))
+  await addReading(followUpId, "Under review", "under_review")
+  await storeDecision(pool, ALL, post(followUpId, 3, { statusText: "Under review" }))
+  await addReading(followUpId, asked, "under_review")
+  const reasked = (await listUndecidedTickets(pool, ALL, 1000)).find((t) => t.followUpId === followUpId)
+  assert.equal(reasked?.lastDraft, null, "a request asked again after a different reading is drafted anew")
 })
 
 test("a hand-off asking for a retry is handed out again once due, then replaced by the appeal", { skip: skip || false }, async () => {

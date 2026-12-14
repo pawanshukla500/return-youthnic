@@ -9,7 +9,7 @@ import { operatorAuthorization } from "./operator-session.js"
 import { logger } from "./logger.js"
 import { getPanelStatuses } from "./panel-queue.js"
 import type { DecisionPost, PendingBatch } from "./claim-agent/worker.js"
-import type { BackupAccess } from "./tracking-state.js"
+import type { TrackingEntry } from "./tracking-state.js"
 
 
 const appVersion = (): string => process.env.RETURN_APP_VERSION || process.env.npm_package_version || "1.1.0"
@@ -389,18 +389,37 @@ export class AgentBackendClient {
     }
   }
 
-  /** Short-lived Firebase access for the tracking backup, with the follow-ups the server still tracks. Null when unavailable. */
-  async trackingBackupAccess(): Promise<BackupAccess | null> {
+  /** Tracking backup (server/tracking-backup.ts): the follow-ups still tracked and their backed-up copies. Null when unreachable. */
+  async trackingBackupRead(): Promise<{ activeFollowUpIds: number[]; entries: Record<string, unknown> | null; error?: string } | null> {
     if (!this.isRegistered && !(await this.register())) return null
     try {
-      const res = await this.fetchWithTimeout(`${this.config.backendUrl}/api/automation/tracking-backup/access`, {
+      const res = await this.fetchWithTimeout(`${this.config.backendUrl}/api/automation/tracking-backup`, {
         headers: { "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey },
       })
       if (!res.ok) return null
-      const body = (await res.json().catch(() => null)) as BackupAccess | null
-      return body && body.databaseUrl && body.accessToken && Array.isArray(body.activeFollowUpIds) ? body : null
+      const body = (await res.json().catch(() => null)) as { activeFollowUpIds?: unknown; entries?: unknown; error?: unknown } | null
+      if (!body || !Array.isArray(body.activeFollowUpIds)) return null
+      const entries = body.entries && typeof body.entries === "object" ? (body.entries as Record<string, unknown>) : null
+      return { activeFollowUpIds: body.activeFollowUpIds.map(Number), entries, error: String(body.error || "") }
     } catch {
       return null
+    }
+  }
+
+  /** Write (entry) or delete (null) one ticket's backup copy. "gone": the server no longer tracks it or it is not in scope. */
+  async trackingBackupWrite(followUpId: number, entry: TrackingEntry | null): Promise<"ok" | "gone" | "failed"> {
+    try {
+      const res = await this.fetchWithTimeout(`${this.config.backendUrl}/api/automation/tracking-backup/${followUpId}`, {
+        method: entry ? "PUT" : "DELETE",
+        headers: { "Content-Type": "application/json", "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey },
+        body: entry ? JSON.stringify(entry) : undefined,
+      })
+      if (res.status === 404) return "gone"
+      if (!res.ok) return "failed"
+      const body = (await res.json().catch(() => null)) as { written?: unknown } | null
+      return entry && body?.written === false ? "gone" : "ok"
+    } catch {
+      return "failed"
     }
   }
 

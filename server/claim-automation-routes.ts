@@ -39,7 +39,6 @@ import { accessibleAccounts, ServiceError } from "./register-service.js"
 import { normalizeMeeshoPacketState } from "./meesho-claims.js"
 import { mountAiMemoryRoutes } from "./ai-memory-routes.js"
 import {
-  activeFollowUpIds,
   correctFlipkartTicket,
   leaseNextDueFollowUp,
   listFollowUps,
@@ -47,7 +46,7 @@ import {
   type FollowUpOutcome,
 } from "./claim-follow-up-service.js"
 import { budgetFromEnv, pendingBatch, spentUsd, storeDecision } from "./claim-agent/store.js"
-import { firebaseDatabaseAccess } from "./firebase-storage.js"
+import { deleteTrackingEntry, readTrackingBackup, writeTrackingEntry } from "./tracking-backup.js"
 
 function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : ""
@@ -505,17 +504,42 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
     }
   })
 
-  // Claim-tracking backup. The desktop keeps the state of the tickets it tracks on the PC and backs it up to the
-  // app's Firebase Realtime Database; the server only mints a short-lived token, so no Firebase secret is on the PC.
-  app.get("/api/automation/tracking-backup/access", async (req, res, next) => {
+  // Claim-tracking backup (server/tracking-backup.ts). The desktop keeps the state of the tickets it tracks on the PC;
+  // the server writes its copy to the app's Firebase Realtime Database with its own service account, at paths it works
+  // out from its own follow-up rows inside the agent's account scope. No Firebase token reaches the PC.
+  const backupScope = async (req: Parameters<RequestHandler>[0]) => {
+    const credentials = agentCredentials(req)
+    const db = getPool()
+    const agent = await authenticateAutomationAgent(db, credentials.uuid, credentials.apiKey)
+    if (!(await isActiveFilingAgent(db, agent.id))) throw new ServiceError(409, "Only the active desktop backs up ticket tracking.")
+    return scopeForAutomationAgent(db, credentials.uuid)
+  }
+
+  app.get("/api/automation/tracking-backup", async (req, res, next) => {
     try {
-      const credentials = agentCredentials(req)
-      const db = getPool()
-      const agent = await authenticateAutomationAgent(db, credentials.uuid, credentials.apiKey)
-      if (!(await isActiveFilingAgent(db, agent.id))) throw new ServiceError(409, "Only the active desktop backs up ticket tracking.")
-      const access = await firebaseDatabaseAccess()
-      if (!access) throw new ServiceError(503, "Firebase is not configured on the server.")
-      res.json({ ...access, activeFollowUpIds: await activeFollowUpIds(db, await scopeForAutomationAgent(db, credentials.uuid)) })
+      res.json(await readTrackingBackup(getPool(), await backupScope(req)))
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.put("/api/automation/tracking-backup/:followUpId", async (req, res, next) => {
+    try {
+      const followUpId = positiveId(req.params.followUpId)
+      if (!followUpId) throw new ServiceError(404, "Follow-up not found.")
+      const written = await writeTrackingEntry(getPool(), await backupScope(req), followUpId, req.body)
+      res.json({ ok: true, written })
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.delete("/api/automation/tracking-backup/:followUpId", async (req, res, next) => {
+    try {
+      const followUpId = positiveId(req.params.followUpId)
+      if (!followUpId) throw new ServiceError(404, "Follow-up not found.")
+      await deleteTrackingEntry(getPool(), await backupScope(req), followUpId)
+      res.json({ ok: true })
     } catch (error) {
       sendError(res, error, next)
     }

@@ -151,12 +151,19 @@ export async function decideTicket(
     return { ...base, action: rule.action, decidedBy: "rules", rationale: rule.rationale, similarClaimIds: [], procedureIds: [], task: "", usage: [] }
   }
 
-  const earlier = draftAlreadyWritten(ticket, rule.action)
+  // The same request keeps its earlier draft, if that draft still passes the checks against today's record (a
+  // corrected ticket number, for one, makes an old draft quote a number the record no longer has). Wording only a
+  // model could read may have been answered with a reply before, so it looks for one too.
+  const earlier = draftAlreadyWritten(ticket, rule.action) ?? (rule.task === "classify" ? draftAlreadyWritten(ticket, "reply") : null)
   if (earlier) {
-    return {
-      ...base, action: rule.action, decidedBy: "rules", draftText: earlier.draftText,
-      rationale: `Same request as the draft of ${earlier.at.slice(0, 10)}; not drafted again.`,
-      similarClaimIds: [], procedureIds: [], task: "", usage: [],
+    const task: AgentTask = earlier.action === "appeal" ? "rejection" : "reply"
+    const { user } = buildPrompt(ctx, task, procedures, cases)
+    if (validateModelAnswer(JSON.stringify({ action: earlier.action, draft: earlier.draftText, rationale: "", missing: [] }), task, user).ok) {
+      return {
+        ...base, action: earlier.action, decidedBy: "rules", draftText: earlier.draftText,
+        rationale: `Same request as the draft of ${earlier.at.slice(0, 10)}; not drafted again.`,
+        similarClaimIds: [], procedureIds: [], task: "", usage: [],
+      }
     }
   }
 

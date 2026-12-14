@@ -126,7 +126,11 @@ let client = new AgentBackendClient(config)
 // Local copy of the tickets being tracked, backed up to Firebase (tracking-state.ts). The server stays the record.
 const trackingStore = new TrackingStore({
   filePath: path.join(agentDataDir(), "claim-tracking.json"),
-  access: () => client.trackingBackupAccess(),
+  backup: {
+    read: () => client.trackingBackupRead(),
+    put: (followUpId, entry) => client.trackingBackupWrite(followUpId, entry),
+    remove: (followUpId) => client.trackingBackupWrite(followUpId, null),
+  },
   log: (message) => logger.info(message),
 })
 

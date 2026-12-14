@@ -19,12 +19,16 @@ import {
   saveProviderKey,
   writeProviderPrefs,
 } from "./ai-provider-store.js"
-import { testProviderConnection } from "./ai-center-assist.js"
+import { providerModel, testProviderConnection } from "./ai-center-assist.js"
+
 import { loadRoutingConfig, readActivity, saveRoutingConfig } from "./ai-center-store.js"
 import { readUsage, summarizeUsage } from "./ai-usage-store.js"
 import { loadRtdbConfig } from "./ai-firebase.js"
 import { localEncryptionAvailable } from "./local-secrets.js"
 import { AI_TASK_LABELS, AI_TASKS } from "./ai-routing.js"
+
+/** No route names a provider here: a saved choice, else the catalog default (a retired Muse Spark choice included). */
+const NO_ROUTE = { provider: "", model: "" }
 
 export type AiCenterRouteCtx = {
   operatorSignedIn: boolean
@@ -98,7 +102,7 @@ export async function handleAiCenterRoute(
           id: e.id,
           name: e.name,
           hasKey: hasProviderKey(dir, e.id),
-          defaultModel: prefs.defaultModel || e.defaultModel,
+          defaultModel: providerModel(prefs.defaultModel, NO_ROUTE, e),
           baseUrlOverride: prefs.baseUrlOverride,
           lastSuccessAt: prefs.lastSuccessAt,
           lastError: prefs.lastError,
@@ -142,7 +146,8 @@ export async function handleAiCenterRoute(
     if (action === "test" && req.method === "POST") {
       const body = (await ctx.readJson(req).catch(() => ({}))) as Record<string, unknown>
       const prefs = readProviderPrefs(dir, provider)
-      const model = resolveTestModel(body.model, prefs.defaultModel, catalogEntry(provider)?.defaultModel)
+      const catalogDefault = catalogEntry(provider)?.defaultModel
+      const model = resolveTestModel(body.model, providerModel(prefs.defaultModel, NO_ROUTE, { id: provider, defaultModel: catalogDefault ?? "" }), catalogDefault)
       if (!model) {
         // Actionable instead of the raw provider error: the operator pasted a
         // key and hit Test without ever picking a model.

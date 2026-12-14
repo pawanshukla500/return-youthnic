@@ -56,8 +56,10 @@ to 5 pending readings and decides each:
    holds a link, an email address, or any number of 4 or more digits that is not in the claim record. A refused
    answer moves on to the next model.
 4. **Once per request.** The marketplace repeats a request on every check until someone answers it. When the last
-   reply or appeal drafted for this ticket answered the same wording (`lastDraft` from the server), that draft is
-   reused by rule, with no model call.
+   reply or appeal drafted for this ticket answered the same wording and no different reading came in between
+   (`lastDraft` from the server), that draft is reused by rule, with no model call, as long as it still passes the
+   check above against today's record (a corrected ticket number makes an old draft draft anew). Wording only a model
+   could read that was answered with a reply before keeps that reply too.
 5. **Post.** One decision per reading goes back through the bridge. If no model could be asked (no key saved, budget
    reached, every provider failing) the reading goes to a person with the reason and the server hands it out again
    an hour later.

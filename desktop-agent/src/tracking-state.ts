@@ -3,19 +3,21 @@ import { asksForSomething } from "./claim-agent/decide.js"
 import { writeSecretFile } from "./paths.js"
 
 /**
- * Claim-tracking state on the warehouse PC, backed up to Firebase (owner, 2026-12-14).
+ * Claim-tracking state on the warehouse PC, backed up to Firebase through the server (owner, 2026-12-14).
  *
  * The Return App database stays the record: it schedules every check, stores every reading and decision, and moves
  * the claim to Approved or Rejected. The desktop also keeps the state of each ticket it is tracking in
  * AGENT_DATA_DIR/claim-tracking.json (latest verified status, last check, the marketplace's latest request, reply
- * drafts, retry progress) and backs each entry up to the app's Firebase Realtime Database under
- * claim-tracking/<marketplace>/<account>/<claim id>.
+ * drafts, retry progress), one entry per follow-up, and backs each entry up through the server, which writes it to the
+ * app's Firebase Realtime Database under claim-tracking/<marketplace>/<account>/<claim id> inside this desktop's
+ * account scope (server/tracking-backup.ts). No Firebase token is on the PC.
  *
- * When the server stops tracking a ticket (final Approved or Rejected, or stopped for a person), the claim record is
- * already saved, so the entry is deleted here and in Firebase. A Firebase write or delete that fails is retried on the
- * next pass. Every hour (and at start) the entries are reconciled with the follow-ups the server still tracks: a
- * lost local file is restored from Firebase, and any entry, local or in Firebase, for a ticket the server no longer
- * tracks is deleted, so a stale backup can never bring back a resolved claim.
+ * When the server stops tracking a ticket (final Approved or Rejected, or stopped for a person) the claim record is
+ * already saved, so the entry is deleted here and in the backup. A write or delete that fails is retried. The backup is
+ * read before the desktop first writes to it, and every hour after, to reconcile with the follow-ups the server still
+ * tracks: a lost file is restored, a rebuilt entry gets back the drafts and status only the copy had, a tracked
+ * ticket with no copy is uploaded again, and any copy of a ticket the server no longer tracks is deleted, so a stale
+ * backup can never bring back a resolved claim.
  */
 
 export type ReplyRecord = {
@@ -46,10 +48,11 @@ export type TrackingEntry = {
   updatedAt: string
 }
 
+/** Entries and queues are keyed by follow-up id; the server turns that into the Firebase path. */
 export type TrackingFile = {
   version: 1
   entries: Record<string, TrackingEntry>
-  /** Keys whose Firebase copy is behind (a failed write) or must go (a failed delete). */
+  /** Follow-ups whose backup is behind (a failed write) or must go (a failed delete). */
   pendingPut: string[]
   pendingDelete: string[]
 }
@@ -71,27 +74,40 @@ export type CheckRecord = {
 
 export type DecisionRecord = { followUpId: number; action: string; draftText: string; decidedBy: string; model: string }
 
-export type BackupAccess = { databaseUrl: string; accessToken: string; expiresAt: string; activeFollowUpIds: number[] }
+/** How the store reaches the backup: the server's tracking-backup routes (agent-client.ts). */
+export type BackupBridge = {
+  /** The follow-ups still tracked in this desktop's scope and their copies (entries null: Firebase unreadable). Null when the server cannot be reached. */
+  read(): Promise<{ activeFollowUpIds: number[]; entries: Record<string, unknown> | null; error?: string } | null>
+  /** "gone": nothing to do any more (the ticket is no longer tracked, or not in this scope). */
+  put(followUpId: number, entry: TrackingEntry): Promise<"ok" | "gone" | "failed">
+  remove(followUpId: number): Promise<"ok" | "gone" | "failed">
+}
 
 const MAX_REPLIES = 10
 const PUSH_LIMIT = 20
+const BACK_OFF_MS = 10 * 60_000
+const RECONCILE_EVERY_MS = 60 * 60_000
 
 export function emptyTrackingFile(): TrackingFile {
   return { version: 1, entries: {}, pendingPut: [], pendingDelete: [] }
 }
 
-/** Firebase keys may not contain . $ # [ ] /; a marketplace or account name is folded into a safe lower-case word. */
-export function trackingKey(marketplace: string, account: string, claimId: number): string {
-  const seg = (value: string) => value.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "default"
-  return `${seg(marketplace)}/${seg(account)}/${claimId}`
-}
-
 const addKey = (list: string[], key: string) => (list.includes(key) ? list : [...list, key])
 const dropKey = (list: string[], key: string) => list.filter((k) => k !== key)
 
-/** Apply one reported check. Returns the key and whether the entry now needs a Firebase write or delete. */
+/** Firebase stores no empty list or object, so a copy read back can lack `replies` or `retry`. */
+export function normalizeEntry(raw: unknown): TrackingEntry {
+  const e = (raw && typeof raw === "object" ? raw : {}) as Partial<TrackingEntry>
+  return {
+    ...(e as TrackingEntry),
+    replies: Array.isArray(e.replies) ? e.replies : [],
+    retry: { errorStreak: 0, lastError: "", nextCheckAt: "", ...(e.retry ?? {}) },
+  }
+}
+
+/** Apply one reported check. Returns the key and whether the entry now needs a backup write or delete. */
 export function applyCheck(file: TrackingFile, check: CheckRecord, now: Date): { key: string; op: "put" | "delete" } {
-  const key = trackingKey(check.marketplace, check.accountName, check.claimId)
+  const key = String(check.followUpId)
   if (!check.isActive) {
     delete file.entries[key]
     file.pendingPut = dropKey(file.pendingPut, key)
@@ -131,9 +147,9 @@ export function applyCheck(file: TrackingFile, check: CheckRecord, now: Date): {
 /** Record a reply or appeal draft on the ticket's entry. Null when nothing changed. */
 export function applyDecision(file: TrackingFile, decision: DecisionRecord, now: Date): string | null {
   if ((decision.action !== "reply" && decision.action !== "appeal") || !decision.draftText.trim()) return null
-  const key = Object.keys(file.entries).find((k) => file.entries[k].followUpId === decision.followUpId)
-  if (!key) return null
+  const key = String(decision.followUpId)
   const entry = file.entries[key]
+  if (!entry) return null
   if (entry.replies.some((r) => r.draft === decision.draftText)) return null
   entry.replies = [
     ...entry.replies,
@@ -145,69 +161,53 @@ export function applyDecision(file: TrackingFile, decision: DecisionRecord, now:
 }
 
 /**
- * Reconcile with what the server still tracks. A tracked ticket missing here is restored from its Firebase copy, and a
- * ticket on both sides keeps its local state plus any reply drafts only the copy still has (a check may have rebuilt
- * the entry after the file was lost). Local entries and Firebase entries of tickets the server no longer tracks are
- * queued for deletion. Returns the keys restored or merged.
+ * Reconcile with what the server still tracks. With the backup read (`remote`, by follow-up id): a tracked ticket
+ * missing here is restored; one on both sides keeps its local state plus the reply drafts, and the verified status and
+ * request when it has none, that only the copy holds (a check may have rebuilt it after the file was lost); a tracked
+ * ticket with no copy is uploaded again; a copy of a ticket no longer tracked is deleted. Without it (null), only local
+ * entries of tickets no longer tracked are dropped. Returns the keys restored or filled in.
  */
-export function reconcile(file: TrackingFile, active: Set<number>, remote: Record<string, TrackingEntry> | null): string[] {
+export function reconcile(file: TrackingFile, active: Set<number>, remote: Record<string, unknown> | null): string[] {
   const restored: string[] = []
-  for (const [key, entry] of Object.entries(remote ?? {})) {
-    if (!active.has(Number(entry.followUpId)) || file.pendingDelete.includes(key)) continue
-    const local = file.entries[key]
-    if (!local) {
-      file.entries[key] = entry
-      restored.push(key)
-      continue
+  if (remote) {
+    for (const [key, raw] of Object.entries(remote)) {
+      if (!active.has(Number(key))) {
+        file.pendingDelete = addKey(file.pendingDelete, key)
+        continue
+      }
+      if (file.pendingDelete.includes(key)) continue
+      const copy = normalizeEntry(raw)
+      const local = file.entries[key]
+      if (!local) {
+        file.entries[key] = copy
+        restored.push(key)
+        continue
+      }
+      const missing = copy.replies.filter((r) => !local.replies.some((l) => l.draft === r.draft))
+      if (missing.length) local.replies = [...missing, ...local.replies].sort((a, b) => a.at.localeCompare(b.at)).slice(-MAX_REPLIES)
+      const fillStatus = !local.status && Boolean(copy.status)
+      if (fillStatus) Object.assign(local, { status: copy.status, statusText: copy.statusText, request: copy.request })
+      if (missing.length || fillStatus) {
+        file.pendingPut = addKey(file.pendingPut, key)
+        restored.push(key)
+      }
     }
-    const missing = entry.replies.filter((r) => !local.replies.some((l) => l.draft === r.draft))
-    if (missing.length === 0) continue
-    local.replies = [...missing, ...local.replies].sort((a, b) => a.at.localeCompare(b.at)).slice(-MAX_REPLIES)
-    file.pendingPut = addKey(file.pendingPut, key)
-    restored.push(key)
+    for (const key of Object.keys(file.entries)) {
+      if (active.has(Number(key)) && !(key in remote)) file.pendingPut = addKey(file.pendingPut, key)
+    }
   }
-  for (const [key, entry] of Object.entries(file.entries)) {
-    if (active.has(entry.followUpId)) continue
+  for (const key of Object.keys(file.entries)) {
+    if (active.has(Number(key))) continue
     delete file.entries[key]
     file.pendingPut = dropKey(file.pendingPut, key)
     file.pendingDelete = addKey(file.pendingDelete, key)
   }
-  for (const [key, entry] of Object.entries(remote ?? {})) {
-    if (!file.entries[key] && !active.has(Number(entry.followUpId))) file.pendingDelete = addKey(file.pendingDelete, key)
-  }
   return restored
-}
-
-/**
- * Firebase's REST tree is marketplace > account > claim id; flattened to the same keys as the local file. Firebase
- * stores no empty list, so an entry with no reply drafts comes back without `replies`.
- */
-export function flattenBackup(tree: unknown): Record<string, TrackingEntry> {
-  const out: Record<string, TrackingEntry> = {}
-  if (!tree || typeof tree !== "object") return out
-  for (const [mk, accounts] of Object.entries(tree as Record<string, unknown>)) {
-    if (!accounts || typeof accounts !== "object") continue
-    for (const [acct, claims] of Object.entries(accounts as Record<string, unknown>)) {
-      if (!claims || typeof claims !== "object") continue
-      for (const [claimId, entry] of Object.entries(claims as Record<string, unknown>)) {
-        if (!entry || typeof entry !== "object") continue
-        const e = entry as Partial<TrackingEntry>
-        out[`${mk}/${acct}/${claimId}`] = {
-          ...(e as TrackingEntry),
-          replies: Array.isArray(e.replies) ? e.replies : [],
-          retry: { errorStreak: 0, lastError: "", nextCheckAt: "", ...(e.retry ?? {}) },
-        }
-      }
-    }
-  }
-  return out
 }
 
 export type TrackingStoreDeps = {
   filePath: string
-  /** The server's short-lived Firebase access and the follow-ups it still tracks; null when it cannot give them. */
-  access: () => Promise<BackupAccess | null>
-  fetchFn?: typeof fetch
+  backup: BackupBridge
   now?: () => Date
   log?: (message: string) => void
 }
@@ -215,11 +215,9 @@ export type TrackingStoreDeps = {
 /** Never throws: tracking state is a mirror, and a failure here must not stop a ticket check or a decision. */
 export class TrackingStore {
   private file: TrackingFile
-  private grant: BackupAccess | null = null
-  private grantRetryAt = 0
-  /** After a Firebase call fails, no other is tried until this time: a dead link must not slow every check. */
-  private remoteRetryAt = 0
-  /** No write goes to Firebase before one reconcile has read it, so a rebuilt entry never overwrites a richer copy. */
+  /** After a failed backup call no other is tried until this time: a dead link must not slow every check. */
+  private retryAt = 0
+  /** No write goes to the backup before one reconcile has read it, so a rebuilt entry never overwrites a richer copy. */
   private reconciled = false
   private lastReconcileAt = 0
   private lastBackupOkAt = ""
@@ -229,8 +227,8 @@ export class TrackingStore {
     this.file = this.load()
   }
 
-  private now(): Date {
-    return this.deps.now?.() ?? new Date()
+  private now(): number {
+    return (this.deps.now?.() ?? new Date()).getTime()
   }
 
   private load(): TrackingFile {
@@ -253,66 +251,44 @@ export class TrackingStore {
     }
   }
 
-  private async accessGrant(fresh = false): Promise<BackupAccess | null> {
-    const now = this.now().getTime()
-    if (!fresh && this.grant && Date.parse(this.grant.expiresAt) - now > 5 * 60_000) return this.grant
-    // A server without Firebase (or offline) is asked again after 10 minutes, not on every check.
-    if (now < this.grantRetryAt) return null
-    this.grant = await this.deps.access().catch(() => null)
-    if (!this.grant) {
-      this.grantRetryAt = now + 10 * 60_000
-      this.lastError = "The server gave no Firebase access (not configured or unreachable)."
-    }
-    return this.grant
+  private backOff(reason: string): void {
+    this.lastError = reason
+    this.retryAt = this.now() + BACK_OFF_MS
   }
 
-  private async remote(method: "PUT" | "DELETE" | "GET", path: string, body?: unknown): Promise<{ ok: boolean; json?: unknown }> {
-    if (this.now().getTime() < this.remoteRetryAt) return { ok: false }
-    const grant = await this.accessGrant()
-    if (!grant) return { ok: false }
-    const failed = (message: string) => {
-      this.lastError = message
-      this.remoteRetryAt = this.now().getTime() + 10 * 60_000
-      return { ok: false }
-    }
-    try {
-      const res = await (this.deps.fetchFn ?? fetch)(`${grant.databaseUrl}/claim-tracking${path}.json`, {
-        method,
-        headers: { authorization: `Bearer ${grant.accessToken}`, "content-type": "application/json" },
-        body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(15_000),
-      })
-      if (!res.ok) {
-        if (res.status === 401 || res.status === 403) this.grant = null
-        return failed(`Firebase ${method} answered HTTP ${res.status}`)
-      }
-      const json = method === "GET" ? await res.json().catch(() => null) : undefined
-      this.lastBackupOkAt = this.now().toISOString()
-      this.lastError = ""
-      return { ok: true, json }
-    } catch {
-      return failed(`Firebase ${method} failed or timed out`)
-    }
+  private succeeded(): void {
+    this.lastBackupOkAt = new Date(this.now()).toISOString()
+    this.lastError = ""
   }
 
   /**
    * Push queued deletes, then writes, at most PUSH_LIMIT per pass so a long queue never holds up a check. The first
-   * failure ends the pass; the rest wait for the next one.
+   * failure ends the pass and starts the back-off; the rest wait.
    */
   private async push(): Promise<void> {
-    const queue = [...this.file.pendingDelete.map((key) => ["DELETE", key] as const), ...this.file.pendingPut.map((key) => ["PUT", key] as const)]
-    for (const [method, key] of queue.slice(0, PUSH_LIMIT)) {
+    if (this.now() < this.retryAt) return
+    const queue = [...this.file.pendingDelete.map((key) => ["delete", key] as const), ...this.file.pendingPut.map((key) => ["put", key] as const)]
+    for (const [op, key] of queue.slice(0, PUSH_LIMIT)) {
       const entry = this.file.entries[key]
-      if (method === "DELETE" || entry) {
-        if (!(await this.remote(method, `/${key}`, method === "PUT" ? entry : undefined)).ok) break
+      const failed = "failed" as const
+      const result =
+        op === "delete"
+          ? await this.deps.backup.remove(Number(key)).catch(() => failed)
+          : entry
+            ? await this.deps.backup.put(Number(key), entry).catch(() => failed)
+            : "gone"
+      if (result === "failed") {
+        this.backOff(`The tracking backup could not be ${op === "delete" ? "deleted" : "written"}; tried again in 10 minutes.`)
+        break
       }
-      if (method === "DELETE") this.file.pendingDelete = dropKey(this.file.pendingDelete, key)
+      if (result === "ok") this.succeeded()
+      if (op === "delete") this.file.pendingDelete = dropKey(this.file.pendingDelete, key)
       else this.file.pendingPut = dropKey(this.file.pendingPut, key)
     }
     this.save()
   }
 
-  /** After a local change: the first time, reconcile (read Firebase before writing to it); after that, push. */
+  /** After a local change: the first time, reconcile (read the backup before writing to it); after that, push. */
   private async flush(): Promise<void> {
     if (this.reconciled) await this.push()
     else await this.sync(true)
@@ -320,7 +296,7 @@ export class TrackingStore {
 
   async recordCheck(check: CheckRecord): Promise<void> {
     try {
-      applyCheck(this.file, check, this.now())
+      applyCheck(this.file, check, new Date(this.now()))
       this.save()
       await this.flush()
     } catch (error) {
@@ -330,7 +306,7 @@ export class TrackingStore {
 
   async recordDecision(decision: DecisionRecord): Promise<void> {
     try {
-      if (!applyDecision(this.file, decision, this.now())) return
+      if (!applyDecision(this.file, decision, new Date(this.now()))) return
       this.save()
       await this.flush()
     } catch (error) {
@@ -338,24 +314,28 @@ export class TrackingStore {
     }
   }
 
-  /** Hourly (and at start): reconcile with the server, restore a lost file, delete stale copies, retry what failed. */
+  /** Hourly (and before the first write): reconcile with the server and the backup, then retry what failed. */
   async sync(force = false): Promise<void> {
     try {
-      if (!force && this.now().getTime() - this.lastReconcileAt < 60 * 60_000) {
+      if (!force && this.reconciled && this.now() - this.lastReconcileAt < RECONCILE_EVERY_MS) {
         if (this.file.pendingPut.length || this.file.pendingDelete.length) await this.push()
         return
       }
-      if (this.now().getTime() < this.remoteRetryAt) return
-      // A fresh grant: its list of tracked tickets must be current, or a ticket added since would look resolved.
-      const grant = await this.accessGrant(true)
-      if (!grant) return
-      const remote = await this.remote("GET", "")
-      // Without a read of the copy nothing is reconciled or written: deleting or overwriting it blind could lose drafts.
-      if (!remote.ok) return
-      const restored = reconcile(this.file, new Set(grant.activeFollowUpIds), flattenBackup(remote.json))
+      if (this.now() < this.retryAt) return
+      const view = await this.deps.backup.read().catch(() => null)
+      if (!view) return this.backOff("The server could not be reached for the tracking backup.")
+      const active = new Set(view.activeFollowUpIds)
+      if (!view.entries) {
+        // The backup could not be read: drop tickets no longer tracked here, but write nothing to it blind.
+        reconcile(this.file, active, null)
+        this.save()
+        return this.backOff(view.error || "The Firebase backup could not be read.")
+      }
+      const restored = reconcile(this.file, active, view.entries)
       if (restored.length) this.deps.log?.(`Tracking state: restored ${restored.length} ticket(s) from the Firebase backup.`)
       this.reconciled = true
-      this.lastReconcileAt = this.now().getTime()
+      this.lastReconcileAt = this.now()
+      this.succeeded()
       await this.push()
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error)

@@ -328,7 +328,7 @@ test("decide pass: starts no new reading once the pass time is used up", async (
 test("decide pass: the same marketplace request keeps its earlier draft, with no second model call", async () => {
   const asked = "SYN Action Required: please provide the unboxing video"
   const lastDraft = { statusText: `  ${asked.toUpperCase()} `, action: "reply", draftText: "SYN earlier draft: the video is attached.", at: "2026-12-10T18:00:00.000Z" }
-  assert.deepEqual(draftAlreadyWritten({ statusText: asked, lastDraft }, "reply"), { draftText: lastDraft.draftText, at: lastDraft.at })
+  assert.deepEqual(draftAlreadyWritten({ statusText: asked, lastDraft }, "reply"), { action: "reply", draftText: lastDraft.draftText, at: lastDraft.at })
   assert.equal(draftAlreadyWritten({ statusText: asked, lastDraft }, "appeal"), null, "a different action drafts anew")
   assert.equal(draftAlreadyWritten({ statusText: `${asked} and the invoice`, lastDraft }, "reply"), null, "a new request drafts anew")
   assert.equal(draftAlreadyWritten({ statusText: asked, lastDraft: null }, "reply"), null)
@@ -348,6 +348,21 @@ test("decide pass: the same marketplace request keeps its earlier draft, with no
   await runAgentCycle(deps(fresh))
   assert.equal(chatCalls, 1)
   assert.equal(fresh.posts[0].decidedBy, "model")
+  // An earlier draft that quotes a number the record no longer has (a corrected ticket) is drafted anew.
+  chatCalls = 0
+  const stale = fakeBridge([ticket(33, asked, "under_review", { lastDraft: { ...lastDraft, draftText: "SYN earlier draft for ticket 77778888, video attached." } })])
+  await runAgentCycle(deps(stale))
+  assert.equal(chatCalls, 1)
+  assert.equal(stale.posts[0].decidedBy, "model")
+
+  // Wording only a model could read, answered with a reply before, keeps that reply too.
+  chatCalls = 0
+  const odd = "SYN we need the invoice copy for this order"
+  assert.equal(decideByRules(ctx({ normalizedStatus: "unknown", statusText: odd })).task, "classify")
+  const classify = fakeBridge([ticket(34, odd, "unknown", { lastDraft: { ...lastDraft, statusText: odd } })])
+  await runAgentCycle(deps(classify))
+  assert.equal(chatCalls, 0)
+  assert.deepEqual([classify.posts[0].action, classify.posts[0].decidedBy, classify.posts[0].draftText], ["reply", "rules", lastDraft.draftText])
 })
 
 test("decideTicket: rejected after two appeal drafts goes to a person without a model", async () => {

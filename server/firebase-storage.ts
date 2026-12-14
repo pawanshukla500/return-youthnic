@@ -155,11 +155,9 @@ export function firebaseDatabaseUrl(): string {
 }
 
 /**
- * Short-lived Realtime Database access for the warehouse desktop's claim-tracking backup, minted from the server's
- * service account so no Firebase secret is stored on the PC. Null when the service account is not configured.
- * shortcut: the token can read and write the whole database (the service account bypasses its rules); the database
- * holds only desktop sync data, and the token lives an hour in the engine's memory. Use a custom token with a uid
- * and per-path rules if other data ever moves into this database.
+ * Realtime Database access for the server's own calls (the desktop's claim-tracking backup, server/tracking-backup.ts).
+ * The token is the service account's and bypasses the database rules, so it never leaves the server. Null when the
+ * service account is not configured.
  */
 export async function firebaseDatabaseAccess(): Promise<{ databaseUrl: string; accessToken: string; expiresAt: string } | null> {
   const config = loadFirebaseConfig()

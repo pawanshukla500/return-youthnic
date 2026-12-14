@@ -532,18 +532,6 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
   }
 }
 
-/** Follow-ups still tracked in the agent's account scope: the desktop's tracking backup keeps only these. */
-export async function activeFollowUpIds(db: pg.Pool, scope: AccountScope): Promise<number[]> {
-  const params: unknown[] = []
-  const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
-  const res = await db.query(
-    `SELECT f.id FROM claim_automation_follow_ups f JOIN claims c ON c.id = f.claim_id
-     WHERE f.is_active = true AND ${scopeCondition} ORDER BY f.id`,
-    params,
-  )
-  return res.rows.map((row) => Number(row.id))
-}
-
 /** Desktop 1.3.88, which fixed the Meesho ticket reader's page timeouts, was on the warehouse PC before this time. */
 export const MEESHO_TIMEOUT_FIX_AT = "2026-12-14T12:00:00.000Z"
 

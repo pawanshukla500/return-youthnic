@@ -75,11 +75,11 @@ export function decideByRules(ctx: Pick<ClaimContext, "normalizedStatus" | "stat
  * The marketplace repeats the same request on every check until someone answers it. A reply or appeal already drafted
  * for the same wording is reused, so a request gets one draft and one model call, not one per nightly check.
  */
-export function draftAlreadyWritten(ctx: Pick<ClaimContext, "statusText" | "lastDraft">, action: AgentAction): { draftText: string; at: string } | null {
+export function draftAlreadyWritten(ctx: Pick<ClaimContext, "statusText" | "lastDraft">, action: AgentAction): { action: AgentAction; draftText: string; at: string } | null {
   const same = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase()
   const last = ctx.lastDraft
   if (!last || last.action !== action || !last.draftText.trim() || !ctx.statusText.trim()) return null
-  return same(last.statusText) === same(ctx.statusText) ? { draftText: last.draftText, at: last.at } : null
+  return same(last.statusText) === same(ctx.statusText) ? { action, draftText: last.draftText, at: last.at } : null
 }
 
 /** Which actions a model may choose for each task. Closing and appealing a non-rejected ticket stay with rules. */

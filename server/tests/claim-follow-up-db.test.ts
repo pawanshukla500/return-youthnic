@@ -16,7 +16,8 @@ import assert from "node:assert/strict"
 import pg from "pg"
 import { applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
-import { activeFollowUpIds, enrollUntrackedClaims, leaseNextDueFollowUp, recordFollowUpResult } from "../claim-follow-up-service.js"
+import { enrollUntrackedClaims, leaseNextDueFollowUp, recordFollowUpResult } from "../claim-follow-up-service.js"
+import { deleteTrackingEntry, readTrackingBackup, trackingKey, writeTrackingEntry } from "../tracking-backup.js"
 
 const rawUrl = process.env.TEST_DATABASE_URL?.trim() || ""
 function skipReason(): string {
@@ -194,15 +195,73 @@ test("start-up moves scheduled checks to the start of their run and resumes Mees
   assert.equal(new Date((await row(scheduled.followUpId)).next_check_at).toISOString(), new Date(moved.next_check_at).toISOString())
 })
 
-test("the tracking backup keeps only tickets still tracked inside the agent's account scope", { skip: skip || false }, async () => {
-  const meesho = await followUp("Meesho")
+/** A fake Realtime Database: the tree, and every call the server made to it. */
+function fakeFirebase(tree: Record<string, any> = {}) {
+  const calls: Array<{ method: string; url: string; auth: string }> = []
+  const deps = {
+    access: async () => ({ databaseUrl: "https://syn-db.example", accessToken: "SYN-server-token" }),
+    fetchFn: (async (url: string, init: RequestInit = {}) => {
+      const method = String(init.method || "GET")
+      calls.push({ method, url, auth: String((init.headers as Record<string, string>)?.authorization || "") })
+      const parts = url.replace("https://syn-db.example/claim-tracking", "").replace(/\.json$/, "").split("/").filter(Boolean)
+      if (method === "GET") return new Response(JSON.stringify(tree), { status: 200 })
+      let node: any = tree
+      for (const p of parts.slice(0, -1)) node = node[p] ??= {}
+      if (method === "PUT") node[parts[parts.length - 1]] = JSON.parse(String(init.body))
+      else delete node[parts[parts.length - 1]]
+      return new Response("null", { status: 200 })
+    }) as unknown as typeof fetch,
+  }
+  return { tree, calls, deps }
+}
+
+test("the tracking backup is written and read at the server's own path, inside the agent's account scope only", { skip: skip || false }, async () => {
+  const meesho = await followUp("Meesho", { account: "SYN Meesho.Acct" })
   const flipkart = await followUp("Flipkart")
   const stopped = await followUp("Flipkart", { isActive: false, stopReason: "ticket_resolved" })
-  const all = await activeFollowUpIds(pool, ALL)
-  assert.ok(all.includes(meesho.followUpId) && all.includes(flipkart.followUpId))
-  assert.ok(!all.includes(stopped.followUpId), "a resolved ticket is not tracked")
-  const flipkartOnly = await activeFollowUpIds(pool, { all: false, marketplaceIds: [marketplaceIds.Flipkart] })
-  assert.ok(flipkartOnly.includes(flipkart.followUpId))
-  assert.ok(!flipkartOnly.includes(meesho.followUpId), "another account's ticket is outside the scope")
-  assert.deepEqual(await activeFollowUpIds(pool, { all: false, marketplaceIds: [] }), [])
+  const flipkartOnly = { all: false, marketplaceIds: [marketplaceIds.Flipkart] }
+  const firebase = fakeFirebase()
+  const entry = { status: "under_review", statusText: "SYN In Progress", replies: [] }
+
+  assert.equal(await writeTrackingEntry(pool, ALL, meesho.followUpId, entry, firebase.deps), true)
+  const path = trackingKey("Meesho", "SYN Meesho.Acct", meesho.claimId)
+  assert.equal(path, `meesho/syn-meesho-acct/${meesho.claimId}`)
+  assert.equal(firebase.calls[0].url, `https://syn-db.example/claim-tracking/${path}.json`, "the path comes from the follow-up row, not the desktop")
+  assert.equal(firebase.calls[0].auth, "Bearer SYN-server-token")
+  assert.equal(firebase.tree.meesho["syn-meesho-acct"][String(meesho.claimId)].followUpId, meesho.followUpId)
+  assert.equal(await writeTrackingEntry(pool, ALL, flipkart.followUpId, entry, firebase.deps), true)
+  assert.equal(await writeTrackingEntry(pool, ALL, stopped.followUpId, entry, firebase.deps), false, "a ticket no longer tracked is not written")
+  await assert.rejects(() => writeTrackingEntry(pool, flipkartOnly, meesho.followUpId, entry, firebase.deps), /not found/i, "another account's ticket cannot be written")
+  await assert.rejects(() => deleteTrackingEntry(pool, flipkartOnly, meesho.followUpId, firebase.deps), /not found/i, "or deleted")
+  await assert.rejects(() => writeTrackingEntry(pool, ALL, meesho.followUpId, [1, 2], firebase.deps), /object/)
+
+  // A stale copy of a stopped ticket, and a copy at a path no follow-up has.
+  firebase.tree.flipkart[trackingKey("Flipkart", "SYN Flipkart account", stopped.claimId).split("/")[1]][String(stopped.claimId)] = { status: "approved" }
+  firebase.tree.amazon = { "syn-other": { "1": { status: "under_review" } } }
+  const all = await readTrackingBackup(pool, ALL, firebase.deps)
+  assert.ok(all.activeFollowUpIds.includes(meesho.followUpId) && all.activeFollowUpIds.includes(flipkart.followUpId))
+  assert.ok(!all.activeFollowUpIds.includes(stopped.followUpId))
+  assert.ok(all.entries?.[String(meesho.followUpId)] && all.entries?.[String(flipkart.followUpId)])
+  assert.ok(all.entries?.[String(stopped.followUpId)], "a stopped ticket's copy is shown so the desktop deletes it")
+  assert.equal(Object.values(all.entries ?? {}).some((e: any) => e.status === "under_review" && !e.followUpId), false, "a copy at no follow-up's path is never shown")
+
+  const scoped = await readTrackingBackup(pool, flipkartOnly, firebase.deps)
+  assert.equal(scoped.entries?.[String(meesho.followUpId)], undefined, "another account's copy is never shown")
+  assert.ok(!scoped.activeFollowUpIds.includes(meesho.followUpId))
+  assert.deepEqual(await readTrackingBackup(pool, { all: false, marketplaceIds: [] }, firebase.deps).then((r) => [r.activeFollowUpIds, r.entries]), [[], {}])
+
+  await deleteTrackingEntry(pool, flipkartOnly, stopped.followUpId, firebase.deps)
+  assert.equal(firebase.tree.flipkart["syn-flipkart-account"][String(stopped.claimId)], undefined)
+})
+
+test("an unreadable backup still gives the tracked list, and no Firebase means a clear error", { skip: skip || false }, async () => {
+  const tracked = await followUp("Meesho")
+  const broken = { ...fakeFirebase().deps, fetchFn: (async () => new Response("{not json", { status: 200 })) as unknown as typeof fetch }
+  const read = await readTrackingBackup(pool, ALL, broken)
+  assert.equal(read.entries, null, "a body that does not parse is a failed read, never an empty backup")
+  assert.match(read.error, /not JSON/)
+  assert.ok(read.activeFollowUpIds.includes(tracked.followUpId))
+  const none = { access: async () => null }
+  assert.match((await readTrackingBackup(pool, ALL, none)).error, /not configured/)
+  await assert.rejects(() => writeTrackingEntry(pool, ALL, tracked.followUpId, { status: "x" }, none), /not configured/)
 })
