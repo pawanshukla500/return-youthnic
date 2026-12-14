@@ -1348,21 +1348,30 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
     try {
       // A new view has no page, and reading one waits out the adapter's 20 s timeout (15 checks failed that way on the
       // night of 2026-12-11): open the panel first. A saved session redirects to its /experience/<slug> address.
-      await this.browser.navigate(resolvePortalLoginUrl("Meesho", this.job.portalUrl))
       // The redirect is slower right after a restart: wait for it (up to ~16 s) before taking the page as signed out, so
       // a good session is never recorded signed out. A login form on screen ends the wait at once.
       let panelUrl = ""
       let panelAuth = { text: "", hasPassword: false }
-      // Also bounded by time: a page whose every read times out (20 s each) must not hold the check for minutes.
-      const settleBy = Date.now() + 20_000
-      for (let i = 0; i < 8 && Date.now() < settleBy; i++) {
-        await this.browser.delay(2000)
-        panelUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
-        panelAuth = await this.browser.evaluate<{ text: string; hasPassword: boolean }>(`
-          ({ text: (document.body && document.body.innerText) || '', hasPassword: Boolean(document.querySelector('input[type="password"], input[name="password"]')) })
-        `).catch(() => ({ text: "", hasPassword: false }))
-        if (panelAuth.hasPassword) break
-        if (/\/(?:growth|experience)\//.test(panelUrl) && isPortalLoggedIn("Meesho", panelUrl, panelAuth.text, panelAuth.hasPassword)) break
+      const openPanel = async (): Promise<void> => {
+        await this.browser.navigate(resolvePortalLoginUrl("Meesho", this.job.portalUrl))
+        // Also bounded by time: a page whose every read times out (20 s each) must not hold the check for minutes.
+        const settleBy = Date.now() + 20_000
+        for (let i = 0; i < 8 && Date.now() < settleBy; i++) {
+          await this.browser.delay(2000)
+          panelUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
+          panelAuth = await this.browser.evaluate<{ text: string; hasPassword: boolean }>(`
+            ({ text: (document.body && document.body.innerText) || '', hasPassword: Boolean(document.querySelector('input[type="password"], input[name="password"]')) })
+          `).catch(() => ({ text: "", hasPassword: false }))
+          if (panelAuth.hasPassword) break
+          if (/\/(?:growth|experience)\//.test(panelUrl) && isPortalLoggedIn("Meesho", panelUrl, panelAuth.text, panelAuth.hasPassword)) break
+        }
+      }
+      await openPanel()
+      // The address read answers on any loaded page, so an empty one means no read answered: reload once before judging.
+      if (!panelUrl) await openPanel()
+      // A dead page must never get the saved login typed into it nor be recorded as signed out.
+      if (!panelUrl) {
+        return { supported: true, statusText: "", note: "The Meesho page did not answer (every read timed out, also after a reload); the next check tries again." }
       }
       let slug = panelUrl.match(/\/(?:growth|experience)\/([^/]+)/)?.[1]
         || this.job.portalUrl.match(/\/(?:growth|experience)\/([^/]+)/)?.[1]
@@ -1462,6 +1471,8 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         const postAuth = await this.browser.evaluate<{ href: string; text: string; hasPassword: boolean }>(`
           ({ href: window.location.href || '', text: (document.body && document.body.innerText) || '', hasPassword: Boolean(document.querySelector('input[type="password"], input[name="password"]')) })
         `).catch(() => ({ href: "", text: "", hasPassword: false }))
+        // A failed read is not a signed-out page.
+        if (!postAuth.href) return { supported: true, statusText: "", screenshotPath: shot, note: "The Meesho Support page did not answer; the next check tries again." }
         if (!isPortalLoggedIn("Meesho", postAuth.href, postAuth.text, postAuth.hasPassword)) {
           return { supported: true, statusText: "", loginRequired: true, screenshotPath: shot, note: "Meesho session expired; sign in again to check ticket status." }
         }

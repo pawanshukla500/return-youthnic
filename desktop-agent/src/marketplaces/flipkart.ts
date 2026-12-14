@@ -836,8 +836,9 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
         }
         text = await read()
         if (text === null) return unsettled
+        // Signed in yet unreadable is a page that did not load, not an expiry ("session expired" holds the panel).
         if (readFlipkartSpfSearch(text).found === "unreadable") {
-          return { supported: true, statusText: "", loginRequired: true, note: "Flipkart session expired; sign in again to check claim status." }
+          return { supported: true, statusText: "", note: "Seller Hub is signed in, but the Flipkart SPF Claims page did not load its status counts; the next check tries again." }
         }
       }
       if (!byTracking && !searched(text)) {
@@ -903,13 +904,17 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
 
   /**
    * Opens one claim's details panel (by its Claim ID, in its status bucket) and reads the Incident ID from this claim's
-   * panel only (see readFlipkartPanelIncidentId). Read up to three times a few seconds apart; null when never shown.
+   * panel only (see readFlipkartPanelIncidentId). Read up to INCIDENT_ID_READS times; null when never shown.
    */
   private async readIncidentId(claimId: string, status: string): Promise<string | null> {
     const itemId = flipkartOrderItemId(this.job.claim)
     const read = (text: string) => readFlipkartPanelIncidentId(text, claimId, itemId)
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (attempt) await this.delay(5000)
+    for (let attempt = 0; attempt < INCIDENT_ID_READS; attempt++) {
+      if (attempt) {
+        await this.delay(INCIDENT_ID_READ_GAP_MS)
+        // The hash-routed Seller Hub does not fetch again for the same address, so the list is opened between reads.
+        await this.openSpfPage(flipkartSpfClaimUrl(claimId, status), (t) => t.includes(claimId))
+      }
       const incidentId = read(await this.openSpfPage(flipkartSpfClaimUrl(claimId, status, true), (t) => read(t) !== null))
       if (incidentId) return incidentId
     }
@@ -928,6 +933,10 @@ export class FlipkartAutomation extends BaseMarketplaceAutomation {
     return text
   }
 }
+
+// A new claim's Incident ID can take about a minute to show (claims 1120 and 1121 stopped without it right after Submit).
+const INCIDENT_ID_READS = 5
+const INCIDENT_ID_READ_GAP_MS = 30_000
 
 /** The live Seller Hub pages (seen 2026-12-05). "#dashboard/returns-v2", saved on older logins, is a 404. */
 export const FLIPKART_RETURNS_URL = "https://seller.flipkart.com/index.html#dashboard/returnsV2"

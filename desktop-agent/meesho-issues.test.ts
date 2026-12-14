@@ -539,6 +539,68 @@ describe("Meesho ticket check on a new view (night of 2026-12-11: 15 reads timed
     }
   })
 
+  it("a page that never answers is reloaded once and is not taken as signed out", async () => {
+    const realNow = Date.now
+    let now = realNow()
+    Date.now = () => now
+    let navigations = 0
+    try {
+      const browser: any = {
+        async navigate() { navigations++ },
+        async evaluate() {
+          now += 20_000
+          throw new Error("Page evaluate timed out after 20s.")
+        },
+        async captureScreenshot(output: string) { return output },
+        async detectCaptchaOrOtp() { return { challengeDetected: false } },
+        async humanClick() { return true },
+        async humanType() { throw new Error("the saved login is never typed into a dead page") },
+        async showForManualStep() {},
+        async delay(ms = 0) { now += ms },
+      }
+      const automation = new MeeshoAutomation(browser, { jobId: 1, claimId: 1, portalUrl: "", credentials: { username: "SYN-ID", password: "SYN-PW" }, claim: {} } as any, new Map(), os.tmpdir())
+      const res = await automation.checkClaimStatus("98765432101")
+      assert.equal(navigations, 2, "the panel is opened, then reloaded once")
+      assert.equal(res.supported, true)
+      if (res.supported) {
+        assert.notEqual(res.loginRequired, true)
+        assert.match(String(res.note), /did not answer/)
+        assert.doesNotMatch(String(res.note), /Page evaluate timed out/)
+      }
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  it("a Support page whose address read fails is not taken as signed out", async () => {
+    const home = "https://supplier.meesho.com/panel/v3/new/experience/SYN-SLUG/home"
+    const browser: any = {
+      async navigate() {},
+      async evaluate(script: string) {
+        if (script.trim() === "window.location.href") return home
+        if (script.includes("href:") && script.includes("hasPassword")) throw new Error("Page evaluate timed out after 20s.")
+        if (script.includes("hasPassword")) return { text: "Welcome back SYN supplier", hasPassword: false }
+        if (script.includes("text.length > 40")) return true
+        if (script.includes("const selectors")) return ["SYN short"]
+        if (/my tickets/i.test(script)) return false
+        return []
+      },
+      async captureScreenshot(output: string) { return output },
+      async detectCaptchaOrOtp() { return { challengeDetected: false } },
+      async humanClick() { return true },
+      async humanType() { throw new Error("nothing is typed on a good session") },
+      async showForManualStep() {},
+      async delay() {},
+    }
+    const automation = new MeeshoAutomation(browser, { jobId: 1, claimId: 1, portalUrl: "", credentials: { username: "SYN-ID", password: "SYN-PW" }, claim: {} } as any, new Map(), os.tmpdir())
+    const res = await automation.checkClaimStatus("98765432101")
+    assert.equal(res.supported, true)
+    if (res.supported) {
+      assert.notEqual(res.loginRequired, true)
+      assert.match(String(res.note), /did not answer/)
+    }
+  })
+
   it("a page still loading is 'not ready yet' for waitForContent, never a thrown read", async () => {
     class Probe extends MeeshoAutomation {
       probe(): Promise<boolean> { return this.waitForContent(20) }
