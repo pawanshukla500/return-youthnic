@@ -544,10 +544,13 @@ describe("Meesho ticket check on a new view (night of 2026-12-11: 15 reads timed
     let now = realNow()
     Date.now = () => now
     let navigations = 0
+    let reads = 0
+    const started = now
     try {
       const browser: any = {
         async navigate() { navigations++ },
         async evaluate() {
+          reads++
           now += 20_000
           throw new Error("Page evaluate timed out after 20s.")
         },
@@ -561,6 +564,8 @@ describe("Meesho ticket check on a new view (night of 2026-12-11: 15 reads timed
       const automation = new MeeshoAutomation(browser, { jobId: 1, claimId: 1, portalUrl: "", credentials: { username: "SYN-ID", password: "SYN-PW" }, claim: {} } as any, new Map(), os.tmpdir())
       const res = await automation.checkClaimStatus("98765432101")
       assert.equal(navigations, 2, "the panel is opened, then reloaded once")
+      assert.equal(reads, 2, "one timed-out address read per opening: the text read is skipped on a page that does not answer")
+      assert.ok(now - started <= 45_000, `gave up after ${(now - started) / 1000} s, not minutes`)
       assert.equal(res.supported, true)
       if (res.supported) {
         assert.notEqual(res.loginRequired, true)

@@ -1359,6 +1359,8 @@ export class MeeshoAutomation extends BaseMarketplaceAutomation {
         for (let i = 0; i < 8 && Date.now() < settleBy; i++) {
           await this.browser.delay(2000)
           panelUrl = await this.browser.evaluate<string>(`window.location.href`).catch(() => "")
+          // A page that did not answer its address would time out on the text read too: 20 s each, not 40.
+          if (!panelUrl) continue
           panelAuth = await this.browser.evaluate<{ text: string; hasPassword: boolean }>(`
             ({ text: (document.body && document.body.innerText) || '', hasPassword: Boolean(document.querySelector('input[type="password"], input[name="password"]')) })
           `).catch(() => ({ text: "", hasPassword: false }))
