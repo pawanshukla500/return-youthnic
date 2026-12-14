@@ -787,6 +787,8 @@ export function activeSupplierTabPanelKey(): string | null {
  * operator working in the other; it then runs in the background and its tab row carries the progress.
  */
 export function workerMayShowTab(panelKey: string): boolean {
+  // A tab the person closed stays closed: its runs work in the background, so a sign-in they gave up on is not reshown.
+  if (isSupplierTabClosed(panelKey)) return false
   const onScreen = activeTabPanelKey
   return !onScreen || onScreen === panelKey || detachedTabPanels.has(onScreen) || !tabMetadata.has(onScreen)
 }
@@ -908,7 +910,7 @@ export function closeSupplierTab(tabId: string, options?: { force?: boolean }): 
   if (!closedTabStack.includes(panelKey)) closedTabStack.push(panelKey)
   if (activeTabPanelKey === panelKey) {
     const fallback = [...managedSupplierViews.entries()].find(
-      ([otherKey, otherEntry]) => otherKey !== panelKey && otherEntry.view,
+      ([otherKey, otherEntry]) => otherKey !== panelKey && otherEntry.view && !closedTabStack.includes(otherKey),
     )
     activeTabPanelKey = fallback ? fallback[0] : null
     if (fallback) showSupplierView(fallback[0])
@@ -1974,7 +1976,6 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
   }
 
   async close(): Promise<void> {
-    this.keepRendering(false)
     let stillDriven = false
     if (this.view && this.counted) {
       const drivers = Math.max(0, (viewDrivers.get(this.view) ?? 1) - 1)
@@ -1982,6 +1983,9 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
       this.counted = false
       stillDriven = drivers > 0
     }
+    // An owner whose watchdog fired leaves its page drawn for the newer run driving it (throttled, Meesho's My Tickets
+    // would not fill). An adopter still throttles on the way out: a held owner (a prepared claim) never closes.
+    if (!(this.ownsView && stillDriven)) this.keepRendering(false)
     try {
       if (this.view) {
         // A view the operator moved into its own window (Detach) stays registered there after the job, with its
@@ -2044,6 +2048,11 @@ export function hasSupplierView(panelKey: string): boolean {
   const resolved = resolveStoredPanelKey(panelKey)
   const key = resolved || panelKey
   return managedSupplierViews.get(key)?.view != null
+}
+
+/** Whether the person closed the panel's tab: its page stays loaded off screen until it is reopened or torn down. */
+export function isSupplierTabClosed(panelKey: string): boolean {
+  return closedTabStack.includes(resolveStoredPanelKey(panelKey) || panelKey)
 }
 
 /**
