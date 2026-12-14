@@ -1,0 +1,208 @@
+// Database checks for the nightly ticket-tracking run (server/claim-follow-up-service.ts with server/nightly-window.ts).
+// They run only when TEST_DATABASE_URL points to a dedicated database whose name contains "test"; otherwise every
+// check is skipped. All values start with SYN.
+//
+// What these checks cover, against a real PostgreSQL:
+//  - Due checks are handed out one marketplace at a time (then account by account), not interleaved.
+//  - A ticket read is due again at the start of the run its 48h interval lands in (23:00 IST); a blocked or failed
+//    check is due at the start of the next run, not two days later.
+//  - At start-up, scheduled checks not yet due move to the start of their run, checks already due stay due, and
+//    running it again changes nothing.
+//  - Meesho tickets whose errors came from desktop 1.3.87's page timeouts are resumed once (stopped ones re-armed,
+//    active ones' error count cleared); a stop after the fix, or another marketplace, is left alone.
+//  - The tracking backup's list of still-tracked tickets keeps to the agent's account scope and skips stopped ones.
+import { after, before, test } from "node:test"
+import assert from "node:assert/strict"
+import pg from "pg"
+import { applySchema, connectionSettingsFor } from "../db.js"
+import { ensureReferenceData } from "../reference-data.js"
+import { activeFollowUpIds, enrollUntrackedClaims, leaseNextDueFollowUp, recordFollowUpResult } from "../claim-follow-up-service.js"
+
+const rawUrl = process.env.TEST_DATABASE_URL?.trim() || ""
+function skipReason(): string {
+  if (!rawUrl) return "Set TEST_DATABASE_URL to a dedicated test database to run these checks."
+  try {
+    if (!/test/i.test(decodeURIComponent(new URL(rawUrl).pathname.replace(/^\//, "")))) return "TEST_DATABASE_URL must point to a database whose name contains 'test'."
+  } catch {
+    return "TEST_DATABASE_URL is not a valid postgresql:// URL."
+  }
+  return ""
+}
+const skip = skipReason()
+const run = Date.now().toString(36).toUpperCase()
+const ALL = { all: true } as const
+const AGENT = `SYN-agent-${run}`
+
+let pool: pg.Pool
+let userId = 0
+let agentId = 0
+const marketplaceIds: Record<string, number> = {}
+let seq = 0
+
+/** 23:00 IST is 17:30 UTC: every scheduled time the run rules produce lands on it. */
+const isRunStart = (value: unknown) => /T17:30:00\.000Z$/.test(new Date(String(value)).toISOString())
+
+async function followUp(marketplace: string, over: { account?: string; nextCheckAt?: string; isActive?: boolean; stopReason?: string; errorStreak?: number; lastNote?: string; lastCheckedAt?: string; claimStatus?: string } = {}): Promise<{ claimId: number; followUpId: number }> {
+  const label = `${marketplace.replace(/\W/g, "")}-${++seq}`
+  const marketplaceId = marketplaceIds[marketplace]
+  const courier = await pool.query(`INSERT INTO couriers (name) VALUES ($1) RETURNING id`, [`SYN-${run}-${label}-C`])
+  const er = await pool.query(
+    `INSERT INTO expected_returns (tracking_id, marketplace_id, order_number, courier_id, return_type, matched_from)
+     VALUES ($1, $2, $3, $4, 'Customer Return', 'SYN') RETURNING id`,
+    [`SYN-${run}-${label}-AWB`, marketplaceId, `SYN-${run}-${label}-ORD`, Number(courier.rows[0].id)],
+  )
+  const scan = await pool.query(
+    `INSERT INTO receipt_scans (expected_return_id, scanned_by, scanned_time_label, outcome, issue_label, status)
+     VALUES ($1, $2, 'SYN', 'clear', '', 'Clear') RETURNING id`,
+    [Number(er.rows[0].id), userId],
+  )
+  const claim = await pool.query(
+    `INSERT INTO claims (receipt_scan_id, marketplace_id, claim_reason, created_by, status)
+     VALUES ($1, $2, 'SYN damaged return', $3, $4) RETURNING id`,
+    [Number(scan.rows[0].id), marketplaceId, userId, over.claimStatus ?? "submitted"],
+  )
+  const history = over.lastNote ? [{ at: over.lastCheckedAt, outcome: "error", statusText: "", note: over.lastNote }] : []
+  const row = await pool.query(
+    `INSERT INTO claim_automation_follow_ups (claim_id, marketplace_id, marketplace_claim_id, account_name, is_active, stage,
+       stop_reason, error_streak, next_check_at, last_checked_at, history)
+     VALUES ($1, $2, $3, $4, $5, CASE WHEN $5 THEN 'scheduled' ELSE 'stopped' END, $6, $7, $8::timestamptz, $9::timestamptz, $10::jsonb)
+     RETURNING id`,
+    [
+      Number(claim.rows[0].id), marketplaceId, `SYN-${run}-T-${label}`, over.account ?? `SYN ${marketplace} account`,
+      over.isActive ?? true, over.stopReason ?? "", over.errorStreak ?? 0, over.nextCheckAt ?? "2030-01-01T00:00:00Z",
+      over.lastCheckedAt ?? null, JSON.stringify(history),
+    ],
+  )
+  return { claimId: Number(claim.rows[0].id), followUpId: Number(row.rows[0].id) }
+}
+
+const row = async (followUpId: number) => (await pool.query(`SELECT * FROM claim_automation_follow_ups WHERE id = $1`, [followUpId])).rows[0]
+
+before(async () => {
+  if (skip) return
+  const settings = connectionSettingsFor(rawUrl)
+  pool = new pg.Pool({ connectionString: settings.connectionString, ssl: settings.ssl, connectionTimeoutMillis: 8000 })
+  await applySchema(pool)
+  await ensureReferenceData(pool)
+  for (const name of ["Meesho", "Flipkart"]) {
+    marketplaceIds[name] = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = $1`, [name])).rows[0].id)
+  }
+  const user = await pool.query(
+    `INSERT INTO users (initials, name, email, password_hash, role, sidebar_label, has_all_marketplaces)
+     VALUES ('SF', $1, $2, 'SYN-HASH', 'Supervisor', 'Supervisor', true) RETURNING id`,
+    [`SYN follow-up user ${run}`, `syn-follow-up-${run}@example.test`],
+  )
+  userId = Number(user.rows[0].id)
+  const agent = await pool.query(
+    `INSERT INTO claim_automation_agents (agent_uuid, agent_name, api_key_hash, is_authorized) VALUES ($1, 'SYN agent', 'SYN-HASH', true) RETURNING id`,
+    [AGENT],
+  )
+  agentId = Number(agent.rows[0].id)
+  // Nothing else in this database may be due while the run order is checked.
+  await pool.query(`UPDATE claim_automation_follow_ups SET next_check_at = '2030-01-01T00:00:00Z' WHERE is_active`)
+})
+
+after(async () => {
+  if (pool) await pool.end()
+})
+
+test("a nightly run hands out due checks one marketplace at a time and reschedules each by its outcome", { skip: skip || false }, async () => {
+  const due = new Date(Date.now() - 86_400_000).toISOString()
+  const ids = [
+    (await followUp("Meesho", { nextCheckAt: due })).followUpId,
+    (await followUp("Flipkart", { nextCheckAt: due })).followUpId,
+    (await followUp("Meesho", { nextCheckAt: due })).followUpId,
+    (await followUp("Flipkart", { nextCheckAt: due })).followUpId,
+  ]
+  // Only the active desktop gets ticket checks. Other test files leave their own desktops in this database, so this
+  // one holds the newest live filing lease for the length of the test, and gives it up after.
+  const holder = await followUp("Meesho", { isActive: false, stopReason: "ticket_resolved" })
+  const job = await pool.query(
+    `INSERT INTO claim_automation_jobs (claim_id, agent_id, stage, started_at, lease_expires_at)
+     VALUES ($1, $2, 'processing', now() + interval '1 minute', now() + interval '1 hour') RETURNING id`,
+    [holder.claimId, agentId],
+  )
+  const order: string[] = []
+  const outcomes = ["status_read", "login_required", "error", "status_read"] as const
+  try {
+  for (const outcome of outcomes) {
+    const lease = await leaseNextDueFollowUp(pool, AGENT, ALL)
+    assert.ok(lease, "a due check is handed out")
+    order.push(lease.marketplace)
+    const result = await recordFollowUpResult(pool, AGENT, lease.followUpId, { outcome, statusText: outcome === "status_read" ? "SYN In Progress" : "", note: `SYN ${outcome}` }, ALL)
+    assert.equal(result.isActive, true)
+    assert.ok(isRunStart(result.nextCheckAt), `${outcome} is due at the start of a run`)
+    const hours = (Date.parse(String(result.nextCheckAt)) - Date.now()) / 3_600_000
+    if (outcome === "status_read") assert.ok(hours > 24 && hours <= 72, `a read waits its 48h interval (${hours.toFixed(1)}h)`)
+    else assert.ok(hours > 0 && hours <= 31, `a blocked or failed check is due at the next run (${hours.toFixed(1)}h)`)
+    assert.equal(new Date((await row(lease.followUpId)).next_check_at).toISOString(), result.nextCheckAt)
+  }
+  assert.deepEqual(order, ["Flipkart", "Flipkart", "Meesho", "Meesho"])
+  assert.equal(await leaseNextDueFollowUp(pool, AGENT, ALL), null, "every check of the run is done; nothing repeats")
+  assert.equal(ids.length, 4)
+  } finally {
+    await pool.query(`UPDATE claim_automation_jobs SET stage = 'completed', lease_expires_at = NULL WHERE id = $1`, [Number(job.rows[0].id)])
+  }
+})
+
+test("start-up moves scheduled checks to the start of their run and resumes Meesho tickets the 1.3.87 timeouts stopped, once", { skip: skip || false }, async () => {
+  const timeout = "Ticket read failed: Page evaluate timed out after 20s."
+  const future = new Date(Date.now() + 5 * 86_400_000)
+  const oldSlot = new Date(Date.UTC(future.getUTCFullYear(), future.getUTCMonth(), future.getUTCDate(), 19, 30)) // 01:00 IST
+  const scheduled = await followUp("Flipkart", { nextCheckAt: oldSlot.toISOString() })
+  const overdue = await followUp("Flipkart", { nextCheckAt: "2026-12-01T05:00:00Z" })
+  const stopped = await followUp("Meesho", { isActive: false, stopReason: "repeated_errors", errorStreak: 3, lastNote: timeout, lastCheckedAt: "2026-12-13T20:00:00Z" })
+  const streak = await followUp("Meesho", { nextCheckAt: oldSlot.toISOString(), errorStreak: 2, lastNote: timeout, lastCheckedAt: "2026-12-13T20:05:00Z" })
+  const afterFix = await followUp("Meesho", { isActive: false, stopReason: "repeated_errors", errorStreak: 3, lastNote: timeout, lastCheckedAt: "2026-12-15T20:00:00Z" })
+  const otherMarketplace = await followUp("Flipkart", { isActive: false, stopReason: "repeated_errors", errorStreak: 3, lastNote: timeout, lastCheckedAt: "2026-12-13T20:00:00Z" })
+  const settled = await followUp("Meesho", { isActive: false, stopReason: "repeated_errors", errorStreak: 3, lastNote: timeout, lastCheckedAt: "2026-12-13T20:00:00Z", claimStatus: "approved" })
+
+  await enrollUntrackedClaims(pool)
+
+  const moved = await row(scheduled.followUpId)
+  assert.equal(new Date(moved.next_check_at).toISOString(), new Date(oldSlot.getTime() - 2 * 3_600_000).toISOString(), "01:00 IST moves to 23:00 IST the evening before")
+  assert.equal(new Date((await row(overdue.followUpId)).next_check_at).toISOString(), "2026-12-01T05:00:00.000Z", "an overdue check stays due")
+
+  const resumed = await row(stopped.followUpId)
+  assert.equal(resumed.is_active, true)
+  assert.equal(resumed.stage, "scheduled")
+  assert.equal(resumed.stop_reason, "")
+  assert.equal(resumed.error_streak, 0)
+  assert.ok(isRunStart(resumed.next_check_at), "a resumed ticket is due at the next run")
+  const cleared = await row(streak.followUpId)
+  assert.equal(cleared.error_streak, 0)
+  assert.equal(cleared.is_active, true)
+  for (const left of [afterFix, otherMarketplace, settled]) {
+    const r = await row(left.followUpId)
+    assert.equal(r.is_active, false, "a later stop, another marketplace or a closed claim stays stopped")
+    assert.equal(r.error_streak, 3)
+  }
+  const audit = await pool.query(
+    `SELECT action, details FROM register_audit_log WHERE action IN ('claim.follow_up_rearm', 'claim.follow_up_realign') AND entity_id = 'startup' ORDER BY id`,
+  )
+  const rearm = audit.rows.find((r) => String(r.details?.reason || "").includes("1.3.87"))
+  assert.deepEqual([...rearm?.details.claimIds].sort(), [stopped.claimId, streak.claimId].sort())
+  assert.ok(audit.rows.some((r) => r.action === "claim.follow_up_realign"))
+
+  // Running it again changes nothing.
+  const before = audit.rows.length
+  await enrollUntrackedClaims(pool)
+  const again = await pool.query(
+    `SELECT count(*)::int AS n FROM register_audit_log WHERE action IN ('claim.follow_up_rearm', 'claim.follow_up_realign') AND entity_id = 'startup'`,
+  )
+  assert.equal(again.rows[0].n, before)
+  assert.equal(new Date((await row(scheduled.followUpId)).next_check_at).toISOString(), new Date(moved.next_check_at).toISOString())
+})
+
+test("the tracking backup keeps only tickets still tracked inside the agent's account scope", { skip: skip || false }, async () => {
+  const meesho = await followUp("Meesho")
+  const flipkart = await followUp("Flipkart")
+  const stopped = await followUp("Flipkart", { isActive: false, stopReason: "ticket_resolved" })
+  const all = await activeFollowUpIds(pool, ALL)
+  assert.ok(all.includes(meesho.followUpId) && all.includes(flipkart.followUpId))
+  assert.ok(!all.includes(stopped.followUpId), "a resolved ticket is not tracked")
+  const flipkartOnly = await activeFollowUpIds(pool, { all: false, marketplaceIds: [marketplaceIds.Flipkart] })
+  assert.ok(flipkartOnly.includes(flipkart.followUpId))
+  assert.ok(!flipkartOnly.includes(meesho.followUpId), "another account's ticket is outside the scope")
+  assert.deepEqual(await activeFollowUpIds(pool, { all: false, marketplaceIds: [] }), [])
+})

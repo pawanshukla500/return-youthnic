@@ -6,7 +6,8 @@ import { isWithinNightlyWindow, msUntilNightlyWindow, nextNightlyWindowStart } f
  * Default behaviour is check-whenever-due: the server only hands out due
  * tickets, the look-up is a cheap poll, and the operator evidence is that a
  * nightly-only engine starves follow-ups on any PC that is not running inside
- * the 01:00-02:00 Asia/Kolkata window. Operators who still want the engine to
+ * the 23:00-07:00 Asia/Kolkata window. The server schedules every check for the
+ * start of a run (23:00 IST), so check-whenever-due already means one nightly run. Operators who still want the engine to
  * lease only inside that window opt in with FOLLOWUP_NIGHTLY_ONLY=1; due rows
  * outside it then wait for the next window (an expired lease returns to
  * `scheduled`), so a PC that is offline during the window loses nothing.

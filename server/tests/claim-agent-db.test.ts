@@ -174,6 +174,20 @@ test("a model reply is stored with its cost, usage carries the database claim id
   assert.equal(after[1].outcome, "", "the close itself carries no draft outcome")
 })
 
+test("a reply drafted for an earlier reading rides along with the next reading, so the same request is drafted once", { skip: skip || false }, async () => {
+  const asked = "Action Required: please share the unboxing video"
+  const { followUpId } = await ticket("REPEAT", [{ text: asked, normalized: "under_review" }])
+  const first = (await listUndecidedTickets(pool, ALL, 1000)).find((t) => t.followUpId === followUpId)
+  assert.equal(first?.lastDraft, null, "no earlier draft on the first reading")
+  await storeDecision(pool, ALL, post(followUpId, 1, { ...modelReply, statusText: asked, usage: [] }))
+  await addReading(followUpId, asked, "under_review")
+  const second = (await listUndecidedTickets(pool, ALL, 1000)).find((t) => t.followUpId === followUpId)
+  assert.equal(second?.lastDraft?.statusText, asked)
+  assert.equal(second?.lastDraft?.action, "reply")
+  assert.equal(second?.lastDraft?.draftText, modelReply.draftText)
+  assert.ok(second?.lastDraft?.at)
+})
+
 test("a hand-off asking for a retry is handed out again once due, then replaced by the appeal", { skip: skip || false }, async () => {
   const { followUpId } = await ticket("RETRY", [{ text: "Rejected | Reason: SYN product not received", normalized: "rejected" }])
   await storeDecision(pool, ALL, post(followUpId, 1, { action: "operator", normalizedStatus: "rejected", task: "rejection", retry: true, rationale: "SYN no key" }))

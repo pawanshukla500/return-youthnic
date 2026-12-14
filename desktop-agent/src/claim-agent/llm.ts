@@ -14,6 +14,26 @@ export class LlmError extends Error {
   }
 }
 
+/**
+ * The request body. Muse Ember reasons before it answers and defaults to its maximum effort, which can spend the
+ * whole token budget on reasoning: it gets low effort and a completion budget that counts reasoning and answer.
+ */
+export function requestBody(option: Pick<ModelOption, "provider" | "model">, system: string, user: string, maxTokens: number): Record<string, unknown> {
+  // The fixed system prompt goes first so providers with automatic prefix caching reuse it across calls.
+  const base = {
+    model: option.model,
+    messages: [
+      { role: "system", content: system },
+      { role: "user", content: user },
+    ],
+    response_format: { type: "json_object" },
+  }
+  if (option.provider === "meta" && /^muse-ember/i.test(option.model)) {
+    return { ...base, reasoning_effort: "low", max_completion_tokens: maxTokens + 2000 }
+  }
+  return { ...base, max_tokens: maxTokens, temperature: 0.2 }
+}
+
 export async function chatJson(
   option: ModelOption,
   system: string,
@@ -27,17 +47,7 @@ export async function chatJson(
     res = await fetchFn(`${option.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${option.apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        model: option.model,
-        // The fixed system prompt goes first so providers with automatic prefix caching reuse it across calls.
-        messages: [
-          { role: "system", content: system },
-          { role: "user", content: user },
-        ],
-        max_tokens: opts.maxTokens ?? 700,
-        temperature: 0.2,
-        response_format: { type: "json_object" },
-      }),
+      body: JSON.stringify(requestBody(option, system, user, opts.maxTokens ?? 700)),
       signal: AbortSignal.timeout(opts.timeoutMs ?? 45_000),
     })
   } catch {

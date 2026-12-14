@@ -13,6 +13,7 @@ import {
   honestCost,
   needsTicketStatusAi,
   proposeTicketStatus,
+  providerModel,
   runRoutedAssist,
   testProviderConnection,
 } from "./src/ai-center-assist.ts"
@@ -236,4 +237,12 @@ test("only an unclear Meesho page the bot read, signed in, is sent to the AI", (
   assert.equal(needsTicketStatusAi({ ...page, loginRequired: true }, "Meesho"), false, "a sign-in page is not a ticket")
   assert.equal(needsTicketStatusAi({ pageText: "  " }, "Meesho"), false, "no page text")
   assert.equal(needsTicketStatusAi({ ...page }, "Flipkart"), false, "the quote check uses the Meesho rules")
+})
+
+test("each provider gets its own model: the AI Center choice, the route's only when it names that provider, else the catalog", () => {
+  const route = { provider: "openai", model: "gpt-4o-mini" }
+  assert.equal(providerModel("", route, { id: "meta", defaultModel: "muse-ember-1.1" }), "muse-ember-1.1", "never OpenAI's model on Meta")
+  assert.equal(providerModel("", route, { id: "openai", defaultModel: "GPT-6.1-Terra" }), "gpt-4o-mini")
+  assert.equal(providerModel("SYN-chosen", route, { id: "meta", defaultModel: "muse-ember-1.1" }), "SYN-chosen")
+  assert.equal(providerModel("muse-spark-1.3-contributor", route, { id: "meta", defaultModel: "muse-ember-1.1" }), "muse-ember-1.1", "a retired Muse Spark choice falls back")
 })

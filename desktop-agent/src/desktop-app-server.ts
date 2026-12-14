@@ -60,7 +60,7 @@ import { followUpSignInGate, pickSessionCheckPanel, readPortalSession, runSessio
 import { aiUsageSnapshot, ASSIST_SYSTEM_PROMPT, buildDiagnosticPrompt, decideFollowUpAssist, loadAiAssistConfig, providerFromConfig, requestAiProposal, validateAiProposal, type AssistanceContext } from "./ai-assistant.js"
 import { findApprovedProcedure, isCacheStale, loadLocalMemory, markSynced, pruneLocalEvents, recordLocalEvent, saveLocalMemory, upsertCachedProcedure } from "./ai-memory-cache.js"
 import type { CachedProcedure } from "./ai-memory-cache.js"
-import type { OperatorTaskKind } from "./agent-client.js"
+import type { FollowUpReport, OperatorTaskKind } from "./agent-client.js"
 import { normalizeErrorSignature } from "../../server/ai-memory.js"
 import { buildAiMemoryPayload, disableLocalProcedure } from "./ai-memory-panel.js"
 import { nextFollowUpDelayMs, nightlyFollowUpOnly, nightlyWindowStatus, shouldSkipFollowUpCycle } from "./follow-up-window.js"
@@ -71,6 +71,7 @@ import { handleAiCenterRoute } from "./ai-center-routes.js"
 import { revealProviderKey } from "./ai-provider-store.js"
 import { runAgentCycle } from "./claim-agent/worker.js"
 import { configuredModels, ProviderHealth } from "./claim-agent/models.js"
+import { TrackingStore } from "./tracking-state.js"
 import { corsAllowedOrigin, corsHeadersFor } from "./cors.js"
 import { evidenceStreamHeaders, isValidEvidenceClaimId, listEvidenceFiles, resolveEvidenceFile } from "./evidence-files.js"
 
@@ -122,6 +123,12 @@ async function marketplacesMidSignIn(): Promise<string[]> {
 
 let config: AgentConfig = loadAgentConfig()
 let client = new AgentBackendClient(config)
+// Local copy of the tickets being tracked, backed up to Firebase (tracking-state.ts). The server stays the record.
+const trackingStore = new TrackingStore({
+  filePath: path.join(agentDataDir(), "claim-tracking.json"),
+  access: () => client.trackingBackupAccess(),
+  log: (message) => logger.info(message),
+})
 
 let isWorkerRunning = false
 let isCurrentlyProcessing = false
@@ -954,6 +961,18 @@ async function runFollowUpAssist(input: {
  */
 type LeasedFollowUp = { followUpId: number; claimId: number; marketplace: string; accountName: string; marketplaceClaimId: string; portalUrl: string }
 
+/** Report a check to the server (the record), then mirror the outcome into the local tracking state and its backup. */
+async function reportFollowUpResult(followUp: LeasedFollowUp, report: FollowUpReport) {
+  const result = await client.reportFollowUp(followUp.followUpId, report)
+  await trackingStore.recordCheck({
+    marketplace: followUp.marketplace, accountName: followUp.accountName, claimId: followUp.claimId,
+    followUpId: followUp.followUpId, marketplaceClaimId: followUp.marketplaceClaimId,
+    outcome: report.outcome, statusText: report.statusText, note: report.note,
+    normalizedStatus: result.normalizedStatus, isActive: result.isActive, nextCheckAt: result.nextCheckAt,
+  })
+  return result
+}
+
 /**
  * Run one follow-up cycle. Returns true when a ticket was actually checked.
  *
@@ -964,7 +983,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
   if (!manual && !isWorkerRunning) return false
   if (engineBusy() || holdPortalBrowser() || agentDecideInFlight) return false
   if (!manual && shouldSkipFollowUpCycle(new Date(), nightlyFollowUpOnly())) {
-    lastFollowUpResult = "Next nightly tracking window 01:00-02:00 IST"
+    lastFollowUpResult = "Next nightly tracking run 23:00 IST"
     return false
   }
   followUpInFlight = true
@@ -1010,7 +1029,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
         ? `The ${followUp.marketplace} panel was signed out at its last check; the ticket check waits until the next claim signs in with the saved login.`
         : `No saved ${followUp.marketplace} sign-in on this PC. Connect the panel from the dashboard.`
       logger.warn(`Follow-up #${followUp.followUpId}: ${note}`)
-      await client.reportFollowUp(followUp.followUpId, { outcome: "login_required", note })
+      await reportFollowUpResult(followUp, { outcome: "login_required", note })
       lastFollowUpResult = gate === "postpone" ? `${followUp.marketplace}: signed out, check postponed` : `${followUp.marketplace}: waiting for panel sign-in`
       // Only a panel nobody but a person can sign in to asks for one; the bot signs a filing panel in on its next claim.
       if (gate === "ask") await runFollowUpAssist({ followUpId: followUp.followUpId, claimId: followUp.claimId, marketplace: followUp.marketplace, marketplaceClaimId: followUp.marketplaceClaimId, ...assistClientHooks(client, followUp.claimId, followUp.marketplace), outcome: "login_required", note, statusText: "", normalizedStatus: "", statusChanged: false })
@@ -1022,7 +1041,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
     if (isPanelHeld(panelKey) || (await panelMidSignIn(panelKey))) {
       const note = `The ${followUp.marketplace} panel is waiting on the operator; the ticket check runs later.`
       logger.info(`Follow-up #${followUp.followUpId}: ${note}`)
-      await client.reportFollowUp(followUp.followUpId, { outcome: "login_required", note })
+      await reportFollowUpResult(followUp, { outcome: "login_required", note })
       lastFollowUpResult = `${followUp.marketplace}: panel held, check postponed`
       return true
     }
@@ -1034,7 +1053,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
     if (!isMarketplaceSupported(followUp.marketplace)) {
       const note = `Automation is not enabled for ${followUp.marketplace}.`
       logger.warn(`Follow-up #${followUp.followUpId}: ${note}`)
-      await client.reportFollowUp(followUp.followUpId, { outcome: "not_supported", note })
+      await reportFollowUpResult(followUp, { outcome: "not_supported", note })
       lastFollowUpResult = `${followUp.marketplace}: automation not enabled`
       return true
     }
@@ -1080,7 +1099,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
       await supplierBrowser.close().catch(() => undefined)
       const note = engineError instanceof Error ? engineError.message : `Automation is not enabled for ${followUp.marketplace}.`
       logger.warn(`Follow-up #${followUp.followUpId}: ${note}`)
-      await client.reportFollowUp(followUp.followUpId, { outcome: "not_supported", note })
+      await reportFollowUpResult(followUp, { outcome: "not_supported", note })
       lastFollowUpResult = `${followUp.marketplace}: automation not enabled`
       return true
     }
@@ -1091,7 +1110,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
       if (generation !== cycleGeneration) return false
       if (!result.supported) {
         logger.info(`Follow-up #${followUp.followUpId}: ${result.reason}`)
-        await client.reportFollowUp(followUp.followUpId, { outcome: "not_supported", note: result.reason })
+        await reportFollowUpResult(followUp, { outcome: "not_supported", note: result.reason })
         lastFollowUpResult = `${followUp.marketplace}: status check not implemented`
       } else {
         let statusText = String(result.statusText || "").trim()
@@ -1130,7 +1149,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
             }
           }
           const outcome = isLoginExpired ? "login_required" : "not_found"
-          await client.reportFollowUp(followUp.followUpId, {
+          await reportFollowUpResult(followUp, {
             outcome,
             note: result.note || "The panel opened but no ticket state was found for this reference.",
             screenshotPath: result.screenshotPath,
@@ -1140,7 +1159,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
             : `${followUp.marketplace}: ticket state not found`
           if (!botSignsInLater) await runFollowUpAssist({ followUpId: followUp.followUpId, claimId: followUp.claimId, marketplace: followUp.marketplace, marketplaceClaimId: followUp.marketplaceClaimId, ...assistClientHooks(client, followUp.claimId, followUp.marketplace), outcome, note: result.note || "ticket state not found on panel", statusText: "", normalizedStatus: "", statusChanged: false })
         } else {
-          const followUpReport = await client.reportFollowUp(followUp.followUpId, {
+          const followUpReport = await reportFollowUpResult(followUp, {
             outcome: "status_read",
             statusText,
             normalizedStatus,
@@ -1184,8 +1203,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
     // explicit cast of its declared type.
     const leasedFailure = leased as LeasedFollowUp | null
     if (leasedFailure) {
-      await client
-        .reportFollowUp(leasedFailure.followUpId, { outcome: "error", note: message.slice(0, 400) })
+      await reportFollowUpResult(leasedFailure, { outcome: "error", note: message.slice(0, 400) })
       await runFollowUpAssist({ followUpId: leasedFailure.followUpId, claimId: leasedFailure.claimId, marketplace: leasedFailure.marketplace, marketplaceClaimId: leasedFailure.marketplaceClaimId, ...assistClientHooks(client, leasedFailure.claimId, leasedFailure.marketplace), outcome: "error", note: message.slice(0, 200), statusText: "", normalizedStatus: "", statusChanged: false })
         .catch(() => undefined)
     }
@@ -1310,7 +1328,14 @@ async function runClaimAgentPass(): Promise<void> {
   try {
     const result = await withCycleTimeout(
       runAgentCycle({
-        bridge: { pending: (limit) => client.claimAgentPending(limit), submit: (post) => client.claimAgentSubmit(post) },
+        bridge: {
+          pending: (limit) => client.claimAgentPending(limit),
+          submit: async (post) => {
+            const saved = await client.claimAgentSubmit(post)
+            if (saved) await trackingStore.recordDecision(post)
+            return saved
+          },
+        },
         config: {
           models: configuredModels((provider) => revealProviderKey(agentDataDir(), provider)),
           batchSize: AGENT_BATCH_SIZE,
@@ -1326,6 +1351,8 @@ async function runClaimAgentPass(): Promise<void> {
       },
     )
     if (result !== CYCLE_TIMEOUT && result.failed > 0) logger.warn(`[claim-agent] ${result.failed} reading(s) failed in this pass.`)
+    // The pass never overlaps a ticket check or a filing cycle: a good moment to reconcile the tracking backup (hourly).
+    await trackingStore.sync()
   } catch (err) {
     logger.error("[claim-agent] Decide pass failed:", err)
   } finally {
@@ -1476,7 +1503,7 @@ function startScheduler(): void {
     setInterval(async () => {
       lastHeartbeatTime = new Date().toLocaleTimeString("en-IN")
       const status = isWorkerRunning ? "online" : "offline"
-      await client.sendHeartbeat(status, { uptime: process.uptime() })
+      await client.sendHeartbeat(status, { uptime: process.uptime(), trackingBackup: trackingStore.stats() })
     }, config.heartbeatIntervalMs)
   }
 

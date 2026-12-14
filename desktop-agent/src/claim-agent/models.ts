@@ -3,7 +3,9 @@
  *
  * Only providers whose API key is saved on this PC (AI Center > Providers, DPAPI-encrypted) are used. Prices are
  * USD per 1M tokens, read from each provider's official pricing page on 2026-12-04 (api-docs.deepseek.com,
- * docs.z.ai, dev.meta.ai).
+ * docs.z.ai) and 2026-12-14 (dev.meta.ai: Muse Ember 1.1, free until 15 Dec 2026, then the rate below).
+ * Muse Ember 1.1 is the primary model (owner, 2026-12-14): it runs in Meta's Standard mode, where inputs are not used
+ * to train Meta models.
  * A model ID changed through an AGENT_*_MODEL override that is not in PRICES is costed at UNKNOWN_PRICE, a
  * deliberately high estimate, so the budget errs on the safe side.
  */
@@ -25,7 +27,11 @@ export const PRICES: Record<string, Price> = {
   "deepseek-flash": { input: 0.15, cachedInput: 0.003, output: 0.6 },
   "glm-5.3-flash": { input: 0.15, cachedInput: 0.03, output: 0.5 },
   "muse-spark-1.3-contributor": { input: 0.1, cachedInput: 0.002, output: 0.2 },
+  "muse-ember-1.1": { input: 0.07, cachedInput: 0.002, output: 0.35 },
 }
+
+/** The primary model for the claim agent when a Meta key is saved. */
+export const PRIMARY_META_MODEL = "muse-ember-1.1"
 export const UNKNOWN_PRICE: Price = { input: 2, cachedInput: 2, output: 8 }
 
 /** DeepSeek peak: 01:00-04:00 and 06:00-10:00 UTC, Monday to Friday. */
@@ -49,8 +55,9 @@ export function costUsd(price: Price, usage: { inputTokens: number; cachedTokens
 
 /**
  * The models this PC can call: a provider is used only when its key is saved locally. Model IDs and base URLs can be
- * overridden through the engine environment. Muse Spark's contributor tier lets Meta use the inputs to improve its
- * products, and claim context includes order details, so it is used only with AGENT_ALLOW_CONTRIBUTOR_MODELS=1.
+ * overridden through the engine environment. A Meta key runs Muse Ember 1.1 (Standard mode: inputs are not used for
+ * training). Muse Spark's contributor tier lets Meta use the inputs, and claim context includes order details, so an
+ * AGENT_META_MODEL override to a contributor model still needs AGENT_ALLOW_CONTRIBUTOR_MODELS=1.
  */
 export function configuredModels(keyFor: (provider: ProviderId) => string | null, env: NodeJS.ProcessEnv = process.env): ModelOption[] {
   const options: ModelOption[] = []
@@ -62,8 +69,9 @@ export function configuredModels(keyFor: (provider: ProviderId) => string | null
   if (key("zai")) {
     options.push({ provider: "zai", model: setting("AGENT_GLM_MODEL") || "glm-5.3-flash", baseUrl: setting("ZAI_BASE_URL") || "https://api.z.ai/api/paas/v4", apiKey: key("zai") })
   }
-  if (key("meta") && setting("AGENT_ALLOW_CONTRIBUTOR_MODELS") === "1") {
-    options.push({ provider: "meta", model: setting("AGENT_META_MODEL") || "muse-spark-1.3-contributor", baseUrl: setting("META_BASE_URL") || "https://api.meta.ai/v1", apiKey: key("meta") })
+  const metaModel = setting("AGENT_META_MODEL") || PRIMARY_META_MODEL
+  if (key("meta") && (!/contributor/i.test(metaModel) || setting("AGENT_ALLOW_CONTRIBUTOR_MODELS") === "1")) {
+    options.push({ provider: "meta", model: metaModel, baseUrl: setting("META_BASE_URL") || "https://api.meta.ai/v1", apiKey: key("meta") })
   }
   return options
 }
@@ -72,13 +80,16 @@ export function configuredModels(keyFor: (provider: ProviderId) => string | null
 const blended = (p: Price) => p.input * 3000 + p.output * 400
 
 /**
- * Order to try models in. Rejection analysis follows the operator's priority (DeepSeek, then GLM, then Muse
- * Spark); every other task goes cheapest first at the current time of day. Providers in back-off go last.
+ * Order to try models in. Muse Ember 1.1 goes first for every task (owner, 2026-12-14). After it, rejection analysis
+ * follows the operator's priority (DeepSeek, then GLM, then Meta) and every other task goes cheapest first at the
+ * current time of day. Providers in back-off go last.
  */
 export function routeModels(task: AgentTask, options: ModelOption[], now: Date, health: ProviderHealth): ModelOption[] {
   const rank: Record<ProviderId, number> = { deepseek: 0, zai: 1, meta: 2 }
+  const primary = (o: ModelOption) => (o.model === PRIMARY_META_MODEL ? 0 : 1)
   const ordered = [...options].sort((a, b) =>
-    task === "rejection" ? rank[a.provider] - rank[b.provider] : blended(priceFor(a, now)) - blended(priceFor(b, now)),
+    primary(a) - primary(b) ||
+    (task === "rejection" ? rank[a.provider] - rank[b.provider] : blended(priceFor(a, now)) - blended(priceFor(b, now))),
   )
   return [...ordered.filter((o) => health.isAvailable(o.provider, now)), ...ordered.filter((o) => !health.isAvailable(o.provider, now))]
 }

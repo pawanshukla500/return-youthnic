@@ -28,7 +28,7 @@ function openAiOk(text = "SYN-OK", usage: Record<string, unknown> = { prompt_tok
 }
 
 test("catalog is versioned, covers seven providers, and marks operator-requested IDs unverified", () => {
-  assert.equal(PROVIDER_CATALOG_VERSION, 3)
+  assert.equal(PROVIDER_CATALOG_VERSION, 4)
   assert.deepEqual(PROVIDER_CATALOG.map((e) => e.id).sort(), ["anthropic", "deepseek", "google", "kimi", "meta", "openai", "zai"])
   // DeepSeek holds the claim agent's key; its default is the agent's default model.
   assert.equal(catalogEntry("deepseek")?.defaultModel, "deepseek-flash")
@@ -38,7 +38,10 @@ test("catalog is versioned, covers seven providers, and marks operator-requested
     assert.equal(entry.defaultModel, entry.models[0].id, entry.id)
   }
   // Operator-requested names stay manual until a provider confirms them.
-  assert.equal(catalogEntry("meta")?.defaultModel, "muse-spark-1.3-contributor")
+  // Muse Ember 1.1 is Meta's primary model (owner, 2026-12-14), confirmed on dev.meta.ai with its price.
+  assert.equal(catalogEntry("meta")?.defaultModel, "muse-ember-1.1")
+  assert.equal(catalogEntry("meta")?.models.find((m) => m.id === "muse-ember-1.1")?.verified, true)
+  assert.equal(catalogEntry("meta")?.pricing["muse-ember-1.1"]?.inputPer1M, 0.07)
   assert.equal(isKnownModel("meta", "muse-spark-1.3-contributor"), true)
   assert.equal(catalogEntry("meta")?.models.find((m) => m.id === "muse-spark-1.3-contributor")?.verified, false)
   assert.equal(catalogEntry("openai")?.defaultModel, "GPT-6.1-Terra")
@@ -163,6 +166,18 @@ test("unsupported reasoning params are never sent for models without support", a
     reasoning: { effort: "high" }, fetchFn,
   }, 1)
   assert.ok(!sentBody.includes("reasoning_effort"), "reasoning param must be dropped for unsupported models")
+})
+
+test("Muse Ember gets low reasoning effort and a completion budget covering reasoning, even with no reasoning request", async () => {
+  let sentBody: Record<string, unknown> = {}
+  const fetchFn = (async (_url: string | URL | Request, init?: RequestInit) => {
+    sentBody = JSON.parse(String(init?.body))
+    return jsonResponse(200, { choices: [{ message: { content: "SYN-OK" } }], usage: {} })
+  }) as typeof fetch
+  await generateWithRetries({ provider: "meta", apiKey: "SYN-KEY", model: "muse-ember-1.1", prompt: "SYN-Hi", maxTokens: 400, fetchFn }, 1)
+  assert.equal(sentBody.reasoning_effort, "low")
+  assert.equal(sentBody.max_completion_tokens, 2400)
+  assert.equal(sentBody.max_tokens, undefined)
 })
 
 test("timeout and cancellation surface as timeout/cancelled, not generic errors", async () => {

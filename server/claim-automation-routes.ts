@@ -39,6 +39,7 @@ import { accessibleAccounts, ServiceError } from "./register-service.js"
 import { normalizeMeeshoPacketState } from "./meesho-claims.js"
 import { mountAiMemoryRoutes } from "./ai-memory-routes.js"
 import {
+  activeFollowUpIds,
   correctFlipkartTicket,
   leaseNextDueFollowUp,
   listFollowUps,
@@ -46,6 +47,7 @@ import {
   type FollowUpOutcome,
 } from "./claim-follow-up-service.js"
 import { budgetFromEnv, pendingBatch, spentUsd, storeDecision } from "./claim-agent/store.js"
+import { firebaseDatabaseAccess } from "./firebase-storage.js"
 
 function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : ""
@@ -498,6 +500,22 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
       const result = await storeDecision(db, scope, (req.body ?? {}) as Record<string, unknown>)
       if (result.saved) publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId })
       res.json({ ok: true, saved: result.saved })
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  // Claim-tracking backup. The desktop keeps the state of the tickets it tracks on the PC and backs it up to the
+  // app's Firebase Realtime Database; the server only mints a short-lived token, so no Firebase secret is on the PC.
+  app.get("/api/automation/tracking-backup/access", async (req, res, next) => {
+    try {
+      const credentials = agentCredentials(req)
+      const db = getPool()
+      const agent = await authenticateAutomationAgent(db, credentials.uuid, credentials.apiKey)
+      if (!(await isActiveFilingAgent(db, agent.id))) throw new ServiceError(409, "Only the active desktop backs up ticket tracking.")
+      const access = await firebaseDatabaseAccess()
+      if (!access) throw new ServiceError(503, "Firebase is not configured on the server.")
+      res.json({ ...access, activeFollowUpIds: await activeFollowUpIds(db, await scopeForAutomationAgent(db, credentials.uuid)) })
     } catch (error) {
       sendError(res, error, next)
     }

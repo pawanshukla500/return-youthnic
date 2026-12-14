@@ -3,7 +3,7 @@ import { accountCondition, NO_ACCOUNTS, type AccountScope } from "./access.js"
 import { auditClaimChange, claimTransitionError, isValidStatus, updateClaimStatus, type ClaimStatus } from "./claims-service.js"
 import { ServiceError, type Actor } from "./register-service.js"
 import { isActiveFilingAgent, PLACEHOLDER_TICKET, syncClaimTicketToRegister } from "./claim-automation-service.js"
-import { nextEligibleCheckAt } from "./nightly-window.js"
+import { currentNightlyWindowStart, nextEligibleCheckAt, nextNightlyRun, nightlyRunFor } from "./nightly-window.js"
 import { createTask } from "./operator-tasks.js"
 
 /**
@@ -245,6 +245,22 @@ export function decideFollowUpStep(input: {
 }
 
 /**
+ * When a ticket is checked again. A ticket read keeps its marketplace's interval (48h unless the row says otherwise),
+ * aligned to the nightly run it lands in. A check that was blocked or failed (signed out, panel held, page error,
+ * ticket not found) is carried to the next nightly run instead of waiting a whole interval. A check that belonged to a
+ * run (`dueAt` inside its window) counts from that run, so a long run that spills past 07:00 does not skip a night.
+ */
+export function nextCheckAfter(outcome: FollowUpOutcome, now: Date, intervalHours = FOLLOW_UP_INTERVAL_HOURS, dueAt?: Date | null): Date {
+  const next = (from: Date) => (outcome === "status_read" ? nextEligibleCheckAt(from, intervalHours) : nextNightlyRun(from))
+  const run = dueAt && !Number.isNaN(dueAt.getTime()) ? currentNightlyWindowStart(dueAt) : null
+  if (run && now.getTime() - run.getTime() < 24 * 60 * 60 * 1000) {
+    const fromRun = next(run)
+    if (fromRun.getTime() > now.getTime()) return fromRun
+  }
+  return next(now)
+}
+
+/**
  * Calculates the next check timestamp by advancing from a given date by a number of hours.
  */
 export function nextCheckAtFrom(from: Date, hours = FOLLOW_UP_INTERVAL_HOURS): Date {
@@ -363,7 +379,7 @@ export async function createFollowUpForJob(
      )
      SELECT j.claim_id, j.id, c.marketplace_id, j.marketplace_credential_id, $2,
             COALESCE(mc.account_name, ''), 'scheduled', true, '',
-            now() + make_interval(hours => $3::int), $3::int, now()
+            $4::timestamptz, $3::int, now()
      FROM claim_automation_jobs j
      JOIN claims c ON c.id = j.claim_id
      LEFT JOIN marketplace_credentials mc ON mc.id = j.marketplace_credential_id
@@ -385,7 +401,8 @@ export async function createFollowUpForJob(
            last_error = '',
            next_check_at = EXCLUDED.next_check_at,
            updated_at = now()`,
-    [jobId, ref, FOLLOW_UP_INTERVAL_HOURS],
+    // The first check is in the nightly run the interval lands in (23:00 IST), like every later one.
+    [jobId, ref, FOLLOW_UP_INTERVAL_HOURS, nextEligibleCheckAt(new Date(), FOLLOW_UP_INTERVAL_HOURS).toISOString()],
   )
 }
 
@@ -467,6 +484,44 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
         [JSON.stringify({ count: rearmedIds.length, claimIds: rearmedIds, reason: "ticket reader added" })],
       )
     }
+    // Desktop 1.3.87 read Meesho tickets from a page it had not opened, so every read timed out (fixed in 1.3.88).
+    // Those failures are not the tickets' fault: once, clear their error count and resume the ones they stopped.
+    // Only failures before the fix reached the warehouse PC match, so a later real failure still stops a ticket.
+    const unblocked = await client.query(
+      `UPDATE claim_automation_follow_ups f
+       SET is_active = true,
+           stage = CASE WHEN f.is_active THEN f.stage ELSE 'scheduled' END,
+           stop_reason = '', error_streak = 0, last_error = '',
+           next_check_at = CASE WHEN f.is_active THEN f.next_check_at ELSE $3::timestamptz END,
+           updated_at = now()
+       FROM claims c
+       JOIN marketplaces m ON m.id = c.marketplace_id
+       WHERE f.claim_id = c.id
+         AND (f.is_active OR f.stop_reason = 'repeated_errors')
+         AND f.error_streak > 0
+         AND LOWER(m.name) LIKE 'meesho%'
+         AND c.status = ANY($1::text[])
+         AND f.history->-1->>'note' ILIKE '%evaluate timed out%'
+         AND f.last_checked_at < $2::timestamptz
+       RETURNING f.claim_id`,
+      [TRACKABLE_CLAIM_STATUSES, MEESHO_TIMEOUT_FIX_AT, nextNightlyRun(new Date()).toISOString()],
+    )
+    const unblockedIds = unblocked.rows.map((row) => Number(row.claim_id))
+    if (unblockedIds.length > 0) {
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES (NULL, 'claim.follow_up_rearm', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
+        [JSON.stringify({ count: unblockedIds.length, claimIds: unblockedIds, reason: "Meesho page timeouts of desktop 1.3.87 cleared" })],
+      )
+    }
+    const realigned = await realignToNightlyRuns(client)
+    if (realigned > 0) {
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES (NULL, 'claim.follow_up_realign', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
+        [JSON.stringify({ count: realigned, reason: "next check moved to the start of its nightly run (23:00 IST)" })],
+      )
+    }
     await client.query("COMMIT")
     return claimIds.length
   } catch (error) {
@@ -475,6 +530,50 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
   } finally {
     client.release()
   }
+}
+
+/** Follow-ups still tracked in the agent's account scope: the desktop's tracking backup keeps only these. */
+export async function activeFollowUpIds(db: pg.Pool, scope: AccountScope): Promise<number[]> {
+  const params: unknown[] = []
+  const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
+  const res = await db.query(
+    `SELECT f.id FROM claim_automation_follow_ups f JOIN claims c ON c.id = f.claim_id
+     WHERE f.is_active = true AND ${scopeCondition} ORDER BY f.id`,
+    params,
+  )
+  return res.rows.map((row) => Number(row.id))
+}
+
+/** Desktop 1.3.88, which fixed the Meesho ticket reader's page timeouts, was on the warehouse PC before this time. */
+export const MEESHO_TIMEOUT_FIX_AT = "2026-12-14T12:00:00.000Z"
+
+/**
+ * Moves every scheduled check that is not yet due to the start of its nightly run (23:00 IST), so one run picks them
+ * up together and works through them a marketplace at a time. Checks already due stay due: a missed run is caught up
+ * at the next poll. A start time maps to itself, so running this again changes nothing. Returns how many moved.
+ */
+export async function realignToNightlyRuns(client: pg.PoolClient): Promise<number> {
+  const due = await client.query(
+    `SELECT id, next_check_at FROM claim_automation_follow_ups
+     WHERE is_active = true AND stage = 'scheduled' AND next_check_at > now()`,
+  )
+  const ids: number[] = []
+  const times: string[] = []
+  for (const row of due.rows) {
+    const current = new Date(row.next_check_at)
+    const aligned = nightlyRunFor(current)
+    if (aligned.getTime() === current.getTime()) continue
+    ids.push(Number(row.id))
+    times.push(aligned.toISOString())
+  }
+  if (ids.length === 0) return 0
+  await client.query(
+    `UPDATE claim_automation_follow_ups f SET next_check_at = v.at, updated_at = now()
+     FROM unnest($1::int[], $2::timestamptz[]) AS v(id, at)
+     WHERE f.id = v.id AND f.stage = 'scheduled'`,
+    [ids, times],
+  )
+  return ids.length
 }
 
 /** Starts (or restarts) the ticket checks of one claim, the first one due now. The caller locked the claim and checked the ticket. */
@@ -913,7 +1012,9 @@ export async function leaseNextDueFollowUp(
          AND f.stage = 'scheduled'
          AND f.next_check_at <= now()
          AND ${scopeCondition}
-       ORDER BY f.next_check_at ASC
+       -- A nightly run works one marketplace at a time, account by account, so the desktop keeps one supplier panel
+       -- open instead of switching panels between every ticket.
+       ORDER BY lower(COALESCE(m.name, '')), lower(f.account_name), f.next_check_at ASC, f.id ASC
        LIMIT 1
        FOR UPDATE OF f SKIP LOCKED`,
       params,
@@ -1031,7 +1132,7 @@ export async function recordFollowUpResult(
   input: FollowUpResultInput,
   /** The enrolling user's accounts (scopeForAutomationAgent); a Flipkart Incident ID is applied only inside them. */
   scope: AccountScope = NO_ACCOUNTS,
-): Promise<{ marketplaceId: number | null; stopReason: string; normalizedStatus: string; isActive: boolean; statusChanged: boolean }> {
+): Promise<{ marketplaceId: number | null; stopReason: string; normalizedStatus: string; isActive: boolean; statusChanged: boolean; nextCheckAt: string | null }> {
   if (!FOLLOW_UP_OUTCOMES.includes(input.outcome)) throw new ServiceError(400, "Unknown follow-up outcome.")
 
   const client = await db.connect()
@@ -1048,6 +1149,7 @@ export async function recordFollowUpResult(
     // The claim row is locked with the follow-up, so its status cannot change while this result is applied.
     const leaseRes = await client.query(
       `SELECT f.id, f.claim_id, f.check_count, f.error_streak, f.status_at_last_check, f.marketplace_claim_id,
+              f.check_interval_hours, f.next_check_at,
               f.marketplace_id, COALESCE(m.name, '') AS marketplace, c.status AS claim_status, c.remarks,
               c.receipt_scan_id, COALESCE(c.approved_amount, 0)::numeric AS approved_amount
        FROM claim_automation_follow_ups f
@@ -1103,6 +1205,9 @@ export async function recordFollowUpResult(
     const nextCheckCount = Number(row.check_count || 0) + (decision.countAsCheck ? 1 : 0)
     const nextErrorStreak = decision.countAsError ? Number(row.error_streak || 0) + 1 : 0
     const stopMessage = stopping ? stopReasonMessage(decision.stopReason, marketplace) : ""
+    const nextCheckAt = stopping
+      ? null
+      : nextCheckAfter(input.outcome, new Date(), Number(row.check_interval_hours) || FOLLOW_UP_INTERVAL_HOURS, row.next_check_at ? new Date(row.next_check_at) : null).toISOString()
     const lastError = stopping
       ? (refusedChange ? `${stopMessage} The claim was not changed: ${refusedChange}` : stopMessage)
       : input.outcome === "status_read"
@@ -1147,7 +1252,7 @@ export async function recordFollowUpResult(
         normalizedStatus || statusText,
         nextCheckCount,
         nextErrorStreak,
-        stopping ? null : nextEligibleCheckAt(new Date()).toISOString(),
+        nextCheckAt,
         lastError,
         historyEntry,
       ],
@@ -1292,6 +1397,7 @@ export async function recordFollowUpResult(
       normalizedStatus,
       isActive: !stopping,
       statusChanged: normalizedStatus !== "" && normalizedStatus !== String(row.status_at_last_check || ""),
+      nextCheckAt,
     }
   } catch (error) {
     await client.query("ROLLBACK")

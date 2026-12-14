@@ -9,6 +9,7 @@ import { operatorAuthorization } from "./operator-session.js"
 import { logger } from "./logger.js"
 import { getPanelStatuses } from "./panel-queue.js"
 import type { DecisionPost, PendingBatch } from "./claim-agent/worker.js"
+import type { BackupAccess } from "./tracking-state.js"
 
 
 const appVersion = (): string => process.env.RETURN_APP_VERSION || process.env.npm_package_version || "1.1.0"
@@ -105,6 +106,8 @@ export type AiMemoryProcedureDto = {
 }
 
 export type OperatorTaskKind = "missing_evidence" | "pending_approval" | "claim_rejection" | "tracking_failure" | "expired_session" | "operator_action" | "overdue_work"
+
+export type FollowUpReportResult = { statusChanged: boolean; isActive: boolean; normalizedStatus: string; nextCheckAt: string }
 
 export type FollowUpReport = {
   outcome: FollowUpOutcome
@@ -358,7 +361,7 @@ export class AgentBackendClient {
    * the ticket. Returns whether the ticket state changed since the previous check, so
    * the worker can skip assistance work when nothing changed.
    */
-  async reportFollowUp(followUpId: number, data: FollowUpReport): Promise<{ statusChanged: boolean }> {
+  async reportFollowUp(followUpId: number, data: FollowUpReport): Promise<FollowUpReportResult> {
     try {
       const url = `${this.config.backendUrl}/api/automation/follow-ups/${followUpId}/result`
       const res = await this.fetchWithTimeout(url, {
@@ -372,11 +375,32 @@ export class AgentBackendClient {
       })
       if (!res.ok) throw new Error(`Follow-up report failed with HTTP ${res.status}.`)
       logger.info(`Follow-up #${followUpId} reported (${data.outcome}${data.statusText ? `: ${data.statusText}` : ""}).`)
-      const body = (await res.json().catch(() => null)) as { statusChanged?: unknown } | null
-      return { statusChanged: body?.statusChanged === true }
+      const body = (await res.json().catch(() => null)) as Record<string, unknown> | null
+      return {
+        statusChanged: body?.statusChanged === true,
+        // Servers before 1.3.92 send no isActive: the ticket is then treated as still tracked.
+        isActive: body?.isActive !== false,
+        normalizedStatus: String(body?.normalizedStatus || ""),
+        nextCheckAt: String(body?.nextCheckAt || ""),
+      }
     } catch (err) {
       logger.error("Failed to report follow-up result:", err)
       throw err
+    }
+  }
+
+  /** Short-lived Firebase access for the tracking backup, with the follow-ups the server still tracks. Null when unavailable. */
+  async trackingBackupAccess(): Promise<BackupAccess | null> {
+    if (!this.isRegistered && !(await this.register())) return null
+    try {
+      const res = await this.fetchWithTimeout(`${this.config.backendUrl}/api/automation/tracking-backup/access`, {
+        headers: { "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey },
+      })
+      if (!res.ok) return null
+      const body = (await res.json().catch(() => null)) as BackupAccess | null
+      return body && body.databaseUrl && body.accessToken && Array.isArray(body.activeFollowUpIds) ? body : null
+    } catch {
+      return null
     }
   }
 

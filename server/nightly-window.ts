@@ -1,26 +1,27 @@
 /**
- * Nightly claim-tracking window (Asia/Kolkata 01:00-02:00) and 48-hour eligibility.
+ * Nightly claim-tracking run (starts 23:00 Asia/Kolkata) and the follow-up cadence aligned to it.
  *
  * Pure and dependency-free on purpose: the Express server (record/reschedule
  * path) and the desktop engine (lease-gate path) share this exact file, so the
- * window can never drift between the two sides. IST is a fixed UTC+05:30 with
+ * run times can never drift between the two sides. IST is a fixed UTC+05:30 with
  * no daylight saving, so wall-clock arithmetic with a constant offset is exact.
  *
- * Rules enforced:
- * - Only claims submitted AND verified >= 48h earlier are eligible. The anchor
- *   is the confirmed marketplace submission timestamp, never scan/claim dates.
- * - The first check lands in the earliest nightly window after eligibility.
- * - Unresolved claims re-enter later nightly windows via rescheduling.
- * - The same claim is never checked twice in one window (48h cadence >> 1h
- *   window, plus the server lease).
- * - Missed windows are NOT caught up outside the window: due rows simply wait
- *   for the next window (leases expire back to `scheduled`).
+ * Rules enforced (owner, 2026-12-14):
+ * - One run starts each evening at 23:00 IST. Every due check is scheduled for the start of a run, so the
+ *   desktop works through them in one go, one marketplace at a time (the lease order), past midnight if needed.
+ * - The window is 23:00-07:00 IST. A check anywhere in it belongs to that night's run.
+ * - A ticket read successfully waits its interval (48h by default) and is due at the start of the run that
+ *   interval lands in, so a 48h ticket checked tonight is checked again in the run two nights later.
+ * - A check that was blocked or failed (signed out, panel held, page error) is due at the start of the next run.
+ * - A run that was interrupted resumes on its own: finished checks were moved to a later run, the rest stay due.
  */
 
-export const NIGHTLY_WINDOW_START_HOUR_IST = 1
-export const NIGHTLY_WINDOW_END_HOUR_IST = 2
+export const NIGHTLY_WINDOW_START_HOUR_IST = 23
+export const NIGHTLY_WINDOW_HOURS = 8
+export const NIGHTLY_WINDOW_END_HOUR_IST = (NIGHTLY_WINDOW_START_HOUR_IST + NIGHTLY_WINDOW_HOURS) % 24
 export const FOLLOW_UP_ELIGIBILITY_HOURS = 48
 export const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000
+const DAY_MS = 24 * 60 * 60 * 1000
 
 /** Wall-clock fields of `date` in Asia/Kolkata. */
 export function istWallClock(date: Date): { year: number; month: number; day: number; hour: number; minute: number } {
@@ -34,17 +35,25 @@ export function istWallClock(date: Date): { year: number; month: number; day: nu
   }
 }
 
-/** Start of the nightly window (01:00 IST) on the IST calendar day containing `date`. */
+/** Start of the nightly run (23:00 IST) on the IST calendar day containing `date`. */
 export function nightlyWindowStartForIstDay(date: Date): Date {
   const wall = istWallClock(date)
   return new Date(Date.UTC(wall.year, wall.month, wall.day, NIGHTLY_WINDOW_START_HOUR_IST, 0, 0, 0) - IST_OFFSET_MS)
 }
 
-/** True when `at` falls inside [01:00, 02:00) Asia/Kolkata. */
+/** Start of the run whose window [23:00, 07:00) IST contains `at`, or null outside every window. */
+export function currentNightlyWindowStart(at: Date): Date | null {
+  const todayStart = nightlyWindowStartForIstDay(at)
+  for (const start of [todayStart, new Date(todayStart.getTime() - DAY_MS)]) {
+    const offset = at.getTime() - start.getTime()
+    if (offset >= 0 && offset < NIGHTLY_WINDOW_HOURS * 60 * 60 * 1000) return start
+  }
+  return null
+}
+
+/** True when `at` falls inside [23:00, 07:00) Asia/Kolkata. */
 export function isWithinNightlyWindow(at: Date): boolean {
-  const wall = istWallClock(at)
-  const minutes = wall.hour * 60 + wall.minute
-  return minutes >= NIGHTLY_WINDOW_START_HOUR_IST * 60 && minutes < NIGHTLY_WINDOW_END_HOUR_IST * 60
+  return currentNightlyWindowStart(at) !== null
 }
 
 /**
@@ -58,23 +67,31 @@ export function isEligibleForNightlyCheck(submittedAt: Date, now: Date): boolean
   return now.getTime() - submittedAt.getTime() >= FOLLOW_UP_ELIGIBILITY_HOURS * 60 * 60 * 1000
 }
 
-/** Start of the next nightly window at or after `from`. */
+/** Start of the next nightly run at or after `from`. */
 export function nextNightlyWindowStart(from: Date): Date {
   const todayStart = nightlyWindowStartForIstDay(from)
   if (from.getTime() <= todayStart.getTime()) return todayStart
-  return new Date(todayStart.getTime() + 24 * 60 * 60 * 1000)
+  return new Date(todayStart.getTime() + DAY_MS)
+}
+
+/** The run a due time belongs to: the start of the window containing it, else the next run start. */
+export function nightlyRunFor(at: Date): Date {
+  return currentNightlyWindowStart(at) ?? nextNightlyWindowStart(at)
 }
 
 /**
- * Next eligible check time for an unresolved ticket: the 48h-cadence candidate,
- * aligned into a nightly window. A candidate already inside the window is kept
- * (never double-checked: cadence >> window), otherwise it moves to the next
- * window start. Missed windows are not caught up outside the window.
+ * When a ticket read at `from` is checked again: the run that the interval lands in. A ticket read in tonight's
+ * run with the 48h default is due at the start of the run two nights later; a manual check at 15:00 is due at the
+ * first run starting 48h or more later.
  */
 export function nextEligibleCheckAt(from: Date, intervalHours = FOLLOW_UP_ELIGIBILITY_HOURS): Date {
-  const candidate = new Date(from.getTime() + intervalHours * 60 * 60 * 1000)
-  if (isWithinNightlyWindow(candidate)) return candidate
-  return nextNightlyWindowStart(candidate)
+  return nightlyRunFor(new Date(from.getTime() + intervalHours * 60 * 60 * 1000))
+}
+
+/** When a blocked or failed check is tried again: the start of the next run (tomorrow's when `from` is in a run). */
+export function nextNightlyRun(from: Date): Date {
+  const current = currentNightlyWindowStart(from)
+  return current ? new Date(current.getTime() + DAY_MS) : nextNightlyWindowStart(from)
 }
 
 /** Milliseconds until the next nightly window starts (for status display). */

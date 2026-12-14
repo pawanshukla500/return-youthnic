@@ -31,6 +31,7 @@ import {
   isTicketNumber,
   leaseNextDueFollowUp,
   listFollowUps,
+  nextCheckAfter,
   nextCheckAtFrom,
   normalizeFollowUpStatus,
   normalizeTicketPhrase,
@@ -51,6 +52,25 @@ test("the cadence is two days and a stopped follow-up is a documented state", ()
   assert.ok(FOLLOW_UP_TERMINAL_STATUSES.includes("rejected"))
   assert.ok(FOLLOW_UP_TERMINAL_STATUSES.includes("paid"))
   assert.ok(FOLLOW_UP_TERMINAL_STATUSES.includes("reconciled"))
+})
+
+test("a read waits its interval to the start of a run; a blocked or failed check is due at the next run", () => {
+  const inRun = new Date("2026-12-14T18:10:00.000Z") // 23:40 IST
+  assert.equal(nextCheckAfter("status_read", inRun).toISOString(), "2026-12-16T17:30:00.000Z")
+  assert.equal(nextCheckAfter("status_read", inRun, 24).toISOString(), "2026-12-15T17:30:00.000Z", "the row's own interval is kept")
+  for (const outcome of ["login_required", "error", "not_found"] as const) {
+    assert.equal(nextCheckAfter(outcome, inRun).toISOString(), "2026-12-15T17:30:00.000Z", outcome)
+  }
+  // A long run: due at Monday's 23:00 start, read at Tuesday 07:30 IST (past the window). It keeps its two-night
+  // cadence (Wednesday's run) instead of slipping to Thursday's; blocked, it is tried in Tuesday's run.
+  const runStart = new Date("2026-12-14T17:30:00.000Z")
+  const late = new Date("2026-12-15T02:00:00.000Z")
+  assert.equal(nextCheckAfter("status_read", late, 48, runStart).toISOString(), "2026-12-16T17:30:00.000Z")
+  assert.equal(nextCheckAfter("status_read", late).toISOString(), "2026-12-17T17:30:00.000Z", "without the run it would skip a night")
+  assert.equal(nextCheckAfter("error", late, 48, runStart).toISOString(), "2026-12-15T17:30:00.000Z")
+  // A due time days old (the PC was off) or outside any run counts from now.
+  assert.equal(nextCheckAfter("status_read", late, 48, new Date("2026-12-10T17:30:00.000Z")).toISOString(), "2026-12-17T17:30:00.000Z")
+  assert.equal(nextCheckAfter("error", new Date("2026-12-15T09:30:00.000Z"), 48, new Date("2026-12-14T09:30:00.000Z")).toISOString(), "2026-12-15T17:30:00.000Z")
 })
 
 test("the next check is 48 hours after the last one", () => {
@@ -434,7 +454,10 @@ test("filing completion creates one follow-up per claim and re-arms an existing 
   assert.match(inserts[0].sql, /next_check_at = EXCLUDED\.next_check_at/)
   // Re-filing resets the counters, so the ticket starts its 2-day cycle again.
   assert.match(inserts[0].sql, /check_count = 0/)
-  assert.deepEqual(inserts[0].params, [55, "MEESHO-12345", FOLLOW_UP_INTERVAL_HOURS])
+  assert.deepEqual(inserts[0].params.slice(0, 3), [55, "MEESHO-12345", FOLLOW_UP_INTERVAL_HOURS])
+  // The first check is at the start of a nightly run (23:00 IST = 17:30 UTC), after the 48h interval at the earliest.
+  assert.match(String(inserts[0].params[3]), /T17:30:00\.000Z$/)
+  assert.ok(Date.parse(String(inserts[0].params[3])) - Date.now() > 40 * 3_600_000)
 })
 
 test("filing completion writes nothing when the ticket reference is empty", async () => {
@@ -462,7 +485,8 @@ test("leasing takes the oldest due ticket, only when it is active and unleased",
   assert.equal(queueRead.length, 1)
   assert.match(queueRead[0].sql, /f\.is_active = true/)
   assert.match(queueRead[0].sql, /f\.stage = 'scheduled'/)
-  assert.match(queueRead[0].sql, /ORDER BY f\.next_check_at ASC/)
+  // One marketplace at a time, account by account, then the oldest due first.
+  assert.match(queueRead[0].sql, /ORDER BY lower\(COALESCE\(m\.name, ''\)\), lower\(f\.account_name\), f\.next_check_at ASC/)
   assert.match(queueRead[0].sql, /FOR UPDATE OF f SKIP LOCKED/)
   // The claim's tracking ID rides along: Flipkart reads a ticket recorded as an Incident ID by it.
   assert.match(queueRead[0].sql, /COALESCE\(NULLIF\(c\.awb_snapshot, ''\), rs\.scanned_tracking, ''\) AS tracking_id/)
@@ -549,7 +573,8 @@ test("a status read reschedules the next check two days out and stays active", a
   assert.equal(params[4], "under_review", "the normalized state is stored")
   assert.equal(params[5], 2, "the check counts against the budget")
   assert.equal(params[6], 0, "a successful read clears the failure streak")
-  assert.equal(typeof params[7], "string", "a next-check timestamp is set")
+  assert.match(String(params[7]), /T17:30:00\.000Z$/, "the next check is at the start of a nightly run")
+  assert.equal(result.nextCheckAt, params[7])
   assert.equal(params[8], "", "no error is recorded")
 
   // under_review maps to a lifecycle status, so the claim and its history advance.
@@ -610,6 +635,9 @@ test("an expired panel sign-in keeps the ticket active without spending a check"
   assert.equal(params[5], 4, "the check budget is untouched")
   assert.equal(params[6], 0, "a missing sign-in is not a failure")
   assert.equal(result.isActive, true)
+  // Blocked: tried again at the next nightly run, not a whole interval later.
+  assert.match(String(params[7]), /T17:30:00\.000Z$/)
+  assert.ok(Date.parse(String(params[7])) - Date.now() <= 31 * 3_600_000)
 })
 
 test("a failed check is recorded and the failure streak grows", async () => {

@@ -77,7 +77,7 @@ export type ProviderCatalogEntry = {
 }
 
 /** Versioned catalog: bump CATALOG_VERSION when models/pricing change. */
-export const PROVIDER_CATALOG_VERSION = 3
+export const PROVIDER_CATALOG_VERSION = 4
 
 export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
   {
@@ -88,12 +88,14 @@ export const PROVIDER_CATALOG: ProviderCatalogEntry[] = [
     docUrl: "https://developers.meta.com/",
     transport: "openai-compatible",
     discovery: { kind: "models-endpoint", path: "/models" },
-    defaultModel: "muse-spark-1.3-contributor",
+    defaultModel: "muse-ember-1.1",
     models: [
-      { id: "muse-spark-1.3-contributor", label: "Muse Spark 1.3 Contributor (low-cost default)", verified: false, strengths: ["general", "complex-reasoning"], supportsTools: true, supportsReasoning: false },
+      { id: "muse-ember-1.1", label: "Muse Ember 1.1 (primary; Standard mode, inputs not used for training)", verified: true, strengths: ["general", "worker-diagnosis"], supportsTools: true, supportsReasoning: true },
+      { id: "muse-spark-1.3-contributor", label: "Muse Spark 1.3 Contributor (retired by Meta 16 Dec 2026)", verified: false, strengths: ["general", "complex-reasoning"], supportsTools: true, supportsReasoning: false },
       { id: "muse-spark-1.3", label: "Muse Spark 1.3", verified: false, strengths: ["general", "worker-diagnosis"], supportsTools: true, supportsReasoning: false },
     ],
     pricing: {
+      "muse-ember-1.1": { inputPer1M: 0.07, outputPer1M: 0.35, provenance: "dev.meta.ai pricing, read 2026-12-14 (free until 15 Dec 2026)" },
       "muse-spark-1.3": { inputPer1M: null, outputPer1M: null, provenance: "Unknown — no public per-token pricing page confirmed" },
       "muse-spark-1.3-contributor": { inputPer1M: null, outputPer1M: null, provenance: "Unknown — no public per-token pricing page confirmed" },
     },
@@ -353,7 +355,11 @@ function openAiChatBody(model: string, prompt: string, system: string | undefine
   const messages: Array<Record<string, string>> = []
   if (system) messages.push({ role: "system", content: system.slice(0, 4000) })
   messages.push({ role: "user", content: prompt.slice(0, 12000) })
-  const body: Record<string, unknown> = { model, messages, max_tokens: maxTokens }
+  // Muse Ember reasons first and defaults to maximum effort; its completion budget covers reasoning and answer.
+  const ember = provider === "meta" && /^muse-ember/i.test(model)
+  const body: Record<string, unknown> = ember
+    ? { model, messages, max_completion_tokens: maxTokens + 2000, reasoning_effort: "low" }
+    : { model, messages, max_tokens: maxTokens }
   if (tools && tools.length > 0) {
     body.tools = tools.map((t) => ({ type: "function", function: { name: t.name, description: t.description.slice(0, 500), parameters: t.parameters } }))
   }

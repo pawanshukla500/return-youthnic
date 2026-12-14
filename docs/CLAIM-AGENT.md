@@ -55,7 +55,10 @@ to 5 pending readings and decides each:
 3. **Check.** The answer is refused if it is not that JSON, picks an action the task does not allow, or the draft
    holds a link, an email address, or any number of 4 or more digits that is not in the claim record. A refused
    answer moves on to the next model.
-4. **Post.** One decision per reading goes back through the bridge. If no model could be asked (no key saved, budget
+4. **Once per request.** The marketplace repeats a request on every check until someone answers it. When the last
+   reply or appeal drafted for this ticket answered the same wording (`lastDraft` from the server), that draft is
+   reused by rule, with no model call.
+5. **Post.** One decision per reading goes back through the bridge. If no model could be asked (no key saved, budget
    reached, every provider failing) the reading goes to a person with the reason and the server hands it out again
    an hour later.
 
@@ -76,15 +79,19 @@ The console refreshes when a decision is stored.
 |---|---|---|---|
 | DeepSeek | `deepseek-flash` | DeepSeek | $0.15 / $0.60 off-peak, double at peak (01:00-04:00 and 06:00-10:00 UTC, weekdays) |
 | Z.ai | `glm-5.3-flash` | Z.ai | $0.15 / $0.50 |
-| Meta | `muse-spark-1.3-contributor` | Meta, plus `AGENT_ALLOW_CONTRIBUTOR_MODELS=1` in the engine environment | $0.10 / $0.20 |
+| Meta | `muse-ember-1.1` (primary, 1.3.92) | Meta | $0.07 / $0.35 (free until 15 Dec 2026) |
 
-Prices were read from each provider's official page on 2026-12-04. Muse Spark's contributor tier lets Meta use the
-inputs to improve its products, and claim context includes order details, so it is off unless both are set. The
+Prices were read from each provider's official page on 2026-12-04 (Muse Ember on 2026-12-14). Muse Ember 1.1 runs in
+Meta's Standard mode, where inputs are not used to train Meta models, so a saved Meta key is enough (owner,
+2026-12-14). It reasons before it answers and defaults to its maximum effort, so the desktop asks for low effort and a
+completion budget that covers reasoning and answer. Muse Spark's contributor tier (retired by Meta on 16 Dec 2026)
+lets Meta use the inputs; an `AGENT_META_MODEL` override to a contributor model still needs
+`AGENT_ALLOW_CONTRIBUTOR_MODELS=1`. The
 prompt never includes the customer's name. Model IDs can be changed with `AGENT_DEEPSEEK_MODEL`, `AGENT_GLM_MODEL`
 and `AGENT_META_MODEL` in the engine environment; an ID with no known price is costed high so the budget errs safe.
 
-- **Routing.** Appeals (rejection analysis) try DeepSeek, then GLM, then Muse Spark. Everything else goes cheapest
-  first at the current hour. A provider that rate-limits or fails backs off for 1 minute, doubling to 30 minutes, and
+- **Routing.** Muse Ember 1.1 is tried first for every task. After it, appeals (rejection analysis) try DeepSeek,
+  then GLM; everything else goes cheapest first at the current hour. A provider that rate-limits or fails backs off for 1 minute, doubling to 30 minutes, and
   goes to the back of the list; a success resets it.
 - **Cost.** Every model call is written to `ai_provider_usage` with its tokens (cached ones at the cached rate), its
   estimated USD and the claim id, and the decision row keeps the cost of the answer it used.

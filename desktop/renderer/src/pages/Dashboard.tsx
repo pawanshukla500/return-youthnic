@@ -262,13 +262,12 @@ export default function DashboardPage() {
               </div>
               {status.nightlyWindow ? (
                 <div className="flex items-center justify-between gap-2">
-                  <dt className="text-muted">Nightly window</dt>
+                  <dt className="text-muted">Ticket tracking</dt>
                   <dd className="text-right font-medium text-ink">
-                    {status.nightlyWindow.nightlyOnly ? 'Nightly only' : 'Runs all day'}
-                    {' — '}
                     {status.nightlyWindow.inWindow
-                      ? 'inside the window now'
-                      : `next window ${formatEngineTime(status.nightlyWindow.nextWindowStartIso)}`}
+                      ? 'nightly run in progress (from 23:00 IST)'
+                      : `next nightly run ${formatEngineTime(status.nightlyWindow.nextWindowStartIso)}`}
+                    {status.nightlyWindow.nightlyOnly ? ' — checks only inside 23:00-07:00 IST' : ''}
                   </dd>
                 </div>
               ) : null}

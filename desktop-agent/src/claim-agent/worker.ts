@@ -1,4 +1,4 @@
-import { buildPrompt, decideByRules, validateModelAnswer, type AgentAction, type ClaimContext, type ModelAnswer, type PastCase, type Procedure } from "./decide.js"
+import { buildPrompt, decideByRules, draftAlreadyWritten, validateModelAnswer, type AgentAction, type ClaimContext, type ModelAnswer, type PastCase, type Procedure } from "./decide.js"
 import { chatJson, LlmError } from "./llm.js"
 import { costUsd, priceFor, routeModels, type AgentTask, type ModelOption, ProviderHealth } from "./models.js"
 
@@ -149,6 +149,15 @@ export async function decideTicket(
 
   if (rule.action === "close" || rule.action === "wait" || !rule.task) {
     return { ...base, action: rule.action, decidedBy: "rules", rationale: rule.rationale, similarClaimIds: [], procedureIds: [], task: "", usage: [] }
+  }
+
+  const earlier = draftAlreadyWritten(ticket, rule.action)
+  if (earlier) {
+    return {
+      ...base, action: rule.action, decidedBy: "rules", draftText: earlier.draftText,
+      rationale: `Same request as the draft of ${earlier.at.slice(0, 10)}; not drafted again.`,
+      similarClaimIds: [], procedureIds: [], task: "", usage: [],
+    }
   }
 
   const usage: UsageRow[] = []

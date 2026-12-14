@@ -753,6 +753,13 @@ Full server setup, health checks, systemd and Docker are in
 - **1.3.89** — an older run that lets go of a page a newer run drives leaves it
   drawn; a closed tab stays closed (its runs work in the background) and a
   sign-in left on it no longer holds the panel (§3).
+- **1.3.92** — ticket tracking runs nightly from 23:00 IST, one marketplace
+  at a time; a blocked or failed check is tried at the next night's run; the
+  state of each tracked ticket is kept in `claim-tracking.json` and backed up
+  to Firebase (deleted in both once the ticket is final); the claim agent uses
+  Muse Ember 1.1 with the saved Meta key and drafts each marketplace request
+  once. Details: [TICKET-TRACKING.md](TICKET-TRACKING.md) §2.3 and
+  [CLAIM-AGENT.md](CLAIM-AGENT.md).
 - **1.3.90** — claims and ticket checks file and read on their own after
   sign-in: a Meesho ticket page that never answers is reloaded once and never
   taken as signed out; Flipkart reads the Incident ID after Submit up to 5 times,

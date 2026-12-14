@@ -37,6 +37,8 @@ export type ClaimContext = {
   normalizedStatus: string
   history: HistoryEntry[]
   priorAppeals: number
+  /** The newest reply or appeal drafted for an earlier reading of this ticket, so the same request is drafted once. */
+  lastDraft: { statusText: string; action: string; draftText: string; at: string } | null
 }
 
 export type Procedure = { id: number; title: string; steps: string[] }
@@ -73,7 +75,11 @@ export async function listUndecidedTickets(db: pg.Pool, scope: AccountScope, lim
                       FROM (SELECT field_key, count(*) AS n FROM claim_media
                             WHERE claim_id = c.id AND (is_active OR purged_at IS NOT NULL)
                             GROUP BY field_key) e), '') AS evidence,
-            (SELECT count(*) FROM claim_agent_decisions d WHERE d.follow_up_id = f.id AND d.action = 'appeal')::int AS prior_appeals
+            (SELECT count(*) FROM claim_agent_decisions d WHERE d.follow_up_id = f.id AND d.action = 'appeal')::int AS prior_appeals,
+            (SELECT jsonb_build_object('statusText', d.status_text, 'action', d.action, 'draftText', d.draft_text, 'at', d.created_at)
+             FROM claim_agent_decisions d
+             WHERE d.follow_up_id = f.id AND d.check_count < f.check_count AND d.action IN ('reply', 'appeal') AND d.draft_text <> ''
+             ORDER BY d.check_count DESC LIMIT 1) AS last_draft
      FROM claim_automation_follow_ups f
      JOIN claims c ON c.id = f.claim_id
      LEFT JOIN marketplaces m ON m.id = c.marketplace_id
@@ -109,6 +115,14 @@ export async function listUndecidedTickets(db: pg.Pool, scope: AccountScope, lim
       normalizedStatus: String(last.normalizedStatus || "unknown"),
       history,
       priorAppeals: Number(row.prior_appeals) || 0,
+      lastDraft: row.last_draft
+        ? {
+            statusText: String(row.last_draft.statusText || ""),
+            action: String(row.last_draft.action || ""),
+            draftText: String(row.last_draft.draftText || ""),
+            at: String(row.last_draft.at || ""),
+          }
+        : null,
     }
   })
 }
