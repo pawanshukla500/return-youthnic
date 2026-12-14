@@ -170,11 +170,12 @@ running in the tray.
   `%USERPROFILE%\.taskflow-claim-agent\logs\bot-YYYY-MM-DD.log` (7 days kept).
 - **Evidence cache**: `%USERPROFILE%\.taskflow-claim-agent\evidence-cache`
   (downloaded photos/videos, verified by size + SHA-256). When a claim's job is
-  filed, stops for a person for any reason other than a sign-in, or is found
-  not eligible, its downloaded files are deleted, except the screenshot the job
-  reported. A job that stops for a sign-in, or ends `failed` (a portal hiccup
-  before Submit, or a crash), keeps its files for the next run, even when the
-  server then hands it to a person. A ticket check's screenshots are deleted
+  filed, stops for a person for any reason other than a sign-in or an approval,
+  or is found not eligible, its downloaded files are deleted, except the
+  screenshot the job reported. A job prepared for approval, one that stops for a
+  sign-in, or one that ends `failed` (a portal hiccup before Submit, or a crash)
+  keeps its files for the next run, even when the server then hands it to a
+  person. A ticket check's screenshots are deleted
   when the check finishes (a check its watchdog abandons leaves them to the
   prune). At startup, and at most once an hour between claim jobs while the
   worker runs, every `claim-*` and `follow-up-*` folder last changed more than
