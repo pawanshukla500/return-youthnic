@@ -30,6 +30,7 @@ import {
   handleDetachedWindowClosed,
   hasSupplierView,
   hideSupplierViews,
+  isSupplierTabClosed,
   isSupplierTabDetached,
   labelForPanelKey,
   navigateSupplierTab,
@@ -95,12 +96,14 @@ const midSignInReads = new Set<string>()
  * resumes the panel and re-queues its claims once the sign-in is finished.
  */
 async function panelMidSignIn(panelKey: string): Promise<boolean> {
-  if (!hasSupplierView(panelKey) || midSignInReads.has(panelKey)) return false
+  // A closed tab keeps its page loaded: a sign-in the person gave up on there must not hold the panel again.
+  if (!hasSupplierView(panelKey) || isSupplierTabClosed(panelKey) || midSignInReads.has(panelKey)) return false
   midSignInReads.add(panelKey)
   const read = evaluateSupplierView<boolean>(panelKey, SIGN_IN_IN_PROGRESS_SCRIPT).finally(() => midSignInReads.delete(panelKey))
   // A live tab always has a page loaded; the race only keeps a page that stopped answering from stalling the poll.
   const reading = await Promise.race([read, new Promise<null>((resolve) => setTimeout(() => resolve(null), 3000))])
-  if (reading !== true) return false
+  // The tab may have been closed while the page was read: that answer is stale.
+  if (reading !== true || isSupplierTabClosed(panelKey)) return false
   if (!isPanelHeld(panelKey)) {
     const name = panelDisplayName(panelKey)
     logger.info(`${name}: a sign-in is open on its tab; its claims and ticket checks wait until it is finished.`)

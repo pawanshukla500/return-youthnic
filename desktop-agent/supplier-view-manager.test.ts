@@ -13,6 +13,8 @@ import {
   getBrowserWorkspaceRect,
   hasSupplierView,
   hideSupplierViews,
+  closeSupplierTab,
+  isSupplierTabClosed,
   layoutSupplierViews,
   NativeSupplierBrowser,
   notifyWindowGeometryChanged,
@@ -348,15 +350,57 @@ describe("native browser view ownership", () => {
     const options: SupplierBrowserOptions = { panelKey: "syn-stale", profileDir: "/tmp/syn-profile-6", headless: false, port: 9335 }
     const staleOwner = new NativeSupplierBrowser(electron, options)
     await staleOwner.open()
-    const contents = (staleOwner as unknown as { view: { webContents: { closed: number } } }).view.webContents
+    const contents = (staleOwner as unknown as { view: { webContents: { closed: number; throttled: boolean[] } } }).view.webContents
     const newer = new NativeSupplierBrowser(electron, options)
     await newer.open()
     await staleOwner.close()
     assert.equal(contents.closed, 0, "the newer run still drives the page")
     assert.equal(hasSupplierView("syn-stale"), true, "and it stays registered and shown for that run (a sign-in carries on)")
+    assert.equal(contents.throttled.at(-1), false, "and still drawn unthrottled for it")
     await newer.close()
+    assert.equal(contents.throttled.at(-1), true, "throttled again once nobody drives it")
     assert.equal(contents.closed, 1, "closed once nobody drives it")
     assert.equal(hasSupplierView("syn-stale"), false, "and unregistered by the last driver")
+    setSupplierViewHost(null)
+  })
+
+  it("a closed tab keeps its page loaded but reads as closed until it is opened again", () => {
+    resetSupplierTabsForTests()
+    const { host } = fakeHost()
+    setSupplierViewHost(host)
+    const view = fakeView()
+    registerSupplierView("syn-signin", toView(view))
+    openSupplierTab("syn-signin")
+    assert.equal(isSupplierTabClosed("syn-signin"), false)
+    assert.equal(closeSupplierTab("tab-syn-signin").ok, true)
+    assert.equal(hasSupplierView("syn-signin"), true, "the page stays loaded off screen")
+    assert.equal(isSupplierTabClosed("syn-signin"), true, "so a sign-in left on it is not read as one in progress")
+    assert.equal(workerMayShowTab("syn-signin"), false, "and a claim or check on it runs in the background, leaving it closed")
+    openSupplierTab("syn-signin")
+    assert.equal(isSupplierTabClosed("syn-signin"), false)
+    assert.equal(workerMayShowTab("syn-signin"), true)
+    unregisterSupplierView("syn-signin", toView(view))
+    resetSupplierTabsForTests()
+    setSupplierViewHost(null)
+  })
+
+  it("closing the active tab never falls back to a tab the person already closed", () => {
+    resetSupplierTabsForTests()
+    const { host } = fakeHost()
+    setSupplierViewHost(host)
+    const first = fakeView()
+    const second = fakeView()
+    registerSupplierView("syn-closed-first", toView(first))
+    registerSupplierView("syn-closed-second", toView(second))
+    openSupplierTab("syn-closed-first")
+    assert.equal(closeSupplierTab("tab-syn-closed-first").ok, true)
+    openSupplierTab("syn-closed-second")
+    assert.equal(closeSupplierTab("tab-syn-closed-second").ok, true)
+    assert.equal(activeSupplierTabPanelKey(), null, "no closed tab becomes the active one")
+    assert.equal(supplierViewStatus().some((view) => view.visible), false, "and none is put back on screen")
+    unregisterSupplierView("syn-closed-first", toView(first))
+    unregisterSupplierView("syn-closed-second", toView(second))
+    resetSupplierTabsForTests()
     setSupplierViewHost(null)
   })
 
