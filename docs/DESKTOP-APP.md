@@ -169,7 +169,17 @@ running in the tray.
 - **Logs**: live terminal on the Dashboard + files at
   `%USERPROFILE%\.taskflow-claim-agent\logs\bot-YYYY-MM-DD.log` (7 days kept).
 - **Evidence cache**: `%USERPROFILE%\.taskflow-claim-agent\evidence-cache`
-  (downloaded photos/videos, verified by size + SHA-256, pruned after 24h).
+  (downloaded photos/videos, verified by size + SHA-256). When a claim's job is
+  filed, stops for a person for any reason other than a sign-in or an approval,
+  or is found not eligible, its downloaded files are deleted, except the
+  screenshot the job reported. A job prepared for approval, one that stops for a
+  sign-in, or one that ends `failed` (a portal hiccup before Submit, or a crash)
+  keeps its files for the next run, even when the server then hands it to a
+  person. A ticket check's screenshots are deleted
+  when the check finishes (a check its watchdog abandons leaves them to the
+  prune). At startup, and at most once an hour between claim jobs while the
+  worker runs, every `claim-*` and `follow-up-*` folder last changed more than
+  24 hours ago is deleted (1.3.88).
 - **Browser profiles**: `%USERPROFILE%\.taskflow-claim-agent\browser-profiles`
   (one per panel — never delete while connected).
 - **Tray menu**: open, pause/resume, check-now, quit. Quit stops the worker;
@@ -297,6 +307,57 @@ that marker. The engine now re-checks each saved session on its own:
 - Each check time and result go to the server with the heartbeat
   (`sessionCheckedAt`, `sessionValid`), so the web app shows the same state.
 
+### Sign-in during claims and ticket checks (1.3.88, 1.3.89)
+
+- **A sign-in in progress is left alone.** Before each claim poll, and before
+  a ticket check opens a browser, the engine reads the panel's tab. When a
+  person is signing in there (a code or captcha step is shown, or a visible
+  password box holds a typed value), the panel's queued claims and ticket checks
+  are not started. A panel not already held shows *Needs sign-in*, with *A
+  sign-in is open on the … tab. Finish it there, or close the tab and press
+  Rejoin rotation.* An approved claim still leases and downloads its evidence,
+  but a second read stops it just before it touches the page: it waits on the
+  login hold, with an *expired session* task. A tab that does not answer within
+  3 seconds counts as not signing in, and so does a tab the person closed
+  (1.3.89), so closing the tab and pressing **Rejoin rotation** frees the panel.
+  A closed tab stays closed: claims and ticket checks on it run in the
+  background until the person opens the tab again, and closing the active tab
+  never brings back a tab already closed.
+  Before 1.3.88 a claim could take the tab and reload the login page under the
+  person's code.
+- **After the sign-in.** Once the panel reads signed in, the hold clears and
+  the claims stopped at the sign-in are queued again from the start. That needs
+  a Supervisor or Admin signed in on the desktop, and on an account with
+  approval before Submit they need approving again. **Rejoin rotation** clears
+  the hold but does not queue a stopped claim again: retry it from the claim. A
+  ticket check skipped during the hold waits for its next scheduled check,
+  about 48 hours later in the nightly window.
+- **A ticket check does not ask a person to sign in to a filing panel.** The
+  saved login is held in memory only after a claim has used it. A ticket check
+  on Meesho, Flipkart or Myntra that finds the portal signed out before then
+  puts no hold on the panel and asks nobody; the next claim signs in with the
+  saved login. When the panel was last found signed out (by a session check, a
+  ticket check or a claim) and no login is in memory, ticket checks postpone
+  instead of asking for 24 hours from the first signed-out reading; each
+  postponed ticket goes to its next scheduled check, about 48 hours later. A
+  check after those 24 hours asks a person as before. Amazon ticket checks still
+  ask, because the bot never types an Amazon login. Ajio has no ticket reader:
+  its follow-ups stop as not supported, and ask for a sign-in only when no Ajio
+  session is saved on the PC.
+- **Meesho's ticket check waits for the page.** It first opens the saved
+  Meesho address (the login page by default), then checks every 2 seconds, up
+  to 8 times (about 16 seconds; no new check starts after 20 seconds), whether
+  Meesho has forwarded a signed-in browser to the panel. A login form ends the
+  wait early, and the check tries the saved login once before it reports the
+  session expired. A page that stops answering no longer stalls the check.
+- **A page handed between runs.** Two runs share a panel's page only after a
+  watchdog resets a hung run and the next run takes the page over. When the
+  older run lets go first, it leaves the page open and drawn for the newer one
+  (1.3.89; 1.3.88 throttled it, so Meesho's My Tickets could stop filling). The
+  last run writes the cookies to disk, then closes the page, so a fresh sign-in
+  is kept. A tab opened by hand, held for a sign-in or a prepared claim, or
+  moved into its own window is closed by neither run.
+
 ### Ticket follow-ups (checked every 2 days)
 
 Filing a claim is not the end of it: a marketplace ticket stays open for days.
@@ -350,7 +411,7 @@ by rules alone. It never runs alongside filing or a ticket check. Details:
 | Meesho | Fully automatic (live since 2026-12-09) | Opens the issue by its exact label (`/support/1/1` wrong return, `/support/1/2` missing items, `/support/1/139` wrong barcoded RTO) and checks the form's Issue box names it. Searches **My Tickets by the exact sub order** before filing (a ticket under the same issue is recorded, one under another issue stops for a person) and again after Submit, where the one new ticket under the claim's issue is stored. Parcel condition files as Tampered unless Intact was recorded; the description is short and factual. A page hiccup before Submit queues the job again (on a run an operator approved, it stops for a person instead); any stop after Submit goes to a person. Full flow: [MEESHO_CLAIM_AUTOMATION.md](MEESHO_CLAIM_AUTOMATION.md) |
 | Myntra VB / Myntra EJ | Files on the live SPF form (1.3.54; first live claim on VB 2026-12-10, 1.3.71). `myntra vb` is in `CLAIM_AUTOMATION_MARKETPLACES` with approval before Submit; `myntra ej` is not | Partner Portal `/SPF` (picks FBM/PPMP/MDirect if a fresh sign-in asks): searches the SPF list by the 12-digit Order ID; a ticket already listed for this Order Line ID (or shown by the claim search as View Claim) is recorded instead of raised again. Create New Claim → search the Order ID (typed again if the box empties itself, 1.3.72) → the item's Apply Claim (`/SPF?type=new&id=…`), checked against the form's Order Release Id and Order Line ID. The exact Issue Category, the Disputed Amount of a Partial Return (the order line's missing parts, at the amounts set in Admin), a text built from the job's facts, 1 shipping label, 4–10 product photos and the video, each checked to land once, then the declaration and a last read of the whole form. Submit opens Myntra's **Confirm Submission** box, whose own Submit files the claim (1.3.70). Filed only on a **new 7–8 digit Ticket Number**, read back from the SPF list for this Order Line ID or from the page Myntra opens; "Failed to submit" stops as `submit_refused` with Myntra's reason. "Wrong Returns-Received own product" (needs the received SKU), a Partial Return with no safe amount (`disputed_amount_missing`), "No valid orders found", or a list search that does not answer stop for a person. Live form notes: `docs/notes/myntra-spf-claim-flow.md` |
 | Ajio | Assisted | Prepares form + evidence, waits for operator; never auto-completes |
-| Amazon | Assisted | SAFE-T categorized filing (Contents 2 + Package/Label 2 + Serial 1, JPEG/PNG, mobile-stored description); unknown inputs pause for manual review |
+| Amazon | Files on the live SAFE-T wizard (since 2026-12-12, desktop 1.3.84; damaged, used and missing parts since 1.3.87); `amazon` is in `CLAIM_AUTOMATION_MARKETPLACES`. Since 2026-12-13 12:39 UTC the live Amazon account is on Assisted Review with approval before Submit, so every Amazon claim waits for a Supervisor or Admin to press **Approve for Submission** | Seller Central's SAFE-T wizard, as described at the top of this guide. A claim already listed for the order stops for a person; "Seller needs to be debited" waits 12 hours without using an attempt |
 | Flipkart | Fully automatic: files on the live SPF form (1.3.45; parts, quantity, OBD and recovery 1.3.47; Incident ID 1.3.58); `flipkart` is in `CLAIM_AUTOMATION_MARKETPLACES` since 2026-12-08 | SPF Claims → Raise New Claim → "Issue(s) with a received return packet": finds the return by tracking ID, Issue Area "Main Product" + the exact Issue Type (wrong → "I received a wrong product", damaged → "I received a damaged product", used → "I received a used product", a set missing Top/Bottom/Dupatta → "One of the components was missing from product", Complete Product missing → "Product was missing from the received return"), Quantity Affected = the scan's affected units (never above Flipkart's eligible count), the mobile description (cut to 1000), 1 Shipping Label + 4–5 photos (each checked to land once). The form's 3 Safety Verifications (OBD, Flyer ID, OTC) are read-only and written to the job log. Blank OBD Remarks (no issue recorded at Open Box Delivery, e.g. a capture marked "no issue" by mistake) no longer stop a claim (1.3.67): it is filed and the `category_opened` job-log entry says so, since Flipkart may reject it as OBD issue not marked. After Submit the new SPF Claim ID is read back from the SPF list by tracking ID, then the claim's details panel is opened and its **Incident ID** (`IN` + 20 digits, from the same minute) is stored as the ticket; the Claim ID goes only into the job notes. No Incident ID found stops as `incident_id_missing` (the claim is filed; a retry finds it by tracking ID and never files twice). A claim Flipkart already holds for this tracking ID **and item** is recorded the same way instead of raised again (a run that filed but lost contact, or a hand-raised claim). `wrong_barcode_rto` files as Main Product, "I received a wrong product". An open claim panel is closed before any search (`claim_panel_stuck` if it will not close). a missing-items claim with no parts named, an ineligible product, another item's existing claim, or an issue type the form lacks stops for a person |
 
 A job is never marked submitted from a screenshot alone. Duplicate filing is
@@ -377,7 +438,7 @@ or `reclaim` get desktop jobs. An escalated or filed claim never gets a new job
 from the backfill, a re-sent claim or a ticket read as escalated; a second
 ticket is filed only after someone reopens the claim as **Reclaim**.
 
-**Ticket status reading exists for Meesho.** `desktop-agent/src/marketplaces/meesho.ts` implements `checkClaimStatus()` by opening the ticket's own deep link (`…/support/ticket/{ticketId}`) and classifying the page deterministically across priority tiers (terminal verdicts before progress/action-required states before open state, preferring status chips inside each tier; bare `"Resolved"` is never auto-treated as approval without payout/approval wording), with the Support ticket-table DOM reader as the fallback. **Flipkart and Myntra VB/EJ readers** were built from the live portal pages (read-only, 2026-12-05). Flipkart searches the SPF Claims page (`#dashboard/payments/spf`, query in the URL) by the SPF Claim ID, or by the claim's tracking ID when the stored ticket is an Incident ID (the search never finds an `IN…` ID), and reads the one status card the claim lands in (Awaiting your Response, Processing, Approved, Closed for No Response, Not Approved); an approved claim adds the final approved amount and an unapproved one Flipkart's latest message as the reason, both from the claim's details panel, which also gives the Incident ID (a stored Claim ID is then corrected to it). Myntra opens `/SPF?ticketId=<ticket>` on the Partner Portal and reads the status line under "Ticket Number" (In Review, Rejected, Approved, Paid, Awaiting Seller Response, Awaiting Agent Response, Dispute Opened); "No orders found" means no such ticket on that account. Amazon and Ajio use the shared default that answers "not implemented", which stops the follow-up for that panel instead of guessing.
+**Ticket status reading exists for Meesho.** `desktop-agent/src/marketplaces/meesho.ts` implements `checkClaimStatus()` by opening the ticket's own deep link (`…/support/ticket/{ticketId}`) and classifying the page deterministically across priority tiers (terminal verdicts before progress/action-required states before open state, preferring status chips inside each tier; bare `"Resolved"` is never auto-treated as approval without payout/approval wording), with the Support ticket-table DOM reader as the fallback. **Flipkart and Myntra VB/EJ readers** were built from the live portal pages (read-only, 2026-12-05). Flipkart searches the SPF Claims page (`#dashboard/payments/spf`, query in the URL) by the SPF Claim ID, or by the claim's tracking ID when the stored ticket is an Incident ID (the search never finds an `IN…` ID), and reads the one status card the claim lands in (Awaiting your Response, Processing, Approved, Closed for No Response, Not Approved); an approved claim adds the final approved amount and an unapproved one Flipkart's latest message as the reason, both from the claim's details panel, which also gives the Incident ID (a stored Claim ID is then corrected to it). Myntra opens `/SPF?ticketId=<ticket>` on the Partner Portal and reads the status line under "Ticket Number" (In Review, Rejected, Approved, Paid, Awaiting Seller Response, Awaiting Agent Response, Dispute Opened); "No orders found" means no such ticket on that account. Amazon reads Manage SAFE-T Claims by the SAFE-T Claim ID (1.3.84). Ajio uses the shared default that answers "not implemented", which stops the follow-up for that panel instead of guessing.
 
 ## 5. Recovery
 
@@ -520,9 +581,10 @@ alive:
 4. **Renderer recovery.** If the window's renderer dies (GPU reset, out of
    memory), it is reloaded automatically; a failed renderer load retries once.
    The engine keeps filing throughout; only the window is affected.
-5. **Bounded resources.** The evidence cache is pruned to 24 hours at startup,
-   logs are pruned to 7 days, the in-memory log ring is capped, and the poll
-   interval backs off while the queue is empty.
+5. **Bounded resources.** Evidence folders unchanged for 24 hours are deleted
+   at startup and at most hourly between claim jobs (1.3.88), logs are pruned
+   to 7 days, the in-memory log ring is capped, and the poll interval backs off
+   while the queue is empty.
 
 Crash recovery was verified by running the packaged build and by tests in
 `desktop-agent/crash-guard.test.ts`, which spawn real processes: a rejected
@@ -680,14 +742,25 @@ Full server setup, health checks, systemd and Docker are in
 - **1.3.76** — a panel waiting for an approval takes work again as soon as that
   claim is retried, edited or filed by hand. Before, every queued claim on it was
   skipped until **Rejoin rotation** or an app restart.
+- **1.3.82** — an Amazon page counts as signed in by Seller Central's own
+  navigation bar or Log out link.
+- **1.3.84** — Amazon SAFE-T filing and the Manage SAFE-T Claims ticket reader.
+- **1.3.87** — Amazon damaged, used and missing-part claims.
+- **1.3.88** — a sign-in in progress is left alone, ticket checks do not ask a
+  person to sign in to a filing panel, Meesho's ticket check waits for the page,
+  a shared tab is closed only by its last user, and claim media is removed when
+  the job ends (§3).
+- **1.3.89** — an older run that lets go of a page a newer run drives leaves it
+  drawn; a closed tab stays closed (its runs work in the background) and a
+  sign-in left on it no longer holds the panel (§3).
 
 ## 11. Honestly not yet done
 
-- Full auto-filing for Amazon/Ajio (assisted today; writing
+- Full auto-filing for Ajio (assisted today; writing
   untested portal scripts would be mock automation). Myntra EJ stays off the server
   queue until its own trial claim is filed and checked; VB's was on 2026-12-10.
-- **Amazon and Ajio have no `checkClaimStatus()` yet**; Meesho, Flipkart and
-  Myntra VB/EJ do. Each remaining marketplace's status page needs its own reader
+- **Ajio has no `checkClaimStatus()` yet**; Meesho, Flipkart, Myntra VB/EJ and
+  Amazon do. Each remaining marketplace's status page needs its own reader
   before its tickets are tracked; no ticket state is ever guessed.
 - Meesho refuses an RTO claim unless both the AWB and the packet barcode were
   scanned (its own words, 2026-12-10). The app cannot see that before Submit.
@@ -698,9 +771,13 @@ Full server setup, health checks, systemd and Docker are in
 - The installer is **not code-signed**. Windows SmartScreen will warn on first
   run until a certificate is bought.
 - Live filing is proven for Meesho (1.3.59–1.3.63, 2026-12-09) and Flipkart
-  (2026-12-07/08) on the warehouse PC, and for one Myntra VB claim (2026-12-10).
-  Myntra EJ, Myntra Partial Return, Amazon and Ajio are proven only by tests and
-  read-only runs on the live pages.
+  (2026-12-07/08) on the warehouse PC, for one Myntra VB claim (2026-12-10) and
+  for Amazon one wrong-item claim (2026-12-12) and one damaged claim
+  (2026-12-13). Myntra EJ, Myntra Partial Return, Amazon used and missing-part
+  claims, and Ajio are proven only by tests and read-only runs on the live
+  pages.
+- The 1.3.88 and 1.3.89 sign-in and media clean-up changes are proven by tests
+  only until the warehouse PC runs them.
 - No live claim has been filed from a Linux server. The Linux paths are written
   and reviewed, not exercised end to end.
 - AI assistance runs through the AI Center page (6 providers, routing,
