@@ -49,7 +49,8 @@ import { PROVIDER_CATALOG } from "./ai-providers.js"
  * provider, else the catalog default. A Muse Spark choice falls back too: Meta retires those models on 16 Dec 2026.
  */
 export function providerModel(chosen: string, routePrimary: { provider: string; model: string }, entry: { id: string; defaultModel: string }): string {
-  if (chosen && !/^muse-spark/i.test(chosen)) return chosen
+  const picked = String(chosen || "").trim()
+  if (picked && !/^muse-spark/i.test(picked)) return picked
   return (routePrimary.provider === entry.id ? routePrimary.model : "") || entry.defaultModel
 }
 export type RoutedAssistInput = {

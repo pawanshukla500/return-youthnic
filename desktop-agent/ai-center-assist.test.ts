@@ -244,5 +244,7 @@ test("each provider gets its own model: the AI Center choice, the route's only w
   assert.equal(providerModel("", route, { id: "meta", defaultModel: "muse-ember-1.1" }), "muse-ember-1.1", "never OpenAI's model on Meta")
   assert.equal(providerModel("", route, { id: "openai", defaultModel: "GPT-6.1-Terra" }), "gpt-4o-mini")
   assert.equal(providerModel("SYN-chosen", route, { id: "meta", defaultModel: "muse-ember-1.1" }), "SYN-chosen")
+  assert.equal(providerModel("  SYN-chosen ", route, { id: "meta", defaultModel: "muse-ember-1.1" }), "SYN-chosen", "trimmed")
+  assert.equal(providerModel("   ", route, { id: "meta", defaultModel: "muse-ember-1.1" }), "muse-ember-1.1", "a blank choice is no choice")
   assert.equal(providerModel("muse-spark-1.3-contributor", route, { id: "meta", defaultModel: "muse-ember-1.1" }), "muse-ember-1.1", "a retired Muse Spark choice falls back")
 })
