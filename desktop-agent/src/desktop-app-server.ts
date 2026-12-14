@@ -53,7 +53,7 @@ import { localEncryptionAvailable } from "./local-secrets.js"
 import { checkForUpdates } from "./update-check.js"
 import { followUpExecutionBundle } from "./follow-up-bundle.js"
 import { isSafeToSubmitBundle } from "./submit-guard.js"
-import { crashedJobProgress, settledJobProgress } from "./job-progress.js"
+import { crashedJobProgress, manualStopTaskTitle, settledJobProgress } from "./job-progress.js"
 import { describeBrowserAdapter, openSupplierBrowser, resolveBrowserAdapterKind, type SupplierBrowserHandle } from "./browser-adapter.js"
 import { profileDirFor, readSessionMarker, readSessionSavedAt, recordSessionCheck, supplierSessionDir, writeSessionMarker } from "./supplier-session.js"
 import { followUpSignInGate, pickSessionCheckPanel, readPortalSession, runSessionCheck } from "./session-check.js"
@@ -693,7 +693,7 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
             claimId: bundle.claimId,
             marketplace: bundle.marketplace,
             kind: "operator_action",
-            title: `${bundle.marketplace}: manual filing needed for claim #${bundle.claimId}`,
+            title: manualStopTaskTitle(bundle.marketplace, bundle.claimId, result.checkpoint),
             note: result.manualActionReason || "This claim needs manual review; remaining queue continues.",
           })
           // A portal page that would not work stops an approved claim for a person; the panel still waits before its next.

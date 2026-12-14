@@ -740,3 +740,26 @@ describe("two accounts of one marketplace (Myntra VB and EJ)", () => {
     setSupplierViewHost(null)
   })
 })
+
+describe("native browser page reads", () => {
+  it("a page read that times out names the page state after the unchanged message", async () => {
+    const { host } = fakeHost()
+    setSupplierViewHost(host)
+    const browser = new NativeSupplierBrowser(fakeElectronApi(), { panelKey: "syn-hung", profileDir: "/tmp/syn-profile-10", headless: false })
+    await browser.open()
+    const contents = (browser as unknown as { view: { webContents: { url: string; loading: boolean; executeJavaScript: () => Promise<never>; isCrashed?: () => boolean } } }).view.webContents
+    contents.executeJavaScript = () => new Promise<never>(() => undefined)
+    const timeoutOf = async () => (await browser.evaluate("1", 5).then(() => "", (error: Error) => error.message))
+    contents.url = ""
+    assert.equal(await timeoutOf(), "Page evaluate timed out after 0s. (no page is open)")
+    contents.url = "https://syn.example/SYN-page"
+    contents.loading = true
+    assert.equal(await timeoutOf(), "Page evaluate timed out after 0s. (the page is still loading)")
+    contents.loading = false
+    assert.equal(await timeoutOf(), "Page evaluate timed out after 0s. (the page did not respond)")
+    contents.isCrashed = () => true
+    assert.equal(await timeoutOf(), "Page evaluate timed out after 0s. (the page crashed)")
+    await browser.close()
+    setSupplierViewHost(null)
+  })
+})

@@ -7,6 +7,7 @@ import type { JobExecutionBundle } from "./src/agent-client.js"
 import type { SupplierBrowserApi } from "./src/browser-adapter.js"
 import { Window } from "happy-dom"
 import { exactValueScript, FlipkartAutomation, flipkartSpfClaimUrl, pressEnterScript, selectScript, spfSearchAppliedScript } from "./src/marketplaces/flipkart.js"
+import { manualStopTaskTitle } from "./src/job-progress.js"
 
 // Every temp folder a case makes is removed once the file's tests end.
 const tempDirs: string[] = []
@@ -85,7 +86,7 @@ const BUCKET_INDEX: Record<string, number> = { SELLER_PENDING: 0, PROCESSING: 1,
 
 function fakeSellerHub(
   tmpDir: string,
-  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean; slowSafety?: boolean; lateKeystroke?: boolean; firstFindEmpty?: boolean; spfMissing?: boolean; spfMissingUntilReload?: boolean; hangAfterReload?: boolean; reloginThrows?: boolean; sessionEnds?: boolean; noIncident?: boolean; panelClaimId?: string; panelItemId?: string } = {},
+  opts: { existingClaim?: boolean | ExistingClaim; eligible?: boolean; eligibleQty?: number; types?: string[]; slowCounts?: number; safety?: boolean; stuckPanel?: boolean; unlisted?: boolean; noConfirmation?: boolean; searchNeverApplies?: boolean; slowSafety?: boolean; lateKeystroke?: boolean; firstFindEmpty?: boolean; spfMissing?: boolean; spfMissingUntilReload?: boolean; hangAfterReload?: boolean; reloginThrows?: boolean; sessionEnds?: boolean; noIncident?: boolean; incidentOnFreshOpen?: number; noCounts?: boolean; panelClaimId?: string; panelItemId?: string } = {},
 ) {
   const page = {
     searched: "",
@@ -113,6 +114,8 @@ function fakeSellerHub(
     elapsedMs: 0,
     formOpenedAtMs: 0,
     loginChecks: 0,
+    visits: [] as string[],
+    freshPanelOpens: 0,
   }
   const eligibleQty = opts.eligible === false ? 0 : opts.eligibleQty ?? 1
   const existing: ExistingClaim | null = opts.existingClaim ? { status: "PROCESSING", itemId: ITEM_ID, ...(opts.existingClaim === true ? {} : opts.existingClaim) } : null
@@ -130,6 +133,7 @@ function fakeSellerHub(
       return `${chrome}Raise New SPF Claim\n1 Return Packet Found\nTracking ID:\nSYN-FMPR0965034498\nSelect an affected product\nSYN Kurta Set\nItem ID: ${ITEM_ID}\n${eligibleQty}/${Math.max(eligibleQty, 1)} Eligible\nProceed to Raise Claim`
     }
     if (page.drawer) return `${chrome}Raise New SPF Claim\nFind Return with Tracking ID / Order ID / Item ID`
+    if (opts.noCounts) return `${chrome}SPF Claims\n`
     const unsearched = "SPF Claims\n3\nAwaiting your Response\n20\nProcessing\n0\nApproved\n0\nClosed for No Response\n0\nNot Approved\n"
     if (!page.searched || page.readsSinceSearch++ < (opts.slowCounts || 0)) return unsearched
     // Flipkart answers for exactly the searched text (the tracking ID or the Claim ID): a mistyped one has no claims.
@@ -140,7 +144,7 @@ function fakeSellerHub(
       : "No requests available"
     // The Claim Details panel (opened by the URL's claim_id) ends with the conversation, Flipkart's message first.
     const panel = held && page.detailsId === NEW_CLAIM_ID
-      ? `\nClaim Details\nIn Processing\nSYN Set\nClaim ID\n${opts.panelClaimId || NEW_CLAIM_ID}\nOrder Item ID\n${opts.panelItemId || held.itemId}\nConversations\nDear Seller,\n${opts.noIncident ? "" : `Incident ID: ${INCIDENT_ID}\n`}We have received your claim.`
+      ? `\nClaim Details\nIn Processing\nSYN Set\nClaim ID\n${opts.panelClaimId || NEW_CLAIM_ID}\nOrder Item ID\n${opts.panelItemId || held.itemId}\nConversations\nDear Seller,\n${opts.noIncident || page.freshPanelOpens < (opts.incidentOnFreshOpen || 0) ? "" : `Incident ID: ${INCIDENT_ID}\n`}We have received your claim.`
       : ""
     return `SPF Claims\n${counts(held)}${row}${panel}`
   }
@@ -157,6 +161,9 @@ function fakeSellerHub(
       page.listStatus = query.filter?.status || "PROCESSING"
       page.detailsId = query.claim?.claim_id || ""
       if (page.detailsId) page.detailsOpened++
+      // Hash routing: opening the address already shown fetches nothing, so only a panel opened from elsewhere is fresh.
+      if (page.detailsId && url !== page.visits.at(-1)) page.freshPanelOpens++
+      page.visits.push(url)
       page.readsSinceSearch = 0
       // Like the live Seller Hub: a page change leaves an open claim panel (and its form) open.
     },
@@ -339,12 +346,29 @@ describe("FlipkartAutomation execution flow (live Raise New SPF Claim form)", ()
     assert.ok(result.manualActionReason?.includes(NEW_CLAIM_ID))
     assert.ok(result.manualActionReason?.includes(TRACKING))
     assert.match(String(result.manualActionReason), /is filed.*will not file it again/)
-    assert.equal(page.detailsOpened, 3, "the panel is read three times before giving up")
+    assert.equal(page.detailsOpened, 5, "the panel is read five times before giving up")
 
     // A retry finds the filed claim by its tracking ID and records its Incident ID once Flipkart shows it.
     const retry = await new FlipkartAutomation(fakeSellerHub(tmpDir, { existingClaim: true }).browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
     assert.equal(retry.checkpoint, "ticket_recovered")
     assert.equal(retry.marketplaceClaimId, INCIDENT_ID)
+  })
+
+  it("opens the claim's list between Incident ID reads, so a panel that shows the ID late is read afresh", async () => {
+    // Live: claims 1120 and 1121 stopped incident_id_missing right after Submit; a later Retry read the ID.
+    const tmpDir = tempDir("SYN-fk-lateincident-")
+    const { browser, page } = fakeSellerHub(tmpDir, { incidentOnFreshOpen: 3 })
+    const result = await new FlipkartAutomation(browser, makeBundle({}, false), makeEvidenceSet(tmpDir), tmpDir).execute("submit")
+    assert.equal(result.stage, "completed")
+    assert.equal(result.checkpoint, "ticket_extracted")
+    assert.equal(result.marketplaceClaimId, INCIDENT_ID, "the Incident ID is the stored ticket")
+    assert.equal(page.raiseClicks, 1, "the claim is raised once, never again")
+    const details = flipkartSpfClaimUrl(NEW_CLAIM_ID, "PROCESSING", true)
+    const reads = page.visits.flatMap((url, i) => (url === details ? [i] : []))
+    assert.equal(reads.length, 3)
+    for (let n = 1; n < reads.length; n++) {
+      assert.ok(page.visits.slice(reads[n - 1] + 1, reads[n]).includes(flipkartSpfClaimUrl(NEW_CLAIM_ID, "PROCESSING")), `the claim's list is opened before read ${n + 1}`)
+    }
   })
 
   it("never takes the Incident ID from a details panel of another Claim ID or another Order Item ID", async () => {
@@ -811,5 +835,28 @@ describe("Flipkart search boxes after a late keystroke", () => {
     assert.equal(applied("SYN-FMPR0965034498"), true)
     assert.equal(applied("SYN-FMPR09650344988"), false, "a mistyped, longer search contains the tracking ID but is not it")
     assert.equal(applied(""), false)
+  })
+})
+
+describe("Flipkart ticket check on an SPF page that does not load", () => {
+  it("a signed-in Seller Hub whose SPF page shows no counts is not reported as an expired session", async () => {
+    const tmpDir = tempDir("SYN-fk-status-unloaded-")
+    const { browser } = fakeSellerHub(tmpDir, { noCounts: true })
+    const res = await new FlipkartAutomation(browser, makeBundle({}, false), new Map(), tmpDir).checkClaimStatus(NEW_CLAIM_ID)
+    assert.ok(res.supported)
+    if (!res.supported) return
+    assert.equal(res.statusText, "")
+    assert.notEqual(res.loginRequired, true)
+    assert.doesNotMatch(String(res.note), /session expired/i, "desktop-app-server.ts holds the panel for a login on these words")
+    assert.match(String(res.note), /did not load its status counts; the next check tries again/)
+  })
+})
+
+describe("Operator task title for a claim that stopped for a person", () => {
+  it("tells a filed claim without its Incident ID, and a pressed Submit, from a claim that still needs filing", () => {
+    assert.equal(manualStopTaskTitle("Flipkart", 1120, "incident_id_missing"), "Flipkart: claim #1120 is filed; record its Incident ID (do not file again)")
+    assert.equal(manualStopTaskTitle("Flipkart", 1121, "ticket_id_missing"), "Flipkart: Submit was pressed for claim #1121; check the portal before filing again")
+    assert.equal(manualStopTaskTitle("Flipkart", 901, "issue_type_missing"), "Flipkart: manual filing needed for claim #901")
+    assert.equal(manualStopTaskTitle("Meesho", 902), "Meesho: manual filing needed for claim #902")
   })
 })

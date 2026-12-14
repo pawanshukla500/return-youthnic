@@ -78,7 +78,9 @@ type SiteOptions = {
   /** After a search the list shows neither rows nor Amazon's "no results" line (still loading). */
   listNeverSettles?: boolean
   photoNeverShows?: boolean
-  signedOut?: boolean
+  /** What the list or wizard shows instead: Amazon's sign-in (read live: a signed-out /safet-claims goes to /ap/signin), the public sell.amazon.* site, or a page with no navigation yet. */
+  listShows?: "signin" | "public" | "loading"
+  wizardShows?: "signin" | "public" | "loading"
   /** The SAFE-T Claim ID Amazon lists after Submit; undefined: the list shows nothing new. */
   newClaimId?: string
 }
@@ -279,9 +281,13 @@ function amazonSite(options: SiteOptions) {
     send: async () => undefined,
     navigate: async (url: string) => {
       state.visited.push(new URL(url).pathname)
-      W.happyDOM.setURL(url)
-      if (options.signedOut) doc.body.innerHTML = "<a href='/ap/signin'>Log in</a> Start selling"
-      else if (url.startsWith(SAFET_WIZARD_URL)) showChannel()
+      const wizard = url.startsWith(SAFET_WIZARD_URL)
+      const shows = wizard ? options.wizardShows : options.listShows
+      W.happyDOM.setURL(shows === "signin" ? "https://sellercentral.amazon.in/ap/signin?SYN=1" : shows === "public" ? "https://sell.amazon.in/?SYN=1" : url)
+      if (shows === "signin") doc.body.innerHTML = "<form><input type='email'><input type='password'><input type='submit' value='Sign in'></form>"
+      else if (shows === "public") doc.body.innerHTML = "<a href='/signin'>Log in</a><a>Start selling</a>"
+      else if (shows === "loading") doc.body.innerHTML = "<div>SYN still loading</div>"
+      else if (wizard) showChannel()
       else showList()
     },
     evaluate: async <T,>(script: string) => W.eval(script) as T,
@@ -434,9 +440,17 @@ describe("Amazon SAFE-T filer on the live wizard's shape", () => {
 
   it("an issue with no SAFE-T reason still waits for a person", async () => {
     const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE } })
-    const result = await filer(site, makeJob(false, { marketplaceIssueCode: "wrong_barcode_rto" })).automation.execute("prepare")
+    const result = await filer(site, makeJob(false, { marketplaceIssueCode: "empty_box" })).automation.execute("prepare")
     assert.equal(result.checkpoint, "reason_unmapped")
     assert.deepEqual(site.state.visited, [])
+  })
+
+  it("files an RTO whose barcode or LPN did not match under Different item received (owner, 2026-12-14)", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID })
+    const result = await filer(site, makeJob(false, { marketplaceIssueCode: "wrong_barcode_rto" })).automation.execute("prepare")
+    assert.equal(result.stage, "completed", result.manualActionReason)
+    assert.equal(result.marketplaceClaimId, NEW_ID)
+    assert.deepEqual(site.state.picked, ["NOCOT", "NOCOT-a"])
   })
 
   for (const [issue, sub] of [["damaged_return", "ADMGD-b"], ["used_product", "ADMGD-f"]] as const) {
@@ -513,12 +527,63 @@ describe("Amazon SAFE-T filer on the live wizard's shape", () => {
     assert.equal(result.checkpoint, "ticket_id_missing")
   })
 
-  it("a signed-out Seller Central asks a person to sign in", async () => {
-    const site = amazonSite({ signedOut: true })
-    const result = await filer(site, makeJob(false)).automation.execute("prepare")
-    assert.equal(result.loginRequired, true)
-    assert.equal(result.checkpoint, "login_required")
+  for (const [where, options] of [
+    ["Manage SAFE-T Claims", { listShows: "signin" }],
+    ["File a SAFE-T Claim", { wizardShows: "signin", byTracking: { [AWB]: ELIGIBLE } }],
+    ["Manage SAFE-T Claims", { listShows: "public" }],
+    ["File a SAFE-T Claim", { wizardShows: "public", byTracking: { [AWB]: ELIGIBLE } }],
+  ] as Array<[string, SiteOptions]>) {
+    it(`Amazon's sign-in (/ap/signin with a password box, or a redirect to sell.amazon.*: ${options.listShows || options.wizardShows}) on ${where} asks a person to sign in`, async () => {
+      const site = amazonSite(options)
+      const result = await filer(site, makeJob(false)).automation.execute("prepare")
+      assert.equal(result.loginRequired, true)
+      assert.equal(result.checkpoint, "login_required")
+      assert.match(String(result.manualActionReason), new RegExp(where))
+      assert.equal(site.state.submitted, 0)
+    })
+  }
+
+  // On a slow PC Seller Central's navigation can take longer than the 15 s wait: that is not a sign-in, so the panel is not
+  // held, the session is not marked signed out, and the claim is tried again.
+  for (const [where, options, checkpoint] of [
+    ["Manage SAFE-T Claims", { listShows: "loading" }, "safet_list_unreadable"],
+    ["File a SAFE-T Claim", { wizardShows: "loading", byTracking: { [AWB]: ELIGIBLE } }, "safet_wizard_unreadable"],
+  ] as Array<[string, SiteOptions, string]>) {
+    it(`${where} still loading without Seller Central's navigation or a password box is retried, not a sign-in`, async () => {
+      const site = amazonSite(options)
+      const result = await filer(site, makeJob(false)).automation.execute("prepare")
+      assert.equal(result.checkpoint, checkpoint)
+      assert.equal(result.stage, "failed")
+      assert.equal(result.portalDown, true)
+      assert.equal(result.loginRequired, undefined)
+      assert.equal(site.state.submitted, 0)
+    })
+  }
+
+  it("a ticket check on a slow Manage SAFE-T Claims page is not a sign-in; Amazon's sign-in page is", async () => {
+    const slow = await filer(amazonSite({ listShows: "loading" }), makeJob(false)).automation.checkClaimStatus(NEW_ID)
+    assert.equal(slow.supported && slow.loginRequired, false)
+    assert.match(String(slow.supported && slow.note), /did not show its search results/)
+    const signedOut = await filer(amazonSite({ listShows: "signin" }), makeJob(false)).automation.checkClaimStatus(NEW_ID)
+    assert.equal(signedOut.supported && signedOut.loginRequired, true)
   })
+
+  // An approved run's lease is 'submitting': a 'failed' there would be read as a stop after Submit, so it stops for a person.
+  for (const [where, options, checkpoint] of [
+    ["Manage SAFE-T Claims", { listShows: "loading" }, "safet_list_unreadable"],
+    ["File a SAFE-T Claim", { wizardShows: "loading", byTracking: { [AWB]: ELIGIBLE } }, "safet_wizard_unreadable"],
+  ] as Array<[string, SiteOptions, string]>) {
+    it(`an approved run on a slow ${where} stops for a person and says nothing was submitted`, async () => {
+      const site = amazonSite(options)
+      const result = await filer(site, makeJob(true)).automation.execute("submit")
+      assert.equal(result.stage, "manual_intervention_required")
+      assert.equal(result.checkpoint, checkpoint)
+      assert.match(String(result.manualActionReason), /Nothing was submitted; retry this claim\./)
+      assert.doesNotMatch(String(result.manualActionReason), /tried again shortly/)
+      assert.equal(result.loginRequired, undefined)
+      assert.equal(site.state.submitted, 0)
+    })
+  }
 
   it("reads a filed claim's state from Manage SAFE-T Claims by its SAFE-T Claim ID", async () => {
     const site = amazonSite({ list: [{ orderId: ORDER, status: "Granted", claimId: NEW_ID, reason: WRONG }] })
