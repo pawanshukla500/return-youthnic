@@ -23,11 +23,13 @@ export const SAFET_LIST_URL = "https://sellercentral.amazon.in/safet-claims"
 export const SAFET_WIZARD_URL = "https://sellercentral.amazon.in/safet-claims/create-v2"
 
 /**
- * Claim issue code → Amazon's live claim reason. A wrong item always files "Different item received"; the sub-reason of a
- * damaged, used or missing-part return is the one the phone recorded (the job bundle's safeT). Other codes wait for a person.
+ * Claim issue code → Amazon's live claim reason. A wrong item, and an RTO whose barcode or LPN did not match (owner,
+ * 2026-12-14, like Flipkart's RTO rule), always files "Different item received"; the sub-reason of a damaged, used or
+ * missing-part return is the one the phone recorded (the job bundle's safeT). Other codes wait for a person.
  */
 export const AMAZON_SAFE_T_REASONS: Record<string, { reason: string; label: string; subReason?: string }> = {
   wrong_return: { reason: "NOCOT", subReason: "NOCOT-a", label: "I received different item/ empty box" },
+  wrong_barcode_rto: { reason: "NOCOT", subReason: "NOCOT-a", label: "I received different item/ empty box" },
   damaged_return: { reason: "ADMGD", label: "I received damaged/ used item" },
   used_product: { reason: "ADMGD", label: "I received damaged/ used item" },
   missing_items: { reason: "MSNG", label: "I received item with missing parts/ accessories or incorrect quantity" },
@@ -330,6 +332,16 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     return Boolean(page && isPortalLoggedIn("Amazon", page.href, page.text, page.hasPassword, page.signedInChrome))
   }
 
+  /**
+   * Amazon's sign-in or step-up page (/ap/…), a password box, or an Amazon page off Seller Central (a signed-out session is
+   * sent to sell.amazon.*); a Seller Central page only slow to show its navigation is none of these.
+   */
+  private async signInShown(): Promise<boolean> {
+    const page = await this.browser.evaluate<{ href: string; hasPassword: boolean } | null>(READ_PORTAL_PAGE_SCRIPT).catch(() => null)
+    const href = String(page?.href || "").toLowerCase()
+    return Boolean(page && (page.hasPassword || href.includes("/ap/") || (/\bamazon\./.test(href) && !href.includes("sellercentral.amazon."))))
+  }
+
   /** Opens a page and waits for Seller Central's navigation; false when Amazon asks for a sign-in. */
   private async open(url: string): Promise<boolean> {
     await this.browser.navigate(url)
@@ -414,12 +426,17 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       checkpoint: "login_required",
       manualActionReason: `Amazon Seller Central asked for a sign-in (${where}). Sign in to Amazon in the Browsers tab and the claim continues automatically.`,
     })
+    // Before Submit only: "failed" is queued again with backoff; an approved run's lease reads any failure as after Submit.
+    const retryLater = (checkpoint: string, reason: string): Stop =>
+      action === "submit"
+        ? { ...this.manual(checkpoint, `${reason} Nothing was submitted; retry this claim.`), portalDown: true }
+        : { success: false, stage: "failed", checkpoint, manualActionReason: `${reason} The claim is tried again shortly.`, portalDown: true }
 
     // 1. Filed already? A claim for this order on the list is recovered, never filed again.
     const before = await this.listClaims(orderId)
     if (before === null) {
-      if (!(await this.signedIn())) return loginStop("Manage SAFE-T Claims")
-      return { success: false, stage: "failed", checkpoint: "safet_list_unreadable", manualActionReason: "Manage SAFE-T Claims did not show its search results; the claim is tried again shortly.", portalDown: true }
+      if (await this.signInShown()) return loginStop("Manage SAFE-T Claims")
+      return retryLater("safet_list_unreadable", "Manage SAFE-T Claims did not show its search results.")
     }
     // The list shows no AWB, so a listed claim cannot be tied to this return (two returns of one order, a Reclaim of a
     // denied claim): any claim on the order stops for a person, who records the right SAFE-T Claim ID. Nothing is filed.
@@ -430,9 +447,10 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     }
 
     // 2. The wizard: fulfilment channel.
-    if (!(await this.open(SAFET_WIZARD_URL))) return loginStop("File a SAFE-T Claim")
+    // A slow page without the navigation falls through to the wizard wait below, which ends as a portal stop.
+    if (!(await this.open(SAFET_WIZARD_URL)) && (await this.signInShown())) return loginStop("File a SAFE-T Claim")
     if (!(await this.waitFor<boolean>(`Boolean(document.querySelector('kat-dropdown.ClaimTypeDropdown'))`, 20))) {
-      return { success: false, stage: "failed", checkpoint: "safet_wizard_unreadable", manualActionReason: "File a SAFE-T Claim did not open; the claim is tried again shortly.", portalDown: true }
+      return retryLater("safet_wizard_unreadable", "File a SAFE-T Claim did not open.")
     }
     await this.browser.evaluate(katPickScript("kat-dropdown.ClaimTypeDropdown", "SAFET")).catch(() => false)
     const channel = await this.waitFor<{ value: string } | null>(katDropdownScript("kat-dropdown.ClaimTypeDropdown"), 5, (v) => v?.value === "SAFET")
@@ -596,8 +614,9 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     if (!/^\d[\d-]*\d$/.test(id)) return { supported: true, statusText: "", note: `"${id}" is not a SAFE-T Claim ID.` }
     const rows = await this.listClaims(id)
     if (rows === null) {
-      const signedIn = await this.signedIn()
-      return { supported: true, statusText: "", loginRequired: !signedIn, note: signedIn ? "Manage SAFE-T Claims did not show its search results." : "Amazon asked for a sign-in." }
+      // Decided by the page, as when filing: a slow list on a signed-in session is not a sign-in.
+      const signIn = await this.signInShown()
+      return { supported: true, statusText: "", loginRequired: signIn, note: signIn ? "Amazon asked for a sign-in." : "Manage SAFE-T Claims did not show its search results." }
     }
     const row = rows.find((r) => r.claimId === id)
     if (!row) return { supported: true, statusText: "", note: `Manage SAFE-T Claims shows no claim ${id} in the last 90 days.` }

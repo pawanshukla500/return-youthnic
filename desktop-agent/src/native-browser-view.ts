@@ -1598,7 +1598,17 @@ export class NativeSupplierBrowser implements SupplierBrowserApi {
       return await Promise.race([
         this.contents.executeJavaScript(expression) as Promise<T>,
         new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`Page evaluate timed out after ${Math.round(timeoutMs / 1000)}s.`)), timeoutMs)
+          timer = setTimeout(() => {
+            // Name the page state so a log tells a crashed or blank tab from a slow page; a destroyed tab must not throw here.
+            let state = "the page did not respond"
+            try {
+              const contents = this.view?.webContents
+              if (contents?.isCrashed?.()) state = "the page crashed"
+              else if (!contents?.getURL?.() || contents.getURL() === "about:blank") state = "no page is open"
+              else if (contents.isLoadingMainFrame?.() ?? contents.isLoading?.()) state = "the page is still loading"
+            } catch { /* keep the default state */ }
+            reject(new Error(`Page evaluate timed out after ${Math.round(timeoutMs / 1000)}s. (${state})`))
+          }, timeoutMs)
         }),
       ])
     } finally {

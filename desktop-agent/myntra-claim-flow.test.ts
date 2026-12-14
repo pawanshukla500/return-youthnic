@@ -117,6 +117,12 @@ type PortalOptions = {
   boxError?: string
   /** The ticket page asks for a Relationship Type first (fresh sign-in). */
   ticketRelationship?: boolean
+  /** The SPF list page never shows its table (a portal outage, or an expired session's landing page). */
+  spfListDown?: boolean
+  /** Create New Claim opens no box. */
+  createClaimMissing?: boolean
+  /** The ticket page never shows the ticket: still loading inside the portal, the signed-out landing page, or a login form. */
+  ticketPage?: "loading" | "landing" | "password"
 }
 
 /** A fake Partner Portal that answers the filer's scripts the way the live SPF pages did on 2026-12-08. */
@@ -188,13 +194,15 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     `${chrome}New SPF Claim\nIssue Order ID/ Return ID/ Tracking ID\nYouthnic\nSYN Kurti\nSeller SKU\nSYN-SKU-2\nOrder Release Id:\n${form.orderId}\nReturn ID:\n${RETURN_ID}\nOrder Line ID:\n${form.lineId}\nReturn Created on:\n27 Nov 2026, 10:51 AM\nForward Tracking ID:\nSYN-MYEC1\nReturn Tracking ID:\nSYN-MYER1\nIssue Category *\nUpload photo proof of shipping label *\nUpload photo proof of product & outer packing. *\nUpload video proof of damaged product or outer packaging.\nAdditional Info *\nCancel\nSave Progress\nSubmit`
   const text = (): string => {
     if (page.url === myntraSpfTicketUrl(NEW_TICKET)) {
+      if (opts.ticketPage === "landing") return "Myntra Partners\nLOGIN\nREGISTER\nSYN grow your business"
+      if (opts.ticketPage) return `${chrome}SYN loading`
       if (page.relationship) return "OR/SOR/JIT\n\nPartner Portal\n\nSelect Relationship Type\nOR/SOR/JIT\n\nFBM/PPMP/MDirect\n\nDONE"
       return `${chrome}Seller Protection Fund\nTicket Number: ${NEW_TICKET}\nIn Review\nOrder ID: ${ORDER}`
     }
     if (page.url === MYNTRA_SPF_URL && page.relationship) {
       return "OR/SOR/JIT\n\nPartner Portal\n\nPlease select a partner from admin page.\nSelect Relationship Type\nOR/SOR/JIT\n\nFBM/PPMP/MDirect\n\nDONE"
     }
-    if (page.url === MYNTRA_SPF_URL) return listText()
+    if (page.url === MYNTRA_SPF_URL) return opts.spfListDown ? `${chrome}SYN loading` : listText()
     if (page.form) return formText(page.form) + (page.confirmOpen ? "\nConfirm Submission\nAre you sure you want to submit?" : "") + (page.refused ? `\nFailed to submit\n${page.refused}` : "")
     if (page.submitted) return `${chrome}${opts.confirmation ?? "SYN confirmation: SPF claim created successfully"}`
     return `${chrome}Business Growth Dashboard`
@@ -226,6 +234,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     },
     async evaluate(script: string) {
       if (script.includes("isPortalLoggedIn")) return true
+      if (script.includes("signedInChrome")) return { href: page.url, text: text(), hasPassword: opts.ticketPage === "password" }
       if (script.includes("my:signed-in-login")) {
         page.loginReads++
         if (page.relationship || page.loginReads <= (opts.menuLateReads || 0)) return ""
@@ -324,7 +333,7 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
     async humanType() { return true },
     async humanClick() { return true },
     async clickByExactText(label: string) {
-      if (label !== "Create New Claim" || page.url !== MYNTRA_SPF_URL || page.relationship) return false
+      if (label !== "Create New Claim" || page.url !== MYNTRA_SPF_URL || page.relationship || opts.createClaimMissing) return false
       page.modalsOpened++
       return (page.modal = true)
     },
@@ -432,7 +441,7 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
   it("stops before any form when the claim box never takes the order, or answers with an error it quotes", async () => {
     const wiped = await run({ boxWipes: 99 }, makeJob("Myntra VB", false), "submit")
     assert.equal(wiped.result.checkpoint, "return_search_unanswered")
-    assert.match(String(wiped.result.manualActionReason), /its Search button stayed off\. Nothing was filed; retry this claim\.$/)
+    assert.match(String(wiped.result.manualActionReason), /its Search button stayed off\. Nothing was filed\. Retry this claim\.$/)
     const failed = await run({ boxError: "SYN service unavailable" }, makeJob("Myntra VB", false), "submit")
     assert.equal(failed.result.checkpoint, "return_search_unanswered")
     assert.match(String(failed.result.manualActionReason), /\(Myntra showed: "SYN service unavailable"\)/)
@@ -671,6 +680,27 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
     assert.equal(never.page.loginReads, 6, "read for about 5 seconds, then stopped")
   })
 
+  it("a page that would not work before Submit is queued again on an unapproved run, and goes to a person on an approved one", async () => {
+    const cases: Array<[PortalOptions, string, boolean]> = [
+      [{ spfListDown: true }, "spf_page_unreadable", false],
+      [{ listNeverSearches: true }, "spf_search_unsettled", true],
+      [{ createClaimMissing: true }, "create_claim_missing", false],
+      [{ boxWipes: 99 }, "return_search_unanswered", false],
+      [{ uploadRefused: "photos" }, "evidence_upload_failed", false],
+    ]
+    for (const [opts, checkpoint, portalDown] of cases) {
+      const auto = await run(opts, makeJob("Myntra VB", false), "prepare")
+      assert.deepEqual([auto.result.checkpoint, auto.result.stage, auto.result.portalDown], [checkpoint, "failed", portalDown || undefined])
+      assert.match(auto.result.manualActionReason || "", /The claim is tried again shortly\.$/, checkpoint)
+      const approved = await run(opts, makeJob("Myntra VB", true), "submit")
+      assert.deepEqual([approved.result.checkpoint, approved.result.stage, approved.result.portalDown], [checkpoint, "manual_intervention_required", portalDown || undefined])
+      assert.match(approved.result.manualActionReason || "", /Retry this claim\.$/, checkpoint)
+      for (const { page, checkpoints } of [auto, approved]) {
+        assert.deepEqual([page.submitted, page.confirmPresses, checkpoints.includes("submitting_clicked")], [false, 0, false], checkpoint)
+      }
+    }
+  })
+
   it("does not record a ticket another account's list shows for this order", async () => {
     const { result, page } = await run({ existing: "list", signedInAs: "SYN-OTHER-ACCOUNT@example.test" }, makeJob("Myntra VB", false), "submit")
     assert.equal(result.checkpoint, "wrong_myntra_account")
@@ -709,6 +739,18 @@ describe("MyntraAutomation ticket status", () => {
     assert.equal(result.statusText, "")
     assert.equal(result.loginRequired, true, "held like an ended session, never counted as a failed check")
     assert.match(result.note || "", /signed in to another Myntra account/)
+  })
+
+  it("a ticket page that does not load after a good sign-in is read again later; only a signed-out page holds the panel", async () => {
+    const slow = await check({ ticketPage: "loading" })
+    assert.equal(slow.result.statusText, "")
+    assert.equal(slow.result.loginRequired, undefined, "a slow page is not an expired session")
+    assert.equal(slow.result.note, `Myntra VB ticket ${NEW_TICKET} page did not load; checked again next time.`)
+    for (const signedOut of ["landing", "password"] as const) {
+      const { result } = await check({ ticketPage: signedOut })
+      assert.equal(result.loginRequired, true, signedOut)
+      assert.match(result.note || "", /Myntra VB session expired/, signedOut)
+    }
   })
 
   it("still reads when the saved login is not known to this engine yet (read-only)", async () => {

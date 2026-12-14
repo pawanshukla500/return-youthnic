@@ -6,7 +6,7 @@ import {
   type ClaimStatusCheckResult,
   type MarketplaceAutomationResult,
 } from "./base-automation.js"
-import { completePortalLogin, resolvePortalLoginUrl } from "../portal-login.js"
+import { completePortalLogin, isPortalLoggedIn, READ_PORTAL_PAGE_SCRIPT, resolvePortalLoginUrl } from "../portal-login.js"
 import type { JobExecutionBundle } from "../agent-client.js"
 import { logger } from "../logger.js"
 import { panelKeyForMarketplace } from "../panel-queue.js"
@@ -426,11 +426,18 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
       }
     }
     await this.reportCheckpoint("portal_authenticated", `Signed in to ${this.marketplaceName} Partner Portal.`)
+    // Before Submit only: "failed" is queued again with backoff; an approved run's lease reads any failure as after Submit.
+    const retryLater = async (checkpoint: string, reason: string, portalDown = false): Promise<MarketplaceAutomationResult> => ({
+      ...(action === "submit"
+        ? await this.stop(checkpoint, reason.replace("The claim is tried again shortly.", "Retry this claim."))
+        : { ...(await this.stop(checkpoint, reason)), stage: "failed" as const }),
+      ...(portalDown && { portalDown }),
+    })
 
     // Step 1: one SPF claim per order line. A ticket Myntra already holds for this item is recorded, never raised again.
     const listed = await this.searchSpfList(orderId)
     if (listed === "no_page") {
-      return this.stop("spf_page_unreadable", "The Myntra SPF list did not open. If the portal asks for a Relationship Type, pick FBM/PPMP/MDirect; then retry this claim.")
+      return retryLater("spf_page_unreadable", "The Myntra SPF list did not open. If the portal asks for a Relationship Type, pick FBM/PPMP/MDirect. The claim is tried again shortly.")
     }
     // VB and EJ share the portal: nothing is recorded or filed unless the window is signed in to this account's login.
     const savedLogin = this.job.credentials.username || ""
@@ -444,13 +451,13 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
       }
       return this.stop("wrong_myntra_account", `${wrongAccount} Nothing was filed; retry this claim once it is fixed.`)
     }
-    if (!listed) return this.stop("spf_search_unsettled", `Myntra's SPF search for order ${orderId} did not settle, so it is not known whether a claim exists. Retry this claim.`)
+    if (!listed) return retryLater("spf_search_unsettled", `Myntra's SPF search for order ${orderId} did not settle, so it is not known whether a claim exists. The claim is tried again shortly.`, true)
     const held = listed.found === "rows" ? listed.rows.find((row) => row.lineId === lineId)?.ticket : null
     if (held) return this.recordExisting(held, action, "the SPF list")
 
     // Step 2: Create New Claim, search the order, and open the Apply Claim form of this item.
     if (!(await this.browser.clickByExactText("Create New Claim")) || !(await this.waitForSelector(MODAL_SEARCH_INPUT, 8000))) {
-      return this.stop("create_claim_missing", "Myntra's Create New SPF Claim box did not open. Check the SPF page in the open browser.")
+      return retryLater("create_claim_missing", "Myntra's Create New SPF Claim box did not open. The claim is tried again shortly.")
     }
     const emptyBox = await this.browser.evaluate<string>(MODAL_TEXT_SCRIPT).catch(() => "")
     // The box empties itself just after it opens (its own start-up step, live 2026-12-10). An order typed before that is
@@ -471,7 +478,7 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
     if (!found) {
       const showed = newPageLines(emptyBox, modalText).join(" | ").slice(0, 300)
       const why = !searched ? ": its Search button stayed off" : showed ? ` (Myntra showed: "${showed}")` : ""
-      return this.stop("return_search_unanswered", `Myntra did not answer the claim search for order ${orderId}${why}. Nothing was filed; retry this claim.`)
+      return retryLater("return_search_unanswered", `Myntra did not answer the claim search for order ${orderId}${why}. Nothing was filed. The claim is tried again shortly.`)
     }
     const row = found.found === "rows" ? found.rows.find((r) => r.lineId === lineId) : undefined
     if (row?.ticket) return this.recordExisting(row.ticket, action, "the Create New SPF Claim search")
@@ -522,7 +529,7 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
       (await this.attach(MYNTRA_UPLOADS.photos.title, "photos", evidence.photos, deadline)) ||
       // A video can take a while to reach Myntra's storage: 2 minutes, or longer for a large one (about 4 Mbit/s).
       (evidence.video ? await this.attach(MYNTRA_UPLOADS.video.title, "video", [evidence.video], deadline, myntraVideoWaitTries(fileSize(evidence.video))) : "")
-    if (notTaken) return this.stop("evidence_upload_failed", `${this.marketplaceName} did not take the evidence files (${notTaken}). Attach them in the open browser, or retry this claim.`)
+    if (notTaken) return retryLater("evidence_upload_failed", `${this.marketplaceName} did not take the evidence files (${notTaken}). The claim is tried again shortly.`)
     await this.browser.evaluate(declarationScript(true)).catch(() => false)
     await this.delay(300)
     if (!(await this.browser.evaluate<boolean>(declarationScript(false)).catch(() => false))) {
@@ -753,7 +760,12 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
         }
         text = await this.openTicketPage(ticket)
         if (!text.includes("Ticket Number") && !/No orders found/i.test(text)) {
-          return { supported: true, statusText: "", loginRequired: true, note: `${this.marketplaceName} session expired; sign in again to check ticket status.` }
+          // The sign-in just answered ok: only the landing page or a password box (not a slow page) means it ended.
+          const page = await this.browser.evaluate<{ href: string; text: string; hasPassword: boolean } | null>(READ_PORTAL_PAGE_SCRIPT).catch(() => null)
+          if (page && !isPortalLoggedIn(this.marketplaceName, page.href, page.text, page.hasPassword)) {
+            return { supported: true, statusText: "", loginRequired: true, note: `${this.marketplaceName} session expired; sign in again to check ticket status.` }
+          }
+          return { supported: true, statusText: "", note: `${this.marketplaceName} ticket ${ticket} page did not load; checked again next time.` }
         }
       }
       // Read-only, so only a definite other-account reading stops it (an older page without the menu still reads).

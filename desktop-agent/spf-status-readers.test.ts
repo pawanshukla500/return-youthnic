@@ -145,7 +145,7 @@ function fakeBrowser(pageFor: (url: string) => string, landedAt?: string) {
         const marketplace = JSON.parse(script.match(/fn\(("[^"]*")/)?.[1] || '""')
         return isPortalLoggedIn(marketplace, location(), text, false)
       }
-      if (script.includes("hasPassword")) return { text, hasPassword: false }
+      if (script.includes("hasPassword")) return { href: location(), text, hasPassword: false }
       return false
     },
     async captureScreenshot(p: string) { return p },
@@ -393,13 +393,15 @@ describe("Myntra checkClaimStatus", () => {
     assert.equal(res.statusText, "")
   })
 
-  it("asks for a sign-in, never 'no such ticket', when the page stays empty after signing in", async () => {
+  it("a ticket page that stays empty on a signed-in portal is a slow page, never 'no such ticket' nor a sign-in", async () => {
     const browser = fakeBrowser(() => "FBM/PPMP/MDirect\nPartner Portal\nHome")
     const res = await withFastClock(() => new MyntraAutomation(browser, job("Myntra EJ")).checkClaimStatus("10000001"))
     assert.ok(res.supported)
     if (!res.supported) return
-    assert.equal(res.loginRequired, true)
-    assert.match(String(res.note), /session expired/)
+    assert.equal(res.loginRequired, undefined)
+    assert.equal(res.statusText, "")
+    assert.match(String(res.note), /page did not load/)
+    assert.doesNotMatch(String(res.note), /session expired|no such ticket|not found/i)
   })
 
   it("never reports a word it does not know as the status", async () => {

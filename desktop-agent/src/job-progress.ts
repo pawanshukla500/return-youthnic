@@ -22,6 +22,13 @@ export function settledJobProgress(result: MarketplaceAutomationResult): JobProg
   }
 }
 
+/** The operator task title for a claim that stopped for a person (not a sign-in); a filed claim must not be filed again. */
+export function manualStopTaskTitle(marketplace: string, claimId: number, checkpoint?: string): string {
+  if (checkpoint === "incident_id_missing") return `${marketplace}: claim #${claimId} is filed; record its Incident ID (do not file again)`
+  if (checkpoint === "ticket_id_missing") return `${marketplace}: Submit was pressed for claim #${claimId}; check the portal before filing again`
+  return `${marketplace}: manual filing needed for claim #${claimId}`
+}
+
 /**
  * Progress for a filing cycle that threw. A ticket the portal returned but the server never acknowledged is held for a
  * person with its number, never queued again, so it cannot be filed twice.
