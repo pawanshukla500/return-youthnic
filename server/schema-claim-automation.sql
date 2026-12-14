@@ -148,7 +148,7 @@ FROM claim_templates t
 JOIN marketplaces m ON m.id = t.marketplace_id
 CROSS JOIN (VALUES
   ('shipping_label', 'Shipping Label', 'image', true, 1, 1, 5, 1),
-  ('product_outer_packing', 'Product & Outer Packing', 'image', true, 1, 10, 3, 2),
+  ('product_outer_packing', 'Product & Outer Packing', 'image', true, 4, 10, 3, 2),
   ('damaged_product_outer_packaging_video', 'Damaged Product or Outer Packaging', 'video', true, 1, 1, 200, 3)
 ) AS v(field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
 WHERE m.name IN ('Myntra VB', 'Myntra EJ')
@@ -252,6 +252,34 @@ SELECT NULL, 'claim_template_field.flipkart_two_section', 'claim_template_field'
          'reason', 'Flipkart 2-section Claim Image Store: Evidence Images minimum 4, Shipping Label single.'
        )
 FROM relabelled r;
+
+-- Existing Myntra VB/EJ databases: Myntra's SPF form needs a Shipping Label plus at least 4 product photos (5 images),
+-- so a claim with fewer can never be filed: raise the seeded Product & Outer Packing minimum to 4 (owner, 2026-12-14).
+-- Audited; a field an Admin has already edited (any audit row) is left as the Admin set it.
+WITH raised AS (
+  UPDATE claim_template_fields f
+  SET min_count = 4
+  FROM claim_templates t
+  JOIN marketplaces m ON m.id = t.marketplace_id
+  WHERE f.template_id = t.id
+    AND m.name IN ('Myntra VB', 'Myntra EJ')
+    AND t.name = 'Standard Claim Template'
+    AND t.created_by IS NULL
+    AND f.field_key = 'product_outer_packing'
+    AND f.min_count < 4
+    AND NOT EXISTS (
+      SELECT 1 FROM register_audit_log a
+      WHERE a.entity_type = 'claim_template_field' AND a.entity_id = f.id::text
+    )
+  RETURNING f.id, f.field_key
+)
+INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+SELECT NULL, 'claim_template_field.myntra_spf_min', 'claim_template_field', r.id::text,
+       jsonb_build_object(
+         'fieldKey', r.field_key, 'minCount', 4,
+         'reason', 'Myntra SPF form needs a Shipping Label plus at least 4 product photos.'
+       )
+FROM raised r;
 
 -- Existing Amazon databases: narrow the Standard Claim Template to the SAFE-T 3-category store above.
 -- Switched off, never deleted. The mobile app only shows the 3 SAFE-T keys, so the five legacy

@@ -409,9 +409,9 @@ by rules alone. It never runs alongside filing or a ticket check. Details:
 | Panel | Mode | Confirmation rule |
 |---|---|---|
 | Meesho | Fully automatic (live since 2026-12-09) | Opens the issue by its exact label (`/support/1/1` wrong return, `/support/1/2` missing items, `/support/1/139` wrong barcoded RTO) and checks the form's Issue box names it. Searches **My Tickets by the exact sub order** before filing (a ticket under the same issue is recorded, one under another issue stops for a person) and again after Submit, where the one new ticket under the claim's issue is stored. Parcel condition files as Tampered unless Intact was recorded; the description is short and factual. A page hiccup before Submit queues the job again (on a run an operator approved, it stops for a person instead); any stop after Submit goes to a person. Full flow: [MEESHO_CLAIM_AUTOMATION.md](MEESHO_CLAIM_AUTOMATION.md) |
-| Myntra VB / Myntra EJ | Files on the live SPF form (1.3.54; first live claim on VB 2026-12-10, 1.3.71). `myntra vb` is in `CLAIM_AUTOMATION_MARKETPLACES` with approval before Submit; `myntra ej` is not | Partner Portal `/SPF` (picks FBM/PPMP/MDirect if a fresh sign-in asks): searches the SPF list by the 12-digit Order ID; a ticket already listed for this Order Line ID (or shown by the claim search as View Claim) is recorded instead of raised again. Create New Claim → search the Order ID (typed again if the box empties itself, 1.3.72) → the item's Apply Claim (`/SPF?type=new&id=…`), checked against the form's Order Release Id and Order Line ID. The exact Issue Category, the Disputed Amount of a Partial Return (the order line's missing parts, at the amounts set in Admin), a text built from the job's facts, 1 shipping label, 4–10 product photos and the video, each checked to land once, then the declaration and a last read of the whole form. Submit opens Myntra's **Confirm Submission** box, whose own Submit files the claim (1.3.70). Filed only on a **new 7–8 digit Ticket Number**, read back from the SPF list for this Order Line ID or from the page Myntra opens; "Failed to submit" stops as `submit_refused` with Myntra's reason. "Wrong Returns-Received own product" (needs the received SKU), a Partial Return with no safe amount (`disputed_amount_missing`), "No valid orders found", or a list search that does not answer stop for a person. Live form notes: `docs/notes/myntra-spf-claim-flow.md` |
+| Myntra VB / Myntra EJ | Files on the live SPF form (1.3.54; first live claim on VB 2026-12-10, 1.3.71). `myntra vb` and `myntra ej` are both in `CLAIM_AUTOMATION_MARKETPLACES`, and since 2026-12-14 both accounts file with no approval step (owner). A pause before Submit that files nothing (SPF list or search not settled, Create New Claim not open, claim search not answered, an upload not taken) is retried by the server (1.3.90); the claim's form needs a Shipping Label plus at least 4 product photos, so the server marks a Myntra claim ready only with 4 (server, 2026-12-14) | Partner Portal `/SPF` (picks FBM/PPMP/MDirect if a fresh sign-in asks): searches the SPF list by the 12-digit Order ID; a ticket already listed for this Order Line ID (or shown by the claim search as View Claim) is recorded instead of raised again. Create New Claim → search the Order ID (typed again if the box empties itself, 1.3.72) → the item's Apply Claim (`/SPF?type=new&id=…`), checked against the form's Order Release Id and Order Line ID. The exact Issue Category, the Disputed Amount of a Partial Return (the order line's missing parts, at the amounts set in Admin), a text built from the job's facts, 1 shipping label, 4–10 product photos and the video, each checked to land once, then the declaration and a last read of the whole form. Submit opens Myntra's **Confirm Submission** box, whose own Submit files the claim (1.3.70). Filed only on a **new 7–8 digit Ticket Number**, read back from the SPF list for this Order Line ID or from the page Myntra opens; "Failed to submit" stops as `submit_refused` with Myntra's reason. "Wrong Returns-Received own product" (needs the received SKU), a Partial Return with no safe amount (`disputed_amount_missing`), "No valid orders found", or a list search that does not answer stop for a person. Live form notes: `docs/notes/myntra-spf-claim-flow.md` |
 | Ajio | Assisted | Prepares form + evidence, waits for operator; never auto-completes |
-| Amazon | Files on the live SAFE-T wizard (since 2026-12-12, desktop 1.3.84; damaged, used and missing parts since 1.3.87); `amazon` is in `CLAIM_AUTOMATION_MARKETPLACES`. Since 2026-12-13 12:39 UTC the live Amazon account is on Assisted Review with approval before Submit, so every Amazon claim waits for a Supervisor or Admin to press **Approve for Submission** | Seller Central's SAFE-T wizard, as described at the top of this guide. A claim already listed for the order stops for a person; "Seller needs to be debited" waits 12 hours without using an attempt |
+| Amazon | Files on the live SAFE-T wizard (since 2026-12-12, desktop 1.3.84; damaged, used and missing parts since 1.3.87); `amazon` is in `CLAIM_AUTOMATION_MARKETPLACES`. The live Amazon account was on Assisted Review with approval before Submit from 2026-12-13 12:39 UTC and is autonomous with approval off again since 2026-12-14 06:36 UTC. An RTO scanned as "Wrong Barcode / LPN Mismatch" (`wrong_barcode_rto`) files as "Different item received" (`NOCOT-a`, owner 2026-12-14, desktop 1.3.90) | Seller Central's SAFE-T wizard, as described at the top of this guide. A claim already listed for the order stops for a person; "Seller needs to be debited" waits 12 hours without using an attempt |
 | Flipkart | Fully automatic: files on the live SPF form (1.3.45; parts, quantity, OBD and recovery 1.3.47; Incident ID 1.3.58); `flipkart` is in `CLAIM_AUTOMATION_MARKETPLACES` since 2026-12-08 | SPF Claims → Raise New Claim → "Issue(s) with a received return packet": finds the return by tracking ID, Issue Area "Main Product" + the exact Issue Type (wrong → "I received a wrong product", damaged → "I received a damaged product", used → "I received a used product", a set missing Top/Bottom/Dupatta → "One of the components was missing from product", Complete Product missing → "Product was missing from the received return"), Quantity Affected = the scan's affected units (never above Flipkart's eligible count), the mobile description (cut to 1000), 1 Shipping Label + 4–5 photos (each checked to land once). The form's 3 Safety Verifications (OBD, Flyer ID, OTC) are read-only and written to the job log. Blank OBD Remarks (no issue recorded at Open Box Delivery, e.g. a capture marked "no issue" by mistake) no longer stop a claim (1.3.67): it is filed and the `category_opened` job-log entry says so, since Flipkart may reject it as OBD issue not marked. After Submit the new SPF Claim ID is read back from the SPF list by tracking ID, then the claim's details panel is opened and its **Incident ID** (`IN` + 20 digits, from the same minute) is stored as the ticket; the Claim ID goes only into the job notes. No Incident ID found stops as `incident_id_missing` (the claim is filed; a retry finds it by tracking ID and never files twice). A claim Flipkart already holds for this tracking ID **and item** is recorded the same way instead of raised again (a run that filed but lost contact, or a hand-raised claim). `wrong_barcode_rto` files as Main Product, "I received a wrong product". An open claim panel is closed before any search (`claim_panel_stuck` if it will not close). a missing-items claim with no parts named, an ineligible product, another item's existing claim, or an issue type the form lacks stops for a person |
 
 A job is never marked submitted from a screenshot alone. Duplicate filing is
@@ -753,12 +753,27 @@ Full server setup, health checks, systemd and Docker are in
 - **1.3.89** — an older run that lets go of a page a newer run drives leaves it
   drawn; a closed tab stays closed (its runs work in the background) and a
   sign-in left on it no longer holds the panel (§3).
+- **1.3.90** — claims and ticket checks file and read on their own after
+  sign-in: a Meesho ticket page that never answers is reloaded once and never
+  taken as signed out; Flipkart reads the Incident ID after Submit up to 5 times,
+  30 s apart, opening the claim afresh each time, and an `incident_id_missing`
+  task says the claim is filed (do not file again); a slow Flipkart or Myntra
+  ticket page after a good sign-in is not an expired session; Myntra pauses before
+  Submit are retried by the server; Amazon decides a sign-in by the page (`/ap/`,
+  a password box, a redirect off Seller Central), never by a slow page, and files
+  `wrong_barcode_rto` as Different item received.
 
 ## 11. Honestly not yet done
 
 - Full auto-filing for Ajio (assisted today; writing
-  untested portal scripts would be mock automation). Myntra EJ stays off the server
-  queue until its own trial claim is filed and checked; VB's was on 2026-12-10.
+  untested portal scripts would be mock automation). Myntra EJ was switched on,
+  fully automatic, on 2026-12-14 (owner) before its first live claim.
+- The desktop does not sign itself in again when a Myntra session expires (the
+  portal shows its public landing page): a person signs in in the Browsers tab.
+  Its LOGIN page has to be read live before that can be automated.
+- The phone's offline fallback still asks for 1 Myntra product photo; the server
+  asks for 4, so such a claim stays pending until more photos are added. The
+  fallback changes in the next APK.
 - **Ajio has no `checkClaimStatus()` yet**; Meesho, Flipkart, Myntra VB/EJ and
   Amazon do. Each remaining marketplace's status page needs its own reader
   before its tickets are tracked; no ticket state is ever guessed.
@@ -776,8 +791,9 @@ Full server setup, health checks, systemd and Docker are in
   (2026-12-13). Myntra EJ, Myntra Partial Return, Amazon used and missing-part
   claims, and Ajio are proven only by tests and read-only runs on the live
   pages.
-- The 1.3.88 and 1.3.89 sign-in and media clean-up changes are proven by tests
-  only until the warehouse PC runs them.
+- The 1.3.88 to 1.3.90 changes are proven by tests, and on the warehouse PC
+  only by Flipkart claim 1120's retry on 1.3.89 (2026-12-14), until the PC runs
+  1.3.90.
 - No live claim has been filed from a Linux server. The Linux paths are written
   and reviewed, not exercised end to end.
 - AI assistance runs through the AI Center page (6 providers, routing,
