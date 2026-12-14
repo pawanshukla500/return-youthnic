@@ -24,7 +24,10 @@ export type FirebaseConfig = {
   bucket: string
 }
 
-let cachedToken: { token: string; expiresAt: number } | null = null
+// One cached token per OAuth scope (Storage for evidence files, Realtime Database for the tracking backup).
+const cachedTokens = new Map<string, { token: string; expiresAt: number }>()
+const STORAGE_SCOPE = "https://www.googleapis.com/auth/devstorage.read_write"
+const DATABASE_SCOPE = "https://www.googleapis.com/auth/firebase.database https://www.googleapis.com/auth/userinfo.email"
 
 // Resolves service account credentials from env, certs directory, or file path.
 export function loadFirebaseConfig(): FirebaseConfig | null {
@@ -97,17 +100,22 @@ export function isFirebaseConfigured(): {
 }
 
 // Generates and exchanges Google Service Account JWT for Google OAuth2 Bearer Access Token
-export async function getGoogleAccessToken(config: FirebaseConfig): Promise<string> {
+export async function getGoogleAccessToken(config: FirebaseConfig, scope = STORAGE_SCOPE): Promise<string> {
+  return (await googleAccessToken(config, scope)).token
+}
+
+async function googleAccessToken(config: FirebaseConfig, scope: string): Promise<{ token: string; expiresAt: number }> {
   const now = Math.floor(Date.now() / 1000)
+  const cachedToken = cachedTokens.get(scope)
   if (cachedToken && cachedToken.expiresAt > now + 300) {
-    return cachedToken.token
+    return cachedToken
   }
 
   const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url")
   const claimSet = Buffer.from(
     JSON.stringify({
       iss: config.clientEmail,
-      scope: "https://www.googleapis.com/auth/devstorage.read_write",
+      scope,
       aud: "https://oauth2.googleapis.com/token",
       exp: now + 3600,
       iat: now,
@@ -136,11 +144,26 @@ export async function getGoogleAccessToken(config: FirebaseConfig): Promise<stri
   }
 
   const data = (await response.json()) as { access_token: string; expires_in: number }
-  cachedToken = {
-    token: data.access_token,
-    expiresAt: now + (data.expires_in || 3600),
-  }
-  return data.access_token
+  const minted = { token: data.access_token, expiresAt: now + (data.expires_in || 3600) }
+  cachedTokens.set(scope, minted)
+  return minted
+}
+
+/** The app's Firebase Realtime Database (project return-scan-app lives in europe-west1); FIREBASE_RTDB_URL overrides. */
+export function firebaseDatabaseUrl(): string {
+  return (process.env.FIREBASE_RTDB_URL?.trim() || "https://return-scan-app-default-rtdb.europe-west1.firebasedatabase.app").replace(/\/+$/, "")
+}
+
+/**
+ * Realtime Database access for the server's own calls (the desktop's claim-tracking backup, server/tracking-backup.ts).
+ * The token is the service account's and bypasses the database rules, so it never leaves the server. Null when the
+ * service account is not configured.
+ */
+export async function firebaseDatabaseAccess(): Promise<{ databaseUrl: string; accessToken: string; expiresAt: string } | null> {
+  const config = loadFirebaseConfig()
+  if (!config) return null
+  const minted = await googleAccessToken(config, DATABASE_SCOPE)
+  return { databaseUrl: firebaseDatabaseUrl(), accessToken: minted.token, expiresAt: new Date(minted.expiresAt * 1000).toISOString() }
 }
 
 // Uploads a file directly to Firebase Storage bucket using GCS REST API v1

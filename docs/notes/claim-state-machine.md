@@ -18,7 +18,7 @@ A saved supplier login never authorizes submit. The engine files only jobs lease
 
 ## Follow-ups
 
-One `claim_automation_follow_ups` row per claim: 48-hour cadence aligned into the 01:00–02:00 IST nightly window, leased with `FOR UPDATE SKIP LOCKED`. Check outcomes: `status_read`, `not_supported`, `login_required`, `not_found`, `error`. Terminal: `approved`/`rejected`/`paid`/`reconciled`/`closed`/`resolved`. Stop rules: 3-error streak, 90-check budget, missing reader, expired sign-in stays active without spending a check. Only Meesho implements `checkClaimStatus()` (DOM reader, live verification pending); other panels stop honest with "not implemented".
+One `claim_automation_follow_ups` row per claim: 48-hour cadence aligned to the start of the nightly run (23:00 IST; window 23:00–07:00, 1.3.92), a blocked or failed check tried at the next run, leased with `FOR UPDATE SKIP LOCKED`. Check outcomes: `status_read`, `not_supported`, `login_required`, `not_found`, `error`. Terminal: `approved`/`rejected`/`paid`/`reconciled`/`closed`/`resolved`. Stop rules: 3-error streak, 90-check budget, missing reader, expired sign-in stays active without spending a check. Only Meesho implements `checkClaimStatus()` (DOM reader, live verification pending); other panels stop honest with "not implemented".
 
 ## Known gaps (see handoff risks)
 

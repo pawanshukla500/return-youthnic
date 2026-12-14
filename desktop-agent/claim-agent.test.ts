@@ -3,9 +3,9 @@
 // a fake server bridge. No database, no network. All values start with SYN.
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { buildPrompt, decideByRules, summarizeHistory, validateModelAnswer, type ClaimContext } from "./src/claim-agent/decide.js"
+import { buildPrompt, decideByRules, draftAlreadyWritten, summarizeHistory, validateModelAnswer, type ClaimContext } from "./src/claim-agent/decide.js"
 import { configuredModels, costUsd, isDeepSeekPeak, priceFor, ProviderHealth, routeModels, type ModelOption, type ProviderId } from "./src/claim-agent/models.js"
-import { chatJson, LlmError } from "./src/claim-agent/llm.js"
+import { chatJson, LlmError, requestBody } from "./src/claim-agent/llm.js"
 import { decideTicket, runAgentCycle, type AgentBridge, type AgentDeps, type DecisionPost, type PendingBatch, type PendingTicket } from "./src/claim-agent/worker.js"
 
 const ctx = (over: Partial<ClaimContext> = {}): ClaimContext => ({
@@ -120,16 +120,43 @@ test("routing: rejection follows DeepSeek first; routine goes cheapest first; ba
   assert.equal(health.isAvailable("zai", offPeak), true)
 })
 
-test("configured models: only providers with a key saved on this PC; Muse Spark contributor needs the explicit opt-in", () => {
+test("configured models: only providers with a key saved on this PC; a Meta key runs Muse Ember 1.1; a contributor model needs the opt-in", () => {
   const keys = (saved: Partial<Record<ProviderId, string>>) => (provider: ProviderId) => saved[provider] ?? null
   assert.deepEqual(configuredModels(keys({}), {}), [])
-  assert.deepEqual(configuredModels(keys({ deepseek: "SYN", meta: "SYN" }), {}).map((m) => m.model), ["deepseek-flash"])
+  assert.deepEqual(configuredModels(keys({ deepseek: "SYN", meta: "SYN" }), {}).map((m) => m.model), ["deepseek-flash", "muse-ember-1.1"])
+  assert.deepEqual(configuredModels(keys({ meta: "SYN" }), {})[0].baseUrl, "https://api.meta.ai/v1")
+  const contributor = { AGENT_META_MODEL: "muse-spark-1.3-contributor" }
+  assert.deepEqual(configuredModels(keys({ zai: "SYN", meta: "SYN" }), contributor).map((m) => m.model), ["glm-5.3-flash"])
   assert.deepEqual(
-    configuredModels(keys({ zai: "SYN", meta: "SYN" }), { AGENT_ALLOW_CONTRIBUTOR_MODELS: "1" }).map((m) => m.model),
+    configuredModels(keys({ zai: "SYN", meta: "SYN" }), { ...contributor, AGENT_ALLOW_CONTRIBUTOR_MODELS: "1" }).map((m) => m.model),
     ["glm-5.3-flash", "muse-spark-1.3-contributor"],
   )
   assert.equal(configuredModels(keys({ deepseek: "SYN-KEY" }), { AGENT_DEEPSEEK_MODEL: "SYN-model" })[0].model, "SYN-model")
   assert.equal(configuredModels(keys({ deepseek: "  " }), {}).length, 0, "a blank saved key is no key")
+})
+
+test("routing: Muse Ember 1.1 is tried first for every task, until it backs off", () => {
+  const models = [option("deepseek", "deepseek-flash"), option("zai", "glm-5.3-flash"), option("meta", "muse-ember-1.1")]
+  const at = new Date("2026-12-07T12:00:00Z")
+  const health = new ProviderHealth()
+  for (const task of ["classify", "reply", "rejection"] as const) {
+    assert.equal(routeModels(task, models, at, health)[0].model, "muse-ember-1.1", task)
+  }
+  assert.deepEqual(routeModels("rejection", models, at, health).map((m) => m.provider), ["meta", "deepseek", "zai"])
+  health.recordFailure("meta", "unavailable", at)
+  assert.equal(routeModels("reply", models, at, health)[2].provider, "meta", "a backed-off Ember goes last")
+})
+
+test("HTTP client: Muse Ember gets low reasoning effort and a completion budget that covers reasoning", () => {
+  const ember = requestBody(option("meta", "muse-ember-1.1"), "sys", "user", 700)
+  assert.equal(ember.reasoning_effort, "low")
+  assert.equal(ember.max_completion_tokens, 2700)
+  assert.equal(ember.max_tokens, undefined)
+  assert.equal(ember.temperature, undefined)
+  assert.deepEqual(ember.response_format, { type: "json_object" })
+  const other = requestBody(option("deepseek", "deepseek-flash"), "sys", "user", 700)
+  assert.equal(other.max_tokens, 700)
+  assert.equal(other.reasoning_effort, undefined)
 })
 
 test("HTTP client: JSON mode, usage with DeepSeek cache hits, errors by category without the key", async () => {
@@ -296,6 +323,46 @@ test("decide pass: starts no new reading once the pass time is used up", async (
   }
   await runAgentCycle({ ...deps(bridge), now: () => new Date(Date.UTC(2026, 11, 7) + clock) })
   assert.equal(bridge.posts.length, 1)
+})
+
+test("decide pass: the same marketplace request keeps its earlier draft, with no second model call", async () => {
+  const asked = "SYN Action Required: please provide the unboxing video"
+  const lastDraft = { statusText: `  ${asked.toUpperCase()} `, action: "reply", draftText: "SYN earlier draft: the video is attached.", at: "2026-12-10T18:00:00.000Z" }
+  assert.deepEqual(draftAlreadyWritten({ statusText: asked, lastDraft }, "reply"), { action: "reply", draftText: lastDraft.draftText, at: lastDraft.at })
+  assert.equal(draftAlreadyWritten({ statusText: asked, lastDraft }, "appeal"), null, "a different action drafts anew")
+  assert.equal(draftAlreadyWritten({ statusText: `${asked} and the invoice`, lastDraft }, "reply"), null, "a new request drafts anew")
+  assert.equal(draftAlreadyWritten({ statusText: asked, lastDraft: null }, "reply"), null)
+
+  chatCalls = 0
+  const bridge = fakeBridge([ticket(31, asked, "under_review", { lastDraft })])
+  await runAgentCycle(deps(bridge))
+  assert.equal(chatCalls, 0)
+  assert.equal(bridge.posts[0].action, "reply")
+  assert.equal(bridge.posts[0].decidedBy, "rules")
+  assert.equal(bridge.posts[0].draftText, lastDraft.draftText)
+  assert.match(bridge.posts[0].rationale, /Same request as the draft of 2026-12-10/)
+  assert.equal(bridge.posts[0].usage.length, 0)
+
+  // A new request on the same ticket gets a fresh draft.
+  const fresh = fakeBridge([ticket(32, `${asked} and the invoice`, "under_review", { lastDraft })])
+  await runAgentCycle(deps(fresh))
+  assert.equal(chatCalls, 1)
+  assert.equal(fresh.posts[0].decidedBy, "model")
+  // An earlier draft that quotes a number the record no longer has (a corrected ticket) is drafted anew.
+  chatCalls = 0
+  const stale = fakeBridge([ticket(33, asked, "under_review", { lastDraft: { ...lastDraft, draftText: "SYN earlier draft for ticket 77778888, video attached." } })])
+  await runAgentCycle(deps(stale))
+  assert.equal(chatCalls, 1)
+  assert.equal(stale.posts[0].decidedBy, "model")
+
+  // Wording only a model could read, answered with a reply before, keeps that reply too.
+  chatCalls = 0
+  const odd = "SYN we need the invoice copy for this order"
+  assert.equal(decideByRules(ctx({ normalizedStatus: "unknown", statusText: odd })).task, "classify")
+  const classify = fakeBridge([ticket(34, odd, "unknown", { lastDraft: { ...lastDraft, statusText: odd } })])
+  await runAgentCycle(deps(classify))
+  assert.equal(chatCalls, 0)
+  assert.deepEqual([classify.posts[0].action, classify.posts[0].decidedBy, classify.posts[0].draftText], ["reply", "rules", lastDraft.draftText])
 })
 
 test("decideTicket: rejected after two appeal drafts goes to a person without a model", async () => {

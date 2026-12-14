@@ -46,6 +46,7 @@ import {
   type FollowUpOutcome,
 } from "./claim-follow-up-service.js"
 import { budgetFromEnv, pendingBatch, spentUsd, storeDecision } from "./claim-agent/store.js"
+import { deleteTrackingEntry, readTrackingBackup, writeTrackingEntry } from "./tracking-backup.js"
 
 function text(value: unknown): string {
   return typeof value === "string" ? value.trim() : ""
@@ -498,6 +499,47 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
       const result = await storeDecision(db, scope, (req.body ?? {}) as Record<string, unknown>)
       if (result.saved) publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId })
       res.json({ ok: true, saved: result.saved })
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  // Claim-tracking backup (server/tracking-backup.ts). The desktop keeps the state of the tickets it tracks on the PC;
+  // the server writes its copy to the app's Firebase Realtime Database with its own service account, at paths it works
+  // out from its own follow-up rows inside the agent's account scope. No Firebase token reaches the PC.
+  const backupScope = async (req: Parameters<RequestHandler>[0]) => {
+    const credentials = agentCredentials(req)
+    const db = getPool()
+    const agent = await authenticateAutomationAgent(db, credentials.uuid, credentials.apiKey)
+    if (!(await isActiveFilingAgent(db, agent.id))) throw new ServiceError(409, "Only the active desktop backs up ticket tracking.")
+    return scopeForAutomationAgent(db, credentials.uuid)
+  }
+
+  app.get("/api/automation/tracking-backup", async (req, res, next) => {
+    try {
+      res.json(await readTrackingBackup(getPool(), await backupScope(req)))
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.put("/api/automation/tracking-backup/:followUpId", async (req, res, next) => {
+    try {
+      const followUpId = positiveId(req.params.followUpId)
+      if (!followUpId) throw new ServiceError(404, "Follow-up not found.")
+      const written = await writeTrackingEntry(getPool(), await backupScope(req), followUpId, req.body)
+      res.json({ ok: true, written })
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.delete("/api/automation/tracking-backup/:followUpId", async (req, res, next) => {
+    try {
+      const followUpId = positiveId(req.params.followUpId)
+      if (!followUpId) throw new ServiceError(404, "Follow-up not found.")
+      await deleteTrackingEntry(getPool(), await backupScope(req), followUpId)
+      res.json({ ok: true })
     } catch (error) {
       sendError(res, error, next)
     }

@@ -1,6 +1,6 @@
 // Checks for the engine-side nightly gate: by default follow-up cycles lease
 // whenever a ticket is due; FOLLOWUP_NIGHTLY_ONLY=1 opts back into leasing
-// only inside the 01:00-02:00 Asia/Kolkata window.
+// only inside the 23:00-07:00 Asia/Kolkata window.
 
 import test from "node:test"
 import assert from "node:assert/strict"
@@ -11,7 +11,7 @@ import {
   shouldSkipFollowUpCycle,
 } from "./src/follow-up-window.ts"
 
-const INSIDE_WINDOW = new Date("2026-01-31T20:00:00.000Z") // 01:30 IST
+const INSIDE_WINDOW = new Date("2026-01-31T20:00:00.000Z") // 01:30 IST, past midnight in the 23:00 run
 const OUTSIDE_WINDOW = new Date("2026-02-02T12:00:00.000Z") // 17:30 IST
 
 test("check-whenever-due is the default and explicit values parse", () => {
@@ -36,8 +36,8 @@ test("window status exposes the next window for the dashboard", () => {
   const status = nightlyWindowStatus(OUTSIDE_WINDOW, {} as NodeJS.ProcessEnv)
   assert.equal(status.nightlyOnly, false)
   assert.equal(status.inWindow, false)
-  assert.equal(status.nextWindowStartIso, "2026-02-02T19:30:00.000Z")
-  assert.equal(status.msUntilWindow, 7.5 * 60 * 60 * 1000)
+  assert.equal(status.nextWindowStartIso, "2026-02-02T17:30:00.000Z") // 23:00 IST
+  assert.equal(status.msUntilWindow, 5.5 * 60 * 60 * 1000)
   const inside = nightlyWindowStatus(INSIDE_WINDOW, {} as NodeJS.ProcessEnv)
   assert.equal(inside.inWindow, true)
   assert.equal(inside.msUntilWindow, 0)

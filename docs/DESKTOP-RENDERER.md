@@ -280,7 +280,7 @@ Fullscreen button (§15).
 - **Follow-ups** — the ticket follow-ups table (marketplace ticket ID, last
   check, next due, outcome), never guessing a status a panel cannot read.
   Checks run whenever a ticket is due by default (`FOLLOWUP_NIGHTLY_ONLY=1`
-  opts back into the 01:00–02:00 Asia/Kolkata window); `follow-ups-notify.ts`
+  opts back into the 23:00–07:00 Asia/Kolkata window, 1.3.92); `follow-ups-notify.ts`
   diffs minute polls into OS notifications for tracking
   started/approved/rejected/needs-response.
 - **AI Center** — the six-provider configuration, routing, approved memory,

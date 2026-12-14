@@ -31,6 +31,8 @@ export type ClaimContext = {
   normalizedStatus: string
   history: HistoryEntry[]
   priorAppeals: number
+  /** The newest reply or appeal drafted for an earlier reading of this ticket (servers before 1.3.92 omit it). */
+  lastDraft?: { statusText: string; action: string; draftText: string; at: string } | null
 }
 
 export type Procedure = { id: number; title: string; steps: string[] }
@@ -43,6 +45,11 @@ export const MAX_APPEAL_DRAFTS = 2
 // "Awaiting Seller Response" is Amazon SAFE-T asking the seller for something (it closes the claim if nobody answers).
 const ASKS_FOR_SOMETHING =
   /awaiting\s+(?:seller|your)\s+response|action\s+required|proof\s+required|please\s+(provide|share|upload|send|attach)|(upload|share|provide|send|attach)\s+(the\s+|a\s+|an\s+)?(unboxing\s+)?(video|image|photo|picture|invoice|proof|evidence|details)|additional\s+(information|details|evidence)/i
+
+/** True when the ticket text asks the seller for something (a reply, evidence, details). */
+export function asksForSomething(text: string): boolean {
+  return ASKS_FOR_SOMETHING.test(text)
+}
 
 export function decideByRules(ctx: Pick<ClaimContext, "normalizedStatus" | "statusText" | "priorAppeals">): RuleDecision {
   const status = ctx.normalizedStatus
@@ -62,6 +69,17 @@ export function decideByRules(ctx: Pick<ClaimContext, "normalizedStatus" | "stat
     return { action: "wait", task: null, rationale: `The ticket is ${status.replace("_", " ")}. Waiting for the next check.` }
   }
   return { action: "operator", task: "classify", rationale: "The ticket wording matches no known state." }
+}
+
+/**
+ * The marketplace repeats the same request on every check until someone answers it. A reply or appeal already drafted
+ * for the same wording is reused, so a request gets one draft and one model call, not one per nightly check.
+ */
+export function draftAlreadyWritten(ctx: Pick<ClaimContext, "statusText" | "lastDraft">, action: AgentAction): { action: AgentAction; draftText: string; at: string } | null {
+  const same = (text: string) => text.replace(/\s+/g, " ").trim().toLowerCase()
+  const last = ctx.lastDraft
+  if (!last || last.action !== action || !last.draftText.trim() || !ctx.statusText.trim()) return null
+  return same(last.statusText) === same(ctx.statusText) ? { action, draftText: last.draftText, at: last.at } : null
 }
 
 /** Which actions a model may choose for each task. Closing and appealing a non-rejected ticket stay with rules. */

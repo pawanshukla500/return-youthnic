@@ -43,6 +43,16 @@ import {
 } from "./ai-assistant.js"
 import { PROVIDER_CATALOG } from "./ai-providers.js"
 
+
+/**
+ * The model to call on a provider: the one chosen in AI Center, else the route's model when the route names this
+ * provider, else the catalog default. A Muse Spark choice falls back too: Meta retires those models on 16 Dec 2026.
+ */
+export function providerModel(chosen: string, routePrimary: { provider: string; model: string }, entry: { id: string; defaultModel: string }): string {
+  const picked = String(chosen || "").trim()
+  if (picked && !/^muse-spark/i.test(picked)) return picked
+  return (routePrimary.provider === entry.id ? routePrimary.model : "") || entry.defaultModel
+}
 export type RoutedAssistInput = {
   dir: string
   task: AiTaskKind
@@ -109,7 +119,7 @@ export async function runRoutedAssist(input: RoutedAssistInput): Promise<RoutedA
       const prefs = readProviderPrefs(input.dir, entry.id)
       return {
         provider: entry.id,
-        model: prefs.defaultModel || route.primary.model || entry.defaultModel,
+        model: providerModel(prefs.defaultModel, route.primary, entry),
         hasKey: hasProviderKey(input.dir, entry.id),
         lastErrorCategory: prefs.lastErrorCategory,
       }
@@ -287,7 +297,7 @@ export async function proposeSelectorFallback(input: {
       const prefs = readProviderPrefs(input.dir, entry.id)
       return {
         provider: entry.id,
-        model: prefs.defaultModel || route.primary.model || entry.defaultModel,
+        model: providerModel(prefs.defaultModel, route.primary, entry),
         hasKey: hasProviderKey(input.dir, entry.id),
         lastErrorCategory: prefs.lastErrorCategory,
       }
@@ -458,7 +468,7 @@ export async function proposeTicketStatus(input: {
       const prefs = readProviderPrefs(input.dir, entry.id)
       return {
         provider: entry.id,
-        model: prefs.defaultModel || route.primary.model || entry.defaultModel,
+        model: providerModel(prefs.defaultModel, route.primary, entry),
         hasKey: hasProviderKey(input.dir, entry.id),
         lastErrorCategory: prefs.lastErrorCategory,
       }
