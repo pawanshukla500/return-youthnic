@@ -126,6 +126,32 @@ test("a server-raised flag deduped on its title is not hidden by another open ta
   assert.equal(again.queries.filter((q) => /^INSERT INTO operator_tasks/.test(q.sql)).length, 0)
 })
 
+test("a desktop stop with a new title retitles the claim's open task instead of hiding behind the old title", async () => {
+  const open = taskRow({ id: 12, kind: "operator_action", title: "SYN-Flipkart: manual filing needed for claim #42" })
+  const handler = (sql: string, params: unknown[]) => {
+    if (/^UPDATE operator_tasks SET title/.test(sql)) return [taskRow({ id: 12, kind: "operator_action", title: params[1], note: params[2] })]
+    return /FROM operator_tasks\s+WHERE status = 'open'/.test(sql) ? [open] : claimLookup(true)(sql)
+  }
+  const filed = "SYN-Flipkart: claim #42 is filed; record its Incident ID (do not file again)"
+  const db = fakeDb(handler)
+  const task = await createTask(db.pool, oneAccount, { claimId: 42, kind: "operator_action", title: filed, note: "SYN-filed", source: "worker" })
+  assert.equal(task.id, 12, "still one open task for the claim")
+  assert.equal(task.title, filed)
+  const update = db.queries.find((q) => /^UPDATE operator_tasks SET title/.test(q.sql))
+  assert.deepEqual(update?.params.slice(0, 3), [12, filed, "SYN-filed"])
+  assert.match(String(update?.params[3]), /SYN-filed/)
+  assert.equal(db.queries.filter((q) => /^INSERT INTO operator_tasks/.test(q.sql)).length, 0)
+  // The same title again, or a task with no claim, is reused as it is.
+  for (const input of [{ claimId: 42, title: open.title as string }, { claimId: 0, marketplace: "Meesho", title: filed }]) {
+    const same = fakeDb(handler)
+    const reused = await createTask(same.pool, oneAccount, { ...input, kind: "operator_action", source: "worker" })
+    assert.equal(reused.id, 12, "the open task itself is returned")
+    assert.equal(reused.title, open.title, "with its title unchanged")
+    assert.equal(same.queries.filter((q) => /^UPDATE operator_tasks/.test(q.sql)).length, 0)
+    assert.equal(same.queries.filter((q) => /^INSERT INTO operator_tasks/.test(q.sql)).length, 0, "and no second task is inserted")
+  }
+})
+
 test("creation refuses claims outside the scope", async () => {
   const db = fakeDb(claimLookup(false))
   await assert.rejects(

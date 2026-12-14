@@ -143,8 +143,21 @@ export async function createTask(
      ORDER BY id LIMIT 1`,
     match,
   )
-  if (existing.rows[0]) return rowOf(existing.rows[0])
   const note = String(input.note || "").trim().slice(0, 2000)
+  const found = existing.rows[0]
+  if (found) {
+    // A desktop stop that changes what the person must do ("claim is filed; do not file again") retitles the claim's task.
+    if (input.source === "worker" && claimId && !input.dedupeOnTitle && String(found.title) !== title) {
+      const entry = JSON.stringify([{ at: new Date().toISOString(), by: "worker", note: note || title }])
+      const updated = await db.query(
+        `UPDATE operator_tasks SET title = $2, note = $3, history = COALESCE(history, '[]'::jsonb) || $4::jsonb, updated_at = now()
+         WHERE id = $1 AND status = 'open' RETURNING ${TASK_COLUMNS}`,
+        [found.id, title, note, entry],
+      )
+      if (updated.rows[0]) return rowOf(updated.rows[0])
+    }
+    return rowOf(found)
+  }
   const owner = String(input.owner || "").trim().slice(0, 120)
   const source = input.source === "operator" ? "operator" : "worker"
   const history = JSON.stringify([{ at: new Date().toISOString(), by: source, note: note || title }])

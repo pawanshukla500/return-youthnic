@@ -176,6 +176,21 @@ test("db: Myntra VB, Myntra EJ, Ajio and Flipkart each resolve to one template w
         "Flipkart evidence minimum is 4, shipping label single",
       )
     }
+    if (name === "Myntra VB" || name === "Myntra EJ") {
+      const mins = await pool.query(
+        `SELECT field_key, min_count FROM claim_template_fields WHERE template_id = $1 AND is_active = true ORDER BY sort_order`,
+        [resolved!],
+      )
+      assert.deepEqual(
+        mins.rows.map((r) => [String(r.field_key), Number(r.min_count)]),
+        [
+          ["shipping_label", 1],
+          ["product_outer_packing", 4],
+          ["damaged_product_outer_packaging_video", 1],
+        ],
+        `${name}: Myntra's SPF form needs a label plus at least 4 product photos`,
+      )
+    }
 
     // The older template is switched off, audited once, and kept with its fields.
     const old = await templateId(pool, mkt, "Default claim template")
@@ -386,7 +401,7 @@ test("db: all 6 Claim Image Store marketplaces accept claim creation and complet
           : name === "Myntra VB" || name === "Myntra EJ"
             ? [
                 { key: "shipping_label", mime: "image/jpeg", ext: ".jpg", hash: `syn-myn-label-${run}-${label}` },
-                { key: "product_outer_packing", mime: "image/jpeg", ext: ".jpg", hash: `syn-myn-pack-${run}-${label}` },
+                ...[1, 2, 3, 4].map((n) => ({ key: "product_outer_packing", mime: "image/jpeg", ext: ".jpg", hash: `syn-myn-pack${n}-${run}-${label}` })),
                 { key: "damaged_product_outer_packaging_video", mime: "video/mp4", ext: ".mp4", hash: `syn-myn-vid-${run}-${label}` },
               ]
           : [
@@ -417,7 +432,7 @@ test("db: all 6 Claim Image Store marketplaces accept claim creation and complet
     const detail = await getClaim(pool, scope, claim.id)
     assert.equal(detail.evidenceComplete, true, `${name} evidence complete after required uploads`)
     assert.equal(detail.status, "ready_for_claim", `${name} transitions automatically to ready_for_claim`)
-    assert.equal(detail.mediaCount, name === "Flipkart" ? 5 : 3, `${name} stored all required media records`)
+    assert.equal(detail.mediaCount, name === "Flipkart" ? 5 : name.startsWith("Myntra") ? 6 : 3, `${name} stored all required media records`)
   }
 })
 
@@ -537,4 +552,39 @@ test("db: updating an existing claim issue from wrong_return to missing_items up
     updateExistingClaimForSubmission(pool, admin, scope, initial.id, { marketplaceIssueCode: "damaged_return" }),
     (err: unknown) => err instanceof ServiceError && err.status === 409,
   )
+})
+
+test("db: an existing Myntra minimum of 1 is raised to 4 once, audited; an Admin's own minimum is kept", { skip: skip || false }, async () => {
+  const fieldId = async (name: string) => {
+    const mkt = await marketplaceId(name)
+    const t = await templateId(pool, mkt, "Standard Claim Template")
+    return Number((await pool.query(`SELECT id FROM claim_template_fields WHERE template_id = $1 AND field_key = 'product_outer_packing'`, [t])).rows[0].id)
+  }
+  const audits = async (id: number, action?: string) =>
+    Number((await pool.query(
+      `SELECT count(*)::int AS n FROM register_audit_log WHERE entity_type = 'claim_template_field' AND entity_id = $1${action ? " AND action = $2" : ""}`,
+      action ? [String(id), action] : [String(id)],
+    )).rows[0].n)
+  const minOf = async (id: number) => Number((await pool.query(`SELECT min_count FROM claim_template_fields WHERE id = $1`, [id])).rows[0].min_count)
+  const vb = await fieldId("Myntra VB")
+  const ej = await fieldId("Myntra EJ")
+  // A database seeded before the change: VB still at 1 with no audit row; EJ at 2, set by an Admin (audited).
+  await pool.query(`DELETE FROM register_audit_log WHERE entity_type = 'claim_template_field' AND entity_id = ANY($1::text[])`, [[String(vb), String(ej)]])
+  await pool.query(`UPDATE claim_template_fields SET min_count = 1 WHERE id = $1`, [vb])
+  await pool.query(`UPDATE claim_template_fields SET min_count = 2 WHERE id = $1`, [ej])
+  await pool.query(
+    `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details) VALUES (NULL, 'claim_template_field.updated', 'claim_template_field', $1, '{"by":"SYN-admin"}'::jsonb)`,
+    [String(ej)],
+  )
+  try {
+    await applySchema(pool)
+    assert.equal(await minOf(vb), 4, "the seeded VB minimum is raised")
+    assert.equal(await audits(vb, "claim_template_field.myntra_spf_min"), 1, "and audited once")
+    assert.equal(await minOf(ej), 2, "an Admin's own minimum is kept")
+    assert.equal(await audits(ej, "claim_template_field.myntra_spf_min"), 0)
+    await applySchema(pool)
+    assert.equal(await audits(vb, "claim_template_field.myntra_spf_min"), 1, "re-applying changes nothing")
+  } finally {
+    await pool.query(`UPDATE claim_template_fields SET min_count = 4 WHERE id = ANY($1::int[])`, [[vb, ej]])
+  }
 })
