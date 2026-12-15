@@ -221,6 +221,19 @@ test("a request that could not be built is not a retryable network error; a brok
   })
 })
 
+test("a Gemini key with a broken character is a request that could not be built, not retried and not sent", async () => {
+  let calls = 0
+  const fetchFn = (async () => { calls += 1; return new Response("{}", { status: 200 }) }) as unknown as typeof fetch
+  await assert.rejects(generateWithRetries({ provider: "google", apiKey: "SYN-KEY\ud800", model: "gemini-2.0-flash", prompt: "SYN-Hi", fetchFn }, 3), (err: unknown) => {
+    assert.ok(err instanceof ProviderError)
+    assert.equal(err.category, "bad_request")
+    assert.equal(err.retryable, false)
+    assert.doesNotMatch(String(err.message), /SYN-KEY/)
+    return true
+  })
+  assert.equal(calls, 0)
+})
+
 test("a Gemini address quoted in a network error never shows the key", async () => {
   // A network error that quotes the address (key in ?key=, URL-encoded) has the key cut out.
   const fetchFn = (async (url: string) => { throw new Error(`request to ${url} failed`) }) as unknown as typeof fetch

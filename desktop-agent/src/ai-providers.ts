@@ -324,7 +324,9 @@ function redactKey(message: string, apiKey: string): string {
  */
 function requestNotBuilt(provider: ProviderId, err: unknown): ProviderError | null {
   const cause = (err as { cause?: { code?: unknown } } | null)?.cause
-  if (!(err instanceof TypeError) || (cause && cause.code !== "ERR_INVALID_URL")) return null
+  // A URIError comes from URL-encoding a key with a broken character (Gemini puts the key in the address).
+  const unbuilt = err instanceof URIError || (err instanceof TypeError && (!cause || cause.code === "ERR_INVALID_URL"))
+  if (!unbuilt) return null
   return new ProviderError(provider, "bad_request", "The request could not be built (check the saved key and the provider address).", { retryable: false })
 }
 
@@ -446,9 +448,10 @@ async function callGemini(req: GenerateRequest, baseUrl: string): Promise<Genera
   const contents: unknown[] = []
   if (req.system) contents.push({ role: "user", parts: [{ text: `System: ${req.system.slice(0, 2000)}` }] })
   contents.push({ role: "user", parts: [{ text: req.prompt.slice(0, 12000) }] })
-  const url = `${baseUrl.replace(/\/+$/, "")}/models/${encodeURIComponent(req.model)}:generateContent?key=${encodeURIComponent(req.apiKey)}`
   const { signal, cancel } = withTimeout(req.signal, timeoutMs)
   try {
+    // Built inside the try: encoding a key with a broken character throws, and that must become a provider error.
+    const url = `${baseUrl.replace(/\/+$/, "")}/models/${encodeURIComponent(req.model)}:generateContent?key=${encodeURIComponent(req.apiKey)}`
     const res = await fetchFn(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ contents }), signal })
     const text = await res.text()
     let json: any = null
