@@ -214,6 +214,7 @@ test("a hand-off to a person opens one task for the claim; other decisions open 
   await pool.query(`UPDATE claim_agent_decisions SET retry_at = now() - interval '1 second' WHERE follow_up_id = $1`, [followUpId])
   await storeDecision(pool, ALL, post(followUpId, 1, { action: "operator", task: "classify", retry: true, rationale: "SYN still no draft" }))
   assert.equal((await openTasks()).length, 1)
+  assert.equal((await openTasks())[0].note, "SYN still no draft", "the latest reason replaces the earlier one")
   const kept = await pool.query(`SELECT title, status FROM operator_tasks WHERE id = $1`, [Number(other.rows[0].id)])
   assert.deepEqual(kept.rows[0], { title: "SYN-Meesho: claim is filed; record its ticket", status: "open" }, "the other task is not renamed")
   // A wait or a close opens nothing.
