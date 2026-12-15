@@ -161,9 +161,10 @@ test("without memory the worker uses AI only when enabled", () => {
     decideFollowUpAssist({ outcome: "login_required", statusChanged: false, memoryHit: null, aiEnabled: false }),
     { action: "human-review", reason: "no approved procedure and AI assistance is off" },
   )
-  assert.equal(
-    decideFollowUpAssist({ outcome: "status_read", statusChanged: true, memoryHit: null, aiEnabled: false }).action,
-    "human-review",
+  // A changed ticket reading is the claim agent's to decide: no "needs review" task for it.
+  assert.deepEqual(
+    decideFollowUpAssist({ outcome: "status_read", statusChanged: true, memoryHit: null, aiEnabled: false }),
+    { action: "no-action", reason: "the claim agent decides ticket readings" },
   )
 })
 

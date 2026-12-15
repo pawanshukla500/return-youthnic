@@ -62,14 +62,20 @@ to 5 pending readings and decides each:
    could read that was answered with a reply before keeps that reply too.
 5. **Post.** One decision per reading goes back through the bridge. If no model could be asked (no key saved, budget
    reached, every provider failing) the reading goes to a person with the reason and the server hands it out again
-   an hour later.
+   an hour later. The reason names the failure (1.3.93): "no answer within 90 s", or "connection failed" with the
+   connection's error code (a DNS, TLS or refused-connection problem on the PC).
 
 The pass opens no browser. It never runs alongside a filing cycle or a ticket check, and neither of those starts
 while it runs (`shouldRunDecideCycle` and `shouldRunPollCycle` in `desktop-agent/src/poll-guard.ts`). A pass starts
-no new reading after 2 minutes, every server call times out after 20 seconds and every model call after 45, and a
+no new reading after 2 minutes, every server call times out after 20 seconds and every model call after 45 (90 for Muse Ember, which reasons first; 1.3.93), and a
 6-minute watchdog resets a pass that still hangs. Like the filing and follow-up chains, it stops when the worker is
 paused. Each decision is logged as a `[claim-agent]` line in the desktop log. Only the active desktop (one PC at a time,
 see [API.md](API.md)) gets readings: any other desktop receives an empty `tickets` list.
+
+A hand-off to a person (`operator`: wording no rule or model could read, no model answer, a request the record cannot
+answer, or a rejection after two appeal drafts) also opens one operator task for the claim, "<marketplace>: ticket for
+claim #N needs a person", with the reason (1.3.93); a later hand-off for the same claim reuses it. Close, wait, reply
+and appeal decisions open no task.
 
 A person reviews every draft. In the web console, **Claims → View details → Ticket tracking** shows the latest
 agent suggestion, the reason, anything to add, and a **Copy draft** button to paste into the marketplace ticket.

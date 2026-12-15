@@ -130,7 +130,7 @@ async function askModels(
         provider: option.provider, model: option.model, task, ok: false, errorCategory: category,
         inputTokens: 0, outputTokens: 0, cachedTokens: 0, latencyMs: 0, estimatedUsd: 0, pricingProvenance: "",
       })
-      reasons.push(`${option.provider}: ${category}`)
+      reasons.push(error instanceof LlmError ? error.message : `${option.provider}: ${category}`)
     }
   }
   return { ok: false, reason: reasons.join("; ") }

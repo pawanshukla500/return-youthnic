@@ -146,13 +146,16 @@ export async function createTask(
   const note = String(input.note || "").trim().slice(0, 2000)
   const found = existing.rows[0]
   if (found) {
-    // A desktop stop that changes what the person must do ("claim is filed; do not file again") retitles the claim's task.
-    if (input.source === "worker" && claimId && !input.dedupeOnTitle && String(found.title) !== title) {
+    // A desktop stop that changes what the person must do ("claim is filed; do not file again") retitles the claim's
+    // task, and a newer reason replaces the note, so the person reads the latest one.
+    const retitle = !input.dedupeOnTitle && String(found.title) !== title
+    const renote = note !== "" && String(found.note ?? "") !== note
+    if (input.source === "worker" && claimId && (retitle || renote)) {
       const entry = JSON.stringify([{ at: new Date().toISOString(), by: "worker", note: note || title }])
       const updated = await db.query(
         `UPDATE operator_tasks SET title = $2, note = $3, history = COALESCE(history, '[]'::jsonb) || $4::jsonb, updated_at = now()
          WHERE id = $1 AND status = 'open' RETURNING ${TASK_COLUMNS}`,
-        [found.id, title, note, entry],
+        [found.id, retitle ? title : String(found.title), note || String(found.note ?? ""), entry],
       )
       if (updated.rows[0]) return rowOf(updated.rows[0])
     }

@@ -9,7 +9,7 @@ export type LlmUsage = { inputTokens: number; cachedTokens: number; outputTokens
 export type LlmResult = { text: string; usage: LlmUsage; latencyMs: number }
 
 export class LlmError extends Error {
-  constructor(readonly category: "rate_limited" | "unavailable" | "auth" | "bad_request" | "network", message: string) {
+  constructor(readonly category: "rate_limited" | "unavailable" | "auth" | "bad_request" | "network" | "timeout", message: string) {
     super(message)
   }
 }
@@ -28,11 +28,13 @@ export function requestBody(option: Pick<ModelOption, "provider" | "model">, sys
     ],
     response_format: { type: "json_object" },
   }
-  if (option.provider === "meta" && /^muse-ember/i.test(option.model)) {
+  if (isEmber(option)) {
     return { ...base, reasoning_effort: "low", max_completion_tokens: maxTokens + 2000 }
   }
   return { ...base, max_tokens: maxTokens, temperature: 0.2 }
 }
+
+const isEmber = (option: Pick<ModelOption, "provider" | "model">) => option.provider === "meta" && /^muse-ember/i.test(option.model)
 
 export async function chatJson(
   option: ModelOption,
@@ -42,22 +44,36 @@ export async function chatJson(
 ): Promise<LlmResult> {
   const fetchFn = opts.fetchFn ?? fetch
   const started = Date.now()
+  // Muse Ember reasons before it answers, so it gets longer than the others.
+  const timeoutMs = opts.timeoutMs ?? (isEmber(option) ? 90_000 : 45_000)
+  const timedOut = () => new LlmError("timeout", `${option.provider}: no answer within ${Math.round(timeoutMs / 1000)} s`)
+  const isTimeout = (error: unknown) => ["TimeoutError", "AbortError"].includes(String((error as { name?: unknown } | null)?.name))
   let res: Response
   try {
     res = await fetchFn(`${option.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${option.apiKey}`, "content-type": "application/json" },
       body: JSON.stringify(requestBody(option, system, user, opts.maxTokens ?? 700)),
-      signal: AbortSignal.timeout(opts.timeoutMs ?? 45_000),
+      signal: AbortSignal.timeout(timeoutMs),
     })
-  } catch {
-    throw new LlmError("network", `${option.provider}: request failed or timed out`)
+  } catch (error) {
+    // Which failure it was, so a person can act on it: no answer in time, or the connection itself (DNS, TLS, refused).
+    if (isTimeout(error)) throw timedOut()
+    const code = String((error as { cause?: { code?: unknown } } | null)?.cause?.code ?? "").slice(0, 60)
+    throw new LlmError("network", `${option.provider}: connection failed${code ? ` (${code})` : ""}`)
   }
   if (!res.ok) {
     const category = res.status === 429 ? "rate_limited" : res.status >= 500 ? "unavailable" : res.status === 401 || res.status === 403 ? "auth" : "bad_request"
     throw new LlmError(category, `${option.provider}: HTTP ${res.status}`)
   }
-  const data = (await res.json().catch(() => null)) as any
+  // The time limit also covers the body: a provider can send its headers at once and the answer much later.
+  const data = (await res.json().catch((error) => {
+    if (isTimeout(error)) throw timedOut()
+    // A body that is not JSON is an empty answer; anything else broke the connection mid-answer.
+    if (error instanceof SyntaxError) return null
+    const code = String((error as { cause?: { code?: unknown } } | null)?.cause?.code ?? "").slice(0, 60)
+    throw new LlmError("network", `${option.provider}: connection failed${code ? ` (${code})` : ""}`)
+  })) as any
   const text = data?.choices?.[0]?.message?.content
   if (typeof text !== "string" || !text.trim()) throw new LlmError("bad_request", `${option.provider}: empty response`)
   const usage = data?.usage ?? {}

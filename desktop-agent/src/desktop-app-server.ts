@@ -952,7 +952,7 @@ async function runFollowUpAssist(input: {
     }
     logger.info(`Follow-up #${input.followUpId}: needs operator review (${input.outcome}).`)
     saveLocalMemory(dir, recordLocalEvent(memory, { at: stamp, claimId: input.claimId, marketplace: input.marketplace, step, outcome: "human_review", note: input.outcome.slice(0, 200) }))
-    const kind: OperatorTaskKind = input.outcome === "login_required" ? "expired_session" : input.outcome === "status_read" ? "operator_action" : "tracking_failure"
+    const kind: OperatorTaskKind = input.outcome === "login_required" ? "expired_session" : "tracking_failure"
     const taskId = await input.fileTask(kind, `${input.marketplace}: ${input.outcome} needs review`, input.note.slice(0, 500))
     lastFollowUpResult = taskId ? `${input.marketplace}: needs operator review (task #${taskId})` : `${input.marketplace}: needs operator review`
   } catch (err) {
@@ -1122,7 +1122,8 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
         let note = result.note
         // AI only when unsure: an unclear Meesho reading of a page the bot did read gets one model call, dormant until
         // an AI provider key is stored. Its verdict counts only when its quote is on the page and the Meesho ticket
-        // rules read the quote the same way; otherwise the check carries on to the operator task as before.
+        // rules read the quote the same way; otherwise the reading is reported as it is and the claim agent decides it
+        // (a hand-off to a person becomes an operator task, server/claim-agent/store.ts).
         if (needsTicketStatusAi(result, followUp.marketplace)) {
           const answer = await proposeTicketStatus({
             dir: agentDataDir(),

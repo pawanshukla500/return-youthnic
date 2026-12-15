@@ -253,6 +253,9 @@ export function decideFollowUpAssist(input: FollowUpAssistInput): FollowUpAssist
   if (input.outcome === "status_read" && !input.statusChanged) {
     return { action: "no-action", reason: "ticket state unchanged since the previous check" }
   }
+  // The claim agent decides every ticket reading (close, wait, reply, appeal or hand to a person), so a changed
+  // reading needs no second pass here: before 1.3.93 each one filed a "status_read needs review" task.
+  if (input.outcome === "status_read") return { action: "no-action", reason: "the claim agent decides ticket readings" }
   if (input.outcome === "not_supported") {
     return { action: "no-action", reason: "marketplace has no status reader" }
   }

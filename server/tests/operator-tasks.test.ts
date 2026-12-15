@@ -141,6 +141,12 @@ test("a desktop stop with a new title retitles the claim's open task instead of 
   assert.deepEqual(update?.params.slice(0, 3), [12, filed, "SYN-filed"])
   assert.match(String(update?.params[3]), /SYN-filed/)
   assert.equal(db.queries.filter((q) => /^INSERT INTO operator_tasks/.test(q.sql)).length, 0)
+  // A flag matched on its title keeps its title but takes the newer reason.
+  const flagged = fakeDb(handler)
+  const renoted = await createTask(flagged.pool, oneAccount, { claimId: 42, kind: "operator_action", title: open.title as string, note: "SYN-newer reason", source: "worker", dedupeOnTitle: true })
+  assert.equal(renoted.id, 12)
+  const renote = flagged.queries.find((q) => /^UPDATE operator_tasks SET title/.test(q.sql))
+  assert.deepEqual(renote?.params.slice(0, 3), [12, open.title, "SYN-newer reason"])
   // The same title again, or a task with no claim, is reused as it is.
   for (const input of [{ claimId: 42, title: open.title as string }, { claimId: 0, marketplace: "Meesho", title: filed }]) {
     const same = fakeDb(handler)
