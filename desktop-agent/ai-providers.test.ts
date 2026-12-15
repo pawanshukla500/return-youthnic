@@ -180,6 +180,32 @@ test("Muse Ember gets low reasoning effort and a completion budget covering reas
   assert.equal(sentBody.max_tokens, undefined)
 })
 
+test("a fetch error that quotes the refused header never shows the key", async () => {
+  const fetchFn = (async () => { throw new TypeError('Headers.append: "Bearer SYN-SECRET-KEY\nx" is an invalid header value.') }) as unknown as typeof fetch
+  await assert.rejects(
+    generateWithRetries({ provider: "meta", apiKey: "SYN-SECRET-KEY", model: "muse-ember-1.1", prompt: "SYN-Hi", fetchFn }, 1),
+    (err: unknown) => {
+      const message = String((err as Error).message)
+      assert.doesNotMatch(message, /SYN-SECRET-KEY/)
+      assert.match(message, /\[key\]/)
+      return true
+    },
+  )
+})
+
+test("a Gemini address that fails to parse never shows the key in the error", async () => {
+  const fetchFn = (async (url: string) => { throw new TypeError(`Failed to parse URL from ${url}`) }) as unknown as typeof fetch
+  await assert.rejects(
+    generateWithRetries({ provider: "google", apiKey: "SYN-GOOGLE/KEY+1", model: "gemini-2.0-flash", prompt: "SYN-Hi", fetchFn }, 1),
+    (err: unknown) => {
+      const message = String((err as Error).message)
+      assert.doesNotMatch(message, /SYN-GOOGLE/)
+      assert.match(message, /key=\[key\]/)
+      return true
+    },
+  )
+})
+
 test("timeout and cancellation surface as timeout/cancelled, not generic errors", async () => {
   const hanging = ((_url: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
     // A pre-aborted signal never fires "abort" again — reject like real fetch does.

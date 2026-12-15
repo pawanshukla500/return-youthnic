@@ -4874,3 +4874,11 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Reviewed:** a two-lens workflow with two skeptics per finding confirmed 3 (a body-read timeout still labelled "empty response"; hand-offs to a person reaching nobody once the reading tasks stopped; a stale comment), all fixed.
 - **Ran:** typecheck exit 0; full suite in the PR; each new rule's test fails with its code taken out.
 - **The next agent must not:** report a model failure without its cause again, or let a ticket reading file an operator task the claim agent already covers.
+
+### 2026-12-15, Claude Code (Opus 5.5), provider keys cleaned of invisible characters (`desktop-app` 1.3.94)
+
+- **Found live on 1.3.93 (07:29 UTC):** every Muse Ember call failed at once as "meta: connection failed" with no network error code (Flipkart claims 687-691 opened "needs a person" tasks with that reason). Reproduced with Node 22 locally: a key holding a zero-width space or a line break makes `fetch` throw a TypeError with no cause code before anything is sent, and for a line break the message quotes the whole Authorization header. Meta's API itself answers normally (401 without a key).
+- **Changed:** `cleanApiKey` in `desktop-agent/src/ai-provider-store.ts` drops whitespace and invisible characters on save and on every read (a key saved by an older build is cleaned too); the claim agent's `chatJson` reports a key with any non-printable-ASCII character as "paste it again in AI Center > Providers" before calling, and a TypeError with no network code as "the request could not be built"; AI Center's network error text has the key (and any `Bearer …`) cut out.
+- **Reviewed:** a two-lens workflow (key handling, secret safety) with two skeptics per finding: confirmed that the cleaning missed text-direction marks (now every Unicode format character, `\p{Cf}`); also took two split findings: a wire failure with a cause but no code is a connection failure, not a request that could not be built, and the Gemini path (key in `?key=`) now redacts the raw and encoded key in its error text.
+- **Ran:** typecheck exit 0; full suite in the PR; each new guard's test fails with its code taken out.
+- **Not verified yet:** that the warehouse key really held such a character. After 1.3.94 is installed the next Ember call either drafts or names the cause.

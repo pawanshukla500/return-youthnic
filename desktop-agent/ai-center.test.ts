@@ -11,7 +11,7 @@ import { readUsage, recordUsage, spentThisMonthUsd, summarizeUsage, type UsageRe
 import { appendActivity, loadRoutingConfig, queuePendingSync, readActivity, readPendingSync, recoverInterruptedActivity, saveRoutingConfig } from "./src/ai-center-store.ts"
 import { isSensitiveForRtdb, loadRtdbConfig, pushSignal } from "./src/ai-firebase.ts"
 import { sdkModelFor } from "./src/ai-sdk-bridge.ts"
-import { saveProviderKey, hasProviderKey, removeProviderKey, readProviderPrefs, writeProviderPrefs } from "./src/ai-provider-store.ts"
+import { cleanApiKey, saveProviderKey, hasProviderKey, removeProviderKey, readProviderPrefs, revealProviderKey, writeProviderPrefs } from "./src/ai-provider-store.ts"
 import { buildDiagnosticPrompt, validateAiProposal } from "./src/ai-assistant.ts"
 import { resolveTestModel } from "./src/ai-center-routes.ts"
 import { catalogEntry } from "./src/ai-providers.ts"
@@ -133,6 +133,23 @@ test("sdk bridge: builds a model object per provider without network", () => {
     assert.ok(model, provider)
   }
   assert.throws(() => sdkModelFor({ provider: "gateway", apiKey: "SYN-KEY", model: "SYN-M", prompt: "SYN-Hi" }), /gateway/i)
+})
+
+test("provider store: a key pasted with invisible characters or line breaks is stored and read back clean", () => {
+  assert.equal(cleanApiKey(" SYN-KEY\u200b-ab\ncd\uFEFF\u00a0 "), "SYN-KEY-abcd")
+  // Text-direction marks some chat apps wrap around copied text are dropped too.
+  assert.equal(cleanApiKey("\u2066SYN-KEY\u2069\u202a-ab\u202c\u200e"), "SYN-KEY-ab")
+  const dir = tempDir()
+  const env = { AI_CENTER_ALLOW_PLAINTEXT: "1" } as unknown as NodeJS.ProcessEnv
+  saveProviderKey(dir, "meta", "SYN-META\u200b-KEY\r\n", env)
+  assert.equal(revealProviderKey(dir, "meta"), "SYN-META-KEY")
+  // A key an older build saved with the junk still in it is cleaned when read.
+  const file = path.join(dir, fs.readdirSync(dir).find((f) => /provider/i.test(f)) ?? "")
+  const stored = JSON.parse(fs.readFileSync(file, "utf8"))
+  stored.meta = "SYN-OLD\u200b-KEY\n"
+  fs.writeFileSync(file, JSON.stringify(stored))
+  assert.equal(revealProviderKey(dir, "meta"), "SYN-OLD-KEY")
+  assert.throws(() => saveProviderKey(dir, "zai", " \u200b\n ", env), /required/)
 })
 
 test("provider store: keys persist separately from prefs, removal revokes", () => {

@@ -46,6 +46,10 @@ export async function chatJson(
   const started = Date.now()
   // Muse Ember reasons before it answers, so it gets longer than the others.
   const timeoutMs = opts.timeoutMs ?? (isEmber(option) ? 90_000 : 45_000)
+  // A header can carry only visible ASCII: anything else fails before the request leaves the PC, so say what to do.
+  if (/[^\x21-\x7E]/.test(option.apiKey)) {
+    throw new LlmError("auth", `${option.provider}: the saved key has characters an API key cannot have; paste it again in AI Center > Providers`)
+  }
   const timedOut = () => new LlmError("timeout", `${option.provider}: no answer within ${Math.round(timeoutMs / 1000)} s`)
   const isTimeout = (error: unknown) => ["TimeoutError", "AbortError"].includes(String((error as { name?: unknown } | null)?.name))
   let res: Response
@@ -59,7 +63,13 @@ export async function chatJson(
   } catch (error) {
     // Which failure it was, so a person can act on it: no answer in time, or the connection itself (DNS, TLS, refused).
     if (isTimeout(error)) throw timedOut()
-    const code = String((error as { cause?: { code?: unknown } } | null)?.cause?.code ?? "").slice(0, 60)
+    const cause = (error as { cause?: { code?: unknown } } | null)?.cause
+    const code = String(cause?.code ?? "").slice(0, 60)
+    // Building the request failed (a header or the address), nothing went on the wire: a TypeError with no cause, or an
+    // address that does not parse. Undici's wire failures are "fetch failed" with a cause.
+    if (error instanceof TypeError && (!cause || code === "ERR_INVALID_URL")) {
+      throw new LlmError("bad_request", `${option.provider}: the request could not be built (check the saved key and the provider address)`)
+    }
     throw new LlmError("network", `${option.provider}: connection failed${code ? ` (${code})` : ""}`)
   }
   if (!res.ok) {

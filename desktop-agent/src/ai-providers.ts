@@ -305,6 +305,13 @@ function withTimeout(signal: AbortSignal | undefined, timeoutMs: number): { sign
   return { signal: controller.signal, cancel }
 }
 
+/** Some fetch errors quote the header or address they refused: the key is cut out before a message is shown or stored. */
+function redactKey(message: string, apiKey: string): string {
+  let out = message
+  for (const key of [apiKey, encodeURIComponent(apiKey)]) if (key) out = out.split(key).join("[key]")
+  return out.replace(/Bearer\s+\S+/gi, "Bearer [key]").replace(/([?&]key=)[^&\s"']+/gi, "$1[key]")
+}
+
 function sanitizeForLog(value: string): string {
   return value.slice(0, 120)
 }
@@ -335,7 +342,7 @@ async function postJson(url: string, apiKey: string, keyHeader: Record<string, s
       const wasOuter = outerSignal?.aborted === true
       throw new ProviderError(provider, wasOuter ? "cancelled" : "timeout", `Request ${wasOuter ? "cancelled" : "timed out"} after ${timeoutMs}ms.`, { retryable: !wasOuter })
     }
-    throw new ProviderError(provider, "connectivity", `Network error: ${message.slice(0, 200)}`, { retryable: true })
+    throw new ProviderError(provider, "connectivity", `Network error: ${redactKey(message, apiKey).slice(0, 200)}`, { retryable: true })
   } finally {
     cancel()
   }
@@ -449,7 +456,7 @@ async function callGemini(req: GenerateRequest, baseUrl: string): Promise<Genera
     if (/abort|timeout/i.test(message) || (err instanceof Error && err.name === "AbortError")) {
       throw new ProviderError(req.provider, req.signal?.aborted ? "cancelled" : "timeout", `Request timed out after ${timeoutMs}ms.`, { retryable: true })
     }
-    throw new ProviderError(req.provider, "connectivity", `Network error: ${message.slice(0, 200)}`, { retryable: true })
+    throw new ProviderError(req.provider, "connectivity", `Network error: ${redactKey(message, req.apiKey).slice(0, 200)}`, { retryable: true })
   } finally {
     cancel()
   }
