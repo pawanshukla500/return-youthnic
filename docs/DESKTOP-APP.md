@@ -753,6 +753,10 @@ Full server setup, health checks, systemd and Docker are in
 - **1.3.89** — an older run that lets go of a page a newer run drives leaves it
   drawn; a closed tab stays closed (its runs work in the background) and a
   sign-in left on it no longer holds the panel (§3).
+- **1.3.95** — in AI Center, a request that could not be built (a key a
+  header cannot carry, an address that does not parse) is reported as such and
+  not retried as a network error; a key with a broken character no longer breaks
+  the error message that hides it.
 - **1.3.94** — a provider key pasted with an invisible character or a line
   break (copied from a web page or a chat) is cleaned on save and on every read;
   a key that still holds characters a key cannot have is reported as "paste it

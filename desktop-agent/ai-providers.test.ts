@@ -181,20 +181,49 @@ test("Muse Ember gets low reasoning effort and a completion budget covering reas
 })
 
 test("a fetch error that quotes the refused header never shows the key", async () => {
-  const fetchFn = (async () => { throw new TypeError('Headers.append: "Bearer SYN-SECRET-KEY\nx" is an invalid header value.') }) as unknown as typeof fetch
-  await assert.rejects(
-    generateWithRetries({ provider: "meta", apiKey: "SYN-SECRET-KEY", model: "muse-ember-1.1", prompt: "SYN-Hi", fetchFn }, 1),
-    (err: unknown) => {
-      const message = String((err as Error).message)
-      assert.doesNotMatch(message, /SYN-SECRET-KEY/)
-      assert.match(message, /\[key\]/)
-      return true
-    },
-  )
+  // Undici's refusal of a header (no cause) is a request that could not be built: a fixed message, no key in it.
+  const refused = (async () => { throw new TypeError('Headers.append: "Bearer SYN-SECRET-KEY\nx" is an invalid header value.') }) as unknown as typeof fetch
+  await assert.rejects(generateWithRetries({ provider: "meta", apiKey: "SYN-SECRET-KEY", model: "muse-ember-1.1", prompt: "SYN-Hi", fetchFn: refused }, 1), (err: unknown) => {
+    assert.doesNotMatch(String((err as Error).message), /SYN-SECRET-KEY/)
+    assert.match(String((err as Error).message), /could not be built/)
+    return true
+  })
+  // A wire error that quotes the header has the key cut out.
+  const quoted = (async () => { throw Object.assign(new TypeError("fetch failed: Bearer SYN-SECRET-KEY"), { cause: { code: "ECONNRESET" } }) }) as unknown as typeof fetch
+  await assert.rejects(generateWithRetries({ provider: "meta", apiKey: "SYN-SECRET-KEY", model: "muse-ember-1.1", prompt: "SYN-Hi", fetchFn: quoted }, 1), (err: unknown) => {
+    assert.doesNotMatch(String((err as Error).message), /SYN-SECRET-KEY/)
+    assert.match(String((err as Error).message), /\[key\]/)
+    return true
+  })
 })
 
-test("a Gemini address that fails to parse never shows the key in the error", async () => {
-  const fetchFn = (async (url: string) => { throw new TypeError(`Failed to parse URL from ${url}`) }) as unknown as typeof fetch
+test("a request that could not be built is not a retryable network error; a broken key never breaks the error itself", async () => {
+  let calls = 0
+  const unbuildable = (async () => { calls += 1; throw new TypeError("Cannot convert argument to a ByteString") }) as unknown as typeof fetch
+  await assert.rejects(generateWithRetries({ provider: "meta", apiKey: "SYN-KEY", model: "muse-ember-1.1", prompt: "SYN-Hi", fetchFn: unbuildable }, 3), (err: unknown) => {
+    assert.ok(err instanceof ProviderError)
+    assert.equal(err.category, "bad_request")
+    assert.equal(err.retryable, false)
+    assert.match(err.message, /could not be built/)
+    return true
+  })
+  assert.equal(calls, 1, "not retried")
+  // A wire failure ("fetch failed" with a cause) stays a retryable connectivity error.
+  const wire = (async () => { throw Object.assign(new TypeError("fetch failed"), { cause: Object.assign(new Error("SYN reset"), { code: "ECONNRESET" }) }) }) as unknown as typeof fetch
+  await assert.rejects(generateWithRetries({ provider: "meta", apiKey: "SYN-KEY", model: "muse-ember-1.1", prompt: "SYN-Hi", fetchFn: wire }, 1), (err: unknown) => err instanceof ProviderError && err.category === "connectivity")
+  // A key with an unpaired surrogate cannot be URL-encoded: the error is still the provider's, with the key cut out.
+  const brokenKey = "SYN-KEY\ud800"
+  const echo = (async () => { throw new Error(`fetch failed for ${brokenKey}`) }) as unknown as typeof fetch
+  await assert.rejects(generateWithRetries({ provider: "meta", apiKey: brokenKey, model: "muse-ember-1.1", prompt: "SYN-Hi", fetchFn: echo }, 1), (err: unknown) => {
+    assert.ok(err instanceof ProviderError)
+    assert.doesNotMatch(String((err as Error).message), /SYN-KEY/)
+    return true
+  })
+})
+
+test("a Gemini address quoted in a network error never shows the key", async () => {
+  // A network error that quotes the address (key in ?key=, URL-encoded) has the key cut out.
+  const fetchFn = (async (url: string) => { throw new Error(`request to ${url} failed`) }) as unknown as typeof fetch
   await assert.rejects(
     generateWithRetries({ provider: "google", apiKey: "SYN-GOOGLE/KEY+1", model: "gemini-2.0-flash", prompt: "SYN-Hi", fetchFn }, 1),
     (err: unknown) => {
