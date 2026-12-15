@@ -220,6 +220,8 @@ test("a hand-off to a person opens one task for the claim; other decisions open 
   // A wait or a close opens nothing.
   const quiet = await ticket("QUIET", [{ text: "Under review", normalized: "under_review" }])
   await storeDecision(pool, ALL, post(quiet.followUpId, 1, { action: "wait" }))
+  await addReading(quiet.followUpId, "Claim approved", "approved")
+  await storeDecision(pool, ALL, post(quiet.followUpId, 2, { action: "close", normalizedStatus: "approved", statusText: "Claim approved" }))
   assert.equal((await pool.query(`SELECT count(*)::int AS n FROM operator_tasks WHERE claim_id = $1`, [quiet.claimId])).rows[0].n, 0)
 })
 

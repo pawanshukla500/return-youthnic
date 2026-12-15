@@ -203,6 +203,11 @@ test("HTTP client: a failed call says whether nothing answered in time or the co
   // Headers came at once, the answer never did: the time limit ran out while reading the body.
   const slowBody = (async () => ({ ok: true, status: 200, json: async () => { throw Object.assign(new Error("aborted"), { name: "TimeoutError" }) } })) as unknown as typeof fetch
   await assert.rejects(chatJson(option("deepseek", "deepseek-flash"), "s", "u", { fetchFn: slowBody }), (err: unknown) => err instanceof LlmError && err.category === "timeout" && /no answer within 45 s/.test(err.message))
+  // The connection broke mid-answer: a network failure, not an empty answer; a body that is not JSON stays "empty response".
+  const reset = (async () => ({ ok: true, status: 200, json: async () => { throw Object.assign(new TypeError("terminated"), { cause: { code: "ECONNRESET" } }) } })) as unknown as typeof fetch
+  await assert.rejects(chatJson(option("meta", "muse-ember-1.1"), "s", "u", { fetchFn: reset }), (err: unknown) => err instanceof LlmError && err.category === "network" && err.message === "meta: connection failed (ECONNRESET)")
+  const notJson = (async () => new Response("SYN not json", { status: 200 })) as unknown as typeof fetch
+  await assert.rejects(chatJson(option("meta", "muse-ember-1.1"), "s", "u", { fetchFn: notJson }), (err: unknown) => err instanceof LlmError && err.category === "bad_request" && /empty response/.test(err.message))
   // The decision a person sees says which failure it was.
   const failing: AgentDeps["chat"] = async () => { throw new LlmError("timeout", "meta: no answer within 90 s") }
   const bridge = fakeBridge([ticket(41, "Rejected | Reason: SYN not eligible", "rejected")])

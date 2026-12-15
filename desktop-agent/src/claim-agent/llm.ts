@@ -69,7 +69,10 @@ export async function chatJson(
   // The time limit also covers the body: a provider can send its headers at once and the answer much later.
   const data = (await res.json().catch((error) => {
     if (isTimeout(error)) throw timedOut()
-    return null
+    // A body that is not JSON is an empty answer; anything else broke the connection mid-answer.
+    if (error instanceof SyntaxError) return null
+    const code = String((error as { cause?: { code?: unknown } } | null)?.cause?.code ?? "").slice(0, 60)
+    throw new LlmError("network", `${option.provider}: connection failed${code ? ` (${code})` : ""}`)
   })) as any
   const text = data?.choices?.[0]?.message?.content
   if (typeof text !== "string" || !text.trim()) throw new LlmError("bad_request", `${option.provider}: empty response`)

@@ -307,6 +307,17 @@ export async function storeDecision(db: pg.Pool, scope: AccountScope, body: Reco
   const draftText = action === "reply" || action === "appeal" ? text(body.draftText, 2000) : ""
   const provider = decidedBy === "model" ? text(body.provider, 40) : ""
   const model = decidedBy === "model" ? text(body.model, 120) : ""
+  // A hand-off to a person becomes one open task for the claim (a later hand-off reuses it, with the newer reason), so
+  // someone is told to look: unclear wording, no model answer, or a ticket rejected again after two appeal drafts.
+  // Filed before the decision is saved: if it fails, nothing is saved and the next pass decides and files again.
+  if (action === "operator") {
+    const missingNote = missing.length ? ` Missing: ${missing.join("; ")}.` : ""
+    await createTask(db, scope, {
+      claimId, kind: "operator_action", source: "worker", dedupeOnTitle: true,
+      title: `${String(row.marketplace) || "Marketplace"}: ticket for claim #${claimId} needs a person`,
+      note: `${text(body.rationale, 400)}${missingNote}`.slice(0, 500),
+    })
+  }
   const savedId = await saveDecision(db, {
     followUpId, claimId, checkCount, statusText: text(body.statusText, 1000), normalizedStatus, action, decidedBy,
     draftText, rationale: text(body.rationale, 500), missing, similarClaimIds, procedureIds, provider, model,
@@ -316,16 +327,6 @@ export async function storeDecision(db: pg.Pool, scope: AccountScope, body: Reco
   if (!savedId) return { saved: false, marketplaceId }
 
   if (FINAL_STATUSES.has(normalizedStatus)) await recordDraftOutcome(db, followUpId, normalizedStatus, savedId)
-  // A hand-off to a person becomes one open task for the claim (a later hand-off reuses it), so someone is told to
-  // look: unclear wording, no model answer, or a ticket rejected again after two appeal drafts.
-  if (action === "operator") {
-    const missingNote = missing.length ? ` Missing: ${missing.join("; ")}.` : ""
-    await createTask(db, scope, {
-      claimId, kind: "operator_action", source: "worker", dedupeOnTitle: true,
-      title: `${String(row.marketplace) || "Marketplace"}: ticket for claim #${claimId} needs a person`,
-      note: `${text(body.rationale, 400)}${missingNote}`.slice(0, 500),
-    }).catch((error) => console.warn(`[claim-agent] task for claim ${claimId} not filed: ${error instanceof Error ? error.message : error}`))
-  }
   const usage = Array.isArray(body.usage) ? body.usage.slice(0, 5) : []
   for (const raw of usage) {
     const u = (raw ?? {}) as Record<string, unknown>
