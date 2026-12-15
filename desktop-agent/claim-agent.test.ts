@@ -208,6 +208,19 @@ test("HTTP client: a failed call says whether nothing answered in time or the co
   await assert.rejects(chatJson(option("meta", "muse-ember-1.1"), "s", "u", { fetchFn: reset }), (err: unknown) => err instanceof LlmError && err.category === "network" && err.message === "meta: connection failed (ECONNRESET)")
   const notJson = (async () => new Response("SYN not json", { status: 200 })) as unknown as typeof fetch
   await assert.rejects(chatJson(option("meta", "muse-ember-1.1"), "s", "u", { fetchFn: notJson }), (err: unknown) => err instanceof LlmError && err.category === "bad_request" && /empty response/.test(err.message))
+  // A key a header cannot carry is named before any call; a request that could not be built is not a network fault.
+  let called = 0
+  const counting = (async () => { called += 1; return new Response("{}", { status: 200 }) }) as unknown as typeof fetch
+  await assert.rejects(chatJson({ ...option("meta", "muse-ember-1.1"), apiKey: "SYN-kéy" }, "s", "u", { fetchFn: counting }), (err: unknown) => err instanceof LlmError && err.category === "auth" && /paste it again/.test(err.message) && !/SYN/.test(err.message))
+  assert.equal(called, 0)
+  const unbuildable = (async () => { throw new TypeError("Headers.append: \"Bearer SYN-KEY\" is an invalid header value.") }) as unknown as typeof fetch
+  await assert.rejects(chatJson(option("meta", "muse-ember-1.1"), "s", "u", { fetchFn: unbuildable }), (err: unknown) => err instanceof LlmError && err.category === "bad_request" && /could not be built/.test(err.message) && !/SYN-KEY/.test(err.message))
+  // A failure on the wire (undici's "fetch failed" with a cause, even one with no code) is a connection failure; an
+  // address that does not parse is a request that could not be built.
+  const proxyRefused = (async () => { throw Object.assign(new TypeError("fetch failed"), { cause: new Error("") }) }) as unknown as typeof fetch
+  await assert.rejects(chatJson(option("meta", "muse-ember-1.1"), "s", "u", { fetchFn: proxyRefused }), (err: unknown) => err instanceof LlmError && err.category === "network")
+  const badAddress = (async () => { throw Object.assign(new TypeError("Failed to parse URL from SYN"), { cause: { code: "ERR_INVALID_URL" } }) }) as unknown as typeof fetch
+  await assert.rejects(chatJson(option("meta", "muse-ember-1.1"), "s", "u", { fetchFn: badAddress }), (err: unknown) => err instanceof LlmError && err.category === "bad_request")
   // The decision a person sees says which failure it was.
   const failing: AgentDeps["chat"] = async () => { throw new LlmError("timeout", "meta: no answer within 90 s") }
   const bridge = fakeBridge([ticket(41, "Rejected | Reason: SYN not eligible", "rejected")])

@@ -115,7 +115,8 @@ With no key saved the agent still runs: rules decide, and tickets that need a dr
 ## Turning it on
 
 1. On the warehouse PC, open the desktop app → **AI Center → Providers**, paste the DeepSeek key (and optionally the
-   Z.ai and Meta keys) and use **Test connection**. Keys are encrypted with Windows DPAPI and never leave the PC
+   Z.ai and Meta keys) and use **Test connection**. Spaces, line breaks and invisible characters a copy brings along
+   are dropped from a key on save and on every read (1.3.94). Keys are encrypted with Windows DPAPI and never leave the PC
    except in the call to that provider.
 2. Optional, on the server: repository variables `AGENT_DAILY_BUDGET_USD` and `AGENT_MONTHLY_BUDGET_USD` (defaults
    0.5 and 10). The next deploy writes them to the server's `.env`.

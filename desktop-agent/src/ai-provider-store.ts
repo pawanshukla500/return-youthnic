@@ -51,8 +51,18 @@ export function plaintextAllowed(env: NodeJS.ProcessEnv = process.env): boolean 
   return String(env.AI_CENTER_ALLOW_PLAINTEXT || "").trim() === "1"
 }
 
+/**
+ * An API key never holds whitespace or invisible characters, but a key copied from a web page or a chat often brings a
+ * zero-width space or a line break along, and a request header cannot carry those: every call then fails before it
+ * leaves the PC (seen live with the Meta key, 2026-12-15). They are dropped on save and on every read.
+ */
+export function cleanApiKey(raw: string): string {
+  // \p{Cf} is every invisible format character: zero-width spaces and joiners, soft hyphen, BOM, text-direction marks.
+  return String(raw || "").replace(/[\s\p{Cf}]/gu, "")
+}
+
 export function saveProviderKey(dir: string, provider: ProviderId, apiKey: string, env: NodeJS.ProcessEnv = process.env): { ok: true; encrypted: boolean } {
-  const key = String(apiKey || "")
+  const key = cleanApiKey(apiKey)
   if (!key) throw new Error("An API key is required.")
   if (!localEncryptionAvailable() && !plaintextAllowed(env)) {
     throw new Error("Secure credential storage is unavailable on this machine, so the key was not saved. Sign in from the packaged Windows app where DPAPI is available.")
@@ -79,7 +89,8 @@ export function removeProviderKey(dir: string, provider: ProviderId): { ok: true
 export function revealProviderKey(dir: string, provider: ProviderId): string | null {
   const stored = readJson(storePath(dir))[provider]
   if (typeof stored !== "string" || !stored) return null
-  return revealSecret(stored)
+  // A key saved by an older build may still carry the characters cleanApiKey drops.
+  return cleanApiKey(revealSecret(stored) ?? "") || null
 }
 
 export function hasProviderKey(dir: string, provider: ProviderId): boolean {

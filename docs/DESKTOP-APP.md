@@ -753,6 +753,12 @@ Full server setup, health checks, systemd and Docker are in
 - **1.3.89** — an older run that lets go of a page a newer run drives leaves it
   drawn; a closed tab stays closed (its runs work in the background) and a
   sign-in left on it no longer holds the panel (§3).
+- **1.3.94** — a provider key pasted with an invisible character or a line
+  break (copied from a web page or a chat) is cleaned on save and on every read;
+  a key that still holds characters a key cannot have is reported as "paste it
+  again in AI Center > Providers" before any call; an AI Center error never shows
+  the key. On 1.3.93 every Muse Ember call failed instantly as "connection
+  failed" with no network code, which is how Node reports such a key.
 - **1.3.93** — a failed model call says whether nothing answered in time or the
   connection failed (with its error code); Muse Ember gets 90 seconds; a
   changed ticket reading no longer files a "status_read needs review" task
