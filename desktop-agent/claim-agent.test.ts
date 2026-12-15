@@ -183,6 +183,34 @@ test("HTTP client: JSON mode, usage with DeepSeek cache hits, errors by category
   await assert.rejects(chatJson(option("zai", "glm-5.3-flash"), "s", "u", { fetchFn: down }), (err: unknown) => err instanceof LlmError && err.category === "network")
 })
 
+test("HTTP client: a failed call says whether nothing answered in time or the connection failed, and Ember waits 90 s", async () => {
+  const timedOut = (async () => { throw Object.assign(new Error("SYN-KEY aborted"), { name: "TimeoutError" }) }) as unknown as typeof fetch
+  await assert.rejects(chatJson(option("meta", "muse-ember-1.1"), "s", "u", { fetchFn: timedOut }), (err: unknown) => {
+    assert.ok(err instanceof LlmError)
+    assert.equal(err.category, "timeout")
+    assert.equal(err.message, "meta: no answer within 90 s")
+    return true
+  })
+  await assert.rejects(chatJson(option("deepseek", "deepseek-flash"), "s", "u", { fetchFn: timedOut }), /no answer within 45 s/)
+  const refused = (async () => { throw Object.assign(new TypeError("fetch failed"), { cause: { code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE" } }) }) as unknown as typeof fetch
+  await assert.rejects(chatJson(option("meta", "muse-ember-1.1"), "s", "u", { fetchFn: refused }), (err: unknown) => {
+    assert.ok(err instanceof LlmError)
+    assert.equal(err.category, "network")
+    assert.equal(err.message, "meta: connection failed (UNABLE_TO_VERIFY_LEAF_SIGNATURE)")
+    assert.doesNotMatch(err.message, /SYN-KEY/)
+    return true
+  })
+  // Headers came at once, the answer never did: the time limit ran out while reading the body.
+  const slowBody = (async () => ({ ok: true, status: 200, json: async () => { throw Object.assign(new Error("aborted"), { name: "TimeoutError" }) } })) as unknown as typeof fetch
+  await assert.rejects(chatJson(option("deepseek", "deepseek-flash"), "s", "u", { fetchFn: slowBody }), (err: unknown) => err instanceof LlmError && err.category === "timeout" && /no answer within 45 s/.test(err.message))
+  // The decision a person sees says which failure it was.
+  const failing: AgentDeps["chat"] = async () => { throw new LlmError("timeout", "meta: no answer within 90 s") }
+  const bridge = fakeBridge([ticket(41, "Rejected | Reason: SYN not eligible", "rejected")])
+  await runAgentCycle({ ...deps(bridge, [option("meta", "muse-ember-1.1")]), chat: failing })
+  assert.match(bridge.posts[0].rationale, /No draft: meta: no answer within 90 s/)
+  assert.equal(bridge.posts[0].usage[0].errorCategory, "timeout")
+})
+
 // ---------------------------------------------------------------------------------------------------------------
 // The decide pass against a fake server bridge
 // ---------------------------------------------------------------------------------------------------------------

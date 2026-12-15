@@ -753,6 +753,11 @@ Full server setup, health checks, systemd and Docker are in
 - **1.3.89** — an older run that lets go of a page a newer run drives leaves it
   drawn; a closed tab stays closed (its runs work in the background) and a
   sign-in left on it no longer holds the panel (§3).
+- **1.3.93** — a failed model call says whether nothing answered in time or the
+  connection failed (with its error code); Muse Ember gets 90 seconds; a
+  changed ticket reading no longer files a "status_read needs review" task
+  (the claim agent decides every reading); instead a reading the claim agent
+  hands to a person opens one "ticket for claim #N needs a person" task.
 - **1.3.92** — ticket tracking runs nightly from 23:00 IST, one marketplace
   at a time; a blocked or failed check is tried at the next night's run; the
   state of each tracked ticket is kept in `claim-tracking.json` and backed up

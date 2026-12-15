@@ -2,6 +2,7 @@ import type pg from "pg"
 import { accountCondition, type AccountScope } from "../access.js"
 import { normalizeErrorSignature } from "../ai-memory.js"
 import { recordAgentRun, recordProviderUsage } from "../ai-center-store.js"
+import { createTask } from "../operator-tasks.js"
 import { ServiceError } from "../register-service.js"
 
 /**
@@ -315,6 +316,16 @@ export async function storeDecision(db: pg.Pool, scope: AccountScope, body: Reco
   if (!savedId) return { saved: false, marketplaceId }
 
   if (FINAL_STATUSES.has(normalizedStatus)) await recordDraftOutcome(db, followUpId, normalizedStatus, savedId)
+  // A hand-off to a person becomes one open task for the claim (a later hand-off reuses it), so someone is told to
+  // look: unclear wording, no model answer, or a ticket rejected again after two appeal drafts.
+  if (action === "operator") {
+    const missingNote = missing.length ? ` Missing: ${missing.join("; ")}.` : ""
+    await createTask(db, scope, {
+      claimId, kind: "operator_action", source: "worker", dedupeOnTitle: true,
+      title: `${String(row.marketplace) || "Marketplace"}: ticket for claim #${claimId} needs a person`,
+      note: `${text(body.rationale, 400)}${missingNote}`.slice(0, 500),
+    }).catch((error) => console.warn(`[claim-agent] task for claim ${claimId} not filed: ${error instanceof Error ? error.message : error}`))
+  }
   const usage = Array.isArray(body.usage) ? body.usage.slice(0, 5) : []
   for (const raw of usage) {
     const u = (raw ?? {}) as Record<string, unknown>

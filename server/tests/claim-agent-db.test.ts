@@ -195,6 +195,33 @@ test("a reply drafted for an earlier reading rides along with the next reading, 
   assert.equal(reasked?.lastDraft, null, "a request asked again after a different reading is drafted anew")
 })
 
+test("a hand-off to a person opens one task for the claim; other decisions open none", { skip: skip || false }, async () => {
+  const { claimId, followUpId } = await ticket("HANDOFF", [{ text: "SYN wording no rule knows", normalized: "unknown" }])
+  const openTasks = async () => (await pool.query(`SELECT id, title, note, kind FROM operator_tasks WHERE claim_id = $1 AND status = 'open' AND title LIKE '%needs a person'`, [claimId])).rows
+  // Another open task of the same kind for this claim must keep its own title.
+  const other = await pool.query(
+    `INSERT INTO operator_tasks (claim_id, marketplace_id, kind, title, note, status, source, history)
+     VALUES ($1, $2, 'operator_action', 'SYN-Meesho: claim is filed; record its ticket', '', 'open', 'worker', '[]'::jsonb) RETURNING id`,
+    [claimId, meeshoId],
+  )
+  await storeDecision(pool, ALL, post(followUpId, 1, { action: "operator", task: "classify", retry: true, rationale: "SYN no draft: meta: no answer within 90 s.", missing: ["SYN invoice copy"] }))
+  const first = await openTasks()
+  assert.equal(first.length, 1)
+  assert.equal(first[0].kind, "operator_action")
+  assert.equal(first[0].title, `Meesho: ticket for claim #${claimId} needs a person`)
+  assert.match(first[0].note, /no answer within 90 s.*Missing: SYN invoice copy/)
+  // The hourly retry hands it to a person again: still one task.
+  await pool.query(`UPDATE claim_agent_decisions SET retry_at = now() - interval '1 second' WHERE follow_up_id = $1`, [followUpId])
+  await storeDecision(pool, ALL, post(followUpId, 1, { action: "operator", task: "classify", retry: true, rationale: "SYN still no draft" }))
+  assert.equal((await openTasks()).length, 1)
+  const kept = await pool.query(`SELECT title, status FROM operator_tasks WHERE id = $1`, [Number(other.rows[0].id)])
+  assert.deepEqual(kept.rows[0], { title: "SYN-Meesho: claim is filed; record its ticket", status: "open" }, "the other task is not renamed")
+  // A wait or a close opens nothing.
+  const quiet = await ticket("QUIET", [{ text: "Under review", normalized: "under_review" }])
+  await storeDecision(pool, ALL, post(quiet.followUpId, 1, { action: "wait" }))
+  assert.equal((await pool.query(`SELECT count(*)::int AS n FROM operator_tasks WHERE claim_id = $1`, [quiet.claimId])).rows[0].n, 0)
+})
+
 test("a hand-off asking for a retry is handed out again once due, then replaced by the appeal", { skip: skip || false }, async () => {
   const { followUpId } = await ticket("RETRY", [{ text: "Rejected | Reason: SYN product not received", normalized: "rejected" }])
   await storeDecision(pool, ALL, post(followUpId, 1, { action: "operator", normalizedStatus: "rejected", task: "rejection", retry: true, rationale: "SYN no key" }))

@@ -77,7 +77,7 @@ test("Scenario B/H: failed connection is categorized, never stored, restart-safe
 test("Scenario A/D/F/G: memory-first order preserved in decider", () => {
   // Known error with approved memory: memory-hit wins over any AI call.
   const memHit = decideFollowUpAssist({
-    outcome: "status_read", statusChanged: true,
+    outcome: "error", statusChanged: false,
     memoryHit: { procedureId: "SYN-1", title: "SYN-T", steps: ["SYN-S"] }, aiEnabled: true,
   })
   assert.equal(memHit.action, "memory-hit")
