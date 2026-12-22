@@ -70,9 +70,14 @@ chmod 600 .env
 # Counts of model key names only, never values: this should report 0.
 echo ">>> Model API key names left on the server: $(grep -cE '^(DEEPSEEK|ZAI|META)_API_KEY=' .env || true)"
 
-# CA certificates are public: make them readable for the container's unprivileged user. Never the Firebase key.
-chmod a+r certs/*.pem 2>/dev/null || true
+# The container runs as the unprivileged "node" user (uid 1000) and sees this folder through a bind mount, so it must
+# own it. The key stays 0600: only that user and root can read it, never other local users.
+chown -R 1000:1000 certs 2>/dev/null || true
+chmod 755 certs 2>/dev/null || true
+chmod 644 certs/*.pem 2>/dev/null || true
+chmod 600 certs/*.json 2>/dev/null || true
 echo ">>> certs folder on the server (owner, mode, size and name only):"
+ls -ldn certs || true
 ls -ln certs || true
 # A missing or unreadable database CA file crash-loops the new container. Stop here, while the running one is still up.
 # Same order as connectionSettingsFor (server/db.ts): an inline CA wins, then DATABASE_SSL_CA_FILE, then sslrootcert in
@@ -124,7 +129,9 @@ for i in {1..20}; do
 done
 
 if [ "$healthy" -ne 1 ]; then
-  echo "❌ Container failed internal health check. Displaying logs:"
+  echo "❌ Container failed internal health check. What the container's own user sees in certs/ (names and modes only):"
+  docker run --rm --entrypoint sh -v "$PWD/certs:/app/certs:ro" return-app:latest -c 'id; ls -ldn /app/certs; for f in /app/certs/*; do if [ -r "$f" ]; then echo "readable     $f"; else echo "NOT readable $f"; fi; done' 2>&1 || true
+  echo "Displaying logs:"
   docker logs Return-App --tail=100 || true
   exit 1
 fi
