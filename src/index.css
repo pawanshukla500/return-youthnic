@@ -4547,3 +4547,30 @@ button.catalog-image-wrap { width: 100%; padding: 0; border: 0; display: block; 
 .queue-tab.active.approved .queue-tab-count{background:#dcefe8;color:#0f5a48}
 .queue-tab.active.rejected .queue-tab-count{background:#f6dede;color:#9e3434}
 @media (max-width: 640px){.queue-tabs{width:100%}.queue-tab{flex:1 1 auto;justify-content:center}}
+
+/* Register: Excel-style grid (selection, resizable columns, compact rows, inline ticket status). */
+.register-excel { outline: none; max-height: 70vh; overflow: auto; }
+.register-excel:focus-visible { box-shadow: inset 0 0 0 2px var(--green, #1f7a5a); }
+.register-table-grid { border-collapse: separate; border-spacing: 0; }
+.register-table-grid th { position: sticky; top: 0; z-index: 3; background: #f6f8f7; border-right: 1px solid #e2e8f0; user-select: none; }
+.register-table-grid thead .sticky-col { z-index: 5; }
+.register-table-grid td { border-right: 1px solid #eef2f1; border-bottom: 1px solid #eef2f1; user-select: none; cursor: cell; }
+.register-table-grid tbody tr:nth-child(even) td { background: #fbfcfc; }
+.register-table-grid tbody tr:nth-child(even) td.sticky-col { background: #fbfcfc; }
+.register-table-grid tbody tr:hover td { background: #f1f7f4; }
+.register-table-grid td.cell-selected, .register-table-grid tbody tr td.cell-selected.sticky-col { background: #d9efe5; box-shadow: inset 0 0 0 1px #1f7a5a; }
+.register-table-grid td.cell-fixed { overflow: hidden; text-overflow: ellipsis; }
+.register-table-grid.dense td, .register-table-grid.dense th { padding-top: 3px; padding-bottom: 3px; font-size: 12px; }
+.col-resizer { position: absolute; top: 0; right: 0; width: 6px; height: 100%; cursor: col-resize; }
+.col-resizer:hover { background: #1f7a5a55; }
+.register-table-grid th { position: sticky; }
+.grid-ticket { display: grid; gap: 4px; min-width: 150px; }
+.grid-ticket select { font-size: 12px; height: 26px; }
+.grid-ticket-reason { display: flex; gap: 4px; }
+.grid-ticket-reason input { flex: 1; min-width: 120px; height: 26px; font-size: 12px; }
+.search-box .search-clear { border: 0; background: transparent; color: #8c9693; font-size: 16px; line-height: 1; cursor: pointer; padding: 0 2px; }
+.register-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chip-button { border: 1px solid var(--line); border-radius: 999px; background: #fff; padding: 3px 10px; font-size: 12px; cursor: pointer; }
+.chip-button.active { color: #fff; background: #1f7a5a; border-color: #1f7a5a; }
+.pagination .page-size { display: inline-flex; align-items: center; gap: 4px; margin-right: 8px; }
+.pagination .page-jump { width: 56px; height: 28px; text-align: center; border: 1px solid var(--line); border-radius: 6px; }

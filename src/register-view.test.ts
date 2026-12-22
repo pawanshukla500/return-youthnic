@@ -1,7 +1,14 @@
 import { describe, it } from "node:test"
 import assert from "node:assert/strict"
 import {
+  appliedFilterChips,
   buildQuery,
+  cellsToTsv,
+  datePresets,
+  dateRangeProblem,
+  inRange,
+  moveCell,
+  normalizeRange,
   DEFAULT_SORT,
   EMPTY_FILTERS,
   flyerLabel,
@@ -165,5 +172,80 @@ describe("register-view tabs", () => {
     assert.equal(parseRegisterTab("reasons"), "register")
     assert.equal(parseRegisterTab("sizing"), "register")
     assert.equal(parseRegisterTab("nope"), "register")
+  })
+})
+
+describe("register filters", () => {
+  const lookups = {
+    marketplaces: [{ id: 2, name: "SYN-Market" }],
+    scanners: [{ id: 7, name: "SYN-Scanner" }],
+    issueCategories: [{ code: "damaged", label: "Damaged" }],
+  }
+
+  it("shows one chip per filter that is on, with names for ids and DD/MM/YYYY dates", () => {
+    const chips = appliedFilterChips(
+      { ...EMPTY_FILTERS, marketplaceId: "2", scannerId: "7", issue: "damaged", dateFrom: "2026-12-01", tracking: "  SYN-T1 " },
+      lookups,
+    )
+    assert.deepEqual(
+      chips.map((chip) => `${chip.label}=${chip.value}`),
+      ["Account=SYN-Market", "Tracking=SYN-T1", "Issue=Damaged", "Scanner=SYN-Scanner", "From=01/12/2026"],
+    )
+    assert.deepEqual(appliedFilterChips(EMPTY_FILTERS, lookups), [])
+  })
+
+  it("keeps an unknown id as typed and ignores blank filters", () => {
+    const chips = appliedFilterChips({ ...EMPTY_FILTERS, marketplaceId: "99", sku: "   " }, lookups)
+    assert.deepEqual(chips, [{ key: "marketplaceId", label: "Account", value: "99" }])
+  })
+
+  it("sends the chosen page size and defaults to 50", () => {
+    assert.match(buildQuery(EMPTY_FILTERS, DEFAULT_SORT, 3, 100), /page=3&pageSize=100/)
+    assert.match(buildQuery(EMPTY_FILTERS, DEFAULT_SORT, 1), /pageSize=50/)
+  })
+
+  it("names a From date after the To date, and accepts every other range", () => {
+    assert.match(dateRangeProblem("2026-12-10", "2026-12-01"), /From date is after the To date/)
+    assert.equal(dateRangeProblem("2026-12-01", "2026-12-10"), "")
+    assert.equal(dateRangeProblem("2026-12-01", ""), "")
+    assert.equal(dateRangeProblem("", ""), "")
+  })
+
+  it("builds the quick ranges from the server's today, across a month and year edge", () => {
+    const presets = datePresets("2026-01-03")
+    assert.deepEqual(
+      presets.map((p) => [p.label, p.from, p.to]),
+      [
+        ["Today", "2026-01-03", "2026-01-03"],
+        ["Yesterday", "2026-01-02", "2026-01-02"],
+        ["Last 7 days", "2025-12-28", "2026-01-03"],
+        ["This month", "2026-01-01", "2026-01-03"],
+      ],
+    )
+    assert.deepEqual(datePresets("not a date"), [])
+  })
+})
+
+describe("register grid helpers", () => {
+  it("normalizes a range dragged backwards and tests cells against it", () => {
+    const range = normalizeRange({ r1: 3, c1: 4, r2: 1, c2: 2 })
+    assert.deepEqual(range, { r1: 1, c1: 2, r2: 3, c2: 4 })
+    assert.equal(inRange({ r1: 3, c1: 4, r2: 1, c2: 2 }, 2, 3), true)
+    assert.equal(inRange({ r1: 3, c1: 4, r2: 1, c2: 2 }, 0, 3), false)
+    assert.equal(inRange(null, 0, 0), false)
+  })
+
+  it("copies cells as tab and line separated text, flattening breaks inside a cell", () => {
+    assert.equal(cellsToTsv([["a", "b\tc"], ["d\ne", " f "]]), "a\tb c\nd e\tf")
+    assert.equal(cellsToTsv([]), "")
+  })
+
+  it("moves the active cell by arrow keys and stops at the edges", () => {
+    assert.deepEqual(moveCell({ row: 0, col: 0 }, "ArrowUp", 5, 4), { row: 0, col: 0 })
+    assert.deepEqual(moveCell({ row: 4, col: 3 }, "ArrowDown", 5, 4), { row: 4, col: 3 })
+    assert.deepEqual(moveCell({ row: 2, col: 1 }, "ArrowRight", 5, 4), { row: 2, col: 2 })
+    assert.deepEqual(moveCell({ row: 2, col: 1 }, "End", 5, 4), { row: 2, col: 3 })
+    assert.deepEqual(moveCell({ row: 2, col: 1 }, "x", 5, 4), { row: 2, col: 1 })
+    assert.deepEqual(moveCell({ row: 0, col: 0 }, "ArrowDown", 0, 0), { row: 0, col: 0 })
   })
 })
