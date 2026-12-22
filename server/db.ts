@@ -1,3 +1,4 @@
+import { X509Certificate } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -145,11 +146,29 @@ export function connectionSettingsFor(url: string, env: NodeJS.ProcessEnv = proc
   if (!ca && caPath) {
     try {
       ca = fs.readFileSync(caPath, "utf8")
-    } catch {
-      throw new Error("The CA certificate file (DATABASE_SSL_CA_FILE or sslrootcert) cannot be read. Check the path.")
+    } catch (error) {
+      // The reason matters: ENOENT is a wrong path or a missing file, EACCES is the app user (uid 1000 in the
+      // container) not owning or reading it. A generic message cost an hour of outage on 2026-12-22.
+      const code = (error as NodeJS.ErrnoException).code || "unknown"
+      const uid = typeof process.getuid === "function" ? ` as uid ${process.getuid()}` : ""
+      throw new Error(`The CA certificate file (DATABASE_SSL_CA_FILE or sslrootcert) cannot be read: ${code} on "${caPath}"${uid}. ENOENT means the path or file is wrong; EACCES means the app user cannot read it (the server's certs/ folder must be owned by uid 1000).`)
     }
   }
   return { connectionString, ssl: { rejectUnauthorized: true, ca } }
+}
+
+// A CA certificate that has expired, or is about to, breaks every connection at once. Returns a sentence to log, or
+// null when the certificate is fine for another [warnDays] days (or is not a readable certificate: the connection
+// itself reports that).
+export function caExpiryWarning(pem: string, now: Date = new Date(), warnDays = 60): string | null {
+  try {
+    const left = Math.floor((new Date(new X509Certificate(pem).validTo).getTime() - now.getTime()) / 86_400_000)
+    if (left < 0) return `The database CA certificate expired ${-left} day(s) ago. Replace certs/db-ca.pem and the DATABASE_SSL_CA secret.`
+    if (left <= warnDays) return `The database CA certificate expires in ${left} day(s). Replace certs/db-ca.pem and the DATABASE_SSL_CA secret before then.`
+  } catch {
+    // not a certificate: the connection reports it
+  }
+  return null
 }
 
 let pool: pg.Pool | null = null
@@ -159,6 +178,8 @@ export function getPool() {
   if (!url) throw new Error("DATABASE_URL is not set")
   if (!pool) {
     const connection = connectionSettingsFor(url)
+    const expiry = connection.ssl ? caExpiryWarning(connection.ssl.ca || "") : null
+    if (expiry) console.warn(`[PostgreSQL] ${expiry}`)
     pool = new Pool({
       connectionString: connection.connectionString,
       ssl: connection.ssl,
