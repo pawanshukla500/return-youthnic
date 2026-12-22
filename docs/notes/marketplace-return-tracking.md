@@ -83,7 +83,7 @@ It shows counts by account, month, return type and fulfilment, counted at the mo
 - The counts are a live query with no stored snapshot. Every read works out the status of every stored line, so pages get slow as history grows (see **Measured**). Filtering in SQL before the status is worked out, or a status column refreshed daily, is the next step.
 - A bench scan made while a report is being saved is not matched at once (scanning never waits). It is matched when that import finishes; after a restart, by the next import.
 - AJIO lines marked `delivery_status_conflict` (delivered date with an in-transit status) are flagged for review and still counted delivered.
-- When two lines in one file claim the same identity with different content, both are refused; the preview's unit totals still include the first.
+- When two lines in one file claim the same identity with different content, both are refused and neither is in the preview totals.
 
 ## Measured
 

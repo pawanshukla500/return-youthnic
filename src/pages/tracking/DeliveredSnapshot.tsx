@@ -19,16 +19,19 @@ export function DeliveredSnapshot({ query, refresh, accountName, onShowRows }: {
   accountName: (marketplaceId: number) => string
   onShowRows: () => void
 }) {
-  const [data, setData] = useState<ReturnTrackingDeliveredSnapshot | null>(null)
+  // Kept with the filters it was counted for, so counts of other filters are never shown under new ones.
+  const [loaded, setLoaded] = useState<{ query: string; counts: ReturnTrackingDeliveredSnapshot } | null>(null)
   const [error, setError] = useState("")
   useEffect(() => {
     let active = true
     setError("")
     api<ReturnTrackingDeliveredSnapshot>(`/api/returns/tracking/delivered-snapshot?${query}`)
-      .then((res) => { if (active) setData(res) })
+      .then((res) => { if (active) setLoaded({ query, counts: res }) })
       .catch((err) => { if (active) setError(err instanceof Error ? err.message : "Request failed.") })
     return () => { active = false }
   }, [query, refresh])
+
+  const data = loaded?.query === query ? loaded.counts : null
 
   if (error) return <div className="trk-error"><PageError message={error} /><button className="btn secondary" onClick={onShowRows}>Show the returns instead</button></div>
   if (!data) return <Loading label="Counting delivered returns…" />
@@ -36,7 +39,7 @@ export function DeliveredSnapshot({ query, refresh, accountName, onShowRows }: {
   return <div className="trk-delivered">
     <p className="muted-text">Delivered means virtual, scanned at the warehouse, or reported delivered by the marketplace. Counted now ({istDate(data.asOf)}).
       {data.byAccount.filter((row) => row.reportAt).map((row) => ` ${accountName(row.marketplaceId)}: report of ${istDate(row.reportAt!)}.`).join("")}</p>
-    {!data.total || !data.total.lines ? <p>No delivered returns yet.</p> : <div className="table-container"><table className="data-table">
+    {!data.total || !data.total.lines ? <p>No delivered returns yet.</p> : <div className="tracking-table-wrapper"><table className="data-table">
       <thead><tr><th>Account</th><th>Month</th><th>Type</th><th>Fulfilment</th>{COLUMNS.map(([key, label]) => <th key={key}>{label}</th>)}</tr></thead>
       <tbody>
         {data.rows.map((row) => <tr key={`${row.marketplaceId}-${row.month}-${row.returnType}-${row.model}`}>

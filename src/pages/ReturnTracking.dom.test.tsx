@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import type { ReturnTrackingItem, ReturnTrackingPreview, ReturnTrackingSummary } from "../types"
 import { ReturnTracking } from "./ReturnTracking"
+import { profileOfAccount } from "./tracking/tracking-logic"
 import { WorkspaceContext, type WorkspaceValue } from "../workspace"
 
 const realFetch = globalThis.fetch
@@ -538,7 +539,12 @@ describe("Return tracking", () => {
     assert.ok(!screen.queryByText("SYN-123456789012"), "no return rows in the summary")
     const lists = calls.filter((call) => call.path === "/api/returns/tracking" && call.query.get("status") === "delivered")
     assert.ok(lists.every((call) => call.query.get("limit") === "1"), "no page of rows is asked for")
+    fireEvent.click(screen.getByRole("button", { name: "Flipkart SYN" }))
+    assert.ok(!screen.queryByText("Scan missing (claimed scope)"), "counts of the earlier filter are not shown as this one's")
+    await waitFor(() => assert.ok(screen.getByText("Scan missing (claimed scope)")))
+    assert.deepEqual(["Seller AJIO", "My Flipkart", "Meesho"].map(profileOfAccount), ["ajio", "flipkart", null])
     fireEvent.click(screen.getByRole("button", { name: "Show the delivered returns" }))
+    assert.equal(document.activeElement, screen.getByRole("region", { name: "Return list" }), "focus is not lost with the button")
     await waitFor(() => assert.ok(screen.getByText("SYN-123456789012")))
   })
 

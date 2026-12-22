@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 import { api } from "../../api"
 import { isAdminUser } from "../../access"
+import { DateField } from "../../date-field"
 import type { AccountOption, ReturnTrackingImportJob, ReturnTrackingProfile } from "../../types"
 import { useWorkspace } from "../../workspace"
 import { istDate, monthLabel, PORTAL_NAMES } from "./tracking-logic"
@@ -31,7 +32,8 @@ export function WorkbookImport({ account, profile, months, initialMonth, onClose
   const { user } = useWorkspace()
   const [month, setMonth] = useState(initialMonth)
   const [file, setFile] = useState<File | null>(null)
-  const [exportedAt, setExportedAt] = useState("")
+  const [exportDate, setExportDate] = useState("")
+  const [exportTime, setExportTime] = useState("")
   const [job, setJob] = useState<ReturnTrackingImportJob | null>(null)
   const [error, setError] = useState("")
   const [busy, setBusy] = useState(false)
@@ -81,7 +83,7 @@ export function WorkbookImport({ account, profile, months, initialMonth, onClose
     body.append("file", file)
     body.append("marketplaceId", String(account.id))
     body.append("reportMonth", month)
-    if (exportedAt) body.append("exportAt", `${exportedAt}+05:30`)
+    if (exportDate) body.append("exportAt", exportTime ? `${exportDate}T${exportTime}+05:30` : exportDate)
     void call("/api/returns/tracking/imports", body)
   }
 
@@ -105,8 +107,12 @@ export function WorkbookImport({ account, profile, months, initialMonth, onClose
       <label className="form-field">{portal} returns report (.xlsx)
         <input type="file" accept=".xlsx" disabled={running} title={running ? "An import is running." : undefined} onChange={(event) => { setFile(event.target.files?.[0] || null); setJob(null) }} />
       </label>
-      <label className="form-field">When it was downloaded (optional, IST)
-        <input type="datetime-local" value={exportedAt} disabled={running} title={running ? "An import is running." : undefined} onChange={(event) => { setExportedAt(event.target.value); setJob(null) }} />
+      <fieldset className="form-field" disabled={running} title={running ? "An import is running." : undefined}>
+        <legend>Download date (optional)</legend><DateField label="Day the report was downloaded" value={exportDate} onChange={(value) => { setExportDate(value); setJob(null) }} />
+      </fieldset>
+      <label className="form-field">Download time (optional, IST)
+        <input type="time" value={exportTime} disabled={running || !exportDate} title={running ? "An import is running." : !exportDate ? "Choose the download date first." : undefined}
+          onChange={(event) => { setExportTime(event.target.value); setJob(null) }} />
       </label>
     </div>
     <div className="modal-actions trk-upload-preview-bar">

@@ -104,6 +104,16 @@ test("AJIO: return types, conflicting lines, other months and mixed sellers", as
   assert.deepEqual(r.rows.slice(0, 5).map((x) => x.record!.returnTypeNormalized), ["Courier Return", "Customer Return", "Replacement", "Self Ship", "Other"])
   assert.deepEqual(r.rows.slice(5).map((x) => x.status), ["accepted", "duplicate", "quarantine", "quarantine", "outside_range"])
   assert.deepEqual(r.conflictedKeys, ["A|SYN-C|SYN-JIO-1"])
+  // Neither contradicting line is left in the totals the preview shows.
+  const kept = r.rows.filter((x) => x.record)
+  assert.equal(r.stats.units, kept.length)
+  assert.equal(Object.values(r.stats.types).reduce((a, b) => a + b, 0), kept.length)
+  const clash = await ajio([
+    ajioLine({ "RETURN ORDER NUMBER": "SYN-LAST", "Return Created Date": "Mon Nov 30 09:00:00 IST 2026" }),
+    ajioLine({ "RETURN ORDER NUMBER": "SYN-LAST", "Return Created Date": "Mon Nov 30 09:00:00 IST 2026", "SELLER SKU": "SYN-OTHER" }),
+    ajioLine(),
+  ])
+  assert.deepEqual([clash.stats.units, clash.counts.courierReturns + clash.counts.customerReturns, clash.reportTo], [1, 1, "2026-11-01"])
   assert.match((await ajio([ajioLine(), ajioLine({ "RETURN ORDER NUMBER": "SYN-X", "POB ID": "SYN-POB-2" })])).fatal.join(" "), /mixes seller accounts/)
   assert.match((await ajio([ajioLine()], { month: "2026-12" })).fatal.join(" "), /No line of this file belongs to 2026-12/)
   assert.match((await ajio([ajioLine()], { headers: AJIO_HEADERS.filter((h) => h !== "POB ID") })).fatal.join(" "), /missing pob_id/)

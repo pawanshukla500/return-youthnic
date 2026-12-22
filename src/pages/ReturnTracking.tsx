@@ -127,6 +127,7 @@ export function ReturnTracking() {
   const [liveNote, setLiveNote] = useState("")
   const [allAlerts, setAllAlerts] = useState(false)
   const title = useRef<HTMLHeadingElement>(null)
+  const queue = useRef<HTMLDivElement>(null)
   const coverageWasOpen = useRef(false)
   // Deciding the coverage can remove the banner and its button: then focus goes to the page title, not nowhere.
   useEffect(() => {
@@ -341,7 +342,7 @@ export function ReturnTracking() {
       <ReportCoverage accounts={trackingAccounts} months={months} uploads={uploads} loading={uploadsLoading} error={uploadsError} onUpload={openUpload} />
       </div>
 
-      <div className="tracking-queue-card">
+      <div className="tracking-queue-card" ref={queue} tabIndex={-1} role="region" aria-label="Return list">
         <div className="trk-filter-row">
           <div className="tracking-account-bar" role="group" aria-label="Marketplace account">
             {trackingAccounts.length > 1 && <button aria-pressed={!filters.marketplaceId} className={`account-pill ${!filters.marketplaceId ? "active" : ""}`}
@@ -407,7 +408,7 @@ export function ReturnTracking() {
             </div>
           </details>
         </div>
-        {snapshot ? <DeliveredSnapshot query={query} refresh={refresh} onShowRows={() => setShowDelivered(true)}
+        {snapshot ? <DeliveredSnapshot query={query} refresh={refresh} onShowRows={() => { setShowDelivered(true); queue.current?.focus() }}
           accountName={(id) => accounts.find((account) => account.id === id)?.name || `Account ${id}`} />
         : loading ? <Loading label="Loading return tracking records…" /> : error ? <div className="trk-error"><PageError message={error} /><button className="btn secondary" onClick={() => setRefresh((value) => value + 1)}>Try again</button></div> : !data?.records.length ?
           <div className="empty-state tracking-empty-box"><Icon name="box" />

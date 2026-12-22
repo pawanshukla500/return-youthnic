@@ -286,6 +286,8 @@ export type WorkbookParser = {
   finish(): WorkbookSummary
 }
 
+type Counted = { day: string; quantity: number; type: string; model: string; portalState: string; delivered: boolean; review: boolean }
+
 export function workbookParser(profile: TrackingProfile, opts: WorkbookParserOptions): WorkbookParser {
   if (profile.id === "myntra") throw new Error("Myntra reports are CSV files.")
   const id = profile.id
@@ -297,14 +299,14 @@ export function workbookParser(profile: TrackingProfile, opts: WorkbookParserOpt
     cancelled: 0, lost: 0, completionUnverified: 0,
   }
   const monthCounts: Record<string, number> = {}
-  const seen = new Map<string, string>()
+  // Each line kept so far, with what it added to the totals: a later line that contradicts it takes that back.
+  const seen = new Map<string, { content: string; counted: Counted | null }>()
+  const days: Record<string, number> = {}
   const conflicted = new Set<string>()
   const sellers = new Set<string>()
   const sellerNames = new Set<string>()
   let headers: string[] | null = null
   const columns: Columns = {}
-  let from: string | null = null
-  let to: string | null = null
   const monthError = reportMonthError(opts.reportMonth, refDay)
   if (monthError) fatal.push(monthError)
 
@@ -370,36 +372,51 @@ export function workbookParser(profile: TrackingProfile, opts: WorkbookParserOpt
     const content = createHash("sha1").update(JSON.stringify(record)).digest("base64")
     const before = seen.get(record.identityKey)
     if (before !== undefined) {
-      if (before === content) return out("duplicate", [`duplicate_identity_in_file: ${record.identityKey}`], null)
+      if (before.content === content) return out("duplicate", [`duplicate_identity_in_file: ${record.identityKey}`], null)
       conflicted.add(record.identityKey)
+      if (before.counted) {
+        add(before.counted, -1)
+        before.counted = null
+      }
       return out("quarantine", [`conflicting_identity_in_file: ${record.identityKey}`], null)
     }
     if (effective) monthCounts[effective.slice(0, 7)] = (monthCounts[effective.slice(0, 7)] || 0) + 1
     if (effective && effective.slice(0, 7) !== opts.reportMonth) {
       return out("outside_range", [`other_month: ${source} ${effective} is not in ${opts.reportMonth}`], null)
     }
-    seen.set(record.identityKey, content)
-    if (effective) {
-      if (!from || effective < from) from = effective
-      if (!to || effective > to) to = effective
+    const counted: Counted = {
+      day: effective ?? "", quantity: record.quantity, type: record.returnTypeNormalized ?? "", model: record.model,
+      portalState: record.portalState ?? "", delivered: Boolean(record.portalDelivered), review: result.status === "review",
     }
-    stats.units += record.quantity
-    stats.types[record.returnTypeNormalized] = (stats.types[record.returnTypeNormalized] || 0) + 1
-    stats.fulfilment[record.model] = (stats.fulfilment[record.model] || 0) + 1
-    if (record.portalState === "virtual") stats.virtual++
-    else if (record.portalDelivered) stats.delivered++
-    else stats.noSignal++
-    if (record.portalState === "cancelled" || record.portalState === "cancel_conflict") stats.cancelled++
-    if (record.portalState === "lost") stats.lost++
-    if (record.portalState === "completion_unverified") stats.completionUnverified++
-    if (result.status === "review") stats.verification++
-    if (record.returnTypeNormalized === "Courier Return") counts.courierReturns++
-    else if (record.returnTypeNormalized === "Customer Return") counts.customerReturns++
+    seen.set(record.identityKey, { content, counted })
+    add(counted, 1)
     return out(result.status, result.reasons, record)
+  }
+
+  function tally(map: Record<string, number>, key: string, by: number) {
+    map[key] = (map[key] || 0) + by
+    if (!map[key]) delete map[key]
+  }
+
+  function add(line: Counted, by: 1 | -1) {
+    stats.units += by * line.quantity
+    tally(stats.types, line.type, by)
+    tally(stats.fulfilment, line.model, by)
+    if (line.portalState === "virtual") stats.virtual += by
+    else if (line.delivered) stats.delivered += by
+    else stats.noSignal += by
+    if (line.portalState === "cancelled" || line.portalState === "cancel_conflict") stats.cancelled += by
+    if (line.portalState === "lost") stats.lost += by
+    if (line.portalState === "completion_unverified") stats.completionUnverified += by
+    if (line.review) stats.verification += by
+    if (line.type === "Courier Return") counts.courierReturns += by
+    else if (line.type === "Customer Return") counts.customerReturns += by
+    if (line.day) tally(days, line.day, by)
   }
 
   function finish(): WorkbookSummary {
     const all = [...fatal]
+    const dates = Object.keys(days).sort()
     let sellerId = ""
     let sellerName = ""
     if (!headers) all.push("The sheet is empty.")
@@ -419,8 +436,8 @@ export function workbookParser(profile: TrackingProfile, opts: WorkbookParserOpt
       headers: headers ?? [],
       sellerId,
       sellerName,
-      reportFrom: from,
-      reportTo: to,
+      reportFrom: dates[0] ?? null,
+      reportTo: dates[dates.length - 1] ?? null,
       exportAt: typed,
       exportPrecision: !typed ? "unknown" : /^\d{4}-\d{2}-\d{2}$/.test(String(opts.exportAt).trim()) ? "at_least" : "supplied",
       counts,

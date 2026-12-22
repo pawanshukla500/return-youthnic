@@ -4,7 +4,7 @@ import type { ReturnTrackingItem, ReturnTrackingProfile, ReturnTrackingSummary, 
 
 /** Which tracking rules an account follows (the same test as server/return-tracking-policy.ts), or null when none. */
 export const profileOfAccount = (name: string): ReturnTrackingProfile | null =>
-  /myntra/i.test(name) ? "myntra" : /^ajio/i.test(name.trim()) ? "ajio" : /^flipkart/i.test(name.trim()) ? "flipkart" : null
+  /myntra/i.test(name) ? "myntra" : /ajio/i.test(name) ? "ajio" : /flipkart/i.test(name) ? "flipkart" : null
 
 export const PORTAL_NAMES: Record<ReturnTrackingProfile, string> = { myntra: "Myntra", ajio: "AJIO", flipkart: "Flipkart" }
 
