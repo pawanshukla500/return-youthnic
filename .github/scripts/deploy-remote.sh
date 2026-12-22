@@ -70,15 +70,23 @@ chmod 600 .env
 # Counts of model key names only, never values: this should report 0.
 echo ">>> Model API key names left on the server: $(grep -cE '^(DEEPSEEK|ZAI|META)_API_KEY=' .env || true)"
 
-# Certificates are public or read-only for the app, but the container runs as an unprivileged user: make them readable.
-chmod a+r certs/* 2>/dev/null || true
+# CA certificates are public: make them readable for the container's unprivileged user. Never the Firebase key.
+chmod a+r certs/*.pem 2>/dev/null || true
 echo ">>> certs folder on the server (owner, mode, size and name only):"
 ls -ln certs || true
 # A missing or unreadable database CA file crash-loops the new container. Stop here, while the running one is still up.
-ca_file="$(grep -m1 '^DATABASE_SSL_CA_FILE=' .env | cut -d= -f2- || true)"
-if [ -n "$ca_file" ] && [ ! -r "$ca_file" ]; then
-  echo "❌ DATABASE_SSL_CA_FILE points to $ca_file, which is missing or unreadable on the server. Not replacing the running container."
-  exit 1
+# Same order as connectionSettingsFor (server/db.ts): an inline CA wins, then DATABASE_SSL_CA_FILE, then sslrootcert in
+# DATABASE_URL. Only a relative path can be checked from the host (the container sees certs/ under /app). Never printed: the URL.
+if ! grep -qE '^DATABASE_SSL_CA(_PEM)?=.' .env; then
+  ca_file="$(grep -m1 '^DATABASE_SSL_CA_FILE=' .env | cut -d= -f2- || true)"
+  [ -n "$ca_file" ] || ca_file="$(grep -m1 '^DATABASE_URL=' .env | grep -o 'sslrootcert=[^&]*' | head -1 | cut -d= -f2- || true)"
+  case "$ca_file" in
+    ""|/*) ;;
+    *) if [ ! -r "$ca_file" ]; then
+         echo "❌ The database CA file $ca_file is missing or unreadable on the server. Not replacing the running container."
+         exit 1
+       fi ;;
+  esac
 fi
 
 ln -sf docker-compose.production.yml docker-compose.yml
