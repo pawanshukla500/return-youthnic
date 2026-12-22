@@ -1577,7 +1577,10 @@ export type RegisterFilters = {
 // One row per verified item. Legacy scans (saved before item-level verification) have one row per shipment line,
 // marked as legacy, with the quantity that was not recorded left empty. Both arms have the same columns, in the same
 // order, so the UNION is valid. Scan snapshots are read from the scan; legacy rows read the lookup row.
-const REGISTER_UNION_SQL = `
+// codes: build the issue_codes and ticket_statuses arrays (the issue and ticket-status filters need them).
+// json: build the per-line issues JSON (only the rows shown need it).
+function registerUnionSql(parts: { codes: boolean; json: boolean }): string {
+  return `
   SELECT
     'item'::text AS source,
     rsi.id::text AS row_key,
@@ -1624,6 +1627,7 @@ const REGISTER_UNION_SQL = `
     COALESCE(rs.flyer_state, 'not_required') AS flyer_state,
     -- The codes the issue filter matches. A line with only Iron Send (operational) is a "no_issue" line that also
     -- matches the iron_send filter, so it is never listed as a return issue.
+    ${parts.codes ? `
     ARRAY(SELECT x.category_code FROM receipt_scan_issues x WHERE x.receipt_scan_item_id = rsi.id ORDER BY x.id)
       || CASE WHEN EXISTS (
            SELECT 1 FROM receipt_scan_issues x
@@ -1636,6 +1640,10 @@ const REGISTER_UNION_SQL = `
       WHERE x.receipt_scan_item_id = rsi.id
       ORDER BY x.id
     ) AS ticket_statuses,
+    ` : `ARRAY[]::text[] AS issue_codes,
+    ARRAY[]::text[] AS ticket_statuses,
+    `}
+    ${parts.json ? `
     (
       SELECT json_agg(json_build_object(
         'categoryCode', x.category_code,
@@ -1654,6 +1662,7 @@ const REGISTER_UNION_SQL = `
       LEFT JOIN receipt_issue_categories c ON c.code = x.category_code
       WHERE x.receipt_scan_item_id = rsi.id
     ) AS issues
+    ` : `NULL::json AS issues`}
   FROM receipt_scan_items rsi
   JOIN receipt_scans rs ON rs.id = rsi.receipt_scan_id
   JOIN expected_returns er ON er.id = rs.expected_return_id
@@ -1727,6 +1736,9 @@ const REGISTER_UNION_SQL = `
   LEFT JOIN claim_tickets ct ON ct.receipt_scan_id = rs.id
     AND eri.id = (SELECT MIN(e2.id) FROM expected_return_items e2 WHERE e2.expected_return_id = er.id)
   WHERE NOT EXISTS (SELECT 1 FROM receipt_scan_items x WHERE x.receipt_scan_id = rs.id)`
+}
+
+const REGISTER_UNION_SQL = registerUnionSql({ codes: true, json: true })
 
 // Builds the WHERE clause over the register rows. Every value is a bound parameter. The account scope is always
 // applied, so a restricted user's filters can only narrow the rows they are allowed to see.
@@ -1827,18 +1839,30 @@ export async function listRegister(
   const current = Math.max(1, Math.floor(page) || 1)
   const where = buildRegisterWhere(filters, scope)
   const order = sortClauseFor(sort.sort ?? "", sort.direction ?? "")
+  // Two steps, same rows and order as before. The per-line issue subqueries are costly, and they used to run for every
+  // register line before the sort picked one page. Step 1 finds the page (and the total) from the lean view; step 2 builds
+  // the full rows for only the scans on that page. The issue and ticket-status filters still need their arrays in step 1.
+  const lean = registerUnionSql({ codes: Boolean(filters.issue || filters.ticketStatus), json: false })
   return withClient(db, async (client) => {
-    const count = await client.query(
-      `SELECT COUNT(*)::int AS total FROM (${REGISTER_UNION_SQL}) r${where.sql}`,
-      where.params,
-    )
+    const count = await client.query(`SELECT COUNT(*)::int AS total FROM (${lean}) r${where.sql}`, where.params)
     const params = [...where.params, size, (current - 1) * size]
     const limitAt = params.length - 1
-    const result = await client.query(
-      `SELECT r.* FROM (${REGISTER_UNION_SQL}) r${where.sql}${order}
+    const keys = await client.query(
+      `SELECT r.source, r.row_key, r.scan_id FROM (${lean}) r${where.sql}${order}
        LIMIT $${limitAt} OFFSET $${limitAt + 1}`,
       params,
     )
+    const position = new Map<string, number>()
+    keys.rows.forEach((row, index) => position.set(`${row.source}|${row.row_key}`, index))
+    const scanIds = [...new Set(keys.rows.map((row) => Number(row.scan_id)))]
+    const full = scanIds.length
+      ? await client.query(`SELECT r.* FROM (${REGISTER_UNION_SQL}) r WHERE r.scan_id = ANY($1::int[])`, [scanIds])
+      : { rows: [] as Record<string, unknown>[] }
+    const result = {
+      rows: full.rows
+        .filter((row) => position.has(`${row.source}|${row.row_key}`))
+        .sort((a, b) => position.get(`${a.source}|${a.row_key}`)! - position.get(`${b.source}|${b.row_key}`)!),
+    }
     const rows = result.rows.map((row) => mapRegisterRow(row as RawRegisterRow))
     await overlayProductSkus(client, rows)
     return {

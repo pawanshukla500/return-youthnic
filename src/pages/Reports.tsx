@@ -451,6 +451,7 @@ export function Reports() {
   const [page, setPage] = useState(1)
   const [data, setData] = useState<RegisterPage | null>(null)
   const [error, setError] = useState("")
+  const [loading, setLoading] = useState(true)
   const [exportError, setExportError] = useState("")
   const [exportColumns, setExportColumns] = useState<RegisterExportColumns>("approved")
   const [refreshKey, setRefreshKey] = useState(0)
@@ -477,16 +478,21 @@ export function Reports() {
   // Filters are applied after a short pause, so typing does not send a request for every key press.
   useEffect(() => {
     let cancelled = false
+    setLoading(true)
     const timer = window.setTimeout(() => {
       api<RegisterPage>(`/api/register?${buildQuery(filters, sort, page)}`)
         .then((result) => {
           if (!cancelled) {
             setData(result)
             setError("")
+            setLoading(false)
           }
         })
         .catch((err: Error) => {
-          if (!cancelled) setError(err.message)
+          if (!cancelled) {
+            setError(err.message)
+            setLoading(false)
+          }
         })
     }, 250)
     return () => {
@@ -601,11 +607,41 @@ export function Reports() {
   const end = Math.min(data.total, data.page * data.pageSize)
   const selectClass = "filter-button"
 
+  // One chip per filter that is on, so the page shows what is applied. Ids are shown as the account or scanner name.
+  const filterLabels: [keyof RegisterFilters, string][] = [
+    ["marketplaceId", "Account"], ["tracking", "Tracking"], ["order", "Order"], ["sku", "SKU"], ["partner", "Partner"],
+    ["issue", "Issue"], ["ticketStatus", "Ticket"], ["scannerId", "Scanner"], ["dateFrom", "From"], ["dateTo", "To"],
+  ]
+  const appliedFilters = filterLabels
+    .filter(([key]) => filters[key].trim() !== "")
+    .map(([key, label]) => {
+      const raw = filters[key].trim()
+      const value =
+        key === "marketplaceId" ? options.marketplaces.find((m) => String(m.id) === raw)?.name ?? raw
+        : key === "scannerId" ? options.scanners.find((m) => String(m.id) === raw)?.name ?? raw
+        : key === "issue" ? options.issueCategories.find((c) => c.code === raw)?.label ?? raw
+        : raw
+      return { key, label, value }
+    })
+
   const sortIndicator = (key: string) => (sort.key === key ? (sort.direction === "asc" ? " ▲" : " ▼") : "")
 
   return (
     <div className="page-content">
       {switcher}
+      <div className={`register-progress${loading ? " active" : ""}`} role="progressbar" aria-busy={loading} aria-label="Applying filters" />
+      <div className="register-applied" role="status" aria-live="polite">
+        <strong>{loading ? "Updating results…" : `${data.total.toLocaleString("en-US")} lines found`}</strong>
+        {appliedFilters.length === 0 ? (
+          <span className="register-chip muted">No filters: every scan day and account you can see</span>
+        ) : (
+          appliedFilters.map((chip) => (
+            <span key={chip.key} className="register-chip">
+              {chip.label}: {chip.value}
+            </span>
+          ))
+        )}
+      </div>
       <section className="report-summary" aria-label="Register totals">
         <div>
           <span>VERIFIED LINES</span>
