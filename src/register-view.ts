@@ -312,7 +312,7 @@ export function cellsToTsv(cells: string[][]): string {
   return cells.map((row) => row.map((cell) => cell.replace(/[\t\r\n]+/g, " ").trim()).join("\t")).join("\n")
 }
 
-// Moves the active cell by a key, staying inside the table.
+// Moves the active cell by a key, staying inside the table. A cell that is already outside it (the page just shrank) is pulled back in first.
 export function moveCell(
   cell: { row: number; col: number },
   key: string,
@@ -320,20 +320,22 @@ export function moveCell(
   cols: number,
 ): { row: number; col: number } {
   const last = { row: Math.max(0, rows - 1), col: Math.max(0, cols - 1) }
+  const row = Math.min(last.row, Math.max(0, cell.row))
+  const col = Math.min(last.col, Math.max(0, cell.col))
   switch (key) {
     case "ArrowUp":
-      return { row: Math.max(0, cell.row - 1), col: cell.col }
+      return { row: Math.max(0, row - 1), col }
     case "ArrowDown":
-      return { row: Math.min(last.row, cell.row + 1), col: cell.col }
+      return { row: Math.min(last.row, row + 1), col }
     case "ArrowLeft":
-      return { row: cell.row, col: Math.max(0, cell.col - 1) }
+      return { row, col: Math.max(0, col - 1) }
     case "ArrowRight":
-      return { row: cell.row, col: Math.min(last.col, cell.col + 1) }
+      return { row, col: Math.min(last.col, col + 1) }
     case "Home":
-      return { row: cell.row, col: 0 }
+      return { row, col: 0 }
     case "End":
-      return { row: cell.row, col: last.col }
+      return { row, col: last.col }
     default:
-      return cell
+      return { row, col }
   }
 }
