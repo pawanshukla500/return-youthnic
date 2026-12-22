@@ -30,6 +30,11 @@ function row(n: number): RegisterRow {
   } as RegisterRow
 }
 
+// What the page asked for, so a failed wait says what happened instead of only "false == true".
+function seen(): string {
+  return `requests so far: ${calls.map((c) => `${c.method} ${c.path}?${c.search.toString()}`).join(" | ") || "none"}`
+}
+
 function json(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } })
 }
@@ -92,14 +97,14 @@ describe("Excel-style return register", () => {
     await screen.findByText("126,314 lines found", undefined, WAIT)
     assert.ok(screen.getByText("SYN-AWB-2"))
     fireEvent.change(screen.getByLabelText("Rows per page"), { target: { value: "100" } })
-    await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/register" && c.search.get("pageSize") === "100" && c.search.get("page") === "1")), WAIT)
+    await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/register" && c.search.get("pageSize") === "100" && c.search.get("page") === "1"), seen()), WAIT)
   })
 
   it("applies a quick date range, shows the chips from the loaded filters, and warns about a backwards range", async () => {
     render(<Reports />)
     await screen.findByText("126,314 lines found", undefined, WAIT)
     fireEvent.click(screen.getByRole("button", { name: "Yesterday" }))
-    await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/register" && c.search.get("dateFrom") === "2026-12-21" && c.search.get("dateTo") === "2026-12-21")), WAIT)
+    await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/register" && c.search.get("dateFrom") === "2026-12-21" && c.search.get("dateTo") === "2026-12-21"), seen()), WAIT)
     await waitFor(() => assert.ok(screen.getAllByText(/21\/12\/2026/).length > 0), WAIT)
     assert.equal(screen.queryByText(/From date is after the To date/), null)
   })
@@ -108,7 +113,7 @@ describe("Excel-style return register", () => {
     render(<Reports />)
     await screen.findByText("126,314 lines found", undefined, WAIT)
     fireEvent.change(screen.getByLabelText("Tracking ID"), { target: { value: "  SYN-AWB-2 " } })
-    await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/register" && c.search.get("tracking") === "SYN-AWB-2")), WAIT)
+    await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/register" && c.search.get("tracking") === "SYN-AWB-2"), seen()), WAIT)
     fireEvent.click(screen.getByRole("button", { name: "Clear Tracking ID" }))
     assert.equal((screen.getByLabelText("Tracking ID") as HTMLInputElement).value, "")
   })
@@ -132,7 +137,7 @@ describe("Excel-style return register", () => {
     render(<Reports />)
     const select = (await screen.findByLabelText("Change status of SYN-T-9", undefined, WAIT)) as HTMLSelectElement
     fireEvent.change(select, { target: { value: "Approved" } })
-    await waitFor(() => assert.ok(calls.some((c) => c.method === "PATCH" && c.path === "/api/tickets/9/status" && c.body.status === "Approved")), WAIT)
+    await waitFor(() => assert.ok(calls.some((c) => c.method === "PATCH" && c.path === "/api/tickets/9/status" && c.body.status === "Approved"), seen()), WAIT)
     const patchCount = calls.filter((c) => c.method === "PATCH").length
 
     fireEvent.change(select, { target: { value: "Rejected" } })
@@ -142,6 +147,6 @@ describe("Excel-style return register", () => {
     assert.equal(calls.filter((c) => c.method === "PATCH").length, patchCount)
     fireEvent.change(reason, { target: { value: "SYN wrong item" } })
     fireEvent.click(save)
-    await waitFor(() => assert.ok(calls.some((c) => c.method === "PATCH" && c.body.status === "Rejected" && c.body.reason === "SYN wrong item")), WAIT)
+    await waitFor(() => assert.ok(calls.some((c) => c.method === "PATCH" && c.body.status === "Rejected" && c.body.reason === "SYN wrong item"), seen()), WAIT)
   })
 })
