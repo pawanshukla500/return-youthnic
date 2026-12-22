@@ -437,6 +437,19 @@ export type ParsedTrackingReport = {
   /** supplied: the download time. at_least: a date without its time, so the report is from then or later. */
   exportPrecision: "supplied" | "at_least" | "inferred_from_lmdo" | "unknown"
   counts: Record<TrackingRowStatus, number> & { total: number; customerReturns: number; courierReturns: number }
+  /** Rows by the month of their own return date (YYYY-MM), before any month choice is applied. */
+  monthCounts: Record<string, number>
+}
+
+export const REPORT_MONTH = /^\d{4}-(0[1-9]|1[0-2])$/
+export const ROLLOUT_MONTH = ROLLOUT_START.slice(0, 7)
+
+/** Why a month cannot be the one a report belongs to, or null. A report cannot be for a month before the rollout or one that has not begun. */
+export function reportMonthError(month: string, today: string = istToday()): string | null {
+  if (!REPORT_MONTH.test(month)) return "Choose the month this report belongs to."
+  if (month < ROLLOUT_MONTH) return `Return tracking starts with ${ROLLOUT_MONTH}. Choose that month or a later one.`
+  if (month > today.slice(0, 7)) return "That month has not started yet. Choose the month the returns were created in."
+  return null
 }
 
 export const KNOWN_MODELS = ["PPMP", "FBM", "SJIT", "OR", "MP"]
@@ -450,12 +463,12 @@ export function sellerAccounts(): Record<string, string> {
 
 export function parseMyntraReturnsReport(
   content: string,
-  opts: { overrides?: Record<string, string>; slashFormat?: "mdy"; exportAt?: string | null; refDay?: string } = {},
+  opts: { overrides?: Record<string, string>; slashFormat?: "mdy"; exportAt?: string | null; refDay?: string; reportMonth?: string } = {},
 ): ParsedTrackingReport {
   const counts = { accepted: 0, review: 0, quarantine: 0, outside_range: 0, duplicate: 0, total: 0, customerReturns: 0, courierReturns: 0 }
   const empty = (fatal: string[], headerMap = mapHeaders([], {})): ParsedTrackingReport => ({
     fatal, headerMap, sellerId: "", marketplaceName: "", rows: [], reportFrom: null, reportTo: null,
-    exportAt: null, exportPrecision: "unknown", counts,
+    exportAt: null, exportPrecision: "unknown", counts, monthCounts: {},
   })
   const csv = parseCsv(content)
   if (csv.error) return empty([csv.error])
@@ -470,6 +483,7 @@ export function parseMyntraReturnsReport(
   const types = new Set<string>()
   const rows: ParsedTrackingRow[] = []
   const seen = new Set<string>()
+  const monthCounts: Record<string, number> = {}
   let maxLmdo: string | null = null
 
   for (const rec of csv.records.slice(1)) {
@@ -542,6 +556,12 @@ export function parseMyntraReturnsReport(
       rows.push({ lineNo: rec.line, status: "duplicate", reasons: [`duplicate_identity_in_file: ${identityKey}`], raw, record: null })
       continue
     }
+    if (effective) monthCounts[effective.slice(0, 7)] = (monthCounts[effective.slice(0, 7)] || 0) + 1
+    // A report is for one month: a line dated in another month stays in upload history and is never imported into this one.
+    if (effective && opts.reportMonth && effective.slice(0, 7) !== opts.reportMonth) {
+      rows.push({ lineNo: rec.line, status: "outside_range", reasons: [`other_month: ${source} ${effective} is not in ${opts.reportMonth}`], raw, record: null })
+      continue
+    }
     seen.add(identityKey)
     const lmdoRaw = get(rec.cells, "lmdo_last_modified_on")
     const parsedLmdo = parsePortalTimestamp(lmdoRaw, dateOpts)
@@ -608,6 +628,15 @@ export function parseMyntraReturnsReport(
   } else if (!fatal.length) fatal.push("No data rows with a seller_id.")
   for (const r of rows) counts[r.status]++
   counts.total = rows.length
+  if (opts.reportMonth) {
+    const monthError = reportMonthError(opts.reportMonth, refDay)
+    const dated = Object.values(monthCounts).reduce((sum, n) => sum + n, 0)
+    if (monthError) fatal.push(monthError)
+    else if (dated && !monthCounts[opts.reportMonth]) {
+      const found = Object.entries(monthCounts).sort(([a], [b]) => a.localeCompare(b)).map(([month, n]) => `${month} (${n})`).join(", ")
+      fatal.push(`No line of this file was created in ${opts.reportMonth}; its lines are dated ${found}. Choose the month the report belongs to.`)
+    }
+  }
   const unread = rows.flatMap((r) => r.reasons).find((reason) => reason.startsWith("ambiguous_date"))
   if (unread) fatal.push(`Some dates can be read two ways (${unread.replace("ambiguous_date: ", "")}). If this report writes the month first, tick "Source profile confirmed as M/D/YYYY" and preview again.`)
   const dates = rows.map((r) => r.record?.effectiveReturnDate).filter((d): d is string => Boolean(d)).sort()
@@ -631,6 +660,7 @@ export function parseMyntraReturnsReport(
     exportAt: supplied || maxLmdo,
     exportPrecision: supplied ? (exact ? "supplied" : "at_least") : maxLmdo ? "inferred_from_lmdo" : "unknown",
     counts,
+    monthCounts,
   }
 }
 
@@ -661,7 +691,7 @@ export function reviewErrorCsv(rows: ParsedTrackingRow[]): string {
 
 export type CommitCounts = { inserted: number; updated: number; unchanged: number; olderSnapshot: number; snapshotConflict: number; duplicate: number; review: number; quarantine: number; outsideRange: number; matchedScans: number; failedScans: number }
 
-type CommitInput = { marketplaceId: number; filename: string; fileHash: string; parsed: ParsedTrackingReport; userId: number }
+type CommitInput = { marketplaceId: number; filename: string; fileHash: string; parsed: ParsedTrackingReport; userId: number; reportMonth?: string }
 type CommitResult = { batchId: number; idempotent: boolean; counts: CommitCounts }
 
 export async function commitTrackingReport(pool: pg.Pool, input: CommitInput): Promise<CommitResult> {
@@ -716,10 +746,10 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
     const prior = await client.query(
       `SELECT id, result_counts FROM upload_batches
        WHERE marketplace_id = $1 AND report_kind = $2 AND file_hash = $3 AND status = 'tracking_committed'
-         AND export_at IS NOT DISTINCT FROM $4::timestamptz AND export_precision = $5 AND header_map = $6::jsonb
+         AND export_at IS NOT DISTINCT FROM $4::timestamptz AND export_precision = $5 AND header_map = $6::jsonb AND report_month = $7
          AND COALESCE((result_counts->>'snapshotConflict')::int, 0) = 0
        ORDER BY id DESC LIMIT 1`,
-      [marketplaceId, REPORT_KIND, input.fileHash, parsed.exportAt, parsed.exportPrecision, headerMap],
+      [marketplaceId, REPORT_KIND, input.fileHash, parsed.exportAt, parsed.exportPrecision, headerMap, input.reportMonth || ""],
     )
     if (prior.rows[0]) {
       const priorRecords = await client.query(
@@ -733,13 +763,13 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
     }
     const batch = await client.query(
       `INSERT INTO upload_batches (filename, marketplace_id, row_count, status, uploaded_label, detected_format,
-         report_kind, file_hash, report_from, report_to, export_at, export_precision, header_map_version, header_map, uploaded_by)
-       VALUES ($1, $2, $3, 'tracking_committed', $4, 'myntra-seller-returns', $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13)
+         report_kind, file_hash, report_from, report_to, export_at, export_precision, header_map_version, header_map, uploaded_by, report_month)
+       VALUES ($1, $2, $3, 'tracking_committed', $4, 'myntra-seller-returns', $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
        RETURNING id`,
       [
         input.filename, marketplaceId, parsed.rows.length, formatUploadLabel(), REPORT_KIND, input.fileHash,
         parsed.reportFrom, parsed.reportTo, parsed.exportAt, parsed.exportPrecision, HEADER_MAP_VERSION,
-        headerMap, input.userId,
+        headerMap, input.userId, input.reportMonth || "",
       ],
     )
     const batchId = Number(batch.rows[0].id)
@@ -1298,6 +1328,7 @@ const DEADLINE_SQL = `CASE
   END`
 
 const CLAIM_DUE_SOON_DAYS = 7
+const SPF_OPENS_DAY = 60
 // Another live claim of the order takes it out of claim demand. A row's own claim counts too when it is not an SPF claim.
 const OTHER_CLAIM_SQL = `(SELECT MIN(x) FROM unnest(e.order_claims) x WHERE x IS DISTINCT FROM e.claim_id OR e.spf_state = '')`
 const CLAIM_DEMAND_SQL = `((e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible') OR
@@ -1342,6 +1373,7 @@ function buildWhere(filters: ReturnTrackingFilters, params: unknown[], withStatu
       where.push(CLAIM_DEMAND_SQL)
     }
     else if (filters.status === "claim_due_soon") where.push(`${CLAIM_DEMAND_SQL} AND (${DEADLINE_SQL}) - $2::date BETWEEN 0 AND ${CLAIM_DUE_SOON_DAYS}`)
+    else if (filters.status === "opens_soon") where.push(`e.spf_status = 'awaiting_receipt' AND NOT e.portal_delivered AND $2::date - e.effective_return_date BETWEEN ${SPF_OPENS_DAY - 7} AND ${SPF_OPENS_DAY - 1}`)
     else if (filters.status === "submitted") where.push("e.spf_status IN ('claim_submitted', 'received_after_filing')")
     else if (filters.status === "eligible") where.push("e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible')")
     else if (filters.status === "expiring_soon") {
@@ -1362,6 +1394,8 @@ function toIsoDate(v: unknown): string | null {
   return String(v).slice(0, 10)
 }
 const toIso = (v: unknown) => (v ? (v instanceof Date ? v.toISOString() : new Date(String(v)).toISOString()) : null)
+
+export type DeliveryState = "delivered" | "portal_delivered" | "not_delivered"
 
 function mapRow(row: any, refDay: string) {
   const aging = computeSpfAging(
@@ -1424,6 +1458,8 @@ function mapRow(row: any, refDay: string) {
       ? `Tracked only · SPF claims are switched off for ${pair}`
       : deliveryRemark(aging, String(row.spf_ticket || ""),
         arrivalWords(row.actual_delivered_at, row.first_receipt_at, String(row.actual_delivery_source || ""))),
+    // What a person asks first: did this return come back? A dated delivery or a bench receipt is proof; a portal status alone is not.
+    deliveryState: (row.first_receipt_at || row.actual_delivered_at ? "delivered" : row.portal_delivered ? "portal_delivered" : "not_delivered") as DeliveryState,
     claimsOff: Boolean(row.claims_off),
     benchSeenAt: toIso(row.bench_seen_at),
     portalSnapshotAt: toIso(row.portal_snapshot_at),
@@ -1483,6 +1519,8 @@ export type ReturnTrackingSummary = {
   claimBlocked: number
   inTransit: number
   deliveredRecords: number
+  /** Not delivered, and the SPF window opens within 7 days (day 53 to 59). */
+  opensSoon: number
   orders: { returnType: StoredReturnType; orders: number; lines: number; units: number }[]
 }
 
@@ -1492,7 +1530,7 @@ export async function getReturnTrackingSummary(db: Queryable, allowedIds: number
   const zero: ReturnTrackingSummary = {
     refDay, totalLines: 0, activelyEligible: 0, expiringSoon: 0, delayedDelivery: 0, portalDeliveredDiscrepancies: 0,
     receivedAfter60: 0, expired: 0, needsVerification: 0, awaitingReceipt: 0, received: 0, claimDrafts: 0, claimsSubmitted: 0,
-    claimDemand: 0, claimDueSoon: 0, claimBlocked: 0, inTransit: 0, deliveredRecords: 0, orders: [],
+    claimDemand: 0, claimDueSoon: 0, claimBlocked: 0, inTransit: 0, deliveredRecords: 0, opensSoon: 0, orders: [],
   }
   if (!ids.length) return zero
   const params: unknown[] = [ids, refDay]
@@ -1517,7 +1555,9 @@ export async function getReturnTrackingSummary(db: Queryable, allowedIds: number
        COUNT(*) FILTER (WHERE e.demand)::int AS demand,
        COUNT(*) FILTER (WHERE e.demand AND (${DEADLINE_SQL}) - $2::date BETWEEN 0 AND ${CLAIM_DUE_SOON_DAYS})::int AS due_soon,
        COUNT(*) FILTER (WHERE e.first_receipt_at IS NULL AND e.actual_delivered_at IS NULL AND NOT e.portal_delivered)::int AS in_transit,
-       COUNT(*) FILTER (WHERE e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL OR e.portal_delivered)::int AS delivered
+       COUNT(*) FILTER (WHERE e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL OR e.portal_delivered)::int AS delivered,
+       COUNT(*) FILTER (WHERE e.spf_status = 'awaiting_receipt' AND NOT e.portal_delivered
+         AND $2::date - e.effective_return_date BETWEEN ${SPF_OPENS_DAY - 7} AND ${SPF_OPENS_DAY - 1})::int AS opens_soon
      FROM (SELECT e.*, ${CLAIM_DEMAND_SQL} AS demand FROM (${EVALUATED}) e ${whereSql}) e`,
     params,
   )
@@ -1542,8 +1582,43 @@ export async function getReturnTrackingSummary(db: Queryable, allowedIds: number
     claimBlocked: Number(r.blocked || 0),
     inTransit: Number(r.in_transit || 0),
     deliveredRecords: Number(r.delivered || 0),
+    opensSoon: Number(r.opens_soon || 0),
     orders: orders.map((o) => ({ returnType: o.returnType, orders: o.orders, lines: o.lines, units: o.units })),
   }
+}
+
+export type TrackingUpload = {
+  id: number; marketplaceId: number; marketplaceName: string; filename: string
+  /** The month the person chose for the file. For a report imported before the choice existed, the month of its first return date. */
+  month: string; monthChosen: boolean
+  reportFrom: string | null; reportTo: string | null; exportAt: string | null; uploadedAt: string; uploadedBy: string
+  rows: number; inserted: number; updated: number; unchanged: number
+}
+
+/** The reports imported for the accounts a user may see, newest first, and the months from the rollout to today. */
+export async function listTrackingUploads(db: Queryable, allowedIds: number[], today: string = istToday()) {
+  const months: string[] = []
+  for (let m = today.slice(0, 7); m >= ROLLOUT_MONTH; m = addDaysIso(`${m}-01`, -1).slice(0, 7)) months.push(m)
+  if (!allowedIds.length) return { months, uploads: [] as TrackingUpload[] }
+  const res = await db.query(
+    `SELECT b.id, b.marketplace_id, m.name AS marketplace, b.filename, b.report_month, b.report_from, b.report_to, b.export_at, b.created_at,
+            b.row_count, b.result_counts, COALESCE(u.name, '') AS uploaded_by
+     FROM upload_batches b JOIN marketplaces m ON m.id = b.marketplace_id LEFT JOIN users u ON u.id = b.uploaded_by
+     WHERE b.report_kind = $1 AND b.status = 'tracking_committed' AND b.marketplace_id = ANY($2::int[])
+     ORDER BY b.id DESC LIMIT 300`,
+    [REPORT_KIND, allowedIds],
+  )
+  const uploads: TrackingUpload[] = res.rows.map((r: any) => {
+    const counts = r.result_counts || {}
+    return {
+      id: Number(r.id), marketplaceId: Number(r.marketplace_id), marketplaceName: String(r.marketplace), filename: String(r.filename),
+      month: String(r.report_month || toIsoDate(r.report_from)?.slice(0, 7) || ""), monthChosen: Boolean(r.report_month),
+      reportFrom: toIsoDate(r.report_from), reportTo: toIsoDate(r.report_to), exportAt: toIso(r.export_at), uploadedAt: toIso(r.created_at)!,
+      uploadedBy: String(r.uploaded_by), rows: Number(r.row_count || 0),
+      inserted: Number(counts.inserted || 0), updated: Number(counts.updated || 0), unchanged: Number(counts.unchanged || 0),
+    }
+  })
+  return { months, uploads }
 }
 
 /** Every account/model/warehouse seen in the reports, with the Admin's decision: true, false, or null when undecided. */
@@ -1593,14 +1668,17 @@ export async function getReturnTrackingOrderCounts(
   return res.rows.map((r: any) => ({ period: String(r.period), returnType: r.return_type, orders: Number(r.orders), lines: Number(r.lines), units: Number(r.units) }))
 }
 
+export const TRACKING_CSV_HEADERS = [
+  "Account", "Seller ID", "Return Type", "Return Creation Date", "Date Source", "Order ID", "Order Line ID", "Return ID",
+  "Return AWB", "Forward AWB", "Seller SKU", "Myntra SKU", "Quantity", "Model", "Warehouse", "Portal Status",
+  "Portal Last Modified", "First Verified Receipt", "Delivery Date", "Delivery Source", "Match Source", "SPF Status", "Age (days)",
+  "Deadline", "Days Remaining", "Delivery Remark", "Operator Note", "Review Reasons", "Claim State", "Ticket Number", "Myntra Report Date",
+]
+/** The columns the SPF claim file adds after TRACKING_CSV_HEADERS. */
+export const SPF_CSV_EXTRA_HEADERS = ["Policy Version", "SPF Category", "Window Opens (IST)", "Required Evidence", "Filing Channel", "Policy Checks", "Claim Description"]
+
 export function trackingCsv(rows: ReturnTrackingRow[], spf = false): string {
-  const headers = [
-    "Account", "Seller ID", "Return Type", "Return Creation Date", "Date Source", "Order ID", "Order Line ID", "Return ID",
-    "Return AWB", "Forward AWB", "Seller SKU", "Myntra SKU", "Quantity", "Model", "Warehouse", "Portal Status",
-    "Portal Last Modified", "First Verified Receipt", "Delivery Date", "Delivery Source", "Match Source", "SPF Status", "Age (days)",
-    "Deadline", "Days Remaining", "Delivery Remark", "Operator Note", "Review Reasons", "Claim State", "Ticket Number", "Myntra Report Date",
-  ]
-  if (spf) headers.push("Policy Version", "SPF Category", "Window Opens (IST)", "Required Evidence", "Filing Channel", "Policy Checks", "Claim Description")
+  const headers = spf ? [...TRACKING_CSV_HEADERS, ...SPF_CSV_EXTRA_HEADERS] : TRACKING_CSV_HEADERS
   // Identifiers are quoted text; a leading formula character is neutralised.
   const cell = (v: unknown) => {
     const s = String(v ?? "").replace(/"/g, '""')

@@ -17,6 +17,11 @@ export type LiveChange = {
   shipmentId?: number
   scanId?: number
   actorId?: number
+  // kind "tracking.report": what an imported Myntra report left undelivered for marketplaceId.
+  notDelivered?: number
+  claimNow?: number
+  dueSoon?: number
+  opensSoon?: number
 }
 
 type SyncState = { mode: SyncMode; cursor: number; lastSyncedAt: number | null }
@@ -110,6 +115,10 @@ function connect() {
           shipmentId: Number(message.shipmentId) || undefined,
           scanId: Number(message.scanId) || undefined,
           actorId: Number(message.actorId) || undefined,
+          notDelivered: message.notDelivered === undefined ? undefined : Number(message.notDelivered) || 0,
+          claimNow: message.claimNow === undefined ? undefined : Number(message.claimNow) || 0,
+          dueSoon: message.dueSoon === undefined ? undefined : Number(message.dueSoon) || 0,
+          opensSoon: message.opensSoon === undefined ? undefined : Number(message.opensSoon) || 0,
         })
       } else {
         noteCursor(cursor)

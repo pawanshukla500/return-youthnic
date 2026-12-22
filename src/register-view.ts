@@ -4,8 +4,9 @@ import type { RegisterRow, RegisterTicket } from "./types"
 // DOM, no network — safe to unit-test with node:test. Reports.tsx renders
 // these; the server remains the source of truth for data.
 
-// One page of the register table.
+// One page of the register table. The server accepts 1 to 200 rows a page.
 export const REGISTER_PAGE_SIZE = 50
+export const REGISTER_PAGE_SIZES = [25, 50, 100, 200] as const
 
 export type RegisterFilters = {
   tracking: string
@@ -57,7 +58,12 @@ const SERVER_SORT: Record<string, string> = {
   amount: "amount",
 }
 
-export function buildQuery(filters: RegisterFilters, sort: RegisterSort, page?: number): string {
+export function buildQuery(
+  filters: RegisterFilters,
+  sort: RegisterSort,
+  page?: number,
+  pageSize: number = REGISTER_PAGE_SIZE,
+): string {
   const params = new URLSearchParams()
   for (const [key, value] of Object.entries(filters)) {
     const trimmed = value.trim()
@@ -70,7 +76,7 @@ export function buildQuery(filters: RegisterFilters, sort: RegisterSort, page?: 
   }
   if (page) {
     params.set("page", String(page))
-    params.set("pageSize", String(REGISTER_PAGE_SIZE))
+    params.set("pageSize", String(pageSize))
   }
   return params.toString()
 }
@@ -210,4 +216,126 @@ export function parseRegisterTab(param: string | null): RegisterTabKey {
   if (param === "omsguru") return "omsguru"
   if (param === "shopify") return "shopify"
   return "register"
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Filters: what is applied, date ranges, and quick ranges
+// ---------------------------------------------------------------------------------------------------------------------
+
+const FILTER_LABELS: [keyof RegisterFilters, string][] = [
+  ["marketplaceId", "Account"],
+  ["tracking", "Tracking"],
+  ["order", "Order"],
+  ["sku", "SKU"],
+  ["partner", "Partner"],
+  ["issue", "Issue"],
+  ["ticketStatus", "Ticket"],
+  ["scannerId", "Scanner"],
+  ["dateFrom", "From"],
+  ["dateTo", "To"],
+]
+
+export type FilterLookups = {
+  marketplaces: { id: number; name: string }[]
+  scanners: { id: number; name: string }[]
+  issueCategories: { code: string; label: string }[]
+}
+
+// One chip per filter that is on. Ids show as the account or scanner name, dates as DD/MM/YYYY.
+export function appliedFilterChips(
+  filters: RegisterFilters,
+  lookups: FilterLookups,
+): { key: string; label: string; value: string }[] {
+  const chips: { key: string; label: string; value: string }[] = []
+  for (const [key, label] of FILTER_LABELS) {
+    const raw = filters[key].trim()
+    if (!raw) continue
+    let value = raw
+    if (key === "marketplaceId") value = lookups.marketplaces.find((m) => String(m.id) === raw)?.name ?? raw
+    else if (key === "scannerId") value = lookups.scanners.find((m) => String(m.id) === raw)?.name ?? raw
+    else if (key === "issue") value = lookups.issueCategories.find((c) => c.code === raw)?.label ?? raw
+    else if (key === "dateFrom" || key === "dateTo") {
+      const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw)
+      if (match) value = `${match[3]}/${match[2]}/${match[1]}`
+    }
+    chips.push({ key, label, value })
+  }
+  return chips
+}
+
+// "" when the range is usable. A From after the To matches no scans, so the page says so instead of showing zero rows.
+export function dateRangeProblem(from: string, to: string): string {
+  if (from && to && from > to) return "The From date is after the To date, so this range matches no scans."
+  return ""
+}
+
+function shiftDay(iso: string, days: number): string {
+  const [year, month, day] = iso.split("-").map(Number)
+  const moved = new Date(Date.UTC(year, month - 1, day + days))
+  return moved.toISOString().slice(0, 10)
+}
+
+// Quick ranges from the server's own "today" (IST), so a PC with the wrong clock cannot shift them.
+export function datePresets(today: string): { label: string; from: string; to: string }[] {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(today)) return []
+  return [
+    { label: "Today", from: today, to: today },
+    { label: "Yesterday", from: shiftDay(today, -1), to: shiftDay(today, -1) },
+    { label: "Last 7 days", from: shiftDay(today, -6), to: today },
+    { label: "This month", from: `${today.slice(0, 7)}-01`, to: today },
+  ]
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The grid: a selected block of cells as text that pastes into Excel
+// ---------------------------------------------------------------------------------------------------------------------
+
+export type CellRange = { r1: number; c1: number; r2: number; c2: number }
+
+export function normalizeRange(range: CellRange): CellRange {
+  return {
+    r1: Math.min(range.r1, range.r2),
+    r2: Math.max(range.r1, range.r2),
+    c1: Math.min(range.c1, range.c2),
+    c2: Math.max(range.c1, range.c2),
+  }
+}
+
+export function inRange(range: CellRange | null, row: number, col: number): boolean {
+  if (!range) return false
+  const r = normalizeRange(range)
+  return row >= r.r1 && row <= r.r2 && col >= r.c1 && col <= r.c2
+}
+
+// Tabs between cells and new lines between rows. A tab or line break inside a cell becomes a space, so the paste keeps its shape.
+export function cellsToTsv(cells: string[][]): string {
+  return cells.map((row) => row.map((cell) => cell.replace(/[\t\r\n]+/g, " ").trim()).join("\t")).join("\n")
+}
+
+// Moves the active cell by a key, staying inside the table. A cell that is already outside it (the page just shrank) is pulled back in first.
+export function moveCell(
+  cell: { row: number; col: number },
+  key: string,
+  rows: number,
+  cols: number,
+): { row: number; col: number } {
+  const last = { row: Math.max(0, rows - 1), col: Math.max(0, cols - 1) }
+  const row = Math.min(last.row, Math.max(0, cell.row))
+  const col = Math.min(last.col, Math.max(0, cell.col))
+  switch (key) {
+    case "ArrowUp":
+      return { row: Math.max(0, row - 1), col }
+    case "ArrowDown":
+      return { row: Math.min(last.row, row + 1), col }
+    case "ArrowLeft":
+      return { row, col: Math.max(0, col - 1) }
+    case "ArrowRight":
+      return { row, col: Math.min(last.col, col + 1) }
+    case "Home":
+      return { row, col: 0 }
+    case "End":
+      return { row, col: last.col }
+    default:
+      return { row, col }
+  }
 }

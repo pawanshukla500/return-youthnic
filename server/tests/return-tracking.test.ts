@@ -3,8 +3,9 @@ import assert from "node:assert/strict"
 import {
   addDaysIso, computeSpfAging, fileHash, getReturnTrackingList, getReturnTrackingSummary,
   istToday, mapHeaders, normalizeIdentifier, parseCsv, parseMyntraReturnsReport, parsePortalDate,
-  parsePortalTimestamp,
+  parsePortalTimestamp, reportMonthError,
 } from "../return-tracking.js"
+import { claimGuideFor } from "../return-tracking-marketplaces.js"
 
 const headers = ["seller_id", "type", "order_id", "order_line_id", "quantity", "return_id", "return_created_date",
   "order_rto_date", "return_awb_no", "forward_awb_no", "model", "warehouse_id", "return_mode", "status", "lmdo_last_modified_on"]
@@ -173,4 +174,46 @@ test("empty account scope never queries; hashes are deterministic", async () => 
   assert.equal((await getReturnTrackingList(db, [], {})).total, 0)
   assert.equal((await getReturnTrackingSummary(db, [])).totalLines, 0)
   assert.equal(fileHash("SYN-data"), fileHash(Buffer.from("SYN-data")))
+})
+
+// Rows of two months in one file: November is the file's month, one December line comes with it.
+const twoMonths = () => [fixture("10708", {}, "1"), fixture("10708", { return_created_date: "2026-12-02" }, "2").split("\n")[1]].join("\n")
+
+test("a report belongs to the month it was uploaded for: lines of another month stay in history and are not imported", () => {
+  const p = parseMyntraReturnsReport(twoMonths(), { reportMonth: "2026-11", refDay: "2026-12-10" })
+  assert.deepEqual(p.fatal, [])
+  assert.deepEqual(p.monthCounts, { "2026-11": 1, "2026-12": 1 })
+  assert.deepEqual(p.rows.map((r) => [r.status, Boolean(r.record)]), [["accepted", true], ["outside_range", false]])
+  assert.match(p.rows[1].reasons[0], /^other_month: return_created_date 2026-12-02 is not in 2026-11$/)
+  assert.equal(p.counts.outside_range, 1)
+  // Without a month the library behaves as before: every dated line is read.
+  assert.equal(parseMyntraReturnsReport(twoMonths(), { refDay: "2026-12-10" }).counts.accepted, 2)
+})
+
+test("a file with no line in the chosen month is refused and names the months it does hold", () => {
+  const p = parseMyntraReturnsReport(twoMonths(), { reportMonth: "2026-10", refDay: "2026-12-10" })
+  assert.match(p.fatal[0], /Return tracking starts with 2026-11/)
+  const december = parseMyntraReturnsReport(fixture("10708", {}, "1"), { reportMonth: "2026-12", refDay: "2026-12-10" })
+  assert.match(december.fatal[0], /No line of this file was created in 2026-12; its lines are dated 2026-11 \(1\)/)
+})
+
+test("the month of a report must be a real month from the rollout up to this month", () => {
+  assert.equal(reportMonthError("2026-11", "2026-12-10"), null)
+  assert.equal(reportMonthError("2026-12", "2026-12-10"), null)
+  assert.match(reportMonthError("", "2026-12-10")!, /Choose the month/)
+  assert.match(reportMonthError("2026-13", "2026-12-10")!, /Choose the month/)
+  assert.match(reportMonthError("2026-10", "2026-12-10")!, /starts with 2026-11/)
+  assert.match(reportMonthError("2027-01", "2026-12-10")!, /has not started yet/)
+})
+
+test("claim guides: Myntra VB and EJ share the Myntra rules, an account without rules has none", () => {
+  const vb = claimGuideFor("Myntra VB")!
+  const ej = claimGuideFor("Myntra EJ")!
+  assert.equal(vb.key, "myntra-spf")
+  assert.deepEqual([vb.window.opensDay, vb.window.closesDay, vb.window.delayedDeliveryDays], [60, 120, 7])
+  assert.match(vb.coverageRule, /warehouse 14417/)
+  assert.deepEqual(ej.categories, vb.categories)
+  assert.ok(vb.claimFile.columns.includes("Order ID") && vb.claimFile.columns.includes("Claim Description"))
+  assert.ok(vb.unconfirmed.length > 0, "what is not known is said, not guessed")
+  assert.equal(claimGuideFor("Ajio"), null)
 })

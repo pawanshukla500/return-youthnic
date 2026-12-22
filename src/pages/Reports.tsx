@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState, type ComponentType, type ReactNode } from "react"
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent, type ReactNode } from "react"
 import { api, downloadFile } from "../api"
 import { DateField } from "../date-field"
 import { Loading, PageError } from "../shell"
@@ -9,18 +9,28 @@ import {
   DISPLAY_KIND_LABELS,
   EMPTY_FILTERS,
   PARTNER_METHOD_LABELS,
+  REGISTER_PAGE_SIZE,
+  REGISTER_PAGE_SIZES,
   TRACKING_SOURCE_LABELS,
   VALIDATION_LABELS,
   VIEW_TABS,
+  appliedFilterChips,
   buildQuery,
+  cellsToTsv,
+  datePresets,
+  dateRangeProblem,
   flyerLabel,
+  inRange,
   issueText,
   matchedText,
+  moveCell,
+  normalizeRange,
   parseRegisterTab,
   subIssueText,
   ticketStatusTone,
   tickets,
   unique,
+  type CellRange,
   type RegisterExportColumns,
   type RegisterFilters,
   type RegisterSort,
@@ -28,6 +38,7 @@ import {
   type RegisterTabKey,
 } from "../register-view"
 import { useLiveChanges } from "../live"
+import { InlineTicketStatus } from "./register-grid"
 
 // The return register. Each row is one verified item of a return, or one line of a legacy scan. The default export is the
 // 19 columns of the approved mapping, in that order. The operational export adds the service and traceability columns.
@@ -78,11 +89,14 @@ function enrich(row: Row): EnrichedRow {
   }
 }
 
+// What a cell may need beyond its row: the ticket statuses and a way to reload after a ticket is changed.
+type CellContext = { statuses: string[]; onSaved: () => void }
+
 type ColumnDef = {
   key: string
   header: string
   sortable?: boolean
-  render: (entry: EnrichedRow) => ReactNode
+  render: (entry: EnrichedRow, context: CellContext) => ReactNode
   sticky?: boolean
 }
 
@@ -237,12 +251,10 @@ const COLUMNS: ColumnDef[] = [
   {
     key: "ticketStatus",
     header: "Ticket ID Status",
-    render: (entry) =>
+    render: (entry, context) =>
       entry.ticketList.length
         ? entry.ticketList.map((ticket) => (
-            <Badge key={ticket.id} tone={ticketStatusTone(ticket.status)}>
-              {ticket.status}
-            </Badge>
+            <InlineTicketStatus key={ticket.id} ticket={ticket} statuses={context.statuses} onSaved={context.onSaved} />
           ))
         : "—",
   },
@@ -419,7 +431,7 @@ function RecordDetail({ row }: { row: Row }) {
         {COLUMNS.map((column) => (
           <div key={column.key}>
             <dt>{column.header}</dt>
-            <dd>{column.render(entry)}</dd>
+            <dd>{column.render(entry, { statuses: [], onSaved: () => undefined })}</dd>
           </div>
         ))}
       </dl>
@@ -449,6 +461,20 @@ export function Reports() {
   const [filters, setFilters] = useState<RegisterFilters>(EMPTY_FILTERS)
   const [sort, setSort] = useState<RegisterSort>(DEFAULT_SORT)
   const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState<number>(REGISTER_PAGE_SIZE)
+  const [applied, setApplied] = useState<RegisterFilters>(EMPTY_FILTERS)
+  const [dense, setDense] = useState(false)
+  const [widths, setWidths] = useState<Record<string, number>>(() => {
+    try {
+      return JSON.parse(window.localStorage.getItem("register-column-widths") || "{}") as Record<string, number>
+    } catch {
+      return {}
+    }
+  })
+  const [anchor, setAnchor] = useState<{ row: number; col: number } | null>(null)
+  const [range, setRange] = useState<CellRange | null>(null)
+  const [copied, setCopied] = useState("")
+  const gridRef = useRef<HTMLDivElement>(null)
   const [data, setData] = useState<RegisterPage | null>(null)
   const [error, setError] = useState("")
   const [loading, setLoading] = useState(true)
@@ -480,12 +506,15 @@ export function Reports() {
     let cancelled = false
     setLoading(true)
     const timer = window.setTimeout(() => {
-      api<RegisterPage>(`/api/register?${buildQuery(filters, sort, page)}`)
+      api<RegisterPage>(`/api/register?${buildQuery(filters, sort, page, pageSize)}`)
         .then((result) => {
           if (!cancelled) {
             setData(result)
+            setApplied(filters)
             setError("")
             setLoading(false)
+            setRange(null)
+            setAnchor(null)
           }
         })
         .catch((err: Error) => {
@@ -499,7 +528,7 @@ export function Reports() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [filters, sort, page, refreshKey])
+  }, [filters, sort, page, pageSize, refreshKey])
 
   // A scan saved on another screen or phone shows up in the register without a manual refresh.
   useLiveChanges(() => {
@@ -520,6 +549,39 @@ export function Reports() {
       return { key, direction: current.direction === "asc" ? "desc" : "asc" }
     })
     setPage(1)
+  }
+
+  const resizeColumn = (key: string, startX: number, startWidth: number) => {
+    // One width update per animation frame: a drag over 26 columns and 50 rows must not re-render on every pointer event.
+    let frame = 0
+    let latest = startWidth
+    const apply = () => {
+      frame = 0
+      setWidths((current) => ({ ...current, [key]: latest }))
+    }
+    const move = (event: PointerEvent) => {
+      latest = Math.max(60, Math.round(startWidth + event.clientX - startX))
+      if (!frame) frame = window.requestAnimationFrame(apply)
+    }
+    // pointerup ends a drag, and so does pointercancel (touch scroll, a lost pointer): both must remove the listeners.
+    const stop = () => {
+      window.removeEventListener("pointermove", move)
+      window.removeEventListener("pointerup", stop)
+      window.removeEventListener("pointercancel", stop)
+      if (frame) window.cancelAnimationFrame(frame)
+      setWidths((current) => {
+        const next = { ...current, [key]: latest }
+        try {
+          window.localStorage.setItem("register-column-widths", JSON.stringify(next))
+        } catch {
+          // A browser that blocks storage still resizes for this visit.
+        }
+        return next
+      })
+    }
+    window.addEventListener("pointermove", move)
+    window.addEventListener("pointerup", stop)
+    window.addEventListener("pointercancel", stop)
   }
 
   const toggleColumn = (key: string) => {
@@ -607,22 +669,66 @@ export function Reports() {
   const end = Math.min(data.total, data.page * data.pageSize)
   const selectClass = "filter-button"
 
-  // One chip per filter that is on, so the page shows what is applied. Ids are shown as the account or scanner name.
-  const filterLabels: [keyof RegisterFilters, string][] = [
-    ["marketplaceId", "Account"], ["tracking", "Tracking"], ["order", "Order"], ["sku", "SKU"], ["partner", "Partner"],
-    ["issue", "Issue"], ["ticketStatus", "Ticket"], ["scannerId", "Scanner"], ["dateFrom", "From"], ["dateTo", "To"],
-  ]
-  const appliedFilters = filterLabels
-    .filter(([key]) => filters[key].trim() !== "")
-    .map(([key, label]) => {
-      const raw = filters[key].trim()
-      const value =
-        key === "marketplaceId" ? options.marketplaces.find((m) => String(m.id) === raw)?.name ?? raw
-        : key === "scannerId" ? options.scanners.find((m) => String(m.id) === raw)?.name ?? raw
-        : key === "issue" ? options.issueCategories.find((c) => c.code === raw)?.label ?? raw
-        : raw
-      return { key, label, value }
-    })
+  // The chips show the filters behind the rows on screen, not the ones still being typed or loading.
+  const appliedFilters = appliedFilterChips(applied, options)
+  const pending = JSON.stringify(applied) !== JSON.stringify(filters)
+  const rangeProblem = dateRangeProblem(filters.dateFrom, filters.dateTo)
+  const presets = datePresets(options.today)
+  const cellContext: CellContext = { statuses: options.ticketStatuses, onSaved: () => setRefreshKey((key) => key + 1) }
+  const columnCount = visible.length
+
+  // Excel-like selection: click a cell, shift+click or shift+arrows to extend, Ctrl/Cmd+C copies the block as text.
+  const cellText = (row: number, col: number): string => {
+    const cell = gridRef.current?.querySelector<HTMLElement>(`[data-r="${row}"][data-c="${col}"]`)
+    if (!cell) return ""
+    // A cell with controls inside (the ticket status) names its own copy text, one per ticket.
+    const named = [...cell.querySelectorAll<HTMLElement>("[data-copy]")].map((node) => node.dataset.copy ?? "")
+    return (named.length ? named.join("; ") : (cell.dataset.copy ?? cell.textContent ?? "")).trim()
+  }
+  const copyRange = async () => {
+    if (!range) return
+    const r = normalizeRange(range)
+    const cells: string[][] = []
+    for (let row = r.r1; row <= r.r2; row += 1) {
+      const line: string[] = []
+      for (let col = r.c1; col <= r.c2; col += 1) line.push(cellText(row, col))
+      cells.push(line)
+    }
+    try {
+      await navigator.clipboard.writeText(cellsToTsv(cells))
+      setCopied(`Copied ${cells.length} row${cells.length === 1 ? "" : "s"} × ${cells[0]?.length ?? 0} column${(cells[0]?.length ?? 0) === 1 ? "" : "s"}`)
+    } catch {
+      setCopied("The browser did not allow copying. Select the cells and press Ctrl+C again.")
+    }
+    window.setTimeout(() => setCopied(""), 3000)
+  }
+  const onGridKey = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Keys typed inside a control (the rejection reason, a status dropdown) belong to that control, copy included.
+    if ((event.target as HTMLElement).closest("select, input, button")) return
+    if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c" && range) {
+      event.preventDefault()
+      void copyRange()
+      return
+    }
+    if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return
+    event.preventDefault()
+    const from = event.shiftKey ? { row: range?.r2 ?? anchor?.row ?? 0, col: range?.c2 ?? anchor?.col ?? 0 } : (anchor ?? { row: 0, col: 0 })
+    const next = moveCell(from, event.key, enriched.length, columnCount)
+    if (event.shiftKey && anchor) setRange({ r1: anchor.row, c1: anchor.col, r2: next.row, c2: next.col })
+    else {
+      setAnchor(next)
+      setRange({ r1: next.row, c1: next.col, r2: next.row, c2: next.col })
+    }
+    gridRef.current?.querySelector<HTMLElement>(`[data-r="${next.row}"][data-c="${next.col}"]`)?.scrollIntoView({ block: "nearest", inline: "nearest" })
+  }
+  const pickCell = (row: number, col: number, extend: boolean) => {
+    if (extend && anchor) setRange({ r1: anchor.row, c1: anchor.col, r2: row, c2: col })
+    else {
+      setAnchor({ row, col })
+      setRange({ r1: row, c1: col, r2: row, c2: col })
+    }
+  }
+  const widthStyle = (key: string) => (widths[key] ? { width: widths[key], minWidth: widths[key], maxWidth: widths[key] } : undefined)
 
   const sortIndicator = (key: string) => (sort.key === key ? (sort.direction === "asc" ? " ▲" : " ▼") : "")
 
@@ -631,7 +737,7 @@ export function Reports() {
       {switcher}
       <div className={`register-progress${loading ? " active" : ""}`} role="progressbar" aria-busy={loading} aria-label="Applying filters" />
       <div className="register-applied" role="status" aria-live="polite">
-        <strong>{loading ? "Updating results…" : `${data.total.toLocaleString("en-US")} lines found`}</strong>
+        <strong>{loading || pending ? "Updating results…" : `${data.total.toLocaleString("en-US")} lines found`}</strong>
         {appliedFilters.length === 0 ? (
           <span className="register-chip muted">No filters: every scan day and account you can see</span>
         ) : (
@@ -671,6 +777,11 @@ export function Reports() {
                 placeholder="Tracking ID…"
                 autoComplete="off"
               />
+            {filters.tracking && (
+                <button type="button" className="search-clear" aria-label="Clear Tracking ID" title="Clear" onClick={() => update({ tracking: "" })}>
+                  ×
+                </button>
+              )}
             </div>
             <div className="search-box">
               <input
@@ -680,6 +791,11 @@ export function Reports() {
                 placeholder="Order ID…"
                 autoComplete="off"
               />
+            {filters.order && (
+                <button type="button" className="search-clear" aria-label="Clear Order ID or order item ID" title="Clear" onClick={() => update({ order: "" })}>
+                  ×
+                </button>
+              )}
             </div>
             <div className="search-box">
               <input
@@ -689,6 +805,11 @@ export function Reports() {
                 placeholder="SKU…"
                 autoComplete="off"
               />
+            {filters.sku && (
+                <button type="button" className="search-clear" aria-label="Clear Marketplace SKU or product SKU" title="Clear" onClick={() => update({ sku: "" })}>
+                  ×
+                </button>
+              )}
             </div>
           </div>
           <div className="register-row register-select-row">
@@ -765,6 +886,7 @@ export function Reports() {
                 label="From date"
                 placeholder="Any day"
                 value={filters.dateFrom}
+                max={filters.dateTo || undefined}
                 onChange={(value) => update({ dateFrom: value })}
               />
             </span>
@@ -776,15 +898,32 @@ export function Reports() {
                 label="To date"
                 placeholder="Any day"
                 value={filters.dateTo}
+                min={filters.dateFrom || undefined}
                 onChange={(value) => update({ dateTo: value })}
               />
             </span>
           </label>
           </div>
-          <p className="filter-hint">Leave From and To empty to include every scan day. Pick both to limit the register to that range.</p>
-          {filters.dateFrom && filters.dateTo && filters.dateFrom > filters.dateTo && (
-            <p className="filter-note">The From date is after the To date, so this range matches no scans.</p>
-          )}
+          <div className="register-presets" role="group" aria-label="Quick date ranges">
+            <span className="filter-hint">Scan day:</span>
+            {presets.map((preset) => (
+              <button
+                key={preset.label}
+                type="button"
+                className={`chip-button${filters.dateFrom === preset.from && filters.dateTo === preset.to ? " active" : ""}`}
+                onClick={() => update({ dateFrom: preset.from, dateTo: preset.to })}
+              >
+                {preset.label}
+              </button>
+            ))}
+            {(filters.dateFrom || filters.dateTo) && (
+              <button type="button" className="chip-button" onClick={() => update({ dateFrom: "", dateTo: "" })}>
+                Any day
+              </button>
+            )}
+            <span className="filter-hint">Either date can be used alone. Leave both empty for every scan day.</span>
+          </div>
+          {rangeProblem && <p className="filter-note">{rangeProblem}</p>}
           <div className="register-row register-actions">
           <button
             className="btn secondary"
@@ -792,6 +931,9 @@ export function Reports() {
             disabled={buildQuery(filters, DEFAULT_SORT) === ""}
           >
             Clear filters
+          </button>
+          <button className="btn secondary" onClick={() => setDense((value) => !value)} aria-pressed={dense} title="Smaller rows show more lines on the screen">
+            {dense ? "Comfortable rows" : "Compact rows"}
           </button>
           <button className="btn secondary" onClick={() => setShowColumns((value) => !value)} aria-expanded={showColumns}>
             Columns ({visible.length} of {COLUMNS.length})
@@ -844,13 +986,26 @@ export function Reports() {
         )}
 
         {/* Desktop and tablet: the table scrolls sideways, and the Tracking ID column stays in view. */}
-        <div className="table-wrap">
-          <table className="register-table-grid">
+        {copied && (
+          <div className="scan-notice" role="status" style={{ margin: "8px 16px 0" }}>
+            {copied}
+          </div>
+        )}
+        <div
+          className="table-wrap register-excel"
+          ref={gridRef}
+          tabIndex={0}
+          role="group"
+          aria-label="Return register table. Click a cell, use the arrow keys to move, Shift to select a block, Ctrl+C to copy."
+          onKeyDown={onGridKey}
+        >
+          <table className={`register-table-grid${dense ? " dense" : ""}`}>
             <thead>
               <tr>
                 {visible.map((column) => (
                   <th
                     key={column.key}
+                    style={widthStyle(column.key)}
                     className={column.sticky ? "sticky-col" : undefined}
                     aria-sort={
                       column.sortable && sort.key === column.key
@@ -868,6 +1023,17 @@ export function Reports() {
                     ) : (
                       column.header
                     )}
+                    <span
+                      className="col-resizer"
+                      role="separator"
+                      aria-label={`Resize ${column.header}`}
+                      title="Drag to resize this column"
+                      onPointerDown={(event) => {
+                        event.preventDefault()
+                        const cell = (event.currentTarget.parentElement as HTMLElement).getBoundingClientRect()
+                        resizeColumn(column.key, event.clientX, cell.width)
+                      }}
+                    />
                   </th>
                 ))}
                 <th aria-label="Details" />
@@ -881,11 +1047,18 @@ export function Reports() {
                   </td>
                 </tr>
               )}
-              {enriched.map((entry) => (
+              {enriched.map((entry, rowIndex) => (
                 <tr key={entry.row.key}>
-                  {visible.map((column) => (
-                    <td key={column.key} className={column.sticky ? "sticky-col" : undefined}>
-                      {column.render(entry)}
+                  {visible.map((column, colIndex) => (
+                    <td
+                      key={column.key}
+                      data-r={rowIndex}
+                      data-c={colIndex}
+                      style={widthStyle(column.key)}
+                      className={`${column.sticky ? "sticky-col " : ""}${inRange(range, rowIndex, colIndex) ? "cell-selected" : ""}${widths[column.key] ? " cell-fixed" : ""}`}
+                      onMouseDown={(event) => pickCell(rowIndex, colIndex, event.shiftKey)}
+                    >
+                      {column.render(entry, cellContext)}
                     </td>
                   ))}
                   <td>
@@ -910,14 +1083,52 @@ export function Reports() {
               : "No returns match these filters"}
           </span>
           <div>
+            <label className="page-size">
+              Rows
+              <select
+                aria-label="Rows per page"
+                value={pageSize}
+                onChange={(event) => {
+                  setPageSize(Number(event.target.value))
+                  setPage(1)
+                }}
+              >
+                {REGISTER_PAGE_SIZES.map((size) => (
+                  <option key={size} value={size}>
+                    {size}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button onClick={() => setPage(1)} disabled={data.page <= 1} aria-label="First page">
+              «
+            </button>
             <button onClick={() => setPage(data.page - 1)} disabled={data.page <= 1} aria-label="Previous page">
               ‹
             </button>
             <span>
-              Page {data.page} of {pageCount}
+              Page{" "}
+              <input
+                key={data.page}
+                className="page-jump"
+                aria-label="Go to page"
+                type="number"
+                min={1}
+                max={pageCount}
+                defaultValue={data.page}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter") return
+                  const wanted = Math.floor(Number(event.currentTarget.value))
+                  if (Number.isFinite(wanted)) setPage(Math.min(pageCount, Math.max(1, wanted)))
+                }}
+              />{" "}
+              of {pageCount.toLocaleString("en-US")}
             </span>
             <button onClick={() => setPage(data.page + 1)} disabled={data.page >= pageCount} aria-label="Next page">
               ›
+            </button>
+            <button onClick={() => setPage(pageCount)} disabled={data.page >= pageCount} aria-label="Last page">
+              »
             </button>
           </div>
         </nav>

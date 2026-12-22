@@ -1,15 +1,20 @@
-import { Fragment, useEffect, useRef, useState } from "react"
+import { Fragment, useEffect, useMemo, useRef, useState } from "react"
 import { api, ApiError, downloadFile } from "../api"
 import { DateField } from "../date-field"
+import { useLiveChanges, type LiveChange } from "../live"
 import { Loading, PageError } from "../shell"
 import type {
-  AccountOption, ReturnTrackingItem, ReturnTrackingResponse, ReturnTrackingSummary,
-  ReturnTrackingOrderCountsResponse, ReturnTrackingPreview, ReturnTrackingImportResult, ReturnTrackingStatus,
+  AccountOption, ReturnTrackingItem, ReturnTrackingResponse, ReturnTrackingStatus, ReturnTrackingSummary,
+  ReturnTrackingOrderCountsResponse, ReturnTrackingUpload, ReturnTrackingUploadsResponse,
 } from "../types"
 import { Icon, MarketplaceBadge, Modal } from "../ui"
 import { isAdminUser } from "../access"
 import { useWorkspace } from "../workspace"
 import { ReturnTrackingCoverage } from "./ReturnTrackingCoverage"
+import { ClaimGuideDialog } from "./tracking/ClaimGuideDialog"
+import { ReportCoverage } from "./tracking/ReportCoverage"
+import { UploadReportDialog } from "./tracking/UploadReportDialog"
+import { buildAlerts, deliveryView, isoDay, istDate, monthLabel, reportIsOld, trackingMonths } from "./tracking/tracking-logic"
 
 const STATUS_LABELS: Record<ReturnTrackingStatus, string> = {
   awaiting_receipt: "Awaiting receipt", eligible_rnr: "Eligible RNR", expired_unclaimed: "Expired unclaimed",
@@ -21,18 +26,18 @@ const STATUS_LABELS: Record<ReturnTrackingStatus, string> = {
 const CLAIM_LABELS: Partial<Record<ReturnTrackingStatus, string>> = {
   eligible_rnr: "Undelivered / RNR", delayed_rts_eligible: "Delayed RTS/RTO >120 days", claim_draft: "Draft saved",
 }
-type Summary = ReturnTrackingSummary & { claimDemand?: number; claimDueSoon?: number; claimBlocked?: number; inTransit?: number; deliveredRecords?: number }
-const KPIS: { label: string; count: keyof Summary; status: string; note: string }[] = [
-  { label: "Claim now", count: "claimDemand", status: "claimable", note: "return lines in an SPF claim window" },
-  { label: "Due in 7 days", count: "claimDueSoon", status: "claim_due_soon", note: "file before the window closes" },
-  { label: "In transit", count: "inTransit", status: "tracking", note: "no delivery or receipt yet" },
-  { label: "Delivered (record)", count: "deliveredRecords", status: "delivered", note: "kept as record, not highlighted" },
+const KPIS: { label: string; count: keyof ReturnTrackingSummary; status: string; note: string; tone: string }[] = [
+  { label: "Not delivered", count: "inTransit", status: "tracking", note: "no delivery or bench receipt yet", tone: "warn" },
+  { label: "Claim now", count: "claimDemand", status: "claimable", note: "not delivered, day 60 to 120", tone: "bad" },
+  { label: "Closing in 7 days", count: "claimDueSoon", status: "claim_due_soon", note: "file before the window closes", tone: "bad" },
+  { label: "Opens in 7 days", count: "opensSoon", status: "opens_soon", note: "reach day 60 within a week", tone: "info" },
+  { label: "Delivered", count: "deliveredRecords", status: "delivered", note: "kept as record, not highlighted", tone: "ok" },
 ]
-const TABS: [string, string, keyof Summary][] = [
-  ["claimable", "Claim demand", "claimDemand"], ["tracking", "Tracking queue", "inTransit"], ["claim_draft", "Drafts", "claimDrafts"],
-  ["submitted", "Submitted", "claimsSubmitted"], ["delivered", "Delivered records", "deliveredRecords"], ["", "All", "totalLines"],
+const TABS: [string, string, keyof ReturnTrackingSummary][] = [
+  ["tracking", "Not delivered", "inTransit"], ["claimable", "Claim now", "claimDemand"], ["claim_draft", "Drafts", "claimDrafts"],
+  ["submitted", "Submitted", "claimsSubmitted"], ["delivered", "Delivered", "deliveredRecords"], ["", "All records", "totalLines"],
 ]
-const VIEWS: { label: string; count: keyof Summary; status?: string; receiptState?: string }[] = [
+const VIEWS: { label: string; count: keyof ReturnTrackingSummary; status?: string; receiptState?: string }[] = [
   { label: "Actively eligible", count: "activelyEligible", status: "eligible" },
   { label: "Expiring soon", count: "expiringSoon", status: "expiring_soon" },
   { label: "Delayed delivery", count: "delayedDelivery", status: "delayed" },
@@ -44,33 +49,20 @@ const VIEWS: { label: string; count: keyof Summary; status?: string; receiptStat
 ]
 const DEFAULT_FILTERS = {
   marketplaceId: "", reportMonth: "", returnType: "", warehouse: "", model: "",
-  receiptState: "", status: "claimable", dateFrom: "", dateTo: "", search: "",
+  receiptState: "", status: "tracking", dateFrom: "", dateTo: "", search: "",
 }
+const ALERTS_SHOWN = 3
 const SPF_WINDOW_OPENS = 60
 const SPF_WINDOW_CLOSES = 120
-const REPORT_OLD_DAYS = 3
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed."
-const istDate = (value: string) => new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "Asia/Kolkata" }).format(new Date(value))
-const isoDay = (value: string, addDays = 0) => {
-  const date = new Date(`${value}T00:00:00Z`)
-  date.setUTCDate(date.getUTCDate() + addDays)
-  return new Intl.DateTimeFormat("en-GB", { dateStyle: "medium", timeZone: "UTC" }).format(date)
-}
-// Days from an imported report to the reference day, both as India dates.
-const reportAge = (reportAt: string, refDay: string) =>
-  Math.round((Date.parse(refDay) - Date.parse(new Date(reportAt).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" }))) / 86_400_000)
-const reportIsOld = (reportAt: string | null, refDay: string) => !reportAt || reportAge(reportAt, refDay) > REPORT_OLD_DAYS
 const eligible = (row: ReturnTrackingItem) => row.spfStatus === "eligible_rnr" || row.spfStatus === "delayed_rts_eligible"
 const claimDemand = (row: ReturnTrackingItem & { spfClaimDemand?: boolean }) => row.spfClaimDemand ?? (eligible(row) || (row.spfStatus === "claim_draft" &&
   row.ageDays !== null && row.ageDays >= 60 && row.ageDays <= 120 && !row.actualDeliveredAt && !row.firstReceiptAt &&
   !["delivered", "ret delivered", "return delivered", "dls"].includes(row.portalStatus.trim().toLowerCase())))
-const deliverySource = (row: ReturnTrackingItem) => row.actualDeliverySource === "lmdo_last_modified_on" ? "Myntra LMDO" : row.actualDeliverySource || "Source not recorded"
 
 function SpfWindow({ row }: { row: ReturnTrackingItem }) {
   const created = <small className="muted-text">Created <span>{row.returnCreationDate || "—"}</span></small>
-  if (row.actualDeliveredAt) return <div className="spf-window-cell"><span>Delivered <span>{istDate(row.actualDeliveredAt)}</span></span><small>{deliverySource(row)}</small>{created}</div>
-  if (row.firstReceiptAt) return <div className="spf-window-cell"><span>Received {istDate(row.firstReceiptAt)}</span><small>Warehouse scan</small>{created}</div>
-  if (row.ageDays === null) return <div className="spf-window-cell"><span className="muted-text">No return date</span>{created}</div>
+  if (row.deliveryState !== "not_delivered" || row.ageDays === null) return <div className="spf-window-cell"><span className="muted-text">{row.deliveryState === "not_delivered" ? "No return date" : "Not needed"}</span>{created}</div>
   const marker = `${Math.min(row.ageDays, SPF_WINDOW_CLOSES) / SPF_WINDOW_CLOSES * 100}%`
   return <div className="spf-window-cell">
     <div className="spf-window-bar" role="img" aria-label={`Day ${row.ageDays} of the ${SPF_WINDOW_CLOSES}-day SPF window; claims open on day ${SPF_WINDOW_OPENS}`}>
@@ -107,6 +99,9 @@ export function ReturnTracking() {
   const [counts, setCounts] = useState<ReturnTrackingOrderCountsResponse | null>(null)
   const [countsLoading, setCountsLoading] = useState(true)
   const [countsError, setCountsError] = useState("")
+  const [uploads, setUploads] = useState<ReturnTrackingUpload[]>([])
+  const [uploadsLoading, setUploadsLoading] = useState(true)
+  const [uploadsError, setUploadsError] = useState("")
   const [exporting, setExporting] = useState(false)
   const [actionError, setActionError] = useState("")
   const [action, setAction] = useState<{ kind: Action; row: ReturnTrackingItem } | null>(null)
@@ -114,6 +109,10 @@ export function ReturnTracking() {
   const [filedOn, setFiledOn] = useState("")
   const [confirmable, setConfirmable] = useState(false)
   const [coverageOpen, setCoverageOpen] = useState(false)
+  const [guideOpen, setGuideOpen] = useState(false)
+  const [upload, setUpload] = useState<{ marketplaceId: string; month: string } | null>(null)
+  const [liveNote, setLiveNote] = useState("")
+  const [allAlerts, setAllAlerts] = useState(false)
   const title = useRef<HTMLHeadingElement>(null)
   const coverageWasOpen = useRef(false)
   // Deciding the coverage can remove the banner and its button: then focus goes to the page title, not nowhere.
@@ -124,16 +123,6 @@ export function ReturnTracking() {
   }, [coverageOpen])
   const [saving, setSaving] = useState(false)
   const [openRow, setOpenRow] = useState<number | null>(null)
-  const [uploadOpen, setUploadOpen] = useState(false)
-  const [file, setFile] = useState<File | null>(null)
-  const [uploadAccount, setUploadAccount] = useState("auto")
-  const [exportDate, setExportDate] = useState("")
-  const [exportTime, setExportTime] = useState("")
-  const [slashConfirmed, setSlashConfirmed] = useState(false)
-  const [preview, setPreview] = useState<ReturnTrackingPreview | null>(null)
-  const [importResult, setImportResult] = useState<ReturnTrackingImportResult | null>(null)
-  const [uploadError, setUploadError] = useState("")
-  const [uploading, setUploading] = useState(false)
 
   const query = new URLSearchParams(Object.entries(filters).filter(([, value]) => value)).toString()
   const changeFilter = (key: keyof typeof filters, value: string) => {
@@ -172,6 +161,22 @@ export function ReturnTracking() {
       .finally(() => { if (active) setCountsLoading(false) })
     return () => { active = false }
   }, [query, groupBy, refresh])
+  useEffect(() => {
+    let active = true
+    api<ReturnTrackingUploadsResponse>("/api/returns/tracking/uploads")
+      .then((res) => { if (active) { setUploads(res.uploads); setUploadsError("") } })
+      .catch((err) => { if (active) setUploadsError(messageOf(err)) })
+      .finally(() => { if (active) setUploadsLoading(false) })
+    return () => { active = false }
+  }, [refresh])
+  // Any change another screen or person made reloads this one through the scoped routes; a new report also says what it left undelivered.
+  useLiveChanges((change: LiveChange) => {
+    if (["upload.activated", "claim.updated", "tracking.report", "resync"].includes(change.kind)) setRefresh((value) => value + 1)
+    if (change.kind === "tracking.report") {
+      const name = accounts.find((account) => account.id === change.marketplaceId)?.name || "A Myntra account"
+      setLiveNote(`${name}: a new report was imported. ${(change.notDelivered ?? 0).toLocaleString("en-IN")} returns are not delivered; ${(change.claimNow ?? 0).toLocaleString("en-IN")} can be claimed now.`)
+    }
+  })
 
   const openAction = (kind: Action, row: ReturnTrackingItem) => {
     setAction({ kind, row })
@@ -213,39 +218,13 @@ export function ReturnTracking() {
       setRefresh((value) => value + 1)
     } catch (err) { setActionError(messageOf(err)) }
   }
-  const resetPreview = () => { setPreview(null); setImportResult(null); setUploadError("") }
-  const upload = async (commit: boolean) => {
-    if (!file || (commit && (!preview || preview.blocked))) return
-    setUploading(true)
-    setUploadError("")
-    try {
-      const body = new FormData()
-      body.append("file", file)
-      body.append("marketplaceId", uploadAccount)
-      if (slashConfirmed) body.append("slashFormat", "mdy")
-      if (exportDate) body.append("exportAt", exportTime ? `${exportDate}T${exportTime}` : exportDate)
-      if (commit) {
-        body.append("fileHash", preview!.fileHash)
-        setImportResult(await api<ReturnTrackingImportResult>("/api/returns/tracking/upload/commit", { method: "POST", body }))
-        setRefresh((value) => value + 1)
-      } else {
-        setPreview(await api<ReturnTrackingPreview>("/api/returns/tracking/upload/preview", { method: "POST", body }))
-      }
-    } catch (err) { setUploadError(messageOf(err)) }
-    finally { setUploading(false) }
+  const download = async (path: string, name: string) => {
+    setExporting(true); setActionError("")
+    try { await downloadFile(path, name) }
+    catch (err) { setActionError(messageOf(err)) }
+    finally { setExporting(false) }
   }
-  const downloadErrors = () => {
-    if (!preview) return
-    const url = URL.createObjectURL(new Blob([preview.errorCsv], { type: "text/csv;charset=utf-8" }))
-    const link = document.createElement("a")
-    link.href = url
-    link.download = "return-tracking-errors.csv"
-    link.click()
-    URL.revokeObjectURL(url)
-  }
-  const notApplied = importResult ? importResult.counts.olderSnapshot + importResult.counts.snapshotConflict : 0
-  const failedScans = importResult?.counts.failedScans || 0
-  const summary = data?.summary as Summary | undefined
+  const summary = data?.summary
   const myntraAccounts = accounts.filter((account) => /myntra/i.test(account.name))
   const combinedAccountName = myntraAccounts.map((account) => account.name).join(" & ") || "Accessible Myntra accounts"
   const accountName = myntraAccounts.find((account) => String(account.id) === filters.marketplaceId)?.name || combinedAccountName
@@ -256,69 +235,85 @@ export function ReturnTracking() {
   const actionTitle = action?.kind === "note" ? "Edit operator note" : corrects ? "Correct SPF ticket" : recordsTicket ? "Record SPF ticket" : "Prepare SPF claim"
   const disabledReason = saving ? "Saving, please wait." : badTicket ? "Enter the 7–8 digit SPF ticket number." : "Enter the day you filed the claim on Myntra."
   const reports = (data?.reports || []).filter((report) => report.reportAt)
-  const oldReports = data ? reports.filter((report) => reportIsOld(report.reportAt, data.refDay)) : []
-  // Kept while the page reloads: hiding it would replace its button, and a dialog it opened could not give focus back.
-  const claimBlocked = summary?.claimBlocked || 0
-  const countOf = (key: keyof Summary) => loading || !summary ? "—" : String(summary[key] ?? 0)
+  const refDay = data?.refDay || summary?.refDay || new Date().toISOString().slice(0, 10)
+  const months = useMemo(() => trackingMonths(refDay), [refDay])
+  const admin = isAdminUser(user)
+  const alerts = useMemo(() => buildAlerts({ summary, reports, refDay, uploads, accounts: myntraAccounts, admin }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [summary, data?.reports, refDay, uploads, accounts, admin])
+  const countOf = (key: keyof ReturnTrackingSummary) => loading || !summary ? "—" : String(summary[key] ?? 0)
   const setView = (status: string, receiptState = "") => { setFilters((old) => ({ ...old, status, receiptState })); setPage(1) }
-  const extraFilters = [filters.reportMonth, filters.returnType, filters.warehouse, filters.model, filters.receiptState, filters.dateFrom, filters.dateTo].filter(Boolean).length
+  const extraFilters = [filters.returnType, filters.warehouse, filters.model, filters.receiptState, filters.dateFrom, filters.dateTo].filter(Boolean).length
+  const openUpload = (marketplaceId = filters.marketplaceId, month = filters.reportMonth) => setUpload({ marketplaceId, month })
+  const claimFileQuery = (marketplaceId = filters.marketplaceId) => new URLSearchParams(Object.entries({ ...filters, marketplaceId }).filter(([, value]) => value)).toString()
+  const selectedView = filters.status === "claimable" && !filters.receiptState
 
   return (
     <div className="page-content tracking-page">
       <div className="tracking-header-row">
         <div>
           <h2 ref={title} tabIndex={-1}>Return tracking</h2>
-          <p className="subtitle">{accountName} · SPF v5.1 · Reference day {summary?.refDay || "—"} (IST)</p>
-          {reports.length > 0 && <p className={`subtitle ${oldReports.length ? "tracking-report-old" : ""}`}>
-            {reports.map((report) => `${report.marketplaceName} report of ${istDate(report.reportAt!)}`).join(" · ")}
-            {oldReports.length > 0 && ". Upload a newer report before you file a claim: later deliveries are not known here."}
-          </p>}
+          <p className="subtitle">{accountName} · {filters.reportMonth ? monthLabel(filters.reportMonth) : "All months"} · SPF v5.1 · Reference day {summary?.refDay || "—"} (IST)</p>
+          {reports.length > 0 && <p className="subtitle">{reports.map((report) => `${report.marketplaceName}: report of ${istDate(report.reportAt!)}`).join(" · ")}</p>}
         </div>
         <div className="tracking-header-actions">
-          <div className="tracking-account-bar" role="group" aria-label="Myntra account">
-            {myntraAccounts.length > 1 && <button aria-pressed={!filters.marketplaceId} className={`account-pill ${!filters.marketplaceId ? "active" : ""}`} onClick={() => changeFilter("marketplaceId", "")}>All Myntra</button>}
-            {myntraAccounts.map((account) => <button key={account.id} aria-label={account.name} aria-pressed={filters.marketplaceId === String(account.id)} className={`account-pill ${filters.marketplaceId === String(account.id) ? "active" : ""}`}
-              onClick={() => changeFilter("marketplaceId", String(account.id))}><MarketplaceBadge name={account.name} /></button>)}
-          </div>
-          {isAdminUser(user) && <button className="btn secondary" onClick={() => setCoverageOpen(true)}>Claim coverage</button>}
-          <button className="btn secondary" onClick={() => { resetPreview(); setFile(null); setUploadOpen(true) }}><Icon name="upload" />Upload Returns Report</button>
+          <button className="btn primary" onClick={() => openUpload()}><Icon name="upload" />Upload Returns Report</button>
+          <button className="btn secondary" onClick={() => setGuideOpen(true)} title="What you need to file a claim on each marketplace"><Icon name="claim" />Claim guide</button>
+          {admin && <button className="btn secondary" onClick={() => setCoverageOpen(true)}>Claim coverage</button>}
           <button className="btn secondary" disabled={exporting} title={exporting ? "Export in progress." : "Export filtered records to CSV"}
-            onClick={async () => {
-              setExporting(true); setActionError("")
-              try { await downloadFile(`/api/returns/tracking/export?${query}`, "return-tracking.csv") }
-              catch (err) { setActionError(messageOf(err)) }
-              finally { setExporting(false) }
-            }}><Icon name="file" />Export CSV</button>
-          <button className="btn primary tracking-claim-file-btn" disabled={exporting}
-            title={exporting ? "Export in progress." : "Download SPF candidates for the selected account, dates and search, regardless of record view. Review evidence before filing; an empty file means no candidates."}
-            onClick={async () => {
-              setExporting(true); setActionError("")
-              try { await downloadFile(`/api/returns/tracking/export?${query}&format=spf`, "myntra-spf-claims.csv") }
-              catch (err) { setActionError(messageOf(err)) }
-              finally { setExporting(false) }
-            }}><Icon name="file" />Download SPF claim file</button>
+            onClick={() => void download(`/api/returns/tracking/export?${query}`, "return-tracking.csv")}><Icon name="file" />Export CSV</button>
+          <button className="btn secondary tracking-claim-file-btn" disabled={exporting}
+            title={exporting ? "Export in progress." : "Download SPF candidates for the selected account, month and search, regardless of record view. Review evidence before filing; an empty file means no candidates."}
+            onClick={() => void download(`/api/returns/tracking/export?${query}&format=spf`, "myntra-spf-claims.csv")}><Icon name="file" />Download SPF claim file</button>
         </div>
       </div>
       {accountError && <PageError message={`Account list: ${accountError}`} />}
       {actionError && !action && <PageError message={actionError} />}
+      {liveNote && <div className="trk-live-note" role="status"><Icon name="bell" size={16} /><span>{liveNote}</span>
+        <button className="btn-row-details" onClick={() => { setLiveNote(""); setView("tracking") }}>Show not delivered</button>
+        <button className="btn-row-details" aria-label="Dismiss" onClick={() => setLiveNote("")}><Icon name="close" size={14} /></button></div>}
+
       <div className="tracking-kpi-grid">
-        {KPIS.map((card, index) => (
-          <button type="button" key={card.count} aria-pressed={filters.status === card.status && !filters.receiptState}
-            className={`stat-card ${index === 0 ? "kpi-claim" : ""} ${filters.status === card.status && !filters.receiptState ? "active-kpi" : ""}`}
-            onClick={() => setView(card.status)}>
+        {KPIS.map((card) => {
+          const active = filters.status === card.status && !filters.receiptState
+          return <button type="button" key={card.count} aria-pressed={active} className={`stat-card kpi-${card.tone} ${active ? "active-kpi" : ""}`}
+            title={`Show: ${card.label}`} onClick={() => setView(card.status)}>
             <span className="stat-label">{card.label}</span>
             <span className="stat-value">{countOf(card.count)}</span>
             <span className="stat-subtext">{card.note}</span>
           </button>
-        ))}
+        })}
       </div>
-      <p className="policy-note-banner">{accountName}: delivered returns stay in Delivered records and are never highlighted. Claim now lists undelivered returns on days 60–120 (Forward QC video on VMS for NPR) and RTS/RTO delivered after day 120, within 7 days of delivery. A dated LMDO proves Myntra delivery for PPMP and FBM, not warehouse receipt.</p>
-      {claimBlocked > 0 && <div className="form-error tracking-blocked-banner" role="alert">
-        <span><strong>{claimBlocked} {claimBlocked === 1 ? "return is" : "returns are"} in a claim window, but nobody has decided whether {claimBlocked === 1 ? "its" : "their"} warehouse is claimed.</strong> {isAdminUser(user) ? "Set the claim coverage to release them." : "Ask an administrator to set the claim coverage."}</span>
-        <button className="btn secondary" onClick={() => setView("claim_blocked")}>Show them</button>
-        {isAdminUser(user) && <button className="btn primary" onClick={() => setCoverageOpen(true)}>Set claim coverage</button>}
-      </div>}
+
+      <div className="trk-split">
+      {alerts.length > 0 && <section className="trk-alerts" aria-label="Needs attention">
+        <div className="trk-section-head"><h3>Needs attention</h3><span className="muted-text">{alerts.length}</span></div>
+        <ul>{(allAlerts ? alerts : alerts.slice(0, ALERTS_SHOWN)).map((alert) => <li key={alert.key} className={`trk-alert trk-alert-${alert.tone}`}>
+          <Icon name={alert.tone === "info" ? "bell" : "alert"} size={16} /><span>{alert.text}</span>
+          {alert.view && <button className="btn-row-details" onClick={() => setView(alert.view!)}>Show them</button>}
+          {alert.action === "upload" && <button className="btn-row-details" onClick={() => openUpload()}>Upload report</button>}
+          {alert.action === "coverage" && <button className="btn-row-details" onClick={() => setCoverageOpen(true)}>Set claim coverage</button>}
+        </li>)}</ul>
+        {alerts.length > ALERTS_SHOWN && <button className="btn-row-details trk-more" aria-expanded={allAlerts} onClick={() => setAllAlerts(!allAlerts)}>
+          {allAlerts ? "Show fewer" : `Show ${alerts.length - ALERTS_SHOWN} more`}</button>}
+      </section>}
+
+      <ReportCoverage accounts={myntraAccounts} months={months} uploads={uploads} loading={uploadsLoading} error={uploadsError} onUpload={openUpload} />
+      </div>
+
       <div className="tracking-queue-card">
+        <div className="trk-filter-row">
+          <div className="tracking-account-bar" role="group" aria-label="Marketplace account">
+            {myntraAccounts.length > 1 && <button aria-pressed={!filters.marketplaceId} className={`account-pill ${!filters.marketplaceId ? "active" : ""}`} onClick={() => changeFilter("marketplaceId", "")}>All Myntra</button>}
+            {myntraAccounts.map((account) => <button key={account.id} aria-label={account.name} aria-pressed={filters.marketplaceId === String(account.id)} className={`account-pill ${filters.marketplaceId === String(account.id) ? "active" : ""}`}
+              onClick={() => changeFilter("marketplaceId", String(account.id))}><MarketplaceBadge name={account.name} /></button>)}
+          </div>
+          <label className="trk-month-filter">Month
+            <select aria-label="Month" value={filters.reportMonth} onChange={(event) => changeFilter("reportMonth", event.target.value)} title="Returns created in this month">
+              <option value="">All months</option>{months.map((month) => <option key={month} value={month}>{monthLabel(month)}</option>)}
+            </select>
+          </label>
+        </div>
         <div className="tracking-status-tabs" role="group" aria-label="Record view">
           {TABS.map(([key, label, count]) => (
             <button key={key} aria-pressed={filters.status === key && !filters.receiptState} className={`status-tab-btn ${filters.status === key && !filters.receiptState ? "active" : ""}`}
@@ -335,7 +330,6 @@ export function ReturnTracking() {
           <details className="tracking-more-filters">
             <summary>More filters{extraFilters ? ` (${extraFilters})` : ""}</summary>
             <div className="tracking-secondary-filters">
-              <label className="filter-group">Report month<input type="month" value={filters.reportMonth} onChange={(event) => changeFilter("reportMonth", event.target.value)} /></label>
               <label className="filter-group">Return type<select value={filters.returnType} onChange={(event) => changeFilter("returnType", event.target.value)}>
                 <option value="">All</option><option>Courier Return</option><option>Customer Return</option>
               </select></label>
@@ -348,7 +342,7 @@ export function ReturnTracking() {
                 <option value="late">Late</option><option value="discrepancy">Discrepancy</option>
               </select></label>
               <label className="filter-group">SPF status<select value={filters.status} onChange={(event) => changeFilter("status", event.target.value)}>
-                <option value="claimable">SPF claim demand</option><option value="claim_due_soon">Claim due in 7 days</option><option value="tracking">Tracking queue</option>
+                <option value="claimable">SPF claim demand</option><option value="claim_due_soon">Claim due in 7 days</option><option value="opens_soon">Window opens in 7 days</option><option value="tracking">Not delivered</option>
                 <option value="delivered">Delivered records</option><option value="submitted">Submitted (any)</option><option value="">All records</option>
                 <option value="eligible">Actively eligible</option><option value="expiring_soon">Expiring soon</option><option value="delayed">Delayed delivery</option>
                 <option value="claim_blocked">Claim coverage not decided</option>
@@ -367,28 +361,34 @@ export function ReturnTracking() {
             </div>
           </details>
         </div>
-        {loading ? <Loading label="Loading return tracking records…" /> : error ? <PageError message={error} /> : !data?.records.length ?
+        {loading ? <Loading label="Loading return tracking records…" /> : error ? <div className="trk-error"><PageError message={error} /><button className="btn secondary" onClick={() => setRefresh((value) => value + 1)}>Try again</button></div> : !data?.records.length ?
           <div className="empty-state tracking-empty-box"><Icon name="box" />
-            {filters.status === "claimable" && !filters.receiptState ? <>
-              <h3>{claimBlocked > 0 ? "No return can be claimed until its coverage is decided" : "No return needs an SPF claim right now"}</h3>
-              <p>A return enters Claim demand on day 60 without delivery, or when an RTS/RTO is delivered after day 120.</p>
-              <button className="btn secondary" onClick={() => setView("tracking")}>Open tracking queue</button>
+            {selectedView ? <>
+              <h3>{(summary?.claimBlocked || 0) > 0 ? "No return can be claimed until its coverage is decided" : "No return needs an SPF claim right now"}</h3>
+              <p>A return enters Claim now on day 60 without delivery, or when an RTS/RTO is delivered after day 120. The first returns reach day 60 on 31 Dec 2026.</p>
+              <button className="btn secondary" onClick={() => setView("tracking")}>Show not delivered</button>
+            </> : !uploads.length && !uploadsLoading ? <>
+              <h3>No report has been imported yet</h3>
+              <p>Upload the Myntra returns report for a month to start tracking its returns.</p>
+              <button className="btn primary" onClick={() => openUpload()}>Upload Returns Report</button>
             </> : <><h3>No Return Tracking Records Found</h3><p>Try broadening the filters or upload a returns report.</p></>}
           </div> :
           <div className="tracking-table-wrapper">
             <table className="data-table tracking-table">
-              <thead><tr>{["Order / return", "Account", "Type", "Age in SPF window", "Claim", "File by", "Action"].map((label) => <th key={label}>{label}</th>)}</tr></thead>
+              <thead><tr>{["Order / return", "Account", "Type", "Delivery", "SPF window", "Claim", "File by", "Action"].map((label) => <th key={label}>{label}</th>)}</tr></thead>
               <tbody>{data.records.map((row) => {
                 const demand = claimDemand(row)
                 const open = openRow === row.id
                 const ready = eligible(row) && !row.otherClaimId
                 const trackedOnly = row.claimsOff && row.spfStatus === "needs_verification"
+                const delivery = deliveryView(row)
                 return <Fragment key={row.id}>
-                  <tr className={demand ? "row-spf-demand" : undefined}>
+                  <tr className={`${demand ? "row-spf-demand" : ""} trk-row-${row.deliveryState}`}>
                     <td><strong className="tracking-order-id">{row.orderId || "—"}</strong>
                       <small className="muted-text">Return {row.returnId || "—"} · AWB {row.returnTrackingNumber || "—"}</small></td>
                     <td><MarketplaceBadge name={row.marketplaceName} /></td>
                     <td><span className={`return-type-badge ${row.returnType === "Courier Return" ? "badge-rto" : "badge-return"}`}>{row.returnType === "Courier Return" ? "Courier RTO" : "Customer"}</span></td>
+                    <td><div className="trk-delivery"><span className={`trk-chip trk-chip-${delivery.tone}`}>{delivery.label}</span><small>{delivery.detail}</small></div></td>
                     <td><SpfWindow row={row} /></td>
                     <td>{row.claimState === "submitted" ? <span className="claim-ticket-label">SPF ticket: {row.ticketNumber}</span>
                       : <>{demand && <strong className="spf-demand-label">SPF claim demand</strong>}
@@ -405,7 +405,7 @@ export function ReturnTracking() {
                       <button className="btn-row-details" aria-expanded={open} aria-controls={`tracking-detail-${row.id}`} onClick={() => setOpenRow(open ? null : row.id)}>{open ? "Hide details" : "Details"}</button>
                     </div></td>
                   </tr>
-                  {open && <tr className="tracking-detail-row" id={`tracking-detail-${row.id}`}><td colSpan={7}>
+                  {open && <tr className="tracking-detail-row" id={`tracking-detail-${row.id}`}><td colSpan={8}>
                     <dl className="tracking-detail-grid">
                       {[["Order Line ID", row.orderLineId], ["Forward AWB", row.forwardTrackingNumber], ["SKU", row.myntraSkuCode ? `${row.sku} (Myntra: ${row.myntraSkuCode})` : row.sku],
                         ["Qty", String(row.quantity)], ["Model / warehouse", `${row.model || "—"} · ${row.warehouseId || "—"}`], ["Date source", row.effectiveDateSource],
@@ -480,64 +480,9 @@ export function ReturnTracking() {
         </div>
       </Modal>}
       {coverageOpen && <ReturnTrackingCoverage onClose={() => setCoverageOpen(false)} onSaved={() => setRefresh((value) => value + 1)} />}
-      {uploadOpen && <Modal wide label="Upload Returns Report" onClose={() => { if (!uploading) setUploadOpen(false) }}>
-        <div className="tracking-upload-modal-content">
-          <h3>Upload Returns Report</h3>
-          <p className="policy-note-banner">Preview the report before importing. Dated LMDO values become delivery dates for PPMP and FBM, not warehouse receipts. Confirm the source format before accepting slash dates. Changing any upload setting requires a new preview.</p>
-          {uploadError && <div className="form-error" role="alert">{uploadError}</div>}
-          {importResult ? <div className="upload-success-panel" role="status">
-            <h4>{importResult.idempotent ? "Already imported — this re-upload made no changes." : "Import complete"}</h4>
-            <p>{importResult.marketplaceName} · Batch {importResult.batchId}</p>
-            <dl className="success-details-grid">{Object.entries(importResult.counts).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
-            {notApplied > 0 && <div className="form-error" role="alert">
-              <p><strong>{notApplied} changed {notApplied === 1 ? "return was" : "returns were"} not updated.</strong> This report does not look newer than the last one imported.</p>
-              <p>If it is newer, upload the same file again and enter the date and time it was downloaded from Myntra.</p>
-              <button className="btn secondary" onClick={resetPreview}>Enter the export time</button>
-            </div>}
-            {failedScans > 0 && <div className="form-error" role="alert">
-              <strong>{failedScans} saved {failedScans === 1 ? "scan" : "scans"} could not be matched to this report.</strong> The next import tries again. Until then those returns show as not received.
-            </div>}
-            <button className="btn primary" onClick={() => setUploadOpen(false)}>View records</button>
-          </div> : <>
-            <div className="upload-form">
-              <label className="form-field">Account<select value={uploadAccount} disabled={uploading} title={uploading ? "Upload in progress." : undefined} onChange={(event) => { setUploadAccount(event.target.value); resetPreview() }}>
-                <option value="auto">Auto-detect from seller ID</option>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}
-              </select></label>
-              <label className="form-field">Returns report CSV<input type="file" accept=".csv" disabled={uploading} title={uploading ? "Upload in progress." : undefined} onChange={(event) => { setFile(event.target.files?.[0] || null); resetPreview() }} /></label>
-              <label className="form-field"><input type="checkbox" checked={slashConfirmed} disabled={uploading}
-                title={uploading ? "Upload in progress." : undefined}
-                onChange={event => { setSlashConfirmed(event.target.checked); resetPreview() }} />Source profile confirmed as M/D/YYYY</label>
-              <fieldset className="form-field" disabled={uploading} title={uploading ? "Upload in progress." : undefined} style={{ border: 0, padding: 0, margin: 0 }}>
-                <legend>Export date (optional)</legend><DateField label="Report export date" value={exportDate} onChange={(value) => { setExportDate(value); resetPreview() }} />
-              </fieldset>
-              <label className="form-field">Export time (optional, IST)<input type="time" value={exportTime} disabled={uploading || !exportDate} title={uploading ? "Upload in progress." : !exportDate ? "Choose an export date first." : undefined}
-                onChange={(event) => { setExportTime(event.target.value); resetPreview() }} /></label>
-              <button className="btn secondary" disabled={uploading || !file} title={uploading ? "Upload in progress." : !file ? "Choose a CSV file first." : undefined} onClick={() => void upload(false)}>{uploading ? "Processing…" : "Preview"}</button>
-            </div>
-            {preview && <div>
-              <h4>Preview: {preview.filename}</h4>
-              <p>Account: {preview.marketplaceName || "Not detected"} · Seller: {preview.sellerId || "Not detected"}</p>
-              <p>Cohort months: {preview.cohortMonths.join(", ") || "—"} · Range: {preview.reportFrom || "—"} to {preview.reportTo || "—"}</p>
-              <p>Export time: {preview.exportAt || "Not supplied"} · Precision: {preview.exportPrecision}</p>
-              <dl className="success-details-grid">{Object.entries(preview.counts).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value}</dd></div>)}</dl>
-              {preview.fatal.length > 0 && <div className="form-error" role="alert"><strong>Import blocked</strong><ul>{preview.fatal.map((reason, index) => <li key={index}>{reason}</li>)}</ul></div>}
-              <p>Unknown columns: {preview.unknownColumns.join(", ") || "None"}</p>
-              <details><summary>Header mapping</summary><table className="data-table"><thead><tr><th>Header</th><th>Canonical field</th></tr></thead>
-                <tbody>{preview.headerMap.map((entry, index) => <tr key={index}><td>{entry.header}</td><td>{entry.canonical || "Unmapped"}</td></tr>)}</tbody></table></details>
-              <button className="btn secondary" disabled={!preview.errorCsv} title={!preview.errorCsv ? "No error list available." : undefined} onClick={downloadErrors}>Download error list</button>
-              <p className="muted-text">First {preview.rows.length} rows (up to 200).</p>
-              <div className="table-container"><table className="data-table"><thead><tr>{["Line", "Status", "Reasons", "Return type", "Creation date", "Date source", "Order ID", "Order Line ID", "Return ID", "Return AWB", "Forward AWB", "Qty"].map((label) => <th key={label}>{label}</th>)}</tr></thead>
-                <tbody>{preview.rows.map((row) => <tr key={row.lineNo}><td>{row.lineNo}</td><td>{row.status}</td><td>{row.reasons.join("; ")}</td><td>{row.returnType}</td><td>{row.returnCreationDate || "—"}</td><td>{row.dateSource}</td>
-                  <td>{row.orderId}</td><td>{row.orderLineId}</td><td>{row.returnId}</td><td>{row.returnAwb}</td><td>{row.forwardAwb}</td><td>{row.quantity ?? "—"}</td></tr>)}</tbody></table></div>
-            </div>}
-            <div className="modal-actions">
-              <button className="btn secondary" disabled={uploading} title={uploading ? "Upload in progress." : undefined} onClick={() => setUploadOpen(false)}>Cancel</button>
-              <button className="btn primary" disabled={uploading || !preview || preview.blocked} title={uploading ? "Upload in progress." : !preview ? "Preview a file first." : preview.blocked ? preview.fatal.join("; ") || "Resolve fatal errors before importing." : undefined}
-                onClick={() => void upload(true)}>Confirm import</button>
-            </div>
-          </>}
-        </div>
-      </Modal>}
+      {guideOpen && <ClaimGuideDialog startWith={filters.marketplaceId} downloading={exporting} onClose={() => setGuideOpen(false)}
+        onDownload={(marketplaceId) => void download(`/api/returns/tracking/export?${claimFileQuery(String(marketplaceId))}&format=spf`, "myntra-spf-claims.csv")} />}
+      {upload && <UploadReportDialog accounts={accounts} months={months} uploads={uploads} initial={upload} onClose={() => setUpload(null)} onImported={() => setRefresh((value) => value + 1)} />}
     </div>
   )
 }

@@ -1212,6 +1212,8 @@ export type ReturnTrackingItem = {
   actualDeliverySource: string
   receiptScanId: number | null
   spfStatus: ReturnTrackingStatus
+  /** Delivered: a dated delivery or a bench receipt. Portal delivered: the portal says so, with no date. */
+  deliveryState: "delivered" | "portal_delivered" | "not_delivered"
   ageDays: number | null
   deadline: string | null
   daysRemaining: number | null
@@ -1259,6 +1261,12 @@ export type ReturnTrackingSummary = {
   received: number
   claimDrafts: number
   claimsSubmitted: number
+  claimDemand: number
+  claimDueSoon: number
+  claimBlocked: number
+  inTransit: number
+  deliveredRecords: number
+  opensSoon: number
   orders: ReturnTrackingOrderCount[]
 }
 
@@ -1286,6 +1294,9 @@ export type ReturnTrackingPreview = {
   reportFrom: string | null
   reportTo: string | null
   cohortMonths: string[]
+  reportMonth: string
+  monthCounts: Record<string, number>
+  otherMonthRows: number
   exportAt: string | null
   exportPrecision: string
   blocked: boolean
@@ -1316,3 +1327,34 @@ export type ReturnTrackingImportResult = {
   }
 }
 
+
+export type ReturnTrackingUpload = {
+  id: number; marketplaceId: number; marketplaceName: string; filename: string
+  month: string; monthChosen: boolean; reportFrom: string | null; reportTo: string | null
+  exportAt: string | null; uploadedAt: string; uploadedBy: string
+  rows: number; inserted: number; updated: number; unchanged: number
+}
+
+export type ReturnTrackingUploadsResponse = { months: string[]; uploads: ReturnTrackingUpload[] }
+
+export type ReturnTrackingClaimGuide = {
+  key: string; marketplace: string; title: string
+  report: { what: string; format: string; monthRule: string }
+  window: { opensDay: number; closesDay: number; delayedDeliveryDays: number; note: string }
+  portal: { name: string; where: string }
+  filedBy: string
+  categories: { label: string; when: string; evidence: string[] }[]
+  identifiers: { label: string; format: string }[]
+  steps: string[]
+  checks: string[]
+  coverageRule: string
+  unconfirmed: string[]
+  claimFile: { columns: string[]; policyVersion: string }
+}
+
+export type ReturnTrackingGuideEntry = {
+  marketplaceId: number
+  marketplaceName: string
+  guide: ReturnTrackingClaimGuide | null
+  coverage: { claimed: { model: string; warehouseId: string; lines: number; open: number }[]; trackedOnly: number; undecided: number }
+}
