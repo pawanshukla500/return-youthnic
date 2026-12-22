@@ -551,22 +551,36 @@ export function Reports() {
   }
 
   const resizeColumn = (key: string, startX: number, startWidth: number) => {
-    const move = (event: PointerEvent) =>
-      setWidths((current) => ({ ...current, [key]: Math.max(60, Math.round(startWidth + event.clientX - startX)) }))
+    // One width update per animation frame: a drag over 26 columns and 50 rows must not re-render on every pointer event.
+    let frame = 0
+    let latest = startWidth
+    const apply = () => {
+      frame = 0
+      setWidths((current) => ({ ...current, [key]: latest }))
+    }
+    const move = (event: PointerEvent) => {
+      latest = Math.max(60, Math.round(startWidth + event.clientX - startX))
+      if (!frame) frame = window.requestAnimationFrame(apply)
+    }
+    // pointerup ends a drag, and so does pointercancel (touch scroll, a lost pointer): both must remove the listeners.
     const stop = () => {
       window.removeEventListener("pointermove", move)
       window.removeEventListener("pointerup", stop)
+      window.removeEventListener("pointercancel", stop)
+      if (frame) window.cancelAnimationFrame(frame)
       setWidths((current) => {
+        const next = { ...current, [key]: latest }
         try {
-          window.localStorage.setItem("register-column-widths", JSON.stringify(current))
+          window.localStorage.setItem("register-column-widths", JSON.stringify(next))
         } catch {
           // A browser that blocks storage still resizes for this visit.
         }
-        return current
+        return next
       })
     }
     window.addEventListener("pointermove", move)
     window.addEventListener("pointerup", stop)
+    window.addEventListener("pointercancel", stop)
   }
 
   const toggleColumn = (key: string) => {
@@ -979,9 +993,8 @@ export function Reports() {
           className="table-wrap register-excel"
           ref={gridRef}
           tabIndex={0}
-          role="grid"
-          aria-label="Return register grid. Click a cell, use the arrow keys to move, Shift to select a block, Ctrl+C to copy."
-          aria-rowcount={data.total}
+          role="group"
+          aria-label="Return register table. Click a cell, use the arrow keys to move, Shift to select a block, Ctrl+C to copy."
           onKeyDown={onGridKey}
         >
           <table className={`register-table-grid${dense ? " dense" : ""}`}>
