@@ -100,6 +100,14 @@ echo ">>> [3/7] Registering Hostinger hPanel Docker Manager symlink ($HPANEL_LIN
 mkdir -p "$(dirname "$HPANEL_LINK")"
 ln -sfn "$APP_DIR" "$HPANEL_LINK"
 
+# Keep the image that is serving traffic now, so a build that does not start can be rolled back in step 6.
+# Only a healthy container is kept: a retry of this script must never save a broken build over it.
+# Tagged by the image ID the answering container runs, never by the "latest" name: a build may have moved that name already.
+if curl -fsS http://127.0.0.1:3001/api/health >/dev/null 2>&1; then
+  running_image="$(docker inspect --format '{{.Image}}' Return-App 2>/dev/null || true)"
+  [ -z "$running_image" ] || docker tag "$running_image" return-app:previous 2>/dev/null || true
+fi
+
 echo ">>> [4/7] Deploying Docker container via Docker Compose under project 'return-app'..."
 docker compose -p return-app -f docker-compose.production.yml --env-file .env up -d --build --remove-orphans
 
@@ -133,6 +141,18 @@ if [ "$healthy" -ne 1 ]; then
   docker run --rm --entrypoint sh -v "$PWD/certs:/app/certs:ro" return-app:latest -c 'id; ls -ldn /app/certs; for f in /app/certs/*; do if [ -r "$f" ]; then echo "readable     $f"; else echo "NOT readable $f"; fi; done' 2>&1 || true
   echo "Displaying logs:"
   docker logs Return-App --tail=100 || true
+  # A build that does not start must not leave the site down: put the last healthy image back (the run stays red).
+  if docker image inspect return-app:previous >/dev/null 2>&1; then
+    echo ">>> Rolling back to the last image that passed its health check..."
+    docker tag return-app:previous return-app:latest
+    docker compose -p return-app -f docker-compose.production.yml --env-file .env up -d --no-build --force-recreate || true
+    for i in {1..20}; do
+      curl -fsS http://127.0.0.1:3001/api/health >/dev/null 2>&1 && { echo ">>> Rollback is healthy: the previous version is serving again."; break; }
+      sleep 3
+    done
+  else
+    echo ">>> No earlier healthy image is saved on this server, so there is nothing to roll back to."
+  fi
   exit 1
 fi
 
