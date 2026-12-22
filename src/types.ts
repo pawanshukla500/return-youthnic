@@ -1178,6 +1178,11 @@ export type ReturnTrackingStatus =
   | "portal_delivered_discrepancy" | "received" | "received_late"
   | "delayed_rts_eligible" | "delayed_rts_expired" | "needs_verification"
   | "claim_draft" | "claim_submitted" | "received_after_filing"
+  // AJIO and Flipkart only.
+  | "virtual_closed" | "cancelled_closed" | "completion_unverified" | "status_unverified" | "tracked_only" | "claim_blocked"
+  | "claim_pending_confirmation" | "portal_delivered" | "dispute_eligible" | "dispute_verify" | "dispute_expired"
+
+export type ReturnTrackingProfile = "myntra" | "ajio" | "flipkart"
 
 export type ReturnTrackingItem = {
   id: number
@@ -1193,7 +1198,17 @@ export type ReturnTrackingItem = {
   sellerPacketId: string
   returnTrackingNumber: string
   forwardTrackingNumber: string
-  returnType: "Courier Return" | "Customer Return"
+  returnType: "Courier Return" | "Customer Return" | "Replacement" | "Self Ship" | "Other"
+  profile?: ReturnTrackingProfile
+  marketplaceSkuCode?: string
+  portalDelivered?: boolean
+  portalDeliveryDate?: string | null
+  portalState?: string
+  verifiedStatus?: string
+  openDay?: number
+  closeDay?: number
+  /** AJIO: claims about what arrived close 72 hours after delivery. */
+  inspectionDeadline?: string | null
   returnCreationDate: string | null
   effectiveDateSource: string
   returnCreatedDate: string | null
@@ -1350,6 +1365,48 @@ export type ReturnTrackingClaimGuide = {
   coverageRule: string
   unconfirmed: string[]
   claimFile: { columns: string[]; policyVersion: string }
+}
+
+export type ReturnTrackingImportJob = {
+  id: number
+  marketplaceId: number
+  profile: ReturnTrackingProfile
+  filename: string
+  reportMonth: string
+  status: "pending" | "parsing" | "validating" | "ready" | "committing" | "reconciling" | "completed" | "failed" | "cancelled"
+  rowsDone: number
+  preview: {
+    sheet: string
+    sellerId: string
+    sellerName: string
+    sellerConfirmed: boolean
+    reportFrom: string | null
+    reportTo: string | null
+    counts: Record<string, number>
+    monthCounts: Record<string, number>
+    stats: {
+      units: number; delivered: number; virtual: number; noSignal: number; verification: number; skippedZero: number
+      cancelled: number; lost: number; completionUnverified: number; types: Record<string, number>; fulfilment: Record<string, number>
+    }
+    errors: { line: number; status: string; reasons: string[] }[]
+    samples: { line: number; rawSku: string; sku: string; returnType: string; fulfilment: string; delivered: boolean }[]
+  } | null
+  result: { idempotent: boolean; counts: Record<string, number> } | null
+  error: string
+  createdAt: string
+}
+
+export type ReturnTrackingDeliveredCounts = {
+  events: number; orders: number; lines: number; units: number; portalDelivered: number; scanned: number; matched: number
+  portalOnly: number; scannedOnly: number; virtual: number; scanMissing: number; portalOnlyTracked: number; review: number
+}
+
+export type ReturnTrackingDeliveredSnapshot = {
+  asOf: string
+  rows: (ReturnTrackingDeliveredCounts & { marketplaceId: number; month: string; returnType: string; model: string })[]
+  byType: (ReturnTrackingDeliveredCounts & { returnType: string })[]
+  byAccount: (ReturnTrackingDeliveredCounts & { marketplaceId: number; reportAt: string | null })[]
+  total: ReturnTrackingDeliveredCounts | null
 }
 
 export type ReturnTrackingGuideEntry = {

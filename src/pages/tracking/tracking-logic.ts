@@ -1,6 +1,20 @@
 // Pure rules of the Tracking page: months, delivery wording, the "needs attention" list. No React here, so a test can read them.
 
-import type { ReturnTrackingItem, ReturnTrackingSummary, ReturnTrackingUpload } from "../../types"
+import type { ReturnTrackingItem, ReturnTrackingProfile, ReturnTrackingSummary, ReturnTrackingUpload } from "../../types"
+
+/** Which tracking rules an account follows (the same test as server/return-tracking-policy.ts), or null when none. */
+export const profileOfAccount = (name: string): ReturnTrackingProfile | null =>
+  /myntra/i.test(name) ? "myntra" : /^ajio/i.test(name.trim()) ? "ajio" : /^flipkart/i.test(name.trim()) ? "flipkart" : null
+
+export const PORTAL_NAMES: Record<ReturnTrackingProfile, string> = { myntra: "Myntra", ajio: "AJIO", flipkart: "Flipkart" }
+
+/** The message for a ticket that cannot be right for this marketplace, or "" when it can. The server checks again. */
+export function ticketProblem(profile: ReturnTrackingProfile, value: string): string {
+  const ticket = value.trim()
+  if (profile === "flipkart") return /^IN\d{20}$/.test(ticket) ? "" : "Enter the Flipkart Incident ID: IN followed by 20 digits."
+  if (profile === "ajio") return /^[A-Za-z0-9][A-Za-z0-9\-_/]{2,49}$/.test(ticket) ? "" : "Enter the AJIO ticket number as the portal shows it."
+  return /^\d{7,8}$/.test(ticket) ? "" : "Enter the 7–8 digit SPF ticket number."
+}
 
 /** The first month return tracking covers (server ROLLOUT_START). */
 export const ROLLOUT_MONTH = "2026-11"
@@ -39,12 +53,24 @@ export const deliverySource = (row: Pick<ReturnTrackingItem, "actualDeliverySour
 /** The delivery column of a row: one chip and the evidence behind it. */
 export function deliveryView(row: ReturnTrackingItem): { tone: "ok" | "warn" | "bad" | "info"; label: string; detail: string } {
   if (row.actualDeliveredAt) return { tone: "ok", label: "Delivered", detail: `${istDate(row.actualDeliveredAt)} · ${deliverySource(row)}` }
+  const profile = row.profile || "myntra"
+  const opens = row.openDay || 60
+  const closes = row.closeDay || 120
+  if (profile !== "myntra") {
+    if (row.portalState === "virtual") return { tone: "ok", label: "Virtual return", detail: "No parcel to receive" }
+    // The warehouse receipt and the marketplace's delivery are two facts, and both are said.
+    const portal = row.portalDelivered
+      ? `${PORTAL_NAMES[profile]} says delivered${row.portalDeliveryDate ? ` ${isoDay(row.portalDeliveryDate)}` : ", no date"}` : ""
+    if (row.firstReceiptAt) return { tone: "ok", label: "Received", detail: `${istDate(row.firstReceiptAt)} · warehouse scan${portal ? ` · ${portal}` : ""}` }
+    if (portal) return { tone: "info", label: "Portal says delivered", detail: `${portal}. Not scanned at the warehouse.` }
+    if (row.portalState === "cancelled") return { tone: "info", label: "Cancelled", detail: "Return cancelled" }
+  }
   if (row.firstReceiptAt) return { tone: "ok", label: "Delivered", detail: `${istDate(row.firstReceiptAt)} · warehouse scan` }
   if (row.deliveryState === "portal_delivered") return { tone: "info", label: "Portal says delivered", detail: "No delivery date. Verify before relying on it." }
   if (row.ageDays === null) return { tone: "warn", label: "Not delivered", detail: "No return date in the report" }
-  if (row.ageDays > 120) return { tone: "bad", label: "Not delivered", detail: `Day ${row.ageDays}. The claim window has closed.` }
-  if (row.ageDays >= 60) return { tone: "bad", label: "Not delivered", detail: `Day ${row.ageDays}. In the claim window.` }
-  return { tone: "warn", label: "Not delivered", detail: `Day ${row.ageDays}. The claim window opens on day 60.` }
+  if (row.ageDays > closes) return { tone: "bad", label: "Not delivered", detail: `Day ${row.ageDays}. The claim window has closed.` }
+  if (row.ageDays >= opens) return { tone: "bad", label: "Not delivered", detail: `Day ${row.ageDays}. In the claim window.` }
+  return { tone: "warn", label: "Not delivered", detail: `Day ${row.ageDays}. The claim window opens on day ${opens}.` }
 }
 
 export type Alert = { key: string; tone: "bad" | "warn" | "info"; text: string; view?: string; action?: "upload" | "coverage" }

@@ -10,6 +10,7 @@ import { istDay } from "./dates.js"
 import { formatUploadLabel } from "./format.js"
 import { importProfiles } from "./import-profiles.js"
 import { startFollowUp } from "./claim-follow-up-service.js"
+import { ajioInspectionDeadline, MARKET_BLOCKING_REASONS, TRACKING_PROFILE_LIST, TRACKING_PROFILES, type TrackingProfileId } from "./return-tracking-policy.js"
 
 export type Queryable = {
   query(text: string, values?: unknown[]): Promise<{ rows: any[]; rowCount?: number | null }>
@@ -21,7 +22,7 @@ export const SPF_POLICY_VERSION = "myntra-spf-v5.1-2026-09-16"
 export const ROLLOUT_START = "2026-11-01"
 export const EXPIRING_SOON_DAYS = 20
 
-export type StoredReturnType = "Courier Return" | "Customer Return"
+export type StoredReturnType = "Courier Return" | "Customer Return" | "Replacement" | "Self Ship" | "Other"
 
 // ---------------------------------------------------------------------------------------------------------------
 // Header mapping
@@ -282,6 +283,18 @@ export type SpfStatus =
   | "claim_draft"
   | "claim_submitted"
   | "received_after_filing"
+  // AJIO and Flipkart only (SQL return_tracking_market_status).
+  | "virtual_closed"
+  | "cancelled_closed"
+  | "completion_unverified"
+  | "status_unverified"
+  | "tracked_only"
+  | "claim_blocked"
+  | "claim_pending_confirmation"
+  | "portal_delivered"
+  | "dispute_eligible"
+  | "dispute_verify"
+  | "dispute_expired"
 
 export type SpfAgingInput = {
   effectiveDate: string | null
@@ -399,7 +412,7 @@ export type TrackingRecordInput = {
   orderRtoDate: string | null
   orderCreatedDate: string | null
   effectiveReturnDate: string | null
-  effectiveDateSource: "return_created_date" | "order_rto_date"
+  effectiveDateSource: "return_created_date" | "order_rto_date" | "return_approval_date"
   portalStatus: string
   portalSubStatus: string
   returnMode: string
@@ -413,9 +426,21 @@ export type TrackingRecordInput = {
   partnerWarehouseCode: string
   brand: string
   reviewReasons: string[]
+  // AJIO and Flipkart only (server/return-tracking-profiles.ts).
+  marketplaceSkuCode?: string
+  /** The report itself says the parcel reached the seller. Never a warehouse receipt. */
+  portalDelivered?: boolean
+  portalDeliveryDate?: string | null
+  portalDeliveredAt?: string | null
+  deliveryEvidence?: string
+  /** '', virtual, cancelled, cancel_conflict, lost, completion_unverified or status_unknown. */
+  portalState?: string
+  /** The return AWB as the report writes it, when that differs from the canonical one. */
+  returnTrackingRaw?: string
 }
 
-export type TrackingRowStatus = "accepted" | "review" | "quarantine" | "outside_range" | "duplicate"
+/** skipped: a line that is not a return to track (AJIO quantity 0). */
+export type TrackingRowStatus = "accepted" | "review" | "quarantine" | "outside_range" | "duplicate" | "skipped"
 
 export type ParsedTrackingRow = {
   lineNo: number
@@ -423,6 +448,8 @@ export type ParsedTrackingRow = {
   reasons: string[]
   raw: Record<string, string>
   record: TrackingRecordInput | null
+  /** The identity of a skipped line, to surface a newer report that zeroes a return already tracked. */
+  skippedKey?: string
 }
 
 export type ParsedTrackingReport = {
@@ -465,7 +492,7 @@ export function parseMyntraReturnsReport(
   content: string,
   opts: { overrides?: Record<string, string>; slashFormat?: "mdy"; exportAt?: string | null; refDay?: string; reportMonth?: string } = {},
 ): ParsedTrackingReport {
-  const counts = { accepted: 0, review: 0, quarantine: 0, outside_range: 0, duplicate: 0, total: 0, customerReturns: 0, courierReturns: 0 }
+  const counts = { accepted: 0, review: 0, quarantine: 0, outside_range: 0, duplicate: 0, skipped: 0, total: 0, customerReturns: 0, courierReturns: 0 }
   const empty = (fatal: string[], headerMap = mapHeaders([], {})): ParsedTrackingReport => ({
     fatal, headerMap, sellerId: "", marketplaceName: "", rows: [], reportFrom: null, reportTo: null,
     exportAt: null, exportPrecision: "unknown", counts, monthCounts: {},
@@ -689,16 +716,72 @@ export function reviewErrorCsv(rows: ParsedTrackingRow[]): string {
 // Commit (one transaction per upload, then one small transaction per saved scan)
 // ---------------------------------------------------------------------------------------------------------------
 
-export type CommitCounts = { inserted: number; updated: number; unchanged: number; olderSnapshot: number; snapshotConflict: number; duplicate: number; review: number; quarantine: number; outsideRange: number; matchedScans: number; failedScans: number }
+export type CommitCounts = { inserted: number; updated: number; unchanged: number; olderSnapshot: number; snapshotConflict: number; duplicate: number; review: number; quarantine: number; outsideRange: number; matchedScans: number; failedScans: number; skippedZero?: number; zeroQuantityConflicts?: number }
 
 type CommitInput = { marketplaceId: number; filename: string; fileHash: string; parsed: ParsedTrackingReport; userId: number; reportMonth?: string }
-type CommitResult = { batchId: number; idempotent: boolean; counts: CommitCounts }
+export type CommitResult = { batchId: number; idempotent: boolean; counts: CommitCounts }
+
+/** A report ready to be saved: already parsed, its rows read a page at a time. */
+export type ReportSource = {
+  profile: TrackingProfileId
+  marketplaceId: number
+  filename: string
+  fileHash: string
+  userId: number
+  reportMonth: string
+  fatal: string[]
+  exportAt: string | null
+  exportPrecision: string
+  reportFrom: string | null
+  reportTo: string | null
+  headerMap: string
+  headerVersion: string
+  rowCount: number
+  counts: { duplicate: number; review: number; quarantine: number; outside_range: number; skipped: number }
+  /** Every identity of the report: an RTO line is re-keyed only when its old event is absent from the file. */
+  fileKeys: Set<string>
+  pages: (db: Queryable) => AsyncIterable<ParsedTrackingRow[]> | Iterable<ParsedTrackingRow[]>
+  /** The report is committed; saved scans are about to be matched against it. */
+  onSaved?: () => Promise<void>
+}
+
+const parsedSource = ({ parsed, reportMonth, ...input }: CommitInput): ReportSource => ({
+  ...input,
+  profile: "myntra",
+  reportMonth: reportMonth || "",
+  fatal: parsed.fatal,
+  exportAt: parsed.exportAt,
+  exportPrecision: parsed.exportPrecision,
+  reportFrom: parsed.reportFrom,
+  reportTo: parsed.reportTo,
+  headerMap: JSON.stringify(parsed.headerMap.mapping),
+  headerVersion: HEADER_MAP_VERSION,
+  rowCount: parsed.rows.length,
+  counts: parsed.counts,
+  fileKeys: new Set(parsed.rows.flatMap((r) => (r.record ? [r.record.identityKey] : []))),
+  pages: () => Array.from({ length: Math.ceil(parsed.rows.length / 1000) }, (_, i) => parsed.rows.slice(i * 1000, (i + 1) * 1000)),
+})
 
 export async function commitTrackingReport(pool: pg.Pool, input: CommitInput): Promise<CommitResult> {
+  return commitReportSource(pool, parsedSource(input))
+}
+
+// Accounts where a bench scan skipped matching because a report was being saved.
+const deferredScans = new Set<number>()
+const DEFERRED_RECHECK_MS = 5_000
+
+export async function commitReportSource(pool: pg.Pool, input: ReportSource): Promise<CommitResult> {
   const saved = await saveReport(pool, input)
+  await input.onSaved?.()
   // Upload-after-scan, only after the commit: a bench scan waits for the report at most, never for this list. All of the
   // account's unlinked scans, not only this report's, so whatever a restart or a failure left out is linked by the next one.
   const { linked, failed } = await linkScans(pool, input.marketplaceId, await unlinkedScans(pool, input.marketplaceId))
+  // A scan that skipped matching may still have been saving when that pass looked, so it gets one more.
+  if (deferredScans.delete(input.marketplaceId)) {
+    setTimeout(() => void backfillScanLinks(pool, input.marketplaceId)
+      .catch((error) => console.warn("[return-tracking] deferred scans will be matched by the next import:", error.message)),
+    DEFERRED_RECHECK_MS).unref()
+  }
   const counts = { ...saved.counts, matchedScans: saved.counts.matchedScans + linked, failedScans: failed }
   if (!linked) return { ...saved, counts }
   await pool.query("UPDATE upload_batches SET result_counts = $2::jsonb WHERE id = $1", [saved.batchId, JSON.stringify(counts)])
@@ -731,9 +814,42 @@ function rowStep(was: (StoredReport & { hash: string }) | undefined, hash: strin
   return order === "unknown" && report.precision === "supplied" && was.precision !== "supplied" ? "dated" : "same"
 }
 
-async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResult> {
-  const { marketplaceId, parsed } = input
-  if (parsed.fatal.length) throw new Error(parsed.fatal[0])
+// Columns of a report line. Delivery evidence is never withdrawn by a later report, and a Flipkart order ID learnt
+// from the lookup data is not blanked by a report that carries none.
+const RECORD_COLUMNS = `seller_id, order_id, order_line_id, seller_order_id, return_id, order_group_id, exchange_id, store_packet_id,
+  seller_packet_id, tracking_id, forward_tracking_number, return_tracking_number, return_type, raw_type,
+  return_type_normalized, portal_status, portal_sub_status, return_mode, return_reason, order_created_date,
+  return_created_date, order_rto_date, effective_return_date, effective_date_source, portal_last_modified_at, sku,
+  myntra_sku_code, quantity, model, warehouse_id, partner_warehouse_code, brand, marketplace_sku_code, portal_delivered,
+  portal_delivery_date, portal_delivered_at, delivery_evidence, portal_state`.split(",").map((c) => c.trim())
+const MERGED_COLUMNS: Record<string, string> = {
+  order_id: "CASE WHEN s.order_id = '' THEN r.order_id ELSE s.order_id END",
+  portal_delivered: "r.portal_delivered OR s.portal_delivered",
+  portal_delivery_date: "COALESCE(s.portal_delivery_date, r.portal_delivery_date)",
+  portal_delivered_at: "COALESCE(s.portal_delivered_at, r.portal_delivered_at)",
+  delivery_evidence: "CASE WHEN s.portal_delivered THEN s.delivery_evidence ELSE r.delivery_evidence END",
+  portal_state: "CASE WHEN r.portal_state = 'virtual' THEN r.portal_state ELSE s.portal_state END",
+}
+const RECORDSET_SQL = `src AS (
+  SELECT * FROM jsonb_to_recordset($2::jsonb) AS x(
+    identity_key text, seller_id text, order_id text, order_line_id text, seller_order_id text, return_id text,
+    order_group_id text, exchange_id text, store_packet_id text, seller_packet_id text, tracking_id text,
+    forward_tracking_number text, return_tracking_number text, return_type text, raw_type text,
+    return_type_normalized text, portal_status text, portal_sub_status text, return_mode text, return_reason text,
+    order_created_date date, return_created_date date, order_rto_date date, effective_return_date date,
+    effective_date_source text, portal_last_modified_at timestamptz, sku text, myntra_sku_code text, quantity int,
+    model text, warehouse_id text, partner_warehouse_code text, brand text, marketplace_sku_code text,
+    portal_delivered boolean, portal_delivery_date date, portal_delivered_at timestamptz, delivery_evidence text,
+    portal_state text, review_reasons text[], snapshot_hash text, step text)
+)`
+/** Flags a person clears by checking the return on the marketplace; a later report does not drop them by itself. */
+const STICKY_REASONS = "'rto_date_corrected', 'identity_duplicate', 'delivery_evidence_withdrawn', 'sku_changed'"
+
+async function saveReport(pool: pg.Pool, input: ReportSource): Promise<CommitResult> {
+  const { marketplaceId } = input
+  const profile = TRACKING_PROFILES[input.profile]
+  const myntra = profile.id === "myntra"
+  if (input.fatal.length) throw new Error(input.fatal[0])
   const client = await pool.connect()
   try {
     await client.query("BEGIN")
@@ -742,14 +858,13 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`myntra-claim-acct:${marketplaceId}`])
     // The same file, read the same way and with the same export time, says nothing new, unless lines of it were refused
     // because the stored report's time was not known: that time may have been given since.
-    const headerMap = JSON.stringify(parsed.headerMap.mapping)
     const prior = await client.query(
       `SELECT id, result_counts FROM upload_batches
        WHERE marketplace_id = $1 AND report_kind = $2 AND file_hash = $3 AND status = 'tracking_committed'
          AND export_at IS NOT DISTINCT FROM $4::timestamptz AND export_precision = $5 AND header_map = $6::jsonb AND report_month = $7
          AND COALESCE((result_counts->>'snapshotConflict')::int, 0) = 0
        ORDER BY id DESC LIMIT 1`,
-      [marketplaceId, REPORT_KIND, input.fileHash, parsed.exportAt, parsed.exportPrecision, headerMap, input.reportMonth || ""],
+      [marketplaceId, profile.reportKind, input.fileHash, input.exportAt, input.exportPrecision, input.headerMap, input.reportMonth],
     )
     if (prior.rows[0]) {
       const priorRecords = await client.query(
@@ -757,30 +872,31 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
          WHERE marketplace_id = $1 AND upload_batch_id = $2 AND return_tracking_id IS NOT NULL`,
         [marketplaceId, prior.rows[0].id],
       )
-      const repaired = await applyLmdoDelivery(client, marketplaceId, priorRecords.rows.map((r: any) => Number(r.id)), input.userId)
+      const repaired = myntra ? await applyLmdoDelivery(client, marketplaceId, priorRecords.rows.map((r: any) => Number(r.id)), input.userId) : 0
       await client.query("COMMIT")
       return { batchId: Number(prior.rows[0].id), idempotent: repaired === 0, counts: prior.rows[0].result_counts as CommitCounts }
     }
     const batch = await client.query(
       `INSERT INTO upload_batches (filename, marketplace_id, row_count, status, uploaded_label, detected_format,
          report_kind, file_hash, report_from, report_to, export_at, export_precision, header_map_version, header_map, uploaded_by, report_month)
-       VALUES ($1, $2, $3, 'tracking_committed', $4, 'myntra-seller-returns', $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
+       VALUES ($1, $2, $3, 'tracking_committed', $4, $15, $5, $6, $7, $8, $9, $10, $11, $12::jsonb, $13, $14)
        RETURNING id`,
       [
-        input.filename, marketplaceId, parsed.rows.length, formatUploadLabel(), REPORT_KIND, input.fileHash,
-        parsed.reportFrom, parsed.reportTo, parsed.exportAt, parsed.exportPrecision, HEADER_MAP_VERSION,
-        headerMap, input.userId, input.reportMonth || "",
+        input.filename, marketplaceId, input.rowCount, formatUploadLabel(), profile.reportKind, input.fileHash,
+        input.reportFrom, input.reportTo, input.exportAt, input.exportPrecision, input.headerVersion,
+        input.headerMap, input.userId, input.reportMonth, myntra ? "myntra-seller-returns" : profile.reportKind,
       ],
     )
     const batchId = Number(batch.rows[0].id)
     const counts: CommitCounts = {
-      inserted: 0, updated: 0, unchanged: 0, olderSnapshot: 0, snapshotConflict: 0, duplicate: parsed.counts.duplicate, review: parsed.counts.review,
-      quarantine: parsed.counts.quarantine, outsideRange: parsed.counts.outside_range, matchedScans: 0, failedScans: 0,
+      inserted: 0, updated: 0, unchanged: 0, olderSnapshot: 0, snapshotConflict: 0, duplicate: input.counts.duplicate, review: input.counts.review,
+      quarantine: input.counts.quarantine, outsideRange: input.counts.outside_range, matchedScans: 0, failedScans: 0,
+      ...(myntra ? {} : { skippedZero: input.counts.skipped, zeroQuantityConflicts: 0 }),
     }
-    const records = parsed.rows.map((r) => r.record).filter((r): r is TrackingRecordInput => Boolean(r))
-    const fileKeys = new Set(records.map((r) => r.identityKey))
-    const ids = new Map<string, number>()
-    const report: ReportTime = { at: parsed.exportAt ? Date.parse(parsed.exportAt) : null, precision: parsed.exportPrecision }
+    const { fileKeys } = input
+    const touched: number[] = []
+    const skippedKeys: string[] = []
+    const report: ReportTime = { at: input.exportAt ? Date.parse(input.exportAt) : null, precision: input.exportPrecision }
     const ms = (v: unknown) => (v ? new Date(v as string).getTime() : null)
     const storedOf = (r: any) => ({
       id: Number(r.id), hash: String(r.snapshot_hash), at: ms(r.portal_snapshot_at), precision: String(r.export_precision || ""), savedAt: ms(r.saved_at),
@@ -792,6 +908,7 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
        WHERE r.marketplace_id = $1 AND`
     // Received or delivered returns whose creation date this report gives or corrects: their age, so their task, changes.
     const redated = new Set<number>()
+    const upsert = async (records: TrackingRecordInput[], ids: Map<string, number>, steps: Map<string, string>) => {
     for (let c = 0; c < records.length; c += 500) {
       const chunk = records.slice(c, c + 500)
       const keys = chunk.map((r) => r.identityKey)
@@ -799,7 +916,7 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
       const stored = new Map(existing.rows.map((r: any) => [String(r.identity_key), storedOf(r)]))
       // An RTO line whose date changed is a correction when the old event is absent from this export and the
       // order and forward AWB agree; the established record (and its scan and claim links) is re-keyed.
-      const newRto = chunk.filter((r) => r.returnType === "RTO" && !stored.has(r.identityKey))
+      const newRto = myntra ? chunk.filter((r) => r.returnType === "RTO" && !stored.has(r.identityKey)) : []
       if (newRto.length) {
         const cands = await client.query(
           `${STORED_SQL} upper(r.return_type) = 'RTO' AND r.order_line_id = ANY($2::text[])`,
@@ -837,6 +954,7 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
         const hash = snapshotHash(r)
         const was = stored.get(r.identityKey)
         const step = rowStep(was, hash, report)
+        steps.set(r.identityKey, step)
         if (step === "insert") counts.inserted++
         else if (step === "apply") counts.updated++
         else if (step === "keep") counts.olderSnapshot++
@@ -855,40 +973,34 @@ async function saveReport(pool: pg.Pool, input: CommitInput): Promise<CommitResu
           effective_return_date: r.effectiveReturnDate, effective_date_source: r.effectiveDateSource,
           portal_last_modified_at: r.portalLastModifiedAt, sku: r.sku, myntra_sku_code: r.myntraSkuCode, quantity: r.quantity,
           model: r.model, warehouse_id: r.warehouseId, partner_warehouse_code: r.partnerWarehouseCode, brand: r.brand,
+          marketplace_sku_code: r.marketplaceSkuCode || "", portal_delivered: Boolean(r.portalDelivered),
+          portal_delivery_date: r.portalDeliveryDate || null, portal_delivered_at: r.portalDeliveredAt || null,
+          delivery_evidence: r.deliveryEvidence || "", portal_state: r.portalState || "",
           review_reasons: r.reviewReasons, snapshot_hash: hash, step,
         }
       })
-const srcSql = `src AS (
-           SELECT * FROM jsonb_to_recordset($2::jsonb) AS x(
-             identity_key text, seller_id text, order_id text, order_line_id text, seller_order_id text, return_id text,
-             order_group_id text, exchange_id text, store_packet_id text, seller_packet_id text, tracking_id text,
-             forward_tracking_number text, return_tracking_number text, return_type text, raw_type text,
-             return_type_normalized text, portal_status text, portal_sub_status text, return_mode text, return_reason text,
-             order_created_date date, return_created_date date, order_rto_date date, effective_return_date date,
-             effective_date_source text, portal_last_modified_at timestamptz, sku text, myntra_sku_code text, quantity int,
-             model text, warehouse_id text, partner_warehouse_code text, brand text, review_reasons text[], snapshot_hash text, step text)
-         )`
-      const cols = `seller_id, order_id, order_line_id, seller_order_id, return_id, order_group_id, exchange_id, store_packet_id,
-           seller_packet_id, tracking_id, forward_tracking_number, return_tracking_number, return_type, raw_type,
-           return_type_normalized, portal_status, portal_sub_status, return_mode, return_reason, order_created_date,
-           return_created_date, order_rto_date, effective_return_date, effective_date_source, portal_last_modified_at, sku,
-           myntra_sku_code, quantity, model, warehouse_id, partner_warehouse_code, brand`
-      const args = [marketplaceId, JSON.stringify(payload), batchId, parsed.exportAt]
+const cols = RECORD_COLUMNS.join(", ")
+      const args = [marketplaceId, JSON.stringify(payload), batchId, input.exportAt]
       await client.query(
-        `WITH ${srcSql}
+        `WITH ${RECORDSET_SQL}
          INSERT INTO return_tracking_records (marketplace_id, identity_key, ${cols}, review_reasons, snapshot_hash,
-           upload_batch_id, first_batch_id, portal_snapshot_at, claim_eligibility_status)
-         SELECT $1, identity_key, ${cols}, review_reasons, snapshot_hash, $3, $3, $4::timestamptz, 'tracked' FROM src
+           upload_batch_id, first_batch_id, portal_snapshot_at, claim_eligibility_status, profile)
+         SELECT $1, identity_key, ${cols}, review_reasons, snapshot_hash, $3, $3, $4::timestamptz, 'tracked', '${profile.id}' FROM src
          ON CONFLICT (marketplace_id, identity_key) DO NOTHING`,
         args,
       )
       // Existing events: the newest verified export wins; an older one keeps the prior portal state; one whose order is
       // unknown flags the conflict instead of overwriting (reportOrder).
       await client.query(
-        `WITH ${srcSql}
-         UPDATE return_tracking_records r SET (${cols}) = (${cols.split(",").map((c) => `s.${c.trim()}`).join(", ")}),
+        `WITH ${RECORDSET_SQL}
+         UPDATE return_tracking_records r SET (${cols}) = (${RECORD_COLUMNS.map((c) => MERGED_COLUMNS[c] ?? `s.${c}`).join(", ")}),
            review_reasons = ARRAY(SELECT DISTINCT x FROM unnest(s.review_reasons || ARRAY(
-             SELECT y FROM unnest(r.review_reasons) y WHERE y IN ('rto_date_corrected', 'identity_duplicate'))) x),
+             SELECT y FROM unnest(r.review_reasons) y WHERE y IN (${STICKY_REASONS}))
+             || CASE WHEN r.profile <> 'myntra' AND r.portal_delivered AND NOT s.portal_delivered THEN ARRAY['delivery_evidence_withdrawn'] ELSE '{}'::text[] END
+             || CASE WHEN r.profile <> 'myntra' AND r.sku <> s.sku THEN ARRAY['sku_changed'] ELSE '{}'::text[] END) x),
+           portal_changed_at = CASE WHEN r.profile <> 'myntra' AND (r.portal_status, r.portal_sub_status, r.portal_state, r.portal_delivered)
+             IS DISTINCT FROM (s.portal_status, s.portal_sub_status, ${MERGED_COLUMNS.portal_state}, ${MERGED_COLUMNS.portal_delivered})
+             THEN now() ELSE r.portal_changed_at END,
            snapshot_hash = s.snapshot_hash, portal_snapshot_at = $4::timestamptz, portal_snapshot_conflict = false, updated_at = now()
          FROM src s
          WHERE r.marketplace_id = $1 AND r.identity_key = s.identity_key AND s.step = 'apply' AND $3::int IS NOT NULL`,
@@ -896,7 +1008,7 @@ const srcSql = `src AS (
       )
       // upload_batch_id stays the report the content came from: its upload time says how new that content can be.
       const up = await client.query(
-        `WITH ${srcSql}
+        `WITH ${RECORDSET_SQL}
          UPDATE return_tracking_records r SET
            upload_batch_id = CASE WHEN s.step IN ('keep', 'conflict', 'same') THEN r.upload_batch_id ELSE $3 END,
            portal_snapshot_conflict = r.portal_snapshot_conflict OR s.step = 'conflict'
@@ -905,52 +1017,66 @@ const srcSql = `src AS (
         args.slice(0, 3),
       )
       await client.query(
-        `WITH ${srcSql}
+        `WITH ${RECORDSET_SQL}
          UPDATE return_tracking_records r SET portal_snapshot_at = $3::timestamptz,
-           portal_snapshot_conflict = r.portal_snapshot_conflict AND s.step <> 'confirm'
+           portal_snapshot_conflict = r.portal_snapshot_conflict AND s.step <> 'confirm',
+           review_reasons = CASE WHEN s.step = 'confirm' THEN array_remove(r.review_reasons, 'zero_qty_in_newer_report') ELSE r.review_reasons END
          FROM src s WHERE r.marketplace_id = $1 AND r.identity_key = s.identity_key AND s.step IN ('confirm', 'dated')`,
-        [marketplaceId, JSON.stringify(payload), parsed.exportAt],
+        [marketplaceId, JSON.stringify(payload), input.exportAt],
       )
       for (const row of up.rows) ids.set(String(row.identity_key), Number(row.id))
     }
-    // Source rows, including review, quarantine and out-of-range rows, stay in upload history.
-    for (let c = 0; c < parsed.rows.length; c += 1000) {
-      const chunk = parsed.rows.slice(c, c + 1000).map((r) => ({
-        line_no: r.lineNo,
-        tracking_id: r.record ? r.record.returnTrackingNumber || r.record.forwardTrackingNumber : "",
-        order_id: r.record?.orderId || String(r.raw.order_id ?? ""),
-        valid: r.status === "accepted" || r.status === "review",
-        error: r.reasons.join("; "),
-        row_data: r.raw,
-        row_status: `tracking_${r.status}`,
-        return_tracking_id: r.record ? ids.get(r.record.identityKey) ?? null : null,
-      }))
-      await client.query(
+    }
+    for await (const page of input.pages(client)) {
+      const records = page.map((r) => r.record).filter((r): r is TrackingRecordInput => Boolean(r))
+      const ids = new Map<string, number>()
+      const steps = new Map<string, string>()
+      await upsert(records, ids, steps)
+      for (const id of ids.values()) touched.push(id)
+      for (const r of page) if (r.skippedKey) skippedKeys.push(r.skippedKey)
+      // Source rows, including review, quarantine and out-of-range rows, stay in upload history. For AJIO and Flipkart a
+      // line that only repeats what is stored is not written again: a month of them is re-uploaded many times over.
+      const history = page
+        .filter((r) => myntra || r.status !== "accepted" || !r.record || !["same", "confirm", "dated"].includes(steps.get(r.record.identityKey) || ""))
+        .map((r) => ({
+          line_no: r.lineNo,
+          tracking_id: r.record ? r.record.returnTrackingNumber || r.record.forwardTrackingNumber : "",
+          order_id: r.record?.orderId || String(r.raw.order_id ?? ""),
+          valid: r.status === "accepted" || r.status === "review",
+          error: r.reasons.join("; "),
+          row_data: r.raw,
+          row_status: `tracking_${r.status}`,
+          return_tracking_id: r.record ? ids.get(r.record.identityKey) ?? null : null,
+        }))
+      if (history.length) await client.query(
         `INSERT INTO upload_rows (upload_batch_id, marketplace_id, line_no, source_line_no, tracking_id, order_id, valid, error,
            row_data, row_status, return_tracking_id)
          SELECT $1, $2, line_no, line_no, tracking_id, order_id, valid, error, row_data, row_status, return_tracking_id
          FROM jsonb_to_recordset($3::jsonb) AS x(line_no int, tracking_id text, order_id text, valid boolean, error text,
            row_data jsonb, row_status text, return_tracking_id int)`,
-        [batchId, marketplaceId, JSON.stringify(chunk)],
+        [batchId, marketplaceId, JSON.stringify(history)],
       )
-    }
-    const aliases = records.flatMap((r) => {
-      const id = ids.get(r.identityKey)
-      const out: { kind: string; value: string; id: number }[] = []
-      if (id && r.returnTrackingNumber) out.push({ kind: "return", value: r.returnTrackingNumber, id })
-      if (id && r.forwardTrackingNumber) out.push({ kind: "forward", value: r.forwardTrackingNumber, id })
-      return out
-    })
-    for (let c = 0; c < aliases.length; c += 2000) {
-      await client.query(
+      const aliases = records.flatMap((r) => {
+        const id = ids.get(r.identityKey)
+        if (!id) return []
+        const values: [string, string | undefined][] = [["return", r.returnTrackingNumber], ["return", r.returnTrackingRaw], ["forward", r.forwardTrackingNumber]]
+        return values.flatMap(([kind, value]) => (value ? [{ kind, value, id }] : []))
+      })
+      if (aliases.length) await client.query(
         `INSERT INTO return_tracking_awb_aliases (marketplace_id, alias_kind, raw_value, normalized, tracking_record_id, source_batch_id)
          SELECT $1, kind, value, value, id, $2 FROM jsonb_to_recordset($3::jsonb) AS x(kind text, value text, id int)
          ON CONFLICT (marketplace_id, alias_kind, normalized, tracking_record_id)
          DO UPDATE SET last_seen_at = now(), source_batch_id = EXCLUDED.source_batch_id`,
-        [marketplaceId, batchId, JSON.stringify(aliases.slice(c, c + 2000))],
+        [marketplaceId, batchId, JSON.stringify(aliases)],
       )
     }
-    await applyLmdoDelivery(client, marketplaceId, [...ids.values()], input.userId)
+    if (myntra) {
+      await applyLmdoDelivery(client, marketplaceId, touched, input.userId)
+    } else {
+      counts.zeroQuantityConflicts = await flagZeroQuantity(client, marketplaceId, skippedKeys, input.exportAt)
+      if (profile.id === "flipkart") await bridgeOrderIds(client, marketplaceId)
+      await applyPortalEffects(client, marketplaceId, input.userId)
+    }
     if (redated.size) await applyReceiptEffects(client, marketplaceId, [...redated], input.userId)
     await client.query("UPDATE upload_batches SET result_counts = $2::jsonb WHERE id = $1", [batchId, JSON.stringify(counts)])
     await client.query(
@@ -968,11 +1094,87 @@ const srcSql = `src AS (
   }
 }
 
+/** A newer report that zeroes a line already tracked does not delete it: the return is flagged for a person. */
+async function flagZeroQuantity(db: Queryable, marketplaceId: number, keys: string[], exportAt: string | null): Promise<number> {
+  if (!keys.length) return 0
+  const res = await db.query(
+    `UPDATE return_tracking_records SET review_reasons = array_append(review_reasons, 'zero_qty_in_newer_report'), updated_at = now()
+     WHERE marketplace_id = $1 AND identity_key = ANY($2::text[]) AND NOT ('zero_qty_in_newer_report' = ANY(review_reasons))
+       AND (portal_snapshot_at IS NULL OR $3::timestamptz IS NULL OR $3::timestamptz > portal_snapshot_at)`,
+    [marketplaceId, keys, exportAt],
+  )
+  return res.rowCount || 0
+}
+
+/** A Flipkart report has no order ID. The lookup data names one when exactly one order carries that order item. */
+async function bridgeOrderIds(db: Queryable, marketplaceId: number): Promise<void> {
+  await db.query(
+    `UPDATE return_tracking_records r SET order_id = b.order_number
+     FROM (
+       SELECT t.id, MIN(er.order_number) AS order_number
+       FROM return_tracking_records t
+       JOIN expected_return_items i ON UPPER(i.order_line_id) = t.order_line_id
+       JOIN expected_returns er ON er.id = i.expected_return_id AND er.marketplace_id = $1
+       WHERE t.marketplace_id = $1 AND t.profile = 'flipkart' AND t.order_id = '' AND t.order_line_id <> ''
+       GROUP BY t.id HAVING COUNT(DISTINCT er.order_number) = 1
+     ) b
+     WHERE r.id = b.id`,
+    [marketplaceId],
+  )
+}
+
+/**
+ * An AJIO or Flipkart report that now says delivered, virtual or cancelled ends an unsubmitted not-received draft, and
+ * puts a task on a claim already filed. A delivery dispute draft stands on the delivery, so it is left alone.
+ */
+async function applyPortalEffects(db: Queryable, marketplaceId: number, actorId: number): Promise<void> {
+  const res = await db.query(
+    `SELECT r.id, r.order_id, r.return_id, r.portal_state, m.name AS marketplace,
+            c.id AS claim_id, c.status AS claim_status, c.spf_state, c.spf_submission_ref
+     FROM return_tracking_records r
+     JOIN marketplaces m ON m.id = r.marketplace_id
+     JOIN claims c ON c.id = r.claim_id AND c.marketplace_id = r.marketplace_id
+     WHERE r.marketplace_id = $1 AND r.profile <> 'myntra' AND c.spf_state IN ('draft', 'submitted')
+       AND (r.portal_state IN ('virtual', 'cancelled') OR (r.portal_delivered AND c.spf_category <> 'ajio_delivery_dispute'))`,
+    [marketplaceId],
+  )
+  for (const r of res.rows) {
+    const what = r.portal_state === "virtual" ? "a virtual return" : r.portal_state === "cancelled" ? "cancelled" : "delivered"
+    const reason = `The latest ${r.marketplace} report shows this return as ${what}.`
+    if (unsent(r)) await invalidateDraft(db, marketplaceId, r, `${reason} Draft invalidated for re-evaluation.`, actorId)
+    else await filedClaimTask(db, marketplaceId, r, `Return ${r.return_id} changed after filing`, `${reason} Check the existing ticket.`, `changed_after_filing:${r.claim_id}`)
+  }
+}
+
+/** A draft not yet sent to the marketplace. One sent in a bulk file, still without a ticket, stands like a filed claim. */
+const unsent = (r: any) => r.spf_state === "draft" && !r.spf_submission_ref
+
+async function invalidateDraft(db: Queryable, marketplaceId: number, r: any, reason: string, actorId: number): Promise<void> {
+  await db.query(
+    "UPDATE claims SET spf_state = 'invalidated', status = 'manual_action_required', updated_at = now() WHERE id = $1 AND marketplace_id = $2 AND spf_state = 'draft'",
+    [r.claim_id, marketplaceId],
+  )
+  await db.query(
+    "INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_by) VALUES ($1, $2, 'manual_action_required', $3, $4)",
+    [r.claim_id, r.claim_status, reason, actorId],
+  )
+}
+
+async function filedClaimTask(db: Queryable, marketplaceId: number, r: any, title: string, note: string, key: string): Promise<boolean> {
+  const task = await db.query(
+    `INSERT INTO operator_tasks (claim_id, marketplace_id, marketplace, kind, title, note, source, task_key, return_tracking_id, history)
+     VALUES ($1, $2, $3, 'operator_action', $4, $5, 'worker', $6, $7, '[]'::jsonb)
+     ON CONFLICT (task_key) WHERE task_key <> '' DO NOTHING RETURNING id`,
+    [r.claim_id, marketplaceId, r.marketplace, title, note, key, r.id],
+  )
+  return task.rows.length > 0
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Scan reconciliation (same code path for scan save, upload and backfill)
 // ---------------------------------------------------------------------------------------------------------------
 
-export type ReconcileResult = { status: "linked" | "review" | "no_tracking" | "not_found"; recordIds: number[]; reason?: string; added?: number }
+export type ReconcileResult = { status: "linked" | "review" | "no_tracking" | "not_found" | "deferred"; recordIds: number[]; reason?: string; added?: number }
 
 async function recordIntakeReview(db: Queryable, marketplaceId: number, scan: any, value: string, reason: string, candidates: number[]) {
   await db.query(
@@ -984,9 +1186,23 @@ async function recordIntakeReview(db: Queryable, marketplaceId: number, scan: an
   )
 }
 
+// Which saved scan item is which report line (the two SQL lookups below follow the same rule). Myntra and Flipkart
+// name the order item. An AJIO line is its JioCode (or, without one on the item, its seller SKU) within its return order.
+function isItemOfLine(item: any, line: any): boolean {
+  if (line.profile !== "ajio") return item.order_line_id === line.order_line_id || item.order_item_id === line.order_line_id
+  if (item.display_identifier_kind === "ajio_return_order_number" && item.order_item_id && item.order_item_id !== line.return_id) return false
+  if (item.marketplace_sku_identifier) return item.marketplace_sku_identifier === line.marketplace_sku_code
+  const sku = String(line.sku).toUpperCase()
+  return Boolean(sku) && [item.marketplace_sku, item.product_sku].some((v) => String(v || "").toUpperCase() === sku)
+}
 export async function reconcileScan(db: Queryable, marketplaceId: number, scanId: number): Promise<ReconcileResult> {
-  // Wait for a report being saved, so its lines are seen. Taken by lockOrder as well, which would be too late for them.
-  await db.query("SELECT pg_advisory_xact_lock_shared(hashtext($1))", [`myntra-claim-acct:${marketplaceId}`])
+  // While a report is being saved its lines are not visible yet. A bench scan never waits for that: it is matched by the
+  // pass that follows the import (linkScans). Taken by lockOrder as well, which would be too late for them.
+  const free = await db.query("SELECT pg_try_advisory_xact_lock_shared(hashtext($1)) AS ok", [`myntra-claim-acct:${marketplaceId}`])
+  if (free.rows[0]?.ok === false) {
+    deferredScans.add(marketplaceId)
+    return { status: "deferred", recordIds: [] }
+  }
   const scanRes = await db.query(
     `SELECT rs.id, rs.scanned_at, rs.scanned_by, rs.outcome, rs.scanned_tracking, rs.tracking_id_snapshot,
             rs.forward_tracking_snapshot, rs.order_number_snapshot, rs.matched_tracking_field, er.tracking_id, er.order_number
@@ -1002,7 +1218,8 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
       .filter(Boolean),
   )]
   const cands = await db.query(
-    `SELECT a.alias_kind, a.normalized, r.id, r.return_type, r.return_id, r.order_id, r.order_rto_date, r.order_line_id, r.quantity
+    `SELECT a.alias_kind, a.normalized, r.id, r.return_type, r.return_id, r.order_id, r.order_rto_date, r.order_line_id, r.quantity,
+       r.profile, r.marketplace_sku_code, r.sku
      FROM return_tracking_awb_aliases a JOIN return_tracking_records r ON r.id = a.tracking_record_id
      WHERE a.marketplace_id = $1 AND r.marketplace_id = $1 AND a.normalized = ANY($2::text[])`,
     [marketplaceId, values],
@@ -1013,8 +1230,9 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
   // entered the Order ID or line ID picked that lookup row, so its own AWB counts too: a return AWB, never a forward one.
   const byOrder = scan.matched_tracking_field === "order_number"
   const actualBarcode = normalizeAwb((byOrder ? "" : scan.scanned_tracking) || scan.tracking_id_snapshot || scan.tracking_id).value
-  const eligible = cands.rows.filter((c: any) =>
-    String(c.return_type).toUpperCase() === "RTO" || (c.alias_kind === "return" && c.normalized === actualBarcode))
+  const eligible = [...new Map<number, any>(cands.rows
+    .filter((c: any) => String(c.return_type).toUpperCase() === "RTO" || (c.alias_kind === "return" && c.normalized === actualBarcode))
+    .map((c: any) => [Number(c.id), c])).values()]
   if (!eligible.length) {
     if (cands.rows.length) {
       await recordIntakeReview(db, marketplaceId, scan, primary, "forward_awb_on_customer_return", cands.rows.map((c: any) => Number(c.id)))
@@ -1022,9 +1240,15 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
     }
     // The parcel of a tracked order under an AWB the report does not know: not proof of receipt, but it may be in hand.
     const sameLine = await db.query(
-      `SELECT DISTINCT r.id FROM return_tracking_records r
-       JOIN receipt_scan_items i ON i.receipt_scan_id = $2 AND r.order_line_id IN (i.order_line_id, i.order_item_id)
-       WHERE r.marketplace_id = $1 AND r.order_id = $3 AND r.order_id <> ''`,
+      `SELECT r.id FROM receipt_scan_items i
+       CROSS JOIN LATERAL (VALUES (i.order_line_id), (i.order_item_id)) v(line)
+       JOIN return_tracking_records r ON r.marketplace_id = $1 AND r.order_line_id = v.line
+       WHERE i.receipt_scan_id = $2 AND v.line <> '' AND (r.profile = 'flipkart' OR (r.order_id = $3 AND r.order_id <> ''))
+       UNION
+       SELECT r.id FROM receipt_scan_items i
+       JOIN return_tracking_records r ON r.marketplace_id = $1 AND r.order_id = $3 AND r.order_id <> ''
+         AND r.profile = 'ajio' AND r.marketplace_sku_code <> '' AND r.marketplace_sku_code = i.marketplace_sku_identifier
+       WHERE i.receipt_scan_id = $2`,
       [marketplaceId, scanId, String(scan.order_number_snapshot || scan.order_number || "").trim()],
     )
     if (sameLine.rows.length) {
@@ -1036,7 +1260,7 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
     return { status: "no_tracking", recordIds: [] }
   }
   const eventOf = (c: any) =>
-    String(c.return_type).toUpperCase() === "RTO"
+    c.profile === "myntra" && String(c.return_type).toUpperCase() === "RTO"
       ? `T|${c.order_id}|${toIsoDate(c.order_rto_date)}`
       : `R|${c.return_id}`
   let events = new Map<string, any[]>()
@@ -1051,12 +1275,28 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
   }
   const lines = [...events.values()][0]
   const items = await db.query(
-    "SELECT id, order_item_id, order_line_id, received_qty FROM receipt_scan_items WHERE receipt_scan_id = $1",
+    `SELECT id, order_item_id, order_line_id, received_qty, marketplace_sku, product_sku, marketplace_sku_identifier,
+       display_identifier_kind FROM receipt_scan_items WHERE receipt_scan_id = $1 ORDER BY line_no`,
     [scanId],
   )
-  const receivedQty = (l: any) => items.rows
-    .filter((i: any) => i.order_line_id === l.order_line_id || i.order_item_id === l.order_line_id)
-    .reduce((n: number, i: any) => n + Number(i.received_qty || 0), 0)
+  // Each received unit is given to one report line only, so two lines can never both be proved by one item.
+  const left = new Map<number, number>(items.rows.map((i: any) => [Number(i.id), Number(i.received_qty || 0)]))
+  const got = new Map<number, { qty: number; item: any }>()
+  for (const line of lines) {
+    let need = Math.max(1, Number(line.quantity) || 1)
+    let item: any = null
+    let qty = 0
+    for (const i of items.rows) {
+      const take = isItemOfLine(i, line) ? Math.min(need, left.get(Number(i.id))!) : 0
+      if (!take) continue
+      left.set(Number(i.id), left.get(Number(i.id))! - take)
+      item ??= i
+      need -= take
+      qty += take
+    }
+    got.set(Number(line.id), { qty, item })
+  }
+  const receivedQty = (l: any) => got.get(Number(l.id))!.qty
   const recordIds = [...new Set(lines.filter((l: any) => receivedQty(l) >= Math.max(1, Number(l.quantity) || 1)).map((l: any) => Number(l.id)))]
   // The other lines of a parcel that was opened here are short or missing from it, not undelivered.
   const partial = lines.filter((l: any) => !recordIds.includes(Number(l.id)) && (recordIds.length > 0 || receivedQty(l) > 0))
@@ -1072,14 +1312,14 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
   let added = 0
   for (const id of recordIds) {
     const line = lines.find((l: any) => Number(l.id) === id)
-    const item = items.rows.find((i: any) => i.order_line_id === line.order_line_id || i.order_item_id === line.order_line_id)
+    const item = got.get(id)!.item
     const link = await db.query(
       `INSERT INTO return_tracking_scan_links (marketplace_id, tracking_record_id, receipt_scan_id, receipt_scan_item_id, method,
          matched_value, actor_id, received_at, confirmed_quantity, evidence)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
        ON CONFLICT DO NOTHING`,
       [marketplaceId, id, scanId, item?.id ?? null, `${line.alias_kind}_awb`, line.normalized, scan.scanned_by, scan.scanned_at,
-        item ? Number(item.received_qty) : null, JSON.stringify({ outcome: scan.outcome })],
+        got.get(id)!.qty, JSON.stringify({ outcome: scan.outcome })],
     )
     added += link.rowCount || 0
   }
@@ -1091,9 +1331,11 @@ export async function reconcileScan(db: Queryable, marketplaceId: number, scanId
        physical_scanned_at = LEAST(COALESCE(r.physical_scanned_at, $3::timestamptz), $3::timestamptz),
        physical_scanned_by = COALESCE(r.physical_scanned_by, $5),
        physical_outcome = COALESCE(NULLIF(r.physical_outcome, ''), $6),
+       order_id = CASE WHEN r.profile = 'flipkart' AND r.order_id = '' THEN $7 ELSE r.order_id END,
        updated_at = now()
      WHERE r.marketplace_id = $1 AND r.id = ANY($2::int[])`,
-    [marketplaceId, recordIds, scan.scanned_at, scanId, scan.scanned_by, scan.outcome || "clear"],
+    [marketplaceId, recordIds, scan.scanned_at, scanId, scan.scanned_by, scan.outcome || "clear",
+      String(scan.order_number_snapshot || scan.order_number || "").trim()],
   )
   // Such a line keeps the review open, so it is not claimed as not received until a person releases it.
   if (!partial.length) await db.query(
@@ -1122,14 +1364,24 @@ async function applyLmdoDelivery(db: Queryable, marketplaceId: number, recordIds
 
 async function applyReceiptEffects(db: Queryable, marketplaceId: number, recordIds: number[], actorId: number) {
   const res = await db.query(
-    `SELECT r.id, r.order_id, r.effective_return_date, r.first_receipt_at, r.actual_delivered_at, r.actual_delivery_source, m.name AS marketplace,
-            c.id AS claim_id, c.status AS claim_status, c.spf_state, c.spf_category
+    `SELECT r.id, r.order_id, r.return_id, r.profile, r.effective_return_date, r.first_receipt_at, r.actual_delivered_at, r.actual_delivery_source, m.name AS marketplace,
+            c.id AS claim_id, c.status AS claim_status, c.spf_state, c.spf_category, c.spf_submission_ref
      FROM return_tracking_records r JOIN marketplaces m ON m.id = r.marketplace_id
      LEFT JOIN claims c ON c.id = r.claim_id AND c.marketplace_id = r.marketplace_id
      WHERE r.marketplace_id = $1 AND r.id = ANY($2::int[])`,
     [marketplaceId, recordIds],
   )
   for (const r of res.rows) {
+    if (r.profile !== "myntra") {
+      // A warehouse receipt ends every unsubmitted claim that says the parcel never came.
+      if (!r.first_receipt_at || !r.claim_id) continue
+      if (unsent(r)) await invalidateDraft(db, marketplaceId, r, "Warehouse receipt recorded before submission; draft invalidated.", actorId)
+      else if (r.spf_state !== "invalidated") {
+        await filedClaimTask(db, marketplaceId, r, `Received after claim filing · return ${r.return_id}`,
+          `Update the existing ${r.marketplace} ticket with the warehouse receipt.`, `received_after_filing:${r.claim_id}`)
+      }
+      continue
+    }
     const eff = r.effective_return_date ? toIsoDate(r.effective_return_date) : null
     const day = arrivalDay(r.actual_delivered_at, r.first_receipt_at)
     const age = eff && day ? daysBetween(eff, day) : null
@@ -1199,8 +1451,16 @@ async function unlinkedScans(db: Queryable, marketplaceId: number): Promise<numb
      UNION
      SELECT rs.id FROM receipt_scans rs JOIN expected_returns er ON er.id = rs.expected_return_id
      JOIN receipt_scan_items i ON i.receipt_scan_id = rs.id
-     JOIN return_tracking_records r ON r.marketplace_id = $1 AND r.order_id = COALESCE(NULLIF(rs.order_number_snapshot, ''), er.order_number)
-       AND r.order_line_id IN (i.order_line_id, i.order_item_id)
+     CROSS JOIN LATERAL (VALUES (i.order_line_id), (i.order_item_id)) v(line)
+     JOIN return_tracking_records r ON r.marketplace_id = $1 AND r.order_line_id = v.line
+       AND (r.profile = 'flipkart' OR r.order_id = COALESCE(NULLIF(rs.order_number_snapshot, ''), er.order_number))
+     WHERE er.marketplace_id = $1 AND v.line <> '' AND NOT EXISTS (SELECT 1 FROM return_tracking_scan_links l WHERE l.receipt_scan_id = rs.id)
+     UNION
+     SELECT rs.id FROM receipt_scans rs JOIN expected_returns er ON er.id = rs.expected_return_id
+     JOIN receipt_scan_items i ON i.receipt_scan_id = rs.id
+     JOIN return_tracking_records r ON r.marketplace_id = $1 AND r.profile = 'ajio' AND r.marketplace_sku_code <> ''
+       AND r.marketplace_sku_code = i.marketplace_sku_identifier AND r.order_id <> ''
+       AND r.order_id = COALESCE(NULLIF(rs.order_number_snapshot, ''), er.order_number)
      WHERE er.marketplace_id = $1 AND NOT EXISTS (SELECT 1 FROM return_tracking_scan_links l WHERE l.receipt_scan_id = rs.id)
      ORDER BY 1`,
     [marketplaceId],
@@ -1261,6 +1521,8 @@ export type ReturnTrackingFilters = {
 
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/
 const SPF_STATUSES: SpfStatus[] = [
+  "virtual_closed", "cancelled_closed", "completion_unverified", "status_unverified", "tracked_only", "claim_pending_confirmation",
+  "portal_delivered", "dispute_eligible", "dispute_verify", "dispute_expired",
   "awaiting_receipt", "eligible_rnr", "expired_unclaimed", "portal_delivered_discrepancy", "received", "received_late",
   "delayed_rts_eligible", "delayed_rts_expired", "needs_verification", "claim_draft", "claim_submitted", "received_after_filing",
 ]
@@ -1269,6 +1531,9 @@ export function storedReturnType(value: string | undefined): StoredReturnType | 
   const v = String(value || "").trim().toLowerCase()
   if (v === "rto" || v === "courier return") return "Courier Return"
   if (v === "return" || v === "customer return") return "Customer Return"
+  if (v === "replacement") return "Replacement"
+  if (v === "self ship") return "Self Ship"
+  if (v === "other") return "Other"
   return null
 }
 
@@ -1279,7 +1544,7 @@ function scopedIds(allowed: number[], filter?: string | number): number[] {
 
 // Myntra pays one claim per order. A cancelled draft claims nothing, and a bench claim Myntra rejected paid nothing. A
 // rejected SPF claim stays the order's claim: it is filed again through Reclaim.
-const liveClaimSql = (claim: string) => `${claim}.spf_state <> 'invalidated' AND NOT (${claim}.status = 'rejected' AND ${claim}.spf_order_id = '')`
+export const liveClaimSql = (claim: string) => `${claim}.spf_state <> 'invalidated' AND NOT (${claim}.status = 'rejected' AND ${claim}.spf_order_id = '')`
 
 // The evaluated view. $1 = account ids, $2 = IST reference day. Every read goes through it.
 // Coverage: an account/model/warehouse an Admin switched on is claimed; one switched off is tracked and never claimed
@@ -1290,15 +1555,27 @@ const spfStatusSql = (blocked: string) => `return_tracking_spf_status(r.effectiv
 const LINE_BLOCKED_SQL = `(cardinality(array_remove(array_remove(r.review_reasons, 'rto_date_corrected'), 'policy_coverage_requires_confirmation')) > 0
              OR r.portal_snapshot_conflict OR (seen.record_id IS NOT NULL AND r.first_receipt_at IS NULL AND r.actual_delivered_at IS NULL))`
 // order_claims: the live claims of the return's order, SPF and bench, read once per account. Same rule as claimsForOrder().
-const EVALUATED = `
-  SELECT r.*, oc.order_claims, m.name AS marketplace_name, COALESCE(c.spf_state, '') AS spf_state, COALESCE(c.spf_ticket_number, '') AS spf_ticket,
+const PROFILE_SQL = `(VALUES ${TRACKING_PROFILE_LIST
+  .map((p) => `('${p.id}', ${p.openDay}, ${p.closeDay}, ${p.disputeDays ?? "NULL"}::int, ${p.needsVerifiedStatus})`).join(", ")}
+) AS prof(id, open_day, close_day, dispute_days, needs_verified)`
+// A status a person read on the marketplace counts only while no later report has changed what the portal says.
+const VERIFIED_SQL = `CASE WHEN r.verified_status_at >= COALESCE(r.portal_changed_at, '-infinity') THEN r.verified_status ELSE '' END`
+const MARKET_BLOCKED_SQL = `(EXISTS (SELECT 1 FROM unnest(r.review_reasons) x WHERE split_part(x, ':', 1) IN (${MARKET_BLOCKING_REASONS.map((x) => `'${x}'`).join(", ")}))
+             OR r.portal_snapshot_conflict OR (seen.record_id IS NOT NULL AND r.first_receipt_at IS NULL))`
+const marketStatusSql = `return_tracking_market_status(r.effective_return_date, r.first_receipt_at, r.portal_delivered, r.portal_delivery_date,
+           r.portal_state, ${VERIFIED_SQL}, r.return_type_normalized, COALESCE(c.spf_state, ''), COALESCE(c.spf_submission_ref, ''), ps.active,
+           ${MARKET_BLOCKED_SQL}, prof.open_day, prof.close_day, prof.dispute_days, prof.needs_verified, $2::date)`
+const EVALUATED_ROWS = `
+  SELECT r.*, oc.order_claims, prof.open_day, prof.close_day, prof.dispute_days, ${VERIFIED_SQL} AS verified_now,
+         c.spf_deadline AS claim_deadline, m.name AS marketplace_name, COALESCE(c.spf_state, '') AS spf_state, COALESCE(c.spf_ticket_number, '') AS spf_ticket,
          c.status AS claim_status, ps.id IS NULL AS coverage_undecided, ps.active IS FALSE AS claims_off,
          CASE WHEN r.first_receipt_at IS NULL AND r.actual_delivered_at IS NULL THEN seen.scanned_at END AS bench_seen_at,
-         lower(btrim(r.portal_status)) IN ('delivered', 'ret delivered', 'return delivered', 'dls') AS portal_delivered,
-         ${spfStatusSql(`${LINE_BLOCKED_SQL} OR ps.active IS NOT TRUE`)} AS spf_status,
-         CASE WHEN ps.id IS NULL THEN ${spfStatusSql(LINE_BLOCKED_SQL)} END AS uncovered_status
+         (r.portal_delivered OR lower(btrim(r.portal_status)) IN ('delivered', 'ret delivered', 'return delivered', 'dls')) AS says_delivered,
+         CASE WHEN r.profile = 'myntra' THEN ${spfStatusSql(`${LINE_BLOCKED_SQL} OR ps.active IS NOT TRUE`)} ELSE ${marketStatusSql} END AS spf_status,
+         CASE WHEN r.profile = 'myntra' AND ps.id IS NULL THEN ${spfStatusSql(LINE_BLOCKED_SQL)} END AS uncovered_status
   FROM return_tracking_records r
   JOIN marketplaces m ON m.id = r.marketplace_id
+  JOIN ${PROFILE_SQL} ON prof.id = r.profile
   LEFT JOIN claims c ON c.id = r.claim_id AND c.marketplace_id = r.marketplace_id
   LEFT JOIN return_tracking_policy_scopes ps ON ps.marketplace_id = r.marketplace_id AND ps.model = r.model
     AND ps.warehouse_id = r.warehouse_id
@@ -1320,23 +1597,40 @@ const EVALUATED = `
   ) oc ON oc.marketplace_id = r.marketplace_id AND oc.order_id = r.order_id
   WHERE r.marketplace_id = ANY($1::int[])`
 
-const DEADLINE_SQL = `CASE
+const DEADLINE_CASE = `CASE
+    WHEN e.profile <> 'myntra' THEN CASE
+      WHEN e.spf_status IN ('dispute_eligible', 'dispute_expired') THEN e.portal_delivery_date + e.dispute_days
+      WHEN e.spf_status IN ('claim_draft', 'claim_pending_confirmation') THEN e.claim_deadline
+      WHEN e.spf_status IN ('awaiting_receipt', 'eligible_rnr', 'expired_unclaimed', 'status_unverified', 'claim_blocked',
+        'completion_unverified', 'tracked_only') THEN e.effective_return_date + e.close_day
+    END
     WHEN e.spf_status IN ('delayed_rts_eligible', 'delayed_rts_expired')
       THEN (LEAST(e.actual_delivered_at, e.first_receipt_at) AT TIME ZONE 'Asia/Kolkata')::date + 7
     WHEN e.spf_status IN ('awaiting_receipt', 'eligible_rnr', 'expired_unclaimed', 'claim_draft', 'portal_delivered_discrepancy')
       THEN e.effective_return_date + 120
   END`
+/** Every read goes through this: the rows above with the last day their claim can be filed. */
+const evaluated = (rows: string) => `SELECT e.*, ${DEADLINE_CASE} AS deadline_day FROM (${rows}) e`
+const EVALUATED = evaluated(EVALUATED_ROWS)
+// For reads over a whole account. OFFSET 0 stops PostgreSQL pasting the status expression into every place that reads it,
+// which recalculated it many times per row. One order or claim uses EVALUATED, so its filter still reaches an index.
+const EVALUATED_ONCE = evaluated(`${EVALUATED_ROWS} OFFSET 0`)
+const DEADLINE_SQL = "e.deadline_day"
 
 const CLAIM_DUE_SOON_DAYS = 7
-const SPF_OPENS_DAY = 60
 // Another live claim of the order takes it out of claim demand. A row's own claim counts too when it is not an SPF claim.
 const OTHER_CLAIM_SQL = `(SELECT MIN(x) FROM unnest(e.order_claims) x WHERE x IS DISTINCT FROM e.claim_id OR e.spf_state = '')`
-const CLAIM_DEMAND_SQL = `((e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible') OR
-  (e.spf_status = 'claim_draft' AND NOT e.portal_delivered AND $2::date - e.effective_return_date BETWEEN 60 AND 120))
+const CLAIM_DEMAND_SQL = `((e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible', 'dispute_eligible') OR
+  (e.spf_status = 'claim_draft' AND CASE WHEN e.profile = 'myntra'
+    THEN NOT e.says_delivered AND $2::date - e.effective_return_date BETWEEN 60 AND 120
+    ELSE e.deadline_day >= $2::date END))
   AND ${OTHER_CLAIM_SQL} IS NULL)`
 
 // In a claim window today, but nobody decided whether its model and warehouse are claimed.
-const CLAIM_BLOCKED_SQL = "e.uncovered_status IN ('eligible_rnr', 'delayed_rts_eligible')"
+const CLAIM_BLOCKED_SQL = "(e.uncovered_status IN ('eligible_rnr', 'delayed_rts_eligible') OR e.spf_status = 'claim_blocked')"
+const OPEN_SQL = "e.first_receipt_at IS NULL AND e.actual_delivered_at IS NULL AND NOT e.says_delivered AND e.portal_state NOT IN ('virtual', 'cancelled')"
+const DELIVERED_SQL = "(e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL OR e.says_delivered OR e.portal_state = 'virtual')"
+const OPENS_SOON_SQL = `e.spf_status = 'awaiting_receipt' AND NOT e.says_delivered AND $2::date - e.effective_return_date BETWEEN e.open_day - 7 AND e.open_day - 1`
 const NEEDS_VERIFICATION_SQL = "e.spf_status = 'needs_verification' AND NOT e.claims_off"
 
 function buildWhere(filters: ReturnTrackingFilters, params: unknown[], withStatus: boolean): string[] {
@@ -1359,25 +1653,30 @@ function buildWhere(filters: ReturnTrackingFilters, params: unknown[], withStatu
   else if (filters.receiptState === "received") where.push("(e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL)")
   else if (filters.receiptState === "not_received") where.push("e.first_receipt_at IS NULL AND e.actual_delivered_at IS NULL")
   else if (filters.receiptState === "late") where.push("e.spf_status IN ('received_late', 'delayed_rts_eligible', 'delayed_rts_expired')")
-  else if (filters.receiptState === "discrepancy") where.push("e.spf_status = 'portal_delivered_discrepancy'")
+  else if (filters.receiptState === "discrepancy") {
+    where.push("e.spf_status IN ('portal_delivered_discrepancy', 'dispute_eligible', 'dispute_verify', 'dispute_expired')")
+  }
   if (filters.search && filters.search.trim()) {
-    params.push(`%${filters.search.trim().replace(/[\\%_]/g, "\\$&")}%`)
+    // A Flipkart tracking number copied from the report starts with "RTr:".
+    params.push(`%${filters.search.trim().replace(/^RTr:/i, "").replace(/[\\%_]/g, "\\$&")}%`)
     const p = `$${params.length}`
     where.push(`(e.return_tracking_number ILIKE ${p} OR e.forward_tracking_number ILIKE ${p} OR e.return_id ILIKE ${p}
-      OR e.order_id ILIKE ${p} OR e.order_line_id ILIKE ${p} OR e.sku ILIKE ${p} OR e.myntra_sku_code ILIKE ${p})`)
+      OR e.order_id ILIKE ${p} OR e.order_line_id ILIKE ${p} OR e.sku ILIKE ${p} OR e.myntra_sku_code ILIKE ${p}
+      OR e.marketplace_sku_code ILIKE ${p} OR e.seller_order_id ILIKE ${p})`)
   }
   if (withStatus && filters.status && filters.status !== "all") {
-    if (filters.status === "tracking") where.push("e.first_receipt_at IS NULL AND e.actual_delivered_at IS NULL AND NOT e.portal_delivered")
-    else if (filters.status === "delivered") where.push("(e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL OR e.portal_delivered)")
+    if (filters.status === "tracking") where.push(OPEN_SQL)
+    else if (filters.status === "delivered") where.push(DELIVERED_SQL)
     else if (filters.status === "claimable") {
       where.push(CLAIM_DEMAND_SQL)
     }
     else if (filters.status === "claim_due_soon") where.push(`${CLAIM_DEMAND_SQL} AND (${DEADLINE_SQL}) - $2::date BETWEEN 0 AND ${CLAIM_DUE_SOON_DAYS}`)
-    else if (filters.status === "opens_soon") where.push(`e.spf_status = 'awaiting_receipt' AND NOT e.portal_delivered AND $2::date - e.effective_return_date BETWEEN ${SPF_OPENS_DAY - 7} AND ${SPF_OPENS_DAY - 1}`)
+    else if (filters.status === "opens_soon") where.push(OPENS_SOON_SQL)
     else if (filters.status === "submitted") where.push("e.spf_status IN ('claim_submitted', 'received_after_filing')")
-    else if (filters.status === "eligible") where.push("e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible')")
+    else if (filters.status === "eligible") where.push("e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible', 'dispute_eligible')")
+    else if (filters.status === "claim_pending") where.push("e.spf_status IN ('claim_draft', 'claim_pending_confirmation')")
     else if (filters.status === "expiring_soon") {
-      where.push(`e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible', 'claim_draft') AND (${DEADLINE_SQL}) - $2::date BETWEEN 0 AND ${EXPIRING_SOON_DAYS}`)
+      where.push(`e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible', 'dispute_eligible', 'claim_draft') AND (${DEADLINE_SQL}) - $2::date BETWEEN 0 AND ${EXPIRING_SOON_DAYS}`)
     } else if (filters.status === "delayed") where.push("e.spf_status IN ('delayed_rts_eligible', 'delayed_rts_expired')")
     else if (filters.status === "claim_blocked") where.push(CLAIM_BLOCKED_SQL)
     else if (filters.status === "needs_verification") where.push(NEEDS_VERIFICATION_SQL)
@@ -1397,20 +1696,66 @@ const toIso = (v: unknown) => (v ? (v instanceof Date ? v.toISOString() : new Da
 
 export type DeliveryState = "delivered" | "portal_delivered" | "not_delivered"
 
+// AJIO and Flipkart: the status and its last day come from SQL; this only counts the days and says it in words.
+function marketAging(row: any, refDay: string): SpfAging {
+  const effective = toIsoDate(row.effective_return_date)
+  const status = String(row.spf_status) as SpfStatus
+  const deadline = toIsoDate(row.deadline_day)
+  const daysRemaining = deadline ? daysBetween(refDay, deadline) : null
+  return {
+    status,
+    ageDays: effective ? daysBetween(effective, refDay) : null,
+    deliveryDay: toIsoDate(row.portal_delivery_date),
+    deliveryAgeDays: null,
+    deadline,
+    daysRemaining,
+    expiringSoon: ["eligible_rnr", "dispute_eligible", "claim_draft"].includes(status) &&
+      daysRemaining !== null && daysRemaining >= 0 && daysRemaining <= EXPIRING_SOON_DAYS,
+  }
+}
+
+function marketRemark(a: SpfAging, row: any): string {
+  const portal = row.marketplace_name
+  switch (a.status) {
+    case "virtual_closed": return "Virtual return · no parcel to receive, no claim"
+    case "cancelled_closed": return "Return cancelled · not claimable"
+    case "completion_unverified": return `Completed on ${portal} with no delivery record · check it there`
+    case "awaiting_receipt": return `Awaiting warehouse receipt · day ${a.ageDays} · claim opens day ${row.open_day}`
+    case "status_unverified": return `Check the return's status on ${portal} before claiming · deadline ${a.deadline}`
+    case "tracked_only": return "Tracked only · no claim for this return type or account setting"
+    case "claim_blocked": return `Claim coverage not decided · window closes ${a.deadline}`
+    case "eligible_rnr": return `Not received · review the claim · deadline ${a.deadline}`
+    case "claim_draft": return `Claim draft · deadline ${a.deadline}`
+    case "claim_pending_confirmation": return "Submitted to the portal · waiting for the ticket number"
+    case "claim_submitted": return `Ticket ${row.spf_ticket} recorded`
+    case "received_after_filing": return "Received after filing · review the ticket and settlement"
+    case "received":
+    case "received_late": return `Received at the warehouse`
+    case "portal_delivered": return `${portal} reports it delivered · tracked only`
+    case "portal_delivered_discrepancy": return `${portal} reports it delivered, not scanned · verify POD and warehouse scans`
+    case "dispute_eligible": return `${portal} reports it delivered, not scanned · dispute by ${a.deadline}`
+    case "dispute_verify": return "Reported delivered without a date · verify now"
+    case "dispute_expired": return `Reported delivered, not scanned · dispute window closed ${a.deadline}`
+    case "expired_unclaimed": return "Not received · claim window closed"
+    default: return "Needs verification before any claim"
+  }
+}
+
 function mapRow(row: any, refDay: string) {
-  const aging = computeSpfAging(
+  const myntra = row.profile === "myntra"
+  const aging = !myntra ? marketAging(row, refDay) : computeSpfAging(
     {
       effectiveDate: toIsoDate(row.effective_return_date),
       receivedAt: row.first_receipt_at,
       deliveredAt: row.actual_delivered_at,
-      portalDelivered: Boolean(row.portal_delivered),
+      portalDelivered: Boolean(row.says_delivered),
       spfState: row.spf_state,
       blocked: (row.review_reasons || []).some((reason: string) => !["rto_date_corrected", "policy_coverage_requires_confirmation"].includes(reason)) ||
         Boolean(row.coverage_undecided) || Boolean(row.claims_off) || Boolean(row.portal_snapshot_conflict) || Boolean(row.bench_seen_at),
     },
     refDay,
   )
-  const pair = `${row.model} warehouse ${row.warehouse_id || "(blank)"}`
+  const pair = myntra ? `${row.model} warehouse ${row.warehouse_id || "(blank)"}` : [row.model, row.warehouse_id].filter(Boolean).join(" ") || "unknown fulfilment"
   const reviewReasons: string[] = (row.review_reasons || []).filter((reason: string) => reason !== "policy_coverage_requires_confirmation" || row.coverage_undecided)
   if (row.coverage_undecided) reviewReasons.push(`coverage_undecided: ${pair}`)
   if (row.claims_off) reviewReasons.push(`claims_switched_off: ${pair}`)
@@ -1448,18 +1793,33 @@ function mapRow(row: any, refDay: string) {
     actualDeliveredAt: toIso(row.actual_delivered_at),
     actualDeliverySource: String(row.actual_delivery_source || ""),
     receiptScanId: row.physical_scan_id ? Number(row.physical_scan_id) : null,
+    profile: String(row.profile) as TrackingProfileId,
+    marketplaceSkuCode: String(row.marketplace_sku_code || ""),
+    portalDelivered: Boolean(row.says_delivered),
+    portalDeliveryDate: toIsoDate(row.portal_delivery_date),
+    portalDeliveredAt: toIso(row.portal_delivered_at),
+    deliveryEvidence: String(row.delivery_evidence || ""),
+    portalState: String(row.portal_state || ""),
+    verifiedStatus: String(row.verified_now || ""),
+    verifiedStatusAt: row.verified_now ? toIso(row.verified_status_at) : null,
+    openDay: Number(row.open_day),
+    closeDay: Number(row.close_day),
+    // AJIO's own claims about what arrived (short, damaged, wrong article) close 72 hours after delivery.
+    inspectionDeadline: row.profile === "ajio" && (row.portal_delivered_at || row.first_receipt_at)
+      ? ajioInspectionDeadline(row.portal_delivered_at || row.first_receipt_at) : null,
     spfStatus: aging.status,
     spfClaimDemand: Boolean(row.spf_claim_demand),
     ageDays: aging.ageDays,
     deadline: aging.deadline,
     daysRemaining: aging.daysRemaining,
     expiringSoon: aging.expiringSoon,
-    deliveryRemark: row.claims_off && aging.status === "needs_verification"
+    deliveryRemark: !myntra ? marketRemark(aging, row) : row.claims_off && aging.status === "needs_verification"
       ? `Tracked only · SPF claims are switched off for ${pair}`
       : deliveryRemark(aging, String(row.spf_ticket || ""),
         arrivalWords(row.actual_delivered_at, row.first_receipt_at, String(row.actual_delivery_source || ""))),
     // What a person asks first: did this return come back? A dated delivery or a bench receipt is proof; a portal status alone is not.
-    deliveryState: (row.first_receipt_at || row.actual_delivered_at ? "delivered" : row.portal_delivered ? "portal_delivered" : "not_delivered") as DeliveryState,
+    // For AJIO and Flipkart a warehouse receipt and the portal's delivery stay two facts.
+    deliveryState: (row.first_receipt_at || row.actual_delivered_at ? "delivered" : row.says_delivered ? "portal_delivered" : "not_delivered") as DeliveryState,
     claimsOff: Boolean(row.claims_off),
     benchSeenAt: toIso(row.bench_seen_at),
     portalSnapshotAt: toIso(row.portal_snapshot_at),
@@ -1500,6 +1860,14 @@ export async function getReturnTrackingList(db: Queryable, allowedIds: number[],
   }
 }
 
+/** The stored returns that share a claim subject, evaluated for one day. */
+export async function evaluatedReturns(
+  db: Queryable, marketplaceId: number, key: "return_id" | "order_line_id" | "claim_id", value: string | number, refDay: string,
+): Promise<ReturnTrackingRow[]> {
+  const res = await db.query(`SELECT e.* FROM (${EVALUATED}) e WHERE e.${key} = $3 ORDER BY e.id`, [[marketplaceId], refDay, value])
+  return res.rows.map((row: any) => mapRow(row, refDay))
+}
+
 export type ReturnTrackingSummary = {
   refDay: string
   totalLines: number
@@ -1536,32 +1904,31 @@ export async function getReturnTrackingSummary(db: Queryable, allowedIds: number
   const params: unknown[] = [ids, refDay]
   const where = buildWhere(filters, params, false)
   const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : ""
-  const res = await db.query(
+  const counted = db.query(
     `SELECT
        COUNT(*)::int AS total,
-       COUNT(*) FILTER (WHERE e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible'))::int AS eligible,
-       COUNT(*) FILTER (WHERE e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible', 'claim_draft')
+       COUNT(*) FILTER (WHERE e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible', 'dispute_eligible'))::int AS eligible,
+       COUNT(*) FILTER (WHERE e.spf_status IN ('eligible_rnr', 'delayed_rts_eligible', 'dispute_eligible', 'claim_draft')
          AND (${DEADLINE_SQL}) - $2::date BETWEEN 0 AND ${EXPIRING_SOON_DAYS})::int AS expiring,
        COUNT(*) FILTER (WHERE e.spf_status IN ('delayed_rts_eligible', 'delayed_rts_expired'))::int AS delayed,
-       COUNT(*) FILTER (WHERE e.spf_status = 'portal_delivered_discrepancy')::int AS discrepancy,
+       COUNT(*) FILTER (WHERE e.spf_status IN ('portal_delivered_discrepancy', 'dispute_eligible', 'dispute_verify', 'dispute_expired'))::int AS discrepancy,
        COUNT(*) FILTER (WHERE e.spf_status = 'received_late')::int AS late,
        COUNT(*) FILTER (WHERE e.spf_status = 'expired_unclaimed')::int AS expired,
        COUNT(*) FILTER (WHERE ${NEEDS_VERIFICATION_SQL})::int AS review,
        COUNT(*) FILTER (WHERE ${CLAIM_BLOCKED_SQL})::int AS blocked,
        COUNT(*) FILTER (WHERE e.spf_status = 'awaiting_receipt')::int AS awaiting,
        COUNT(*) FILTER (WHERE e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL)::int AS received,
-       COUNT(*) FILTER (WHERE e.spf_status = 'claim_draft')::int AS drafts,
+       COUNT(*) FILTER (WHERE e.spf_status IN ('claim_draft', 'claim_pending_confirmation'))::int AS drafts,
        COUNT(*) FILTER (WHERE e.spf_status IN ('claim_submitted', 'received_after_filing'))::int AS submitted,
        COUNT(*) FILTER (WHERE e.demand)::int AS demand,
        COUNT(*) FILTER (WHERE e.demand AND (${DEADLINE_SQL}) - $2::date BETWEEN 0 AND ${CLAIM_DUE_SOON_DAYS})::int AS due_soon,
-       COUNT(*) FILTER (WHERE e.first_receipt_at IS NULL AND e.actual_delivered_at IS NULL AND NOT e.portal_delivered)::int AS in_transit,
-       COUNT(*) FILTER (WHERE e.first_receipt_at IS NOT NULL OR e.actual_delivered_at IS NOT NULL OR e.portal_delivered)::int AS delivered,
-       COUNT(*) FILTER (WHERE e.spf_status = 'awaiting_receipt' AND NOT e.portal_delivered
-         AND $2::date - e.effective_return_date BETWEEN ${SPF_OPENS_DAY - 7} AND ${SPF_OPENS_DAY - 1})::int AS opens_soon
-     FROM (SELECT e.*, ${CLAIM_DEMAND_SQL} AS demand FROM (${EVALUATED}) e ${whereSql}) e`,
+       COUNT(*) FILTER (WHERE ${OPEN_SQL})::int AS in_transit,
+       COUNT(*) FILTER (WHERE ${DELIVERED_SQL})::int AS delivered,
+       COUNT(*) FILTER (WHERE ${OPENS_SOON_SQL})::int AS opens_soon
+     FROM (SELECT e.*, ${CLAIM_DEMAND_SQL} AS demand FROM (${EVALUATED_ONCE}) e ${whereSql} OFFSET 0) e`,
     params,
   )
-  const orders = await getReturnTrackingOrderCounts(db, allowedIds, { ...filters, refDay }, "all")
+  const [res, orders] = await Promise.all([counted, getReturnTrackingOrderCounts(db, allowedIds, { ...filters, refDay }, "all")])
   const r = res.rows[0] || {}
   return {
     refDay,
@@ -1604,9 +1971,9 @@ export async function listTrackingUploads(db: Queryable, allowedIds: number[], t
     `SELECT b.id, b.marketplace_id, m.name AS marketplace, b.filename, b.report_month, b.report_from, b.report_to, b.export_at, b.created_at,
             b.row_count, b.result_counts, COALESCE(u.name, '') AS uploaded_by
      FROM upload_batches b JOIN marketplaces m ON m.id = b.marketplace_id LEFT JOIN users u ON u.id = b.uploaded_by
-     WHERE b.report_kind = $1 AND b.status = 'tracking_committed' AND b.marketplace_id = ANY($2::int[])
+     WHERE b.report_kind = ANY($1::text[]) AND b.status = 'tracking_committed' AND b.marketplace_id = ANY($2::int[])
      ORDER BY b.id DESC LIMIT 300`,
-    [REPORT_KIND, allowedIds],
+    [TRACKING_PROFILE_LIST.map((p) => p.reportKind), allowedIds],
   )
   const uploads: TrackingUpload[] = res.rows.map((r: any) => {
     const counts = r.result_counts || {}
@@ -1660,12 +2027,96 @@ export async function getReturnTrackingOrderCounts(
   const period = groupBy === "day" ? "to_char(e.effective_return_date, 'YYYY-MM-DD')" : groupBy === "month" ? "to_char(e.effective_return_date, 'YYYY-MM')" : "'all'"
   const res = await db.query(
     `SELECT ${period} AS period, e.return_type_normalized AS return_type,
-            COUNT(DISTINCT (e.marketplace_id, e.order_id))::int AS orders, COUNT(*)::int AS lines, COALESCE(SUM(e.quantity), 0)::int AS units
+            COUNT(DISTINCT (e.marketplace_id || '|' || CASE WHEN e.profile = 'flipkart' THEN e.order_line_id ELSE e.order_id END) COLLATE "C")::int AS orders,
+            COUNT(*)::int AS lines, COALESCE(SUM(e.quantity), 0)::int AS units
      FROM (${EVALUATED}) e WHERE ${where.join(" AND ")}
      GROUP BY 1, 2 ORDER BY 1, 2`,
     params,
   )
   return res.rows.map((r: any) => ({ period: String(r.period), returnType: r.return_type, orders: Number(r.orders), lines: Number(r.lines), units: Number(r.units) }))
+}
+
+export type DeliveredCounts = {
+  events: number; orders: number; lines: number; units: number
+  portalDelivered: number; scanned: number; matched: number; portalOnly: number; scannedOnly: number; virtual: number
+  /** Portal delivered, not scanned, on a model and warehouse an Admin switched to claim: someone should look. */
+  scanMissing: number
+  /** Portal delivered, not scanned, tracked only or coverage undecided. */
+  portalOnlyTracked: number
+  review: number
+}
+export type DeliveredSnapshotRow = DeliveredCounts & { marketplaceId: number; month: string; returnType: string; model: string }
+
+/**
+ * The delivered returns as counts, read from the stored facts on every call, so it is never stale after an import or a
+ * scan. Delivered means virtual, received at the warehouse, or reported delivered by the portal; these stay separate
+ * facts. `matched`, `scannedOnly`, `portalOnly` and `virtual` do not overlap and add up to `lines`.
+ */
+export async function getDeliveredSnapshot(db: Queryable, allowedIds: number[], filters: ReturnTrackingFilters = {}) {
+  const ids = scopedIds(allowedIds, filters.marketplaceId)
+  const asOf = new Date().toISOString()
+  const empty = { asOf, rows: [] as DeliveredSnapshotRow[], byType: [] as (DeliveredCounts & { returnType: string })[], byAccount: [] as (DeliveredCounts & { marketplaceId: number; reportAt: string | null })[], total: null as DeliveredCounts | null }
+  if (!ids.length) return empty
+  const params: unknown[] = [ids]
+  const where = ["r.marketplace_id = ANY($1::int[])"]
+  const add = (sql: string, value: unknown) => { params.push(value); where.push(sql.replace("?", `$${params.length}`)) }
+  if (filters.reportMonth && /^\d{4}-\d{2}$/.test(filters.reportMonth)) add("to_char(r.effective_return_date, 'YYYY-MM') = ?", filters.reportMonth)
+  const type = storedReturnType(filters.returnType)
+  if (type) add("r.return_type_normalized = ?", type)
+  if (filters.warehouse && filters.warehouse !== "all") add("r.warehouse_id = ?", filters.warehouse)
+  if (filters.model && filters.model !== "all") add("r.model = ?", filters.model.toUpperCase())
+  const res = await db.query(
+    `WITH d AS (
+       SELECT r.marketplace_id, COALESCE(to_char(r.effective_return_date, 'YYYY-MM'), '') AS month,
+              r.return_type_normalized AS return_type, r.model, r.quantity, r.portal_snapshot_at,
+              COALESCE(NULLIF(r.return_id, ''), r.order_line_id, r.id::text) AS event,
+              CASE WHEN r.profile = 'flipkart' THEN r.order_line_id ELSE r.order_id END AS ord,
+              r.portal_state = 'virtual' AS is_virtual,
+              r.first_receipt_at IS NOT NULL AS scanned,
+              r.portal_delivered OR r.actual_delivered_at IS NOT NULL
+                OR lower(btrim(r.portal_status)) IN ('delivered', 'ret delivered', 'return delivered', 'dls') AS portal,
+              cardinality(r.review_reasons) > 0 AS review,
+              ps.active IS TRUE AS covered
+       FROM return_tracking_records r
+       LEFT JOIN return_tracking_policy_scopes ps
+         ON ps.marketplace_id = r.marketplace_id AND ps.model = r.model AND ps.warehouse_id = r.warehouse_id
+       WHERE ${where.join(" AND ")}
+     )
+     SELECT GROUPING(marketplace_id, month, return_type, model) AS level, marketplace_id, month, return_type, model,
+            MAX(portal_snapshot_at) AS report_at,
+            COUNT(DISTINCT (marketplace_id || '|' || event) COLLATE "C")::int AS events,
+            COUNT(DISTINCT (marketplace_id || '|' || ord) COLLATE "C") FILTER (WHERE ord <> '')::int AS orders,
+            COUNT(*)::int AS lines, COALESCE(SUM(quantity), 0)::int AS units,
+            COUNT(*) FILTER (WHERE portal AND NOT is_virtual)::int AS portal_delivered,
+            COUNT(*) FILTER (WHERE scanned)::int AS scanned,
+            COUNT(*) FILTER (WHERE scanned AND portal AND NOT is_virtual)::int AS matched,
+            COUNT(*) FILTER (WHERE portal AND NOT scanned AND NOT is_virtual)::int AS portal_only,
+            COUNT(*) FILTER (WHERE scanned AND (NOT portal OR is_virtual))::int AS scanned_only,
+            COUNT(*) FILTER (WHERE is_virtual AND NOT scanned)::int AS virtual,
+            COUNT(*) FILTER (WHERE portal AND NOT scanned AND NOT is_virtual AND covered)::int AS scan_missing,
+            COUNT(*) FILTER (WHERE portal AND NOT scanned AND NOT is_virtual AND NOT covered)::int AS portal_only_tracked,
+            COUNT(*) FILTER (WHERE review)::int AS review
+     FROM d WHERE is_virtual OR scanned OR portal
+     GROUP BY GROUPING SETS ((marketplace_id, month, return_type, model), (marketplace_id), (return_type), ())
+     ORDER BY marketplace_id, month DESC, return_type, model`,
+    params,
+  )
+  const counts = (r: any): DeliveredCounts => ({
+    events: Number(r.events), orders: Number(r.orders), lines: Number(r.lines), units: Number(r.units),
+    portalDelivered: Number(r.portal_delivered), scanned: Number(r.scanned), matched: Number(r.matched), portalOnly: Number(r.portal_only),
+    scannedOnly: Number(r.scanned_only), virtual: Number(r.virtual), scanMissing: Number(r.scan_missing),
+    portalOnlyTracked: Number(r.portal_only_tracked), review: Number(r.review),
+  })
+  // GROUPING() sets a bit for each column a row is summed over: 0 detail, 7 account, 13 return type, 15 everything.
+  const out = empty
+  for (const r of res.rows) {
+    const level = Number(r.level)
+    if (level === 0) out.rows.push({ ...counts(r), marketplaceId: Number(r.marketplace_id), month: String(r.month), returnType: String(r.return_type), model: String(r.model) })
+    else if (level === 7) out.byAccount.push({ ...counts(r), marketplaceId: Number(r.marketplace_id), reportAt: toIso(r.report_at) })
+    else if (level === 13) out.byType.push({ ...counts(r), returnType: String(r.return_type) })
+    else out.total = counts(r)
+  }
+  return out
 }
 
 export const TRACKING_CSV_HEADERS = [
@@ -1684,11 +2135,17 @@ export function trackingCsv(rows: ReturnTrackingRow[], spf = false): string {
     const s = String(v ?? "").replace(/"/g, '""')
     return /^[=+\-@]/.test(s) ? `"'${s}"` : `"${s}"`
   }
-  const out = [headers.map(cell).join(",")]
+  const others = rows.some((r) => r.profile !== "myntra")
+  const named = others
+    ? [...headers.map((h) => (h === "Myntra SKU" ? "Marketplace SKU Code" : h === "Myntra Report Date" ? "Report Date" : h)),
+      "Portal Delivered", "Portal Delivery Date", "Delivery Evidence", "Portal State", "Verified Status"]
+    : headers
+  const out = [named.map(cell).join(",")]
   for (const r of rows) {
     const values: unknown[] = [
       r.marketplaceName, r.sellerId, r.returnType, r.returnCreationDate ?? "", r.effectiveDateSource, r.orderId, r.orderLineId,
-      r.returnId, r.returnTrackingNumber, r.forwardTrackingNumber, r.sku, r.myntraSkuCode, r.quantity, r.model, r.warehouseId,
+      r.returnId, r.returnTrackingNumber, r.forwardTrackingNumber, r.sku, r.profile === "myntra" ? r.myntraSkuCode : r.marketplaceSkuCode,
+      r.quantity, r.model, r.warehouseId,
       r.portalStatus, r.portalLastModifiedAt ?? "", r.firstReceiptAt ?? "", r.actualDeliveredAt ?? "", r.actualDeliverySource,
       r.receiptScanId ? `scan ${r.receiptScanId}` : "", r.spfStatus, r.ageDays ?? "", r.deadline ?? "", r.daysRemaining ?? "",
       r.deliveryRemark, r.operatorNote, r.reviewReasons.join("; "), r.claimState, r.ticketNumber,
@@ -1705,6 +2162,7 @@ export function trackingCsv(rows: ReturnTrackingRow[], spf = false): string {
         delayed ? `Order ${r.orderId}: return created ${r.returnCreationDate}; delivered ${opens}, after ${r.returnCreationDate && opens ? daysBetween(r.returnCreationDate, opens) : ""} days. Request delayed RTS/RTO review; file by ${r.deadline}.`
           : `Order ${r.orderId}: return created ${r.returnCreationDate}; no verified delivery or warehouse receipt recorded as of day ${r.ageDays} (Myntra report of ${toIstDay(r.portalSnapshotAt) ?? "unknown date"}). Request undelivered/NPR review; file by ${r.deadline}.`)
     }
+    if (others) values.push(r.portalDelivered ? "Yes" : "No", r.portalDeliveryDate ?? "", r.deliveryEvidence, r.portalState, r.verifiedStatus)
     out.push(values.map(cell).join(","))
   }
   return out.join("\r\n")
@@ -1822,7 +2280,7 @@ async function claimsForOrder(db: Queryable, marketplaceId: number, orderId: str
 async function evaluateOrder(db: Queryable, marketplaceId: number, orderId: string, refDay: string, filed = false) {
   const res = await db.query(`SELECT e.* FROM (${EVALUATED}) e WHERE e.order_id = $3 ORDER BY e.id`, [[marketplaceId], refDay, orderId])
   return res.rows.map((row: any) => {
-    if (!filed) return { row, view: mapRow(row, refDay), portalDelivered: Boolean(row.portal_delivered) }
+    if (!filed) return { row, view: mapRow(row, refDay), portalDelivered: Boolean(row.says_delivered) }
     const eff = toIsoDate(row.effective_return_date)
     const sameDayCounts = eff !== null && daysBetween(eff, refDay) > 120
     const known = (at: Date | null) => {
@@ -1830,8 +2288,8 @@ async function evaluateOrder(db: Queryable, marketplaceId: number, orderId: stri
       return day !== null && (day < refDay || (day === refDay && sameDayCounts)) ? at : null
     }
     const then = { ...row, actual_delivered_at: known(row.actual_delivered_at), first_receipt_at: known(row.first_receipt_at), bench_seen_at: known(row.bench_seen_at) }
-    if (then.actual_delivered_at !== row.actual_delivered_at) then.portal_delivered = false
-    return { row, view: mapRow(then, refDay), portalDelivered: Boolean(then.portal_delivered) }
+    if (then.actual_delivered_at !== row.actual_delivered_at) then.says_delivered = false
+    return { row, view: mapRow(then, refDay), portalDelivered: Boolean(then.says_delivered) }
   })
 }
 
@@ -1892,7 +2350,7 @@ function spfCategory(view: ReturnTrackingRow): keyof typeof SPF_REASONS {
 // `filed`: the claim is already on Myntra, so nothing is refused here: recordTicket judges it, in the same transaction.
 async function prepareDraft(client: pg.PoolClient, allowedIds: number[], recordId: number, actorId: number, refDay: string, filed: boolean): Promise<Draft> {
   const rec = await client.query(
-    "SELECT id, marketplace_id, order_id FROM return_tracking_records WHERE id = $1 AND marketplace_id = ANY($2::int[])",
+    "SELECT id, marketplace_id, order_id FROM return_tracking_records WHERE id = $1 AND marketplace_id = ANY($2::int[]) AND profile = 'myntra'",
     [recordId, allowedIds],
   )
   if (!rec.rows[0]) throw new TrackingClaimError(404, "Return tracking record not found.")
@@ -1945,7 +2403,8 @@ async function recordTicket(client: pg.PoolClient, allowedIds: number[], claimId
   // Myntra's ticket is a fact, also when this data says the claim should not have been filed. The person is told every
   // reason at once and confirms once.
   const doubts: string[] = []
-  const CLAIM_SQL = `SELECT id, marketplace_id, status, return_tracking_id, spf_state, spf_order_id, spf_ticket_number FROM claims WHERE id = $1 AND marketplace_id = ANY($2::int[])`
+  const CLAIM_SQL = `SELECT id, marketplace_id, status, return_tracking_id, spf_state, spf_order_id, spf_ticket_number FROM claims
+    WHERE id = $1 AND marketplace_id = ANY($2::int[]) AND claim_subject_type NOT IN ('return_order', 'order_item')`
   let claim = (await client.query(CLAIM_SQL, [claimId, allowedIds])).rows[0]
   if (!claim) throw new TrackingClaimError(404, "SPF claim not found.")
   if (!claim.spf_order_id) throw new TrackingClaimError(409, `Claim #${claimId} was not made here. Save its ticket on the Claims page.`)

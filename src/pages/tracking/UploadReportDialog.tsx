@@ -3,7 +3,8 @@ import { api } from "../../api"
 import { DateField } from "../../date-field"
 import type { AccountOption, ReturnTrackingImportResult, ReturnTrackingPreview, ReturnTrackingUpload } from "../../types"
 import { Modal } from "../../ui"
-import { istDate, monthLabel } from "./tracking-logic"
+import { istDate, monthLabel, profileOfAccount } from "./tracking-logic"
+import { WorkbookImport } from "./WorkbookImport"
 
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed."
 
@@ -16,7 +17,7 @@ const RESULT_LABELS: [keyof ReturnTrackingImportResult["counts"], string][] = [
   ["outsideRange", "Not in this month"], ["duplicate", "Repeated in file"], ["matchedScans", "Linked to bench scans"],
 ]
 
-/** Upload of one Myntra returns report. The month it belongs to is required, so one month's file cannot land in another. */
+/** Upload of one returns report: a Myntra CSV here, an AJIO or Flipkart workbook through WorkbookImport. The month it belongs to is required, so one month's file cannot land in another. */
 export function UploadReportDialog({ accounts, months, uploads, initial, onClose, onImported }: {
   accounts: AccountOption[]
   months: string[]
@@ -37,6 +38,9 @@ export function UploadReportDialog({ accounts, months, uploads, initial, onClose
   const [busy, setBusy] = useState(false)
 
   const reset = () => { setPreview(null); setResult(null); setError("") }
+  const chosen = accounts.find((entry) => String(entry.id) === account)
+  const profile = chosen ? profileOfAccount(chosen.name) : null
+  const workbook = profile === "ajio" || profile === "flipkart"
   const targetId = account !== "auto" ? Number(account) : preview?.marketplaceId ?? null
   const earlier = targetId && month ? uploads.find((upload) => upload.marketplaceId === targetId && upload.month === month) : undefined
   const notApplied = result ? result.counts.olderSnapshot + result.counts.snapshotConflict : 0
@@ -77,7 +81,14 @@ export function UploadReportDialog({ accounts, months, uploads, initial, onClose
   return <Modal wide label="Upload returns report" onClose={() => { if (!busy) onClose() }}>
     <div className="trk-upload">
       <h3>Upload returns report</h3>
-      {result ? <div className="upload-success-panel" role="status">
+      {workbook && !result ? <>
+        <label className="form-field">Account
+          <select value={account} onChange={(event) => { setAccount(event.target.value); reset() }}>
+            <option value="auto">Myntra CSV (auto-detect from seller ID)</option>{accounts.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+          </select>
+        </label>
+        <WorkbookImport key={account} account={chosen!} profile={profile} months={months} initialMonth={month} onClose={onClose} onImported={onImported} />
+      </> : result ? <div className="upload-success-panel" role="status">
         <h4>{result.idempotent ? "Already imported. This re-upload made no changes." : `Import complete for ${monthLabel(month)}`}</h4>
         <p>{result.marketplaceName} · Batch {result.batchId}</p>
         <dl className="success-details-grid">{RESULT_LABELS.map(([key, label]) => <div key={key}><dt>{label}</dt><dd>{result.counts[key] ?? 0}</dd></div>)}</dl>

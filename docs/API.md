@@ -164,6 +164,14 @@ Sign-in and mutating routes are login- and IP-rate-limited (`server/rate-limit.t
 | GET | `/api/returns/tracking/policy-scopes` | Admin | Every account, model and warehouse in the reports with its claim decision (`active` true, false or null). |
 | POST | `/api/returns/tracking/policy-scopes` | Admin | Switches SPF claims on or off for one account, model and warehouse. Audited. |
 | GET | `/api/returns/tracking/export` | Yes | Tracking rows as CSV/XLSX. |
+| GET | `/api/returns/tracking/delivered-snapshot` | Yes | Delivered returns as counts by account, month, return type and model (same filters as the list). No rows. |
+| POST | `/api/returns/tracking/imports` | Yes | AJIO or Flipkart `.xlsx` (`file`, `marketplaceId`, `reportMonth`, optional `exportAt`). Answers 202 with `job`; the file is read in the background and nothing is saved yet. |
+| GET | `/api/returns/tracking/imports`, `/imports/:jobId` | Yes | Import jobs of the user's accounts: status, progress, preview, result. |
+| POST | `/api/returns/tracking/imports/:jobId/commit`, `/cancel`, `/retry` | Yes | Saves a ready preview, cancels, or retries a failed job. |
+| POST | `/api/returns/tracking/imports/:jobId/confirm-seller` | Admin | Confirms once that the file's AJIO POB ID is this account. Audited. |
+| GET, POST | `/api/returns/tracking/seller-accounts`, `/seller-accounts/:id` | Admin | Confirmed seller IDs; `active` false switches one off. Audited. |
+| POST | `/api/returns/tracking/claims/:id/pending` | Yes | AJIO or Flipkart: records a submission `reference` while there is no ticket. |
+| POST | `/api/returns/tracking/:id/portal-status` | Yes | AJIO or Flipkart: records the `status` a person saw on the portal. Audited. |
 
 Removed: `GET /api/returns`, `GET /api/returns/export` and `PATCH /api/returns/:id/ticket`. Use `/api/register`, `/api/register/export` and `/api/tickets/:id/status`.
 

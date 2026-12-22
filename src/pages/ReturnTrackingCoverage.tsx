@@ -3,6 +3,7 @@ import { api } from "../api"
 import { Loading, PageError } from "../shell"
 import type { ReturnTrackingScope } from "../types"
 import { Modal } from "../ui"
+import { profileOfAccount } from "./tracking/tracking-logic"
 
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed."
 
@@ -30,14 +31,17 @@ export function ReturnTrackingCoverage({ onClose, onSaved }: { onClose: () => vo
   return <Modal wide label="SPF claim coverage" onClose={() => { if (!saving) onClose() }}>
     <div className="tracking-upload-modal-content">
       <h3>SPF claim coverage</h3>
-      <p className="policy-note-banner">Choose which returns are claimed under SPF. “Track only” returns stay in the records and are never offered for a claim. An undecided warehouse is not claimed either, until you choose.</p>
+      <p className="policy-note-banner">Choose which returns are claimed. “Track only” returns stay in the records and are never offered for a claim. An undecided warehouse is not claimed either, until you choose.</p>
       {error && <PageError message={error} />}
       {!scopes ? !error && <Loading label="Loading claim coverage…" /> : !scopes.length ? <p>No return report has been imported yet.</p> :
         <div className="table-container"><table className="data-table">
           <thead><tr>{["Account", "Model", "Warehouse", "Return lines", "Not back yet", "SPF claims"].map((label) => <th key={label}>{label}</th>)}</tr></thead>
           <tbody>{scopes.map((scope) => {
             const name = `${scope.marketplace} ${scope.model} ${scope.warehouseId || "without a warehouse"}`
-            const blocked = saving ? "Saving, please wait." : !scope.model || !scope.warehouseId ? "The Myntra report gives no model or warehouse for these lines, so they cannot be claimed." : ""
+            // A Flipkart report names no warehouse, so its coverage is per fulfilment type.
+            const needsWarehouse = profileOfAccount(scope.marketplace) !== "flipkart"
+            const blocked = saving ? "Saving, please wait." : !scope.model || (needsWarehouse && !scope.warehouseId)
+              ? "The report gives no model or warehouse for these lines, so they cannot be claimed." : ""
             return <tr key={name}>
               <td>{scope.marketplace}</td><td>{scope.model || "—"}</td><td>{scope.warehouseId || "—"}</td><td>{scope.lines}</td><td>{scope.open}</td>
               <td><div className="tracking-coverage-choice" role="group" aria-label={`SPF claims for ${name}`}>

@@ -9,12 +9,36 @@ import { allowsAccount, isAdminRole, NO_ACCESS_MESSAGE } from "./access.js"
 import { getPool } from "./db.js"
 import { requireAdmin, scopeOf, userOf } from "./http.js"
 import { publishChange } from "./live.js"
+import {
+  isMarketClaim,
+  markSubmissionPending,
+  marketClaimFile,
+  prepareMarketDraft,
+  profileOfReturn,
+  recordFiledMarketClaim,
+  setVerifiedStatus,
+  submitMarketTicket,
+} from "./return-tracking-claims.js"
 import { claimGuideFor } from "./return-tracking-marketplaces.js"
+import { trackingProfileFor } from "./return-tracking-policy.js"
+import {
+  ImportError,
+  cancelImportJob,
+  confirmImportSeller,
+  createImportJob,
+  getImportJob,
+  kickImportWorker,
+  listImportJobs,
+  requestImportCommit,
+  retryImportJob,
+  type ImportJob,
+} from "./return-tracking-imports.js"
 import {
   TrackingClaimError,
   backfillScanLinks,
   commitTrackingReport,
   fileHash,
+  getDeliveredSnapshot,
   getReturnTrackingList,
   getReturnTrackingOrderCounts,
   istToday,
@@ -57,7 +81,8 @@ function filtersOf(query: Record<string, unknown>): ReturnTrackingFilters {
     status: q("status"),
     search: q("search"),
     page: q("page") ? Number(q("page")) : 1,
-    limit: q("limit") ? Number(q("limit")) : 50,
+    // A page is at most 200 rows. The export reads every page itself.
+    limit: q("limit") ? Math.min(200, Number(q("limit")) || 50) : 50,
   }
 }
 
@@ -186,6 +211,15 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
     }
   })
 
+  // The delivered returns as counts. Rows are read through the list (status=delivered) when a person asks for them.
+  app.get("/api/returns/tracking/delivered-snapshot", requireUser, async (req, res, next) => {
+    try {
+      res.json(await getDeliveredSnapshot(getPool(), await allowedIds(req), filtersOf(req.query as Record<string, unknown>)))
+    } catch (error) {
+      next(error)
+    }
+  })
+
   // Which months each account has a report for, and the reports themselves.
   app.get("/api/returns/tracking/uploads", requireUser, async (req, res, next) => {
     try {
@@ -208,6 +242,7 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
           const own = scopes.filter((scope) => scope.marketplaceId === Number(a.id))
           return {
             marketplaceId: Number(a.id), marketplaceName: String(a.name), guide: claimGuideFor(String(a.name)),
+            profile: trackingProfileFor(String(a.name))?.id ?? null,
             coverage: {
               claimed: own.filter((scope) => scope.active === true).map(({ model, warehouseId, lines, open }) => ({ model, warehouseId, lines, open })),
               trackedOnly: own.filter((scope) => scope.active === false).length,
@@ -220,6 +255,77 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
       next(error)
     }
   })
+
+  // AJIO and Flipkart workbooks are imported in the background: upload, preview, then commit. Myntra CSV keeps the routes below.
+  const imported = (job: ImportJob) => {
+    if (job.status !== "completed" || !job.result) return
+    publishChange({ kind: "upload.activated", marketplaceId: job.marketplaceId })
+    if (!job.result.idempotent) void announceUndelivered(job.marketplaceId, 0)
+  }
+  const work = () => {
+    try {
+      void kickImportWorker(getPool(), imported)
+    } catch {
+      // No database yet: the next request or timer starts the worker.
+    }
+  }
+  // Takes up a job left behind by a restart.
+  setInterval(work, 30_000).unref()
+
+  const importRoute = (handler: (req: Request, ids: number[]) => Promise<object>, status = 200): RequestHandler => async (req, res, next) => {
+    try {
+      res.status(status).json(await handler(req, await allowedIds(req)))
+    } catch (error) {
+      if (error instanceof ImportError) return res.status(error.status).json({ error: error.message })
+      next(error)
+    }
+  }
+  const jobId = (req: Request) => {
+    const id = Number(req.params.jobId)
+    if (!Number.isInteger(id) || id <= 0) throw new ImportError(404, "That import was not found.")
+    return id
+  }
+
+  app.post("/api/returns/tracking/imports", requireUser, uploadMemory.single("file"), async (req, res, next) => {
+    try {
+      const file = req.file
+      if (!file) return res.status(400).json({ error: "Select the returns report." })
+      const marketplaceId = Number(req.body?.marketplaceId)
+      if (!Number.isInteger(marketplaceId) || marketplaceId <= 0) return res.status(400).json({ error: "Choose the account this report belongs to." })
+      if (!allowsAccount(scopeOf(req), marketplaceId)) return res.status(403).json({ error: NO_ACCESS_MESSAGE })
+      const account = (await getPool().query("SELECT name FROM marketplaces WHERE id = $1", [marketplaceId])).rows[0]
+      const profile = account && trackingProfileFor(String(account.name))
+      if (!profile?.sheet) return res.status(400).json({ error: "Background import is for AJIO and Flipkart accounts." })
+      const reportMonth = String(req.body?.reportMonth || "").trim()
+      const monthError = reportMonthError(reportMonth)
+      if (monthError) return res.status(400).json({ error: monthError })
+      const created = await createImportJob(getPool(), {
+        marketplaceId, profile: profile.id, filename: file.originalname, bytes: file.buffer, reportMonth,
+        exportAt: String(req.body?.exportAt || "").trim(), userId: userOf(req).id,
+      })
+      work()
+      res.status(202).json(created)
+    } catch (error) {
+      if (error instanceof ImportError) return res.status(error.status).json({ error: error.message })
+      next(error)
+    }
+  })
+
+  app.get("/api/returns/tracking/imports", requireUser, importRoute(async (_req, ids) => ({ jobs: await listImportJobs(getPool(), ids) })))
+  app.get("/api/returns/tracking/imports/:jobId", requireUser, importRoute(async (req, ids) => ({ job: await getImportJob(getPool(), ids, jobId(req)) })))
+  app.post("/api/returns/tracking/imports/:jobId/commit", requireUser, importRoute(async (req, ids) => {
+    const job = await requestImportCommit(getPool(), ids, jobId(req), userOf(req).id)
+    work()
+    return { job }
+  }, 202))
+  app.post("/api/returns/tracking/imports/:jobId/cancel", requireUser, importRoute(async (req, ids) => ({ job: await cancelImportJob(getPool(), ids, jobId(req), userOf(req).id) })))
+  app.post("/api/returns/tracking/imports/:jobId/retry", requireUser, importRoute(async (req, ids) => {
+    const job = await retryImportJob(getPool(), ids, jobId(req))
+    work()
+    return { job }
+  }, 202))
+  app.post("/api/returns/tracking/imports/:jobId/confirm-seller", requireUser, requireAdmin,
+    importRoute(async (req, ids) => ({ job: await confirmImportSeller(getPool(), ids, jobId(req), userOf(req).id) })))
 
   app.post("/api/returns/tracking/upload/preview", requireUser, uploadMemory.single("file"), async (req, res, next) => {
     try {
@@ -294,9 +400,14 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
       if (!Number.isInteger(recordId) || recordId <= 0) return res.status(400).json({ error: "Invalid trackingRecordId" })
       const ids = await allowedIds(req)
       const input = ticketOf(req)
-      const result = input.ticketNumber
-        ? await recordFiledSpfClaim(getPool(), ids, recordId, input, userOf(req).id)
-        : await prepareSpfClaimDraft(getPool(), ids, recordId, userOf(req).id)
+      const profile = await profileOfReturn(getPool(), ids, recordId)
+      const result = profile && profile !== "myntra"
+        ? input.ticketNumber
+          ? await recordFiledMarketClaim(getPool(), ids, recordId, input, userOf(req).id)
+          : await prepareMarketDraft(getPool(), ids, recordId, userOf(req).id, input.confirmed)
+        : input.ticketNumber
+          ? await recordFiledSpfClaim(getPool(), ids, recordId, input, userOf(req).id)
+          : await prepareSpfClaimDraft(getPool(), ids, recordId, userOf(req).id)
       publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: userOf(req).id })
       res.json({ success: true, ...result })
     } catch (error) {
@@ -306,11 +417,72 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
 
   app.post("/api/returns/tracking/claims/:id/submit", requireUser, async (req, res, next) => {
     try {
-      const result = await submitSpfClaim(getPool(), await allowedIds(req), Number(req.params.id), ticketOf(req), userOf(req).id)
+      const ids = await allowedIds(req)
+      const claimId = Number(req.params.id)
+      const submit = (await isMarketClaim(getPool(), ids, claimId)) ? submitMarketTicket : submitSpfClaim
+      const result = await submit(getPool(), ids, claimId, ticketOf(req), userOf(req).id)
       publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: userOf(req).id })
       res.json({ success: true, ...result })
     } catch (error) {
       claimError(error, res, next)
+    }
+  })
+
+  // AJIO and Flipkart: sent to the marketplace (a bulk file, say), no ticket yet.
+  app.post("/api/returns/tracking/claims/:id/pending", requireUser, async (req, res, next) => {
+    try {
+      const result = await markSubmissionPending(getPool(), await allowedIds(req), Number(req.params.id), String(req.body?.reference || ""), userOf(req).id)
+      publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: userOf(req).id })
+      res.json({ success: true, ...result })
+    } catch (error) {
+      claimError(error, res, next)
+    }
+  })
+
+  // AJIO and Flipkart: what a person read on the marketplace about one return.
+  app.post("/api/returns/tracking/:id/portal-status", requireUser, async (req, res, next) => {
+    try {
+      const result = await setVerifiedStatus(getPool(), await allowedIds(req), Number(req.params.id), String(req.body?.status || ""), userOf(req).id)
+      publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: userOf(req).id })
+      res.json({ ok: true })
+    } catch (error) {
+      claimError(error, res, next)
+    }
+  })
+
+  // Which account each report seller or POB ID was confirmed for. Switched off, never deleted.
+  app.get("/api/returns/tracking/seller-accounts", requireUser, requireAdmin, async (req, res, next) => {
+    try {
+      const rows = await getPool().query(
+        `SELECT s.id, s.profile, s.seller_id AS "sellerId", s.seller_name AS "sellerName", s.marketplace_id AS "marketplaceId",
+                m.name AS "marketplaceName", s.active, s.confirmed_at AS "confirmedAt"
+         FROM return_tracking_seller_accounts s JOIN marketplaces m ON m.id = s.marketplace_id
+         WHERE s.marketplace_id = ANY($1::int[]) ORDER BY s.profile, s.seller_id`,
+        [await allowedIds(req)],
+      )
+      res.json({ accounts: rows.rows })
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  app.post("/api/returns/tracking/seller-accounts/:id", requireUser, requireAdmin, async (req, res, next) => {
+    try {
+      if (typeof req.body?.active !== "boolean") return res.status(400).json({ error: "Switch the account on or off." })
+      const user = userOf(req)
+      const r = await getPool().query(
+        "UPDATE return_tracking_seller_accounts SET active = $3 WHERE id = $1 AND marketplace_id = ANY($2::int[]) RETURNING marketplace_id",
+        [Number(req.params.id), await allowedIds(req), req.body.active],
+      )
+      if (!r.rows[0]) return res.status(404).json({ error: "Seller account not found." })
+      await getPool().query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES ($1, 'return_tracking.seller_switched', 'return_tracking_seller_account', $2, $3::jsonb)`,
+        [user.id, String(req.params.id), JSON.stringify({ active: req.body.active })],
+      )
+      res.json({ ok: true })
+    } catch (error) {
+      next(error)
     }
   })
 
@@ -328,7 +500,10 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
       const marketplaceId = Number(req.body?.marketplaceId)
       const model = String(req.body?.model || "").trim().toUpperCase()
       const warehouseId = String(req.body?.warehouseId || "").trim()
-      if (!marketplaceId || !model || !warehouseId) return res.status(400).json({ error: "Account, model and warehouse ID are required." })
+      // A Flipkart report names no warehouse, so its coverage is per account and fulfilment type.
+      const account = marketplaceId ? (await getPool().query("SELECT name FROM marketplaces WHERE id = $1", [marketplaceId])).rows[0] : null
+      const needsWarehouse = trackingProfileFor(String(account?.name || ""))?.id !== "flipkart"
+      if (!marketplaceId || !model || (needsWarehouse && !warehouseId)) return res.status(400).json({ error: "Account, model and warehouse ID are required." })
       if (typeof (req.body?.active ?? true) !== "boolean") return res.status(400).json({ error: "Switch claims on or off." })
       if (!allowsAccount(scopeOf(req), marketplaceId)) return res.status(403).json({ error: NO_ACCESS_MESSAGE })
       const user = userOf(req)
@@ -376,8 +551,26 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
         if (!next.records.length) break
         records.push(...next.records)
       }
+      const stamp = new Date().toISOString().slice(0, 10)
+      if (spf) {
+        const profiles = new Set(records.map((r) => r.profile))
+        const accounts = new Set(records.map((r) => r.marketplaceId))
+        const market = [...profiles].find((p) => p !== "myntra")
+        // Each marketplace has its own claim form, and a Flipkart or AJIO file is for one account.
+        if (market && (profiles.size > 1 || accounts.size > 1)) return res.status(400).json({ error: "Choose one account before downloading a claim file." })
+        await getPool().query(
+          `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+           VALUES ($1, 'return_tracking.claim_export', 'return_tracking', $2, $3::jsonb)`,
+          [userOf(req).id, [...accounts].join(","), JSON.stringify({ lines: records.length, recordIds: records.slice(0, 2000).map((r) => r.id) })],
+        )
+        if (market) {
+          res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+          res.setHeader("Content-Disposition", `attachment; filename=${market}-claims-${stamp}.xlsx`)
+          return res.send(marketClaimFile(records, market as "ajio" | "flipkart"))
+        }
+      }
       res.setHeader("Content-Type", "text/csv; charset=utf-8")
-      res.setHeader("Content-Disposition", `attachment; filename=${spf ? "spf-claims" : "return-tracking"}-${new Date().toISOString().slice(0, 10)}.csv`)
+      res.setHeader("Content-Disposition", `attachment; filename=${spf ? "spf-claims" : "return-tracking"}-${stamp}.csv`)
       res.send(`\uFEFF${spf ? spfClaimCsv(records) : trackingCsv(records)}`)
     } catch (error) {
       next(error)

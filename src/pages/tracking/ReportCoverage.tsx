@@ -28,7 +28,7 @@ export function ReportCoverage({ accounts, months, uploads, loading, error, onUp
             return <td key={month} className={upload ? "trk-cell-ok" : "trk-cell-missing"}>
               {upload ? <>
                 <span className="trk-cell-state"><Icon name="check" size={14} />Imported {istDate(upload.uploadedAt)}</span>
-                <small title={upload.filename}>{upload.rows.toLocaleString("en-IN")} lines{upload.uploadedBy ? ` · ${upload.uploadedBy}` : ""}{upload.monthChosen ? "" : " · month read from dates"}</small>
+                <small title={upload.filename}>{upload.rows.toLocaleString("en-IN")} lines{upload.uploadedBy ? ` · ${upload.uploadedBy}` : ""}{upload.monthChosen ? "" : " · month read from dates"}{upload.exportAt ? ` · exported ${istDate(upload.exportAt)}` : ""}</small>
                 <button className="btn-row-details" onClick={() => onUpload(String(account.id), month)} aria-label={`Upload a newer ${account.name} report for ${monthLabel(month)}`} title={`Import a newer ${account.name} report for ${monthLabel(month)}`}>Upload again</button>
               </> : <>
                 <span className="trk-cell-state"><Icon name="alert" size={14} />No report</span>

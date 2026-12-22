@@ -444,6 +444,7 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
          ) jt ON true
          LEFT JOIN marketplace_credentials mc ON mc.id = j.marketplace_credential_id
          WHERE c.status = ANY($1::text[])
+           AND c.claim_subject_type NOT IN ('return_order', 'order_item')
            AND NOT EXISTS (SELECT 1 FROM claim_automation_follow_ups f WHERE f.claim_id = c.id)
        ) t
        WHERE t.ticket IS NOT NULL
@@ -621,11 +622,14 @@ export async function trackClaimTicket(
     const params: unknown[] = [claimId]
     const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
     const claimRes = await client.query(
-      `SELECT c.id, c.status, c.marketplace_id FROM claims c WHERE c.id = $1 AND ${scopeCondition} FOR UPDATE`,
+      `SELECT c.id, c.status, c.marketplace_id, c.claim_subject_type FROM claims c WHERE c.id = $1 AND ${scopeCondition} FOR UPDATE`,
       params,
     )
     const claim = claimRes.rows[0]
     if (!claim) throw new ServiceError(404, "Claim not found.")
+    if (["return_order", "order_item"].includes(String(claim.claim_subject_type || ""))) {
+      throw new ServiceError(409, "Tickets of this Return tracking claim are checked by a person, not by the desktop.")
+    }
     const status = String(claim.status || "")
     if (!TRACKABLE_CLAIM_STATUSES.includes(status)) {
       throw new ServiceError(
