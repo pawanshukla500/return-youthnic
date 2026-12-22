@@ -159,6 +159,8 @@ Sign-in and mutating routes are login- and IP-rate-limited (`server/rate-limit.t
 | POST | `/api/returns/tracking/claim` | Yes | Saves an SPF draft for `trackingRecordId`. With `ticketNumber` and optional `filedOn` (YYYY-MM-DD) it records a claim already filed on Myntra, draft and ticket in one transaction. A ticket the data does not fit answers 409 with `confirmable: true`; the same call with `confirmed: true` saves it. |
 | POST | `/api/returns/tracking/claims/:id/submit` | Yes | Records the Myntra SPF ticket of a draft (`ticketNumber`, optional `filedOn`, `confirmed` as above) and starts its ticket checks. |
 | POST | `/api/returns/tracking/:id/not-at-bench` | Yes | A person checked that an unconfirmed bench scan is not this return, so it can be claimed. Audited. |
+| GET | `/api/returns/tracking/uploads` | Yes | Committed tracking reports for the user's accounts (newest first, month chosen at upload) and the months from the rollout to today. |
+| GET | `/api/returns/tracking/marketplace-guides` | Yes | Per account: the claim guide for its marketplace and the live claim coverage (`claimed`, `trackedOnly`, `undecided`). |
 | GET | `/api/returns/tracking/policy-scopes` | Admin | Every account, model and warehouse in the reports with its claim decision (`active` true, false or null). |
 | POST | `/api/returns/tracking/policy-scopes` | Admin | Switches SPF claims on or off for one account, model and warehouse. Audited. |
 | GET | `/api/returns/tracking/export` | Yes | Tracking rows as CSV/XLSX. |

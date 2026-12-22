@@ -17,7 +17,7 @@ import type pg from "pg"
 import { WebSocketServer, type WebSocket } from "ws"
 import { allowsAccount, type AccountScope } from "./access.js"
 
-export type ChangeKind = "scan.saved" | "scan.corrected" | "ticket.updated" | "upload.activated" | "iron.received" | "iron.settings" | "iron.batch" | "iron.cleared" | "claim.updated"
+export type ChangeKind = "scan.saved" | "scan.corrected" | "ticket.updated" | "upload.activated" | "iron.received" | "iron.settings" | "iron.batch" | "iron.cleared" | "claim.updated" | "tracking.report"
 
 export type LiveChange = {
   kind: ChangeKind
@@ -25,6 +25,11 @@ export type LiveChange = {
   shipmentId?: number
   scanId?: number
   actorId?: number
+  // tracking.report: what the imported Myntra report left undelivered, for the account in marketplaceId.
+  notDelivered?: number
+  claimNow?: number
+  dueSoon?: number
+  opensSoon?: number
 }
 
 type LiveClient = { socket: WebSocket; userId: number; scope: AccountScope; alive: boolean }

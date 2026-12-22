@@ -10,7 +10,7 @@ import { createOrQueueAutomationJob, resolveManualClaim } from "../claim-automat
 import { enrollUntrackedClaims } from "../claim-follow-up-service.js"
 import { addDaysIso, commitTrackingReport, computeSpfAging, fileHash, getReturnTrackingList, getReturnTrackingSummary,
   getReturnTrackingOrderCounts, listPolicyScopes, parseMyntraReturnsReport, prepareSpfClaimDraft, reconcileScan,
-  recordFiledSpfClaim, releaseBenchScan, setOperatorNote, submitSpfClaim, trackingCsv, spfClaimCsv } from "../return-tracking.js"
+  recordFiledSpfClaim, releaseBenchScan, setOperatorNote, submitSpfClaim, trackingCsv, spfClaimCsv, listTrackingUploads } from "../return-tracking.js"
 
 import { mountReturnTrackingRoutes } from "../return-tracking-routes.js"
 
@@ -886,4 +886,70 @@ test("an 8238-line single-account import commits in one transaction", { skip }, 
   const opened = Date.now()
   await getReturnTrackingList(pool, [vb], { refDay: "2026-12-31", status: "claimable" })
   assert.ok(Date.now() - opened < 3_000, `claim demand took ${Date.now() - opened} ms`)
+})
+
+test("a report is imported into the month it was uploaded for, and every month's report is listed for the accounts a user may see", { skip }, async () => {
+  const app = express()
+  app.use(express.json())
+  mountReturnTrackingRoutes(app, ((req: any, _res: any, next: any) => { req.user = { id: actor, name: run, role: "Scanner", scope: { all: false, marketplaceIds: [vb] } }; next() }) as any)
+  const server = app.listen(0)
+  const base = () => `http://127.0.0.1:${(server.address() as any).port}/api/returns/tracking`
+  const file = [csv("10708", "mon-nov"), csv("10708", "mon-dec", { return_created_date: "2026-12-02" }).split("\n")[1]].join("\n")
+  const send = async (path: string, fields: Record<string, string>) => {
+    const form = new FormData()
+    form.append("file", new Blob([file], { type: "text/csv" }), `${run}-months.csv`)
+    for (const [key, value] of Object.entries(fields)) form.append(key, value)
+    const res = await fetch(`${base()}${path}`, { method: "POST", body: form })
+    return { status: res.status, body: await res.json() as any }
+  }
+  try {
+    const none = await send("/upload/preview", {})
+    assert.deepEqual([none.status, /Choose the month/.test(none.body.error)], [400, true], "the month is required")
+    assert.equal((await send("/upload/preview", { reportMonth: "2026-10" })).status, 400)
+    const preview = await send("/upload/preview", { reportMonth: "2026-11" })
+    assert.deepEqual([preview.status, preview.body.reportMonth, preview.body.otherMonthRows, preview.body.monthCounts], [200, "2026-11", 1, { "2026-11": 1, "2026-12": 1 }])
+    assert.equal((await send("/upload/commit", { reportMonth: "2026-11" })).status, 400, "committing needs the previewed file hash")
+    const done = await send("/upload/commit", { reportMonth: "2026-11", fileHash: preview.body.fileHash })
+    assert.equal(done.status, 200)
+    assert.equal(done.body.counts.inserted, 1)
+    assert.equal(done.body.counts.outsideRange, 1)
+    assert.equal(Number((await pool.query("SELECT COUNT(*) FROM return_tracking_records WHERE order_line_id = ANY($1)", [[`${run}-LINE-mon-nov`, `${run}-LINE-mon-dec`]])).rows[0].count), 1, "the December line is not in the November import")
+    assert.equal((await pool.query("SELECT report_month FROM upload_batches WHERE id=$1", [done.body.batchId])).rows[0].report_month, "2026-11")
+    // The same file for the same month changes nothing; for December it is a new report that brings the December line.
+    assert.equal((await send("/upload/commit", { reportMonth: "2026-11", fileHash: preview.body.fileHash })).body.idempotent, true)
+    const december = await send("/upload/commit", { reportMonth: "2026-12", fileHash: preview.body.fileHash })
+    assert.deepEqual([december.status, december.body.idempotent, december.body.counts.inserted], [200, false, 1])
+    const listed = (await (await fetch(`${base()}/uploads`)).json() as any)
+    assert.ok(listed.months.includes("2026-11") && listed.months.includes("2026-12"))
+    const mine = listed.uploads.filter((upload: any) => upload.filename === `${run}-months.csv`)
+    assert.deepEqual(mine.map((upload: any) => [upload.month, upload.monthChosen, upload.marketplaceId]).sort(), [["2026-11", true, vb], ["2026-12", true, vb]])
+    assert.ok(listed.uploads.every((upload: any) => upload.marketplaceId === vb), "only the accounts of the user")
+    assert.deepEqual((await listTrackingUploads(pool, [])).uploads, [])
+  } finally { server.close() }
+})
+
+test("every return says whether it was delivered, and the window about to open is counted and filtered", { skip }, async () => {
+  const day = "2026-12-28"
+  // The three rows share one header, so the delivery column is given to every row, empty on a and b.
+  await commit(vb, [csv("10708", "os-a", { lmdo_last_modified_on: "" }), csv("10708", "os-b", { return_created_date: "2026-11-20", lmdo_last_modified_on: "" }).split("\n")[1],
+    csv("10708", "os-c", { lmdo_last_modified_on: "2026-11-10 10:00:00" }).split("\n")[1]].join("\n"), `${day}T00:00:00Z`, day)
+  const filters = { marketplaceId: String(vb), search: `${run}-ORDER-os-`, refDay: day }
+  const summary = await getReturnTrackingSummary(pool, [vb], filters)
+  assert.deepEqual([summary.inTransit, summary.deliveredRecords, summary.opensSoon], [2, 1, 1])
+  const soon = await getReturnTrackingList(pool, [vb], { ...filters, status: "opens_soon" })
+  assert.deepEqual(soon.records.map((r) => [r.orderId, r.ageDays]), [[`${run}-ORDER-os-a`, 57]])
+  const all = await getReturnTrackingList(pool, [vb], { ...filters, status: "" })
+  assert.deepEqual(all.records.map((r) => [r.orderId.slice(-4), r.deliveryState]).sort(), [["os-a", "not_delivered"], ["os-b", "not_delivered"], ["os-c", "delivered"]])
+})
+
+test("the claim guides name only the accounts of the user, with their live coverage", { skip }, async () => {
+  const app = express()
+  mountReturnTrackingRoutes(app, ((req: any, _res: any, next: any) => { req.user = { id: actor, name: run, role: "Scanner", scope: { all: false, marketplaceIds: [vb] } }; next() }) as any)
+  const server = app.listen(0)
+  try {
+    const res = await (await fetch(`http://127.0.0.1:${(server.address() as any).port}/api/returns/tracking/marketplace-guides`)).json() as any
+    assert.deepEqual(res.guides.map((g: any) => g.marketplaceName), ["Myntra VB"])
+    assert.equal(res.guides[0].guide.key, "myntra-spf")
+    assert.ok(res.guides[0].coverage.claimed.some((scope: any) => scope.warehouseId === run), "the warehouse an Admin put on Claim")
+  } finally { server.close() }
 })

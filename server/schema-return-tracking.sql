@@ -143,6 +143,9 @@ ALTER TABLE upload_batches ADD COLUMN IF NOT EXISTS header_map jsonb NOT NULL DE
 ALTER TABLE upload_batches ADD COLUMN IF NOT EXISTS uploaded_by integer REFERENCES users(id) ON DELETE SET NULL;
 ALTER TABLE upload_batches ADD COLUMN IF NOT EXISTS result_counts jsonb NOT NULL DEFAULT '{}';
 CREATE INDEX IF NOT EXISTS upload_batches_tracking_hash_idx ON upload_batches (marketplace_id, report_kind, file_hash);
+-- The month (YYYY-MM) a person said a tracking report belongs to. Empty on reports imported before it was asked.
+ALTER TABLE upload_batches ADD COLUMN IF NOT EXISTS report_month text NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS upload_batches_tracking_month_idx ON upload_batches (marketplace_id, report_kind, report_month);
 ALTER TABLE upload_rows ADD COLUMN IF NOT EXISTS return_tracking_id integer REFERENCES return_tracking_records(id) ON DELETE SET NULL;
 
 -- Account-scoped AWB aliases (return or forward leg). One alias can point at several lines of one parcel.

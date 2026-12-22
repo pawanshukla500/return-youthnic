@@ -9,6 +9,7 @@ import { allowsAccount, isAdminRole, NO_ACCESS_MESSAGE } from "./access.js"
 import { getPool } from "./db.js"
 import { requireAdmin, scopeOf, userOf } from "./http.js"
 import { publishChange } from "./live.js"
+import { claimGuideFor } from "./return-tracking-marketplaces.js"
 import {
   TrackingClaimError,
   backfillScanLinks,
@@ -19,6 +20,8 @@ import {
   istToday,
   getReturnTrackingSummary,
   listPolicyScopes,
+  listTrackingUploads,
+  reportMonthError,
   parseMyntraReturnsReport,
   prepareSpfClaimDraft,
   recordFiledSpfClaim,
@@ -58,12 +61,16 @@ function filtersOf(query: Record<string, unknown>): ReturnTrackingFilters {
   }
 }
 
-type Resolved = { error: string; status: number } | { parsed: ParsedTrackingReport; marketplaceId: number; hash: string; content: string }
+type Resolved = { error: string; status: number } | { parsed: ParsedTrackingReport; marketplaceId: number; hash: string; content: string; reportMonth: string }
 
 // Parses the upload and resolves its account from the exact seller ID; an explicitly selected account must agree.
 async function resolveUpload(req: Request): Promise<Resolved> {
   const file = req.file
   if (!file) return { status: 400, error: "Select the Myntra returns report CSV." }
+  // Required: a report that does not say its month is how one month's file ends up in another's.
+  const reportMonth = String(req.body?.reportMonth || "").trim()
+  const monthError = reportMonthError(reportMonth)
+  if (monthError) return { status: 400, error: monthError }
   let overrides: Record<string, string> = {}
   const rawOverrides = String(req.body?.headerOverrides || "").trim()
   if (rawOverrides) {
@@ -79,6 +86,7 @@ async function resolveUpload(req: Request): Promise<Resolved> {
     overrides,
     slashFormat: req.body?.slashFormat === "mdy" ? "mdy" : undefined,
     exportAt: String(req.body?.exportAt || "").trim() || null,
+    reportMonth,
   })
   let marketplaceId = 0
   if (parsed.marketplaceName) {
@@ -91,7 +99,7 @@ async function resolveUpload(req: Request): Promise<Resolved> {
     parsed.fatal.push(`The selected account does not match seller ${parsed.sellerId} (${parsed.marketplaceName}) in the file.`)
   }
   if (marketplaceId && !allowsAccount(scopeOf(req), marketplaceId)) return { status: 403, error: NO_ACCESS_MESSAGE }
-  return { parsed, marketplaceId, hash: fileHash(file.buffer), content }
+  return { parsed, marketplaceId, hash: fileHash(file.buffer), content, reportMonth }
 }
 
 function previewBody(r: Extract<Resolved, { parsed: ParsedTrackingReport }>, filename: string) {
@@ -105,6 +113,9 @@ function previewBody(r: Extract<Resolved, { parsed: ParsedTrackingReport }>, fil
     reportFrom: p.reportFrom,
     reportTo: p.reportTo,
     cohortMonths: [...new Set(p.rows.map((x) => x.record?.effectiveReturnDate?.slice(0, 7)).filter(Boolean))].sort(),
+    reportMonth: r.reportMonth,
+    monthCounts: p.monthCounts,
+    otherMonthRows: p.rows.filter((x) => x.reasons.some((reason) => reason.startsWith("other_month"))).length,
     exportAt: p.exportAt,
     exportPrecision: p.exportPrecision,
     blocked: p.fatal.length > 0,
@@ -127,6 +138,19 @@ function previewBody(r: Extract<Resolved, { parsed: ParsedTrackingReport }>, fil
       quantity: x.record?.quantity ?? null,
     })),
     errorCsv: reviewErrorCsv(p.rows),
+  }
+}
+
+// Tells every open page of the account what the new report left undelivered. A failure here never fails the upload.
+async function announceUndelivered(marketplaceId: number, actorId: number): Promise<void> {
+  try {
+    const summary = await getReturnTrackingSummary(getPool(), [marketplaceId])
+    publishChange({
+      kind: "tracking.report", marketplaceId, actorId,
+      notDelivered: summary.inTransit, claimNow: summary.claimDemand, dueSoon: summary.claimDueSoon, opensSoon: summary.opensSoon,
+    })
+  } catch {
+    // Pages still reload from upload.activated.
   }
 }
 
@@ -162,6 +186,41 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
     }
   })
 
+  // Which months each account has a report for, and the reports themselves.
+  app.get("/api/returns/tracking/uploads", requireUser, async (req, res, next) => {
+    try {
+      res.json(await listTrackingUploads(getPool(), await allowedIds(req)))
+    } catch (error) {
+      next(error)
+    }
+  })
+
+  // What a person needs to file a claim on each account's marketplace, with the live claim coverage (rule 1: scoped accounts only).
+  app.get("/api/returns/tracking/marketplace-guides", requireUser, async (req, res, next) => {
+    try {
+      const ids = await allowedIds(req)
+      const [accounts, scopes] = await Promise.all([
+        ids.length ? getPool().query("SELECT id, name FROM marketplaces WHERE id = ANY($1::int[]) ORDER BY name", [ids]) : { rows: [] },
+        listPolicyScopes(getPool(), ids),
+      ])
+      res.json({
+        guides: accounts.rows.map((a: any) => {
+          const own = scopes.filter((scope) => scope.marketplaceId === Number(a.id))
+          return {
+            marketplaceId: Number(a.id), marketplaceName: String(a.name), guide: claimGuideFor(String(a.name)),
+            coverage: {
+              claimed: own.filter((scope) => scope.active === true).map(({ model, warehouseId, lines, open }) => ({ model, warehouseId, lines, open })),
+              trackedOnly: own.filter((scope) => scope.active === false).length,
+              undecided: own.filter((scope) => scope.active === null).length,
+            },
+          }
+        }),
+      })
+    } catch (error) {
+      next(error)
+    }
+  })
+
   app.post("/api/returns/tracking/upload/preview", requireUser, uploadMemory.single("file"), async (req, res, next) => {
     try {
       const r = await resolveUpload(req)
@@ -183,9 +242,10 @@ export function mountReturnTrackingRoutes(app: Express, requireUser: RequestHand
       if (!r.parsed.rows.some(row => row.record)) return res.status(400).json({ error: "No trackable rows. Resolve the file errors before committing." })
       const user = userOf(req)
       const result = await commitTrackingReport(getPool(), {
-        marketplaceId: r.marketplaceId, filename: req.file!.originalname, fileHash: r.hash, parsed: r.parsed, userId: user.id,
+        marketplaceId: r.marketplaceId, filename: req.file!.originalname, fileHash: r.hash, parsed: r.parsed, userId: user.id, reportMonth: r.reportMonth,
       })
       publishChange({ kind: "upload.activated", marketplaceId: r.marketplaceId })
+      if (!result.idempotent) await announceUndelivered(r.marketplaceId, user.id)
       res.json({ ...result, marketplaceId: r.marketplaceId, marketplaceName: r.parsed.marketplaceName })
     } catch (error) {
       next(error)
