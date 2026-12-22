@@ -259,3 +259,120 @@ CREATE OR REPLACE FUNCTION return_tracking_spf_status(
     ELSE 'expired_unclaimed'
   END
 $fn$;
+
+-- ---------------------------------------------------------------------------------------------------------------
+-- AJIO Dropship and Flipkart on the same tracking tables. Additive: Myntra rows keep profile 'myntra' and their keys.
+-- Identity: AJIO = A|return order number|JioCode; Flipkart = F|return ID|order item ID. A Flipkart report carries no
+-- order ID, so order_id stays '' until the lookup data names one. Portal delivery here is the report's claim, never a
+-- warehouse receipt; verified_status is what a person read on the marketplace, and counts only while it is newer than
+-- the last change the reports made (portal_changed_at).
+-- ---------------------------------------------------------------------------------------------------------------
+ALTER TABLE return_tracking_records ADD COLUMN IF NOT EXISTS profile text NOT NULL DEFAULT 'myntra';
+ALTER TABLE return_tracking_records ADD COLUMN IF NOT EXISTS marketplace_sku_code text NOT NULL DEFAULT '';
+ALTER TABLE return_tracking_records ADD COLUMN IF NOT EXISTS portal_delivered boolean NOT NULL DEFAULT false;
+ALTER TABLE return_tracking_records ADD COLUMN IF NOT EXISTS portal_delivered_at timestamptz;
+ALTER TABLE return_tracking_records ADD COLUMN IF NOT EXISTS delivery_evidence text NOT NULL DEFAULT '';
+ALTER TABLE return_tracking_records ADD COLUMN IF NOT EXISTS portal_state text NOT NULL DEFAULT '';
+ALTER TABLE return_tracking_records ADD COLUMN IF NOT EXISTS verified_status text NOT NULL DEFAULT '';
+ALTER TABLE return_tracking_records ADD COLUMN IF NOT EXISTS verified_status_at timestamptz;
+ALTER TABLE return_tracking_records ADD COLUMN IF NOT EXISTS verified_status_by integer REFERENCES users(id) ON DELETE SET NULL;
+ALTER TABLE return_tracking_records ADD COLUMN IF NOT EXISTS portal_changed_at timestamptz;
+CREATE INDEX IF NOT EXISTS return_tracking_mkt_return_idx ON return_tracking_records (marketplace_id, return_id);
+CREATE INDEX IF NOT EXISTS return_tracking_mkt_id_idx ON return_tracking_records (marketplace_id, effective_return_date, id);
+
+ALTER TABLE claims ADD COLUMN IF NOT EXISTS claim_subject_type text NOT NULL DEFAULT '';
+-- A bulk file was uploaded on the marketplace and no ticket is known yet.
+ALTER TABLE claims ADD COLUMN IF NOT EXISTS spf_submission_ref text NOT NULL DEFAULT '';
+
+-- Which account a report's own seller or POB ID belongs to, as an Admin confirmed it. Switched off, never deleted.
+CREATE TABLE IF NOT EXISTS return_tracking_seller_accounts (
+  id serial PRIMARY KEY,
+  profile text NOT NULL,
+  seller_id text NOT NULL,
+  seller_name text NOT NULL DEFAULT '',
+  marketplace_id integer NOT NULL REFERENCES marketplaces(id) ON DELETE RESTRICT,
+  active boolean NOT NULL DEFAULT true,
+  confirmed_by integer REFERENCES users(id) ON DELETE SET NULL,
+  confirmed_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (profile, seller_id)
+);
+
+-- One background import. file_bytes holds the uploaded report until the job completes or is cancelled.
+CREATE TABLE IF NOT EXISTS return_tracking_import_jobs (
+  id serial PRIMARY KEY,
+  marketplace_id integer NOT NULL REFERENCES marketplaces(id) ON DELETE RESTRICT,
+  profile text NOT NULL,
+  filename text NOT NULL,
+  file_hash text NOT NULL,
+  file_bytes bytea NOT NULL,
+  report_month text NOT NULL,
+  export_at_input text NOT NULL DEFAULT '',
+  status text NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending', 'parsing', 'validating', 'ready', 'committing', 'reconciling', 'completed', 'failed', 'cancelled')),
+  commit_requested boolean NOT NULL DEFAULT false,
+  rows_done integer NOT NULL DEFAULT 0,
+  summary jsonb NOT NULL DEFAULT '{}',
+  result jsonb,
+  error text NOT NULL DEFAULT '',
+  upload_batch_id integer REFERENCES upload_batches(id) ON DELETE SET NULL,
+  attempts integer NOT NULL DEFAULT 0,
+  lease_until timestamptz,
+  created_by integer REFERENCES users(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS return_tracking_import_jobs_mkt_idx ON return_tracking_import_jobs (marketplace_id, id DESC);
+CREATE INDEX IF NOT EXISTS return_tracking_import_jobs_work_idx ON return_tracking_import_jobs (id)
+  WHERE status IN ('pending', 'parsing', 'validating', 'committing', 'reconciling');
+
+-- Parsed rows of an import that is not yet committed. Nothing reads them as tracking data.
+CREATE TABLE IF NOT EXISTS return_tracking_import_rows (
+  job_id integer NOT NULL REFERENCES return_tracking_import_jobs(id) ON DELETE CASCADE,
+  line_no integer NOT NULL,
+  status text NOT NULL,
+  reasons text[] NOT NULL DEFAULT '{}',
+  identity_key text NOT NULL DEFAULT '',
+  skipped_key text NOT NULL DEFAULT '',
+  record jsonb,
+  raw jsonb NOT NULL,
+  PRIMARY KEY (job_id, line_no)
+);
+CREATE INDEX IF NOT EXISTS return_tracking_import_rows_key_idx ON return_tracking_import_rows (job_id, identity_key)
+  WHERE identity_key <> '';
+
+-- Status of an AJIO or Flipkart return on one India calendar day. The one decision for these profiles: list, counters,
+-- snapshot, export and claim drafts all read it. Myntra keeps return_tracking_spf_status().
+-- coverage: true = claimed, false = tracked only, NULL = no Admin decision yet.
+CREATE OR REPLACE FUNCTION return_tracking_market_status(
+  effective date, received_at timestamptz, portal_delivered boolean, delivery_date date, portal_state text,
+  verified text, return_type text, spf_state text, submission_ref text, coverage boolean, blocked boolean,
+  open_day int, close_day int, dispute_days int, needs_verified boolean, ref date
+) RETURNS text LANGUAGE sql IMMUTABLE AS $fn$
+  SELECT CASE
+    WHEN spf_state = 'submitted' AND received_at IS NOT NULL THEN 'received_after_filing'
+    WHEN spf_state = 'submitted' THEN 'claim_submitted'
+    WHEN portal_state = 'virtual' THEN 'virtual_closed'
+    WHEN received_at IS NOT NULL THEN
+      CASE WHEN (received_at AT TIME ZONE 'Asia/Kolkata')::date - effective > open_day THEN 'received_late' ELSE 'received' END
+    WHEN portal_state = 'cancelled' OR verified = 'Cancelled' THEN 'cancelled_closed'
+    WHEN effective IS NULL OR effective > ref OR blocked OR portal_state IN ('cancel_conflict', 'lost', 'status_unknown')
+      OR verified = 'Refused at delivery' THEN 'needs_verification'
+    WHEN spf_state = 'draft' AND submission_ref <> '' THEN 'claim_pending_confirmation'
+    WHEN spf_state = 'draft' THEN 'claim_draft'
+    WHEN portal_delivered OR verified = 'Delivered' THEN
+      CASE
+        WHEN coverage IS NOT TRUE THEN 'portal_delivered'
+        WHEN dispute_days IS NULL THEN 'portal_delivered_discrepancy'
+        WHEN delivery_date IS NULL THEN 'dispute_verify'
+        WHEN ref <= delivery_date + dispute_days THEN 'dispute_eligible'
+        ELSE 'dispute_expired'
+      END
+    WHEN ref - effective > close_day THEN 'expired_unclaimed'
+    WHEN portal_state = 'completion_unverified' AND verified = '' THEN 'completion_unverified'
+    WHEN ref - effective < open_day THEN 'awaiting_receipt'
+    WHEN return_type IN ('Replacement', 'Self Ship', 'Other') OR coverage IS FALSE THEN 'tracked_only'
+    WHEN coverage IS NULL THEN 'claim_blocked'
+    WHEN needs_verified AND verified NOT IN ('Return Approved', 'Expect Physical Delivery') THEN 'status_unverified'
+    ELSE 'eligible_rnr'
+  END
+$fn$;

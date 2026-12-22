@@ -4,6 +4,7 @@ import assert from "node:assert/strict"
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import type { ReturnTrackingItem, ReturnTrackingPreview, ReturnTrackingSummary } from "../types"
 import { ReturnTracking } from "./ReturnTracking"
+import { profileOfAccount } from "./tracking/tracking-logic"
 import { WorkspaceContext, type WorkspaceValue } from "../workspace"
 
 const realFetch = globalThis.fetch
@@ -16,6 +17,7 @@ let role = "Admin"
 let total: number | null = null
 let scopes: { active: boolean | null; model?: string }[] = []
 let refusal = ""
+let accounts: { id: number; name: string }[] = []
 let hold: Promise<void> | null = null
 let otherMonthLines = 0
 let uploaded = true
@@ -82,6 +84,7 @@ beforeEach(() => {
   total = null
   scopes = [{ active: null }]
   refusal = ""
+  accounts = [{ id: 1, name: "SYN-Myntra VB" }]
   hold = null
   otherMonthLines = 0
   uploaded = true
@@ -89,7 +92,14 @@ beforeEach(() => {
     const url = new URL(String(input), "http://localhost")
     const method = init?.method || "GET"
     calls.push({ path: url.pathname, method, query: url.searchParams, body: init?.body })
-    if (url.pathname === "/api/accounts") return json({ accounts: [{ id: 1, name: "SYN-Myntra VB" }] })
+    if (url.pathname === "/api/accounts") return json({ accounts })
+    if (url.pathname.endsWith("/delivered-snapshot")) {
+      const counts = { events: 4, orders: 3, lines: 5, units: 6, portalDelivered: 4, scanned: 2, matched: 1, portalOnly: 2, scannedOnly: 1, virtual: 1, scanMissing: 2, portalOnlyTracked: 0, review: 0 }
+      return json({ asOf: "2026-12-22T06:00:00Z", rows: [{ ...counts, marketplaceId: 2, month: "2026-11", returnType: "Customer Return", model: "NON_FBF" }], byType: [], byAccount: [], total: counts })
+    }
+    if (url.pathname.endsWith("/imports") && method === "GET") return json({ jobs: [] })
+    if (url.pathname.endsWith("/imports")) return json({ job: importJob("ready") })
+    if (url.pathname.endsWith("/commit") && url.pathname.includes("/imports/")) return json({ job: importJob("completed") })
     if (url.pathname.endsWith("/order-counts")) return json({ groupBy: url.searchParams.get("groupBy"), rows: [] })
     if (url.pathname.endsWith("/uploads")) return json({ months: ["2026-12", "2026-11"], uploads: uploaded ? [{
       id: 1, marketplaceId: 1, marketplaceName: "SYN-Myntra VB", filename: "SYN-november.csv", month: "2026-11", monthChosen: true, reportFrom: "2026-11-01", reportTo: "2026-11-30",
@@ -124,6 +134,15 @@ beforeEach(() => {
 })
 afterEach(() => cleanup())
 after(() => { globalThis.fetch = realFetch })
+
+const importJob = (status: "ready" | "completed") => ({
+  id: 9, marketplaceId: 2, profile: "flipkart", filename: "SYN-returns.xlsx", reportMonth: "2026-11", status, rowsDone: 3, error: "", createdAt: "2026-12-22T06:00:00Z",
+  preview: { sheet: "Returns", sellerId: "", sellerName: "", sellerConfirmed: false, reportFrom: "2026-11-01", reportTo: "2026-11-30",
+    counts: { total: 3, accepted: 3, review: 0, quarantine: 0, outside_range: 0, duplicate: 0 }, monthCounts: {},
+    stats: { units: 3, delivered: 1, virtual: 0, noSignal: 2, verification: 0, skippedZero: 0, cancelled: 0, lost: 0, completionUnverified: 2, types: { "Customer Return": 3 }, fulfilment: { FBF: 1, NON_FBF: 2 } },
+    errors: [], samples: [{ line: 2, rawSku: "SKU:SYN-A", sku: "SYN-A", returnType: "Customer Return", fulfilment: "FBF", delivered: false }] },
+  result: status === "completed" ? { idempotent: false, counts: { inserted: 3, updated: 0 } } : null,
+})
 
 function open() {
   const workspace = { user: { id: 1, name: "SYN", role }, claimsBadge: "", headerDate: "", openPage: () => {}, setClaimsBadge: () => {} } as unknown as WorkspaceValue
@@ -510,5 +529,54 @@ describe("Return tracking", () => {
     assert.ok(dialog.getByText("SYN-question for the owner"))
     fireEvent.click(dialog.getByRole("button", { name: /Download claim file for SYN-Myntra VB/ }))
     await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/returns/tracking/export" && call.query.get("format") === "spf" && call.query.get("marketplaceId") === "1")))
+  })
+
+  it("shows delivered returns as counts and lists rows only when asked", async () => {
+    accounts = [{ id: 1, name: "SYN-Myntra VB" }, { id: 2, name: "Flipkart SYN" }]
+    await mount()
+    fireEvent.click(within(screen.getByRole("group", { name: "Record view" })).getByRole("button", { name: /^Delivered/ }))
+    await waitFor(() => assert.ok(screen.getByText("Scan missing (claimed scope)")))
+    assert.ok(!screen.queryByText("SYN-123456789012"), "no return rows in the summary")
+    const lists = calls.filter((call) => call.path === "/api/returns/tracking" && call.query.get("status") === "delivered")
+    assert.ok(lists.every((call) => call.query.get("limit") === "1"), "no page of rows is asked for")
+    fireEvent.click(screen.getByRole("button", { name: "Flipkart SYN" }))
+    assert.ok(!screen.queryByText("Scan missing (claimed scope)"), "counts of the earlier filter are not shown as this one's")
+    await waitFor(() => assert.ok(screen.getByText("Scan missing (claimed scope)")))
+    assert.deepEqual(["Seller AJIO", "My Flipkart", "Meesho"].map(profileOfAccount), ["ajio", "flipkart", null])
+    fireEvent.click(screen.getByRole("button", { name: "Show the delivered returns" }))
+    assert.equal(document.activeElement, screen.getByRole("region", { name: "Return list" }), "focus is not lost with the button")
+    await waitFor(() => assert.ok(screen.getByText("SYN-123456789012")))
+  })
+
+  it("labels a Flipkart return by its order item and takes only an Incident ID", async () => {
+    accounts = [{ id: 2, name: "Flipkart SYN" }]
+    rows = [row({ profile: "flipkart", marketplaceId: 2, marketplaceName: "Flipkart SYN", orderId: "", orderLineId: "100000000000000001", model: "NON_FBF", spfStatus: "claim_draft", claimState: "draft", claimId: 5, openDay: 60, closeDay: 120 })]
+    open()
+    await waitFor(() => assert.ok(screen.getByText("Item 100000000000000001")))
+    assert.ok(!screen.queryByRole("button", { name: "Prepare SPF claim" }))
+    fireEvent.click(screen.getByRole("button", { name: "Record ticket" }))
+    const save = screen.getByRole("button", { name: "Save Incident ID" }) as HTMLButtonElement
+    const ticket = within(screen.getByRole("dialog", { name: "Record Incident ID" })).getByRole("textbox")
+    fireEvent.change(ticket, { target: { value: "SPF123456" } })
+    assert.deepEqual([save.disabled, save.title], [true, "Enter the Flipkart Incident ID: IN followed by 20 digits."])
+    fireEvent.change(ticket, { target: { value: "IN12345678901234567890" } })
+    assert.equal(save.disabled, false)
+  })
+
+  it("previews a Flipkart workbook and saves it only on Import", async () => {
+    accounts = [{ id: 2, name: "Flipkart SYN" }]
+    rows = []
+    open()
+    fireEvent.click(await screen.findByRole("button", { name: /Upload Returns Report/ }))
+    const dialog = within(screen.getByRole("dialog", { name: "Upload returns report" }))
+    fireEvent.change(dialog.getByRole("combobox", { name: /Account/ }), { target: { value: "2" } })
+    fireEvent.change(dialog.getByRole("combobox", { name: "Month this report is for" }), { target: { value: "2026-11" } })
+    const file = new File(["SYN"], "SYN-returns.xlsx")
+    fireEvent.change(dialog.getByLabelText("Flipkart returns report (.xlsx)"), { target: { files: [file] } })
+    fireEvent.click(dialog.getByRole("button", { name: "Preview" }))
+    await waitFor(() => assert.ok(dialog.getByText("SKU:SYN-A")))
+    assert.ok(!calls.some((call) => call.path === "/api/returns/tracking/imports/9/commit"), "a preview saves nothing")
+    fireEvent.click(dialog.getByRole("button", { name: /^Import into/ }))
+    await waitFor(() => assert.ok(dialog.getByText("Import complete for Flipkart SYN")))
   })
 })

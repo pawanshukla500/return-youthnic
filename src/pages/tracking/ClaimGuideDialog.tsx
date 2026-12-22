@@ -42,7 +42,7 @@ export function ClaimGuideDialog({ startWith, onClose, onDownload, downloading }
             <section><h4>Coverage now ({entry.marketplaceName})</h4>
               <p>{guide.coverageRule}</p>
               <ul>
-                <li>{entry.coverage.claimed.length ? `Claimed: ${entry.coverage.claimed.map((scope) => `${scope.model} warehouse ${scope.warehouseId || "(blank)"} (${scope.open} open)`).join(", ")}` : "No warehouse is on Claim."}</li>
+                <li>{entry.coverage.claimed.length ? `Claimed: ${entry.coverage.claimed.map((scope) => `${scope.model}${scope.warehouseId ? ` warehouse ${scope.warehouseId}` : ""} (${scope.open} open)`).join(", ")}` : "Nothing is on Claim."}</li>
                 <li>Tracked only: {entry.coverage.trackedOnly} {entry.coverage.trackedOnly === 1 ? "warehouse" : "warehouses"}</li>
                 <li>Not decided: {entry.coverage.undecided} {entry.coverage.undecided === 1 ? "warehouse" : "warehouses"}</li>
               </ul></section>

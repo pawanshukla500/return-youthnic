@@ -2213,7 +2213,7 @@ export async function resolveManualClaim(
     const spf = await client.query(`SELECT c.marketplace_id, c.spf_order_id FROM claims c WHERE c.id = $1 AND c.spf_order_id <> '' AND ${claimScope}`, claimParams)
     if (spf.rows[0]) await lockOrder(client, Number(spf.rows[0].marketplace_id), String(spf.rows[0].spf_order_id))
     const claimRes = await client.query(
-      `SELECT c.id, c.marketplace_id, c.status, c.receipt_scan_id, c.claim_reason, c.spf_state, c.spf_order_id, c.spf_ticket_number,
+      `SELECT c.id, c.marketplace_id, c.status, c.receipt_scan_id, c.claim_reason, c.spf_state, c.spf_order_id, c.spf_ticket_number, c.claim_subject_type,
               c.marketplace_issue_code, c.marketplace_issue_label, COALESCE(m.name, '') AS marketplace
        FROM claims c
        LEFT JOIN marketplaces m ON m.id = c.marketplace_id
@@ -2223,6 +2223,10 @@ export async function resolveManualClaim(
     )
     if (!claimRes.rows[0]) throw new ServiceError(404, "Claim not found.")
     const claim = claimRes.rows[0]
+    // AJIO and Flipkart not-received claims have their own ticket rules and no desktop follow-up.
+    if (["return_order", "order_item"].includes(String(claim.claim_subject_type || ""))) {
+      throw new ServiceError(409, "This claim was made on Return tracking. Record its ticket there.")
+    }
     const typedTicketError = flipkartTicketError(String(claim.marketplace || ""), ticket)
     if (typedTicketError) throw new ServiceError(400, typedTicketError)
     const marketplaceId = Number(claim.marketplace_id)

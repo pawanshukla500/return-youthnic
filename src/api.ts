@@ -49,7 +49,10 @@ export async function downloadFile(path: string, filename: string) {
   const url = URL.createObjectURL(blob)
   const link = document.createElement("a")
   link.href = url
-  link.download = filename
+  // A workbook answered where a CSV was expected (an AJIO or Flipkart claim file) keeps the server's name.
+  const sent = blob.type.includes("spreadsheet") && filename.endsWith(".csv")
+    ? /filename=([^;]+)/.exec(response.headers.get("content-disposition") || "")?.[1] : undefined
+  link.download = sent || filename
   link.click()
   URL.revokeObjectURL(url)
 }

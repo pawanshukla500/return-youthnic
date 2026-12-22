@@ -215,5 +215,6 @@ test("claim guides: Myntra VB and EJ share the Myntra rules, an account without 
   assert.deepEqual(ej.categories, vb.categories)
   assert.ok(vb.claimFile.columns.includes("Order ID") && vb.claimFile.columns.includes("Claim Description"))
   assert.ok(vb.unconfirmed.length > 0, "what is not known is said, not guessed")
-  assert.equal(claimGuideFor("Ajio"), null)
+  assert.equal(claimGuideFor("Meesho"), null)
+  assert.equal(claimGuideFor("Ajio")!.window.closesDay, 90)
 })
