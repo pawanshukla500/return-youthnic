@@ -52,4 +52,7 @@ test("the script owns certs/ as the container user and rolls back a build that d
   assert.match(script, /chown -R 1000:1000 certs/)
   assert.match(script, /chmod 600 certs\/\*\.json/)
   assert.match(script, /docker tag return-app:previous return-app:latest/)
+  // The saved image is the one the healthy container runs, not whatever the "latest" name points to after a build.
+  assert.match(script, /docker inspect --format '\{\{\.Image\}\}' Return-App/)
+  assert.doesNotMatch(script, /docker tag return-app:latest return-app:previous/)
 })

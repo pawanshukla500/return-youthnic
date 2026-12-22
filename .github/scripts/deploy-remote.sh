@@ -102,8 +102,10 @@ ln -sfn "$APP_DIR" "$HPANEL_LINK"
 
 # Keep the image that is serving traffic now, so a build that does not start can be rolled back in step 6.
 # Only a healthy container is kept: a retry of this script must never save a broken build over it.
+# Tagged by the image ID the answering container runs, never by the "latest" name: a build may have moved that name already.
 if curl -fsS http://127.0.0.1:3001/api/health >/dev/null 2>&1; then
-  docker tag return-app:latest return-app:previous 2>/dev/null || true
+  running_image="$(docker inspect --format '{{.Image}}' Return-App 2>/dev/null || true)"
+  [ -z "$running_image" ] || docker tag "$running_image" return-app:previous 2>/dev/null || true
 fi
 
 echo ">>> [4/7] Deploying Docker container via Docker Compose under project 'return-app'..."
