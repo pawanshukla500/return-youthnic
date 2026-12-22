@@ -206,6 +206,8 @@ function uploadApp(dir: string, maxBytes?: number): express.Express {
       head: file.head.toString("latin1"),
       hasBuffer: file.buffer !== undefined,
       fieldKey: req.body.fieldKey,
+      mimetype: file.mimetype,
+      originalname: file.originalname,
     })
     removeEvidenceTempFile(file)
   })
@@ -281,6 +283,60 @@ function sendMultipart(
     pump()
   })
 }
+
+// One small file in one multipart request, as a phone or the console would send it.
+function sendSmallFile(port: number, bytes: Buffer, filename: string, contentType: string): Promise<{ status: number; json: Record<string, unknown> }> {
+  const body = Buffer.concat([
+    Buffer.from(
+      `--${BOUNDARY}\r\nContent-Disposition: form-data; name="fieldKey"\r\n\r\nSYN-damage_photo\r\n` +
+        `--${BOUNDARY}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${contentType}\r\n\r\n`,
+    ),
+    bytes,
+    Buffer.from(`\r\n--${BOUNDARY}--\r\n`),
+  ])
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: "127.0.0.1", port, method: "POST", path: "/upload", headers: { "Content-Type": `multipart/form-data; boundary=${BOUNDARY}`, "Content-Length": String(body.length) } },
+      (res) => {
+        const parts: Buffer[] = []
+        res.on("data", (part: Buffer) => parts.push(part))
+        res.on("end", () => resolve({ status: res.statusCode ?? 0, json: JSON.parse(Buffer.concat(parts).toString()) }))
+      },
+    )
+    req.on("error", reject)
+    req.end(body)
+  })
+}
+
+test("stored name and content type follow the file's bytes, not what the client claimed", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "syn-format-"))
+  const { port, close } = await startServer(uploadApp(dir))
+  try {
+    const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(32, 1)])
+    const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 1)])
+    const mp4 = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypisom"), Buffer.alloc(32, 1)])
+    const heic = Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypheic"), Buffer.alloc(32, 1)])
+    const cases: Array<[string, Buffer, string, string, string, string]> = [
+      ["a JPEG sent with no extension and a generic type", jpeg, "SYN-evidence", "application/octet-stream", "image/jpeg", "SYN-evidence.jpg"],
+      ["a PNG named .jpg", png, "SYN-photo.jpg", "image/jpeg", "image/png", "SYN-photo.png"],
+      ["an MP4 named .MOV with the wrong type", mp4, "SYN-clip.MOV", "image/jpeg", "video/mp4", "SYN-clip.mp4"],
+      ["a file already right is left alone", jpeg, "SYN-ok.JPG", "image/jpeg", "image/jpeg", "SYN-ok.JPG"],
+      ["a HEIC photo keeps the client's own name and type", heic, "SYN-iphone.heic", "image/heic", "image/heic", "SYN-iphone.heic"],
+      ["a HEIF mif2 photo keeps the client's own name and type", Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypmif2"), Buffer.alloc(32, 1)]), "SYN-heif.heif", "image/heif", "image/heif", "SYN-heif.heif"],
+      ["a HEVC-sequence hevm image keeps the client's own name and type", Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftyphevm"), Buffer.alloc(32, 1)]), "SYN-seq.heic", "image/heic", "image/heic", "SYN-seq.heic"],
+      ["unknown bytes keep the client's own name and type", Buffer.from("SYN-TEXT"), "SYN-note.txt", "text/plain", "text/plain", "SYN-note.txt"],
+    ]
+    for (const [label, bytes, name, claimed, mime, stored] of cases) {
+      const response = await sendSmallFile(port, bytes, name, claimed)
+      assert.equal(response.status, 200, label)
+      assert.equal(response.json.mimetype, mime, label)
+      assert.equal(response.json.originalname, stored, label)
+    }
+  } finally {
+    await close()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
 
 // Memory still held after garbage collection, so garbage awaiting collection does not count. V8 frees
 // Buffer memory after a collection in the background, hence the pause and the second collection.

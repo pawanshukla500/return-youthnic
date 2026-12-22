@@ -72,7 +72,8 @@ Common error messages:
 
 - `self-signed certificate in certificate chain` or `unable to get local issuer certificate`: the authority that signed the certificate is not trusted. Set `DATABASE_SSL_CA_FILE`. On a machine with antivirus or corporate web filtering that inspects TLS traffic, the inspecting authority's certificate is the one to export, and the IT team can supply it.
 - `The server does not support SSL connections`: the database does not offer TLS. Turn on TLS on the database. Adding `sslmode=disable` to that one URL removes the protection of the connection, so use it only on a trusted private network.
-- `The CA certificate file (DATABASE_SSL_CA_FILE or sslrootcert) cannot be read`: the path is wrong or the file is not there.
+- `The CA certificate file (DATABASE_SSL_CA_FILE or sslrootcert) cannot be read: ENOENT …`: the path is wrong or the file is not there. `… EACCES …`: the app user cannot read it. In the production container that user is `node` (uid 1000), so the server's `certs/` folder must be owned by uid 1000 ([docs/PRODUCTION-DEPLOYMENT.md](PRODUCTION-DEPLOYMENT.md#7-server-certificates-certs-and-deploy-safety)). The message names the code, the path and the uid, never the URL.
+- `The database CA certificate expires in N day(s)` (a warning in the server log at start-up, from 60 days before expiry): replace the CA file and the `DATABASE_SSL_CA` GitHub secret before then. The Shopify and VMS CA files in `certs/` expire in 2027-08; the database CA in 2036.
 - `sslmode=no-verify is not allowed`: remove that value from the URL.
 
 ## Defaults in code
