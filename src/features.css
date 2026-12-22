@@ -729,3 +729,13 @@ button.iron-stat:hover { border-color: #94a3b8; }
 .claim-item-summary { display: grid; gap: 6px; padding: 12px 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; font-size: 13px; }
 .badge-highlight { font-weight: 700; color: #d97706; }
 .policy-reminder { font-size: 12px; color: #64748b; margin: 0; }
+
+/* Register: shows that a filter, sort or page change is being applied, and which filters are on. */
+.register-progress { height: 3px; margin: 0 0 8px; border-radius: 2px; overflow: hidden; background: transparent; position: relative; }
+.register-progress.active { background: var(--line); }
+.register-progress.active::after { content: ""; position: absolute; inset: 0 auto 0 0; width: 35%; background: #0f6b57; animation: register-progress-slide 1s ease-in-out infinite; }
+@keyframes register-progress-slide { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+@media (prefers-reduced-motion: reduce) { .register-progress.active::after { animation: none; width: 100%; } }
+.register-applied { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin: 0 0 12px; font-size: 13px; }
+.register-chip { padding: 2px 10px; border-radius: 999px; background: #e7f3ef; color: #0f4f40; border: 1px solid #c4e2d8; }
+.register-chip.muted { background: transparent; color: #5b6865; border-color: var(--line); }

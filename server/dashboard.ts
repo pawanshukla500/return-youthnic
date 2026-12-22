@@ -167,29 +167,27 @@ export async function loadDailyBars(db: pg.Pool, scope: AccountScope) {
   const condition = accountCondition(scope, "er.marketplace_id", params)
   const result = await db.query(
     `
+    WITH scans AS (
+      -- One pass over the last 7 IST days only. The range on scanned_at can use its index; the old query scanned every
+      -- scan four times per day because the day was computed from the column.
+      SELECT ${SCAN_DAY_IST} AS day,
+             rs.outcome,
+             (er.return_type = 'RTO' OR er.return_type ILIKE '%rto%' OR er.return_type ILIKE '%courier%' OR er.return_type ILIKE '%undelivered%') AS is_rto
+        FROM receipt_scans rs
+        JOIN expected_returns er ON er.id = rs.expected_return_id
+       WHERE rs.scanned_at >= ((${TODAY_IST} - 6)::timestamp AT TIME ZONE 'Asia/Kolkata') AND ${condition}
+    )
     SELECT
       to_char(d.dt, 'Dy') AS weekday,
       to_char(d.dt, 'FMDD') AS d,
       d.dt::date::text AS date_str,
-      (SELECT COUNT(*)::int
-         FROM receipt_scans rs
-         JOIN expected_returns er ON er.id = rs.expected_return_id
-        WHERE ${SCAN_DAY_IST} = d.dt::date AND ${condition}) AS received,
-      (SELECT COUNT(*)::int
-         FROM receipt_scans rs
-         JOIN expected_returns er ON er.id = rs.expected_return_id
-        WHERE rs.outcome = 'issue' AND ${SCAN_DAY_IST} = d.dt::date AND ${condition}) AS issues,
-      (SELECT COUNT(*)::int
-         FROM receipt_scans rs
-         JOIN expected_returns er ON er.id = rs.expected_return_id
-        WHERE (er.return_type = 'RTO' OR er.return_type ILIKE '%rto%' OR er.return_type ILIKE '%courier%' OR er.return_type ILIKE '%undelivered%')
-          AND ${SCAN_DAY_IST} = d.dt::date AND ${condition}) AS rto,
-      (SELECT COUNT(*)::int
-         FROM receipt_scans rs
-         JOIN expected_returns er ON er.id = rs.expected_return_id
-        WHERE NOT (er.return_type = 'RTO' OR er.return_type ILIKE '%rto%' OR er.return_type ILIKE '%courier%' OR er.return_type ILIKE '%undelivered%')
-          AND ${SCAN_DAY_IST} = d.dt::date AND ${condition}) AS customer
+      COUNT(s.day)::int AS received,
+      (COUNT(*) FILTER (WHERE s.outcome = 'issue'))::int AS issues,
+      (COUNT(*) FILTER (WHERE s.is_rto))::int AS rto,
+      (COUNT(*) FILTER (WHERE NOT s.is_rto))::int AS customer
     FROM generate_series((${TODAY_IST} - 6)::timestamp, ${TODAY_IST}::timestamp, interval '1 day') AS d(dt)
+    LEFT JOIN scans s ON s.day = d.dt::date
+    GROUP BY d.dt
     ORDER BY d.dt
     `,
     params,
