@@ -70,6 +70,17 @@ chmod 600 .env
 # Counts of model key names only, never values: this should report 0.
 echo ">>> Model API key names left on the server: $(grep -cE '^(DEEPSEEK|ZAI|META)_API_KEY=' .env || true)"
 
+# Certificates are public or read-only for the app, but the container runs as an unprivileged user: make them readable.
+chmod a+r certs/* 2>/dev/null || true
+echo ">>> certs folder on the server (owner, mode, size and name only):"
+ls -ln certs || true
+# A missing or unreadable database CA file crash-loops the new container. Stop here, while the running one is still up.
+ca_file="$(grep -m1 '^DATABASE_SSL_CA_FILE=' .env | cut -d= -f2- || true)"
+if [ -n "$ca_file" ] && [ ! -r "$ca_file" ]; then
+  echo "❌ DATABASE_SSL_CA_FILE points to $ca_file, which is missing or unreadable on the server. Not replacing the running container."
+  exit 1
+fi
+
 ln -sf docker-compose.production.yml docker-compose.yml
 
 echo ">>> [3/7] Registering Hostinger hPanel Docker Manager symlink ($HPANEL_LINK)..."
