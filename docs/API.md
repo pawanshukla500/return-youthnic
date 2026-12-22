@@ -172,8 +172,10 @@ Any other path under `/api` returns Express's default 404 response. Paths outsid
 `GET /api/health` returns HTTP 200 when the database is connected:
 
 ```json
-{ "ok": true, "database": "connected", "name": "<database name>" }
+{ "ok": true, "database": "connected", "name": "<database name>", "evidenceStorage": true }
 ```
+
+`evidenceStorage` is `false` when the server has no usable Firebase service account: every evidence upload from the phone then answers 503 and stays queued on the phone. It is a yes or no only and never shows the credential.
 
 It returns HTTP 503 with `{ "ok": false, "database": "disconnected", "message": "<reason>" }` otherwise. The name of the database is shown to anyone who calls this route.
 

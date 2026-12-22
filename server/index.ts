@@ -222,7 +222,7 @@ app.get("/api/health", async (_req, res, next) => {
       return res.status(503).json({ ok: false, database: "disconnected", message: dbMessage })
     }
     const result = await getPool().query("SELECT current_database() AS name")
-    res.json({ ok: true, database: "connected", name: result.rows[0].name })
+    res.json({ ok: true, database: "connected", name: result.rows[0].name, evidenceStorage: isFirebaseConfigured().configured })
   } catch (error) {
     next(error)
   }
@@ -966,7 +966,7 @@ app.get("/api/admin/system", requireUser, requireAdmin, async (_req, res, next) 
         },
         {
           title: "OMSGuru Daily Inventory Updates",
-          detail: `Daily at ${(await getOmsguruConfig(getPool())).dailyTime} IST · Warehouse: ${(await getOmsguruConfig(getPool())).dropshipWarehouseId} · Firebase: ${isFirebaseConfigured() ? "Connected" : "Offline"}`,
+          detail: `Daily at ${(await getOmsguruConfig(getPool())).dailyTime} IST · Warehouse: ${(await getOmsguruConfig(getPool())).dropshipWarehouseId} · Firebase: ${isFirebaseConfigured().configured ? "Connected" : "Offline"}`,
           status: (await getOmsguruConfig(getPool())).dailyEnabled ? "Active" : "Disabled",
           tone: (await getOmsguruConfig(getPool())).dailyEnabled ? "success" : "neutral",
         },
