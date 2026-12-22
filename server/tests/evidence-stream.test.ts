@@ -322,6 +322,8 @@ test("stored name and content type follow the file's bytes, not what the client 
       ["an MP4 named .MOV with the wrong type", mp4, "SYN-clip.MOV", "image/jpeg", "video/mp4", "SYN-clip.mp4"],
       ["a file already right is left alone", jpeg, "SYN-ok.JPG", "image/jpeg", "image/jpeg", "SYN-ok.JPG"],
       ["a HEIC photo keeps the client's own name and type", heic, "SYN-iphone.heic", "image/heic", "image/heic", "SYN-iphone.heic"],
+      ["a HEIF mif2 photo keeps the client's own name and type", Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftypmif2"), Buffer.alloc(32, 1)]), "SYN-heif.heif", "image/heif", "image/heif", "SYN-heif.heif"],
+      ["a HEVC-sequence hevm image keeps the client's own name and type", Buffer.concat([Buffer.from([0, 0, 0, 0x18]), Buffer.from("ftyphevm"), Buffer.alloc(32, 1)]), "SYN-seq.heic", "image/heic", "image/heic", "SYN-seq.heic"],
       ["unknown bytes keep the client's own name and type", Buffer.from("SYN-TEXT"), "SYN-note.txt", "text/plain", "text/plain", "SYN-note.txt"],
     ]
     for (const [label, bytes, name, claimed, mime, stored] of cases) {

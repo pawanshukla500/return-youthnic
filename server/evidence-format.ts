@@ -19,7 +19,7 @@ export function detectEvidenceFormat(head: Uint8Array): EvidenceFormat | null {
     const brand = ascii(head, 8, 12)
     if (brand === "qt  ") return { mime: "video/quicktime", extension: ".mov" }
     // HEIC and AVIF photos share the ftyp box; they are not MP4, so the client's own name and type stand.
-    if (/^(heic|heix|hevc|hevx|heim|heis|mif1|msf1|avif|avis)$/.test(brand)) return null
+    if (/^(heic|heix|hevc|hevx|hevm|hevs|heim|heis|mif1|mif2|mif3|msf1|avif|avis|avci|avcs)$/.test(brand)) return null
     return { mime: "video/mp4", extension: ".mp4" }
   }
   return null
