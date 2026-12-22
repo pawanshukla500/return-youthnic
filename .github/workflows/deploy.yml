@@ -40,6 +40,10 @@ jobs:
       - name: Run Node Test Suite
         run: npm test
 
+      # Not in the npm test list: package.json edits also trigger a desktop release (AGENTS.md rule 20).
+      - name: Deploy script guards (certs and rollback)
+        run: node --import tsx --test server/tests/deploy-cert-guard.test.ts
+
       - name: Verify Docker Container Build
         run: docker build -t return-scan-app:test .
 
