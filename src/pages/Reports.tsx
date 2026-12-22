@@ -514,6 +514,7 @@ export function Reports() {
             setError("")
             setLoading(false)
             setRange(null)
+            setAnchor(null)
           }
         })
         .catch((err: Error) => {
@@ -702,13 +703,14 @@ export function Reports() {
     window.setTimeout(() => setCopied(""), 3000)
   }
   const onGridKey = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Keys typed inside a control (the rejection reason, a status dropdown) belong to that control, copy included.
+    if ((event.target as HTMLElement).closest("select, input, button")) return
     if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "c" && range) {
       event.preventDefault()
       void copyRange()
       return
     }
     if (!["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return
-    if ((event.target as HTMLElement).closest("select, input, button")) return
     event.preventDefault()
     const from = event.shiftKey ? { row: range?.r2 ?? anchor?.row ?? 0, col: range?.c2 ?? anchor?.col ?? 0 } : (anchor ?? { row: 0, col: 0 })
     const next = moveCell(from, event.key, enriched.length, columnCount)

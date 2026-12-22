@@ -4558,21 +4558,20 @@ button.catalog-image-wrap { width: 100%; padding: 0; border: 0; display: block; 
 .register-table-grid tbody tr:nth-child(even) td { background: #fbfcfc; }
 .register-table-grid tbody tr:nth-child(even) td.sticky-col { background: #fbfcfc; }
 .register-table-grid tbody tr:hover td { background: #f1f7f4; }
-.register-table-grid td.cell-selected, .register-table-grid tbody tr td.cell-selected.sticky-col { background: #d9efe5; box-shadow: inset 0 0 0 1px #1f7a5a; }
+.register-table-grid tbody tr td.cell-selected, .register-table-grid tbody tr td.cell-selected.sticky-col { background: #d9efe5; box-shadow: inset 0 0 0 1px #1f7a5a; }
 .register-table-grid td.cell-fixed { overflow: hidden; text-overflow: ellipsis; }
 .register-table-grid.dense td, .register-table-grid.dense th { padding-top: 3px; padding-bottom: 3px; font-size: 12px; }
 /* A 24px wide hit area centred on the column border, and no browser touch scrolling while it is dragged. */
 .col-resizer { position: absolute; top: 0; right: -12px; width: 24px; height: 100%; cursor: col-resize; touch-action: none; z-index: 1; }
 .col-resizer::after { content: ""; position: absolute; top: 0; bottom: 0; left: 11px; width: 2px; }
 .col-resizer:hover::after { background: #1f7a5a99; }
-.register-table-grid th { position: sticky; }
 .grid-ticket { display: grid; gap: 4px; min-width: 150px; }
 .grid-ticket select { font-size: 12px; height: 26px; }
 .grid-ticket-reason { display: flex; gap: 4px; }
 .grid-ticket-reason input { flex: 1; min-width: 120px; height: 26px; font-size: 12px; }
-.search-box .search-clear { border: 0; background: transparent; color: #8c9693; font-size: 16px; line-height: 1; cursor: pointer; padding: 0 2px; }
+.search-box .search-clear { border: 0; background: transparent; color: #8c9693; font-size: 16px; line-height: 1; cursor: pointer; min-width: 24px; min-height: 24px; display: inline-flex; align-items: center; justify-content: center; }
 .register-presets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .chip-button { border: 1px solid var(--line); border-radius: 999px; background: #fff; padding: 3px 10px; font-size: 12px; cursor: pointer; }
-.chip-button.active { color: #fff; background: #1f7a5a; border-color: #1f7a5a; }
+.chip-button.active { color: #fff; background: var(--green); border-color: var(--green); }
 .pagination .page-size { display: inline-flex; align-items: center; gap: 4px; margin-right: 8px; }
 .pagination .page-jump { width: 56px; height: 28px; text-align: center; border: 1px solid var(--line); border-radius: 6px; }

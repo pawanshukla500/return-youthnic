@@ -246,6 +246,9 @@ describe("register grid helpers", () => {
     assert.deepEqual(moveCell({ row: 2, col: 1 }, "ArrowRight", 5, 4), { row: 2, col: 2 })
     assert.deepEqual(moveCell({ row: 2, col: 1 }, "End", 5, 4), { row: 2, col: 3 })
     assert.deepEqual(moveCell({ row: 2, col: 1 }, "x", 5, 4), { row: 2, col: 1 })
+    // A cell left over from a longer page is pulled back inside the shorter one.
+    assert.deepEqual(moveCell({ row: 40, col: 30 }, "ArrowUp", 3, 4), { row: 1, col: 3 })
+    assert.deepEqual(moveCell({ row: 40, col: 1 }, "End", 3, 4), { row: 2, col: 3 })
     assert.deepEqual(moveCell({ row: 0, col: 0 }, "ArrowDown", 0, 0), { row: 0, col: 0 })
   })
 })
