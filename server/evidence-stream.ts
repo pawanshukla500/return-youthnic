@@ -14,6 +14,7 @@ import path from "node:path"
 import { Transform, pipeline } from "node:stream"
 import type { Request, RequestHandler, Response } from "express"
 import multer from "multer"
+import { detectEvidenceFormat, nameWithExtension } from "./evidence-format.js"
 import { openFirebaseStorageDownload } from "./firebase-storage.js"
 import { ServiceError } from "./register-service.js"
 
@@ -55,8 +56,20 @@ function hashingDiskStorage(dir: string): multer.StorageEngine {
           fs.rm(filePath, RM_TEMP, () => cb(error))
           return
         }
-        const info = { path: filePath, size, contentHash: hash.digest("hex"), head: Buffer.concat(head) }
-        cb(null, info as Partial<Express.Multer.File>)
+        const headBytes = Buffer.concat(head)
+        const info: Partial<Express.Multer.File> & { contentHash: string; head: Buffer } = {
+          path: filePath,
+          size,
+          contentHash: hash.digest("hex"),
+          head: headBytes,
+        }
+        // The stored name and content type follow the bytes, not what the client claimed.
+        const format = detectEvidenceFormat(headBytes)
+        if (format) {
+          info.mimetype = format.mime
+          info.originalname = nameWithExtension(file.originalname || "", format.extension)
+        }
+        cb(null, info)
       })
     },
     _removeFile(_req, file, cb) {

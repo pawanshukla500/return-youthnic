@@ -103,3 +103,17 @@ Before taking the production domain live:
 - [ ] Admin user created via `npm run user:create`.
 - [ ] Resend test report triggered from Admin > System tab to verify delivery.
 - [ ] Warehouse barcode scanner tested on physical devices for input auto-focus and instant submission.
+
+---
+
+## 7. Server certificates (`certs/`) and deploy safety
+
+Production runs one container (`Return-App`) from `/opt/return-app/Return-App` on the VPS. A deploy to `main` rebuilds and replaces it, so a build that cannot start takes the site down. This happened on 2026-12-22 for 1h20 (the container could not read `certs/db-ca.pem`).
+
+1. **Who owns `certs/`.** The image runs as the unprivileged `node` user (uid 1000) and sees `certs/` through a read-only bind mount (`./certs:/app/certs:ro`). Every deploy runs `chown -R 1000:1000 certs`, sets the folder to 755, `*.pem` to 644 and `*.json` (the Firebase service-account key) to 600. The key is never made world-readable.
+2. **What the deploy writes there.** `deploy.yml` writes `db-ca.pem` (from `DATABASE_SSL_CA`), `shopify-ca.pem`, `payment-ca.pem` and `firebase-service-account.json` (from `FIREBASE_SERVICE_ACCOUNT_JSON`), then copies them one at a time; a failed copy shows as a `::warning::` in the run. The workflow also warns when the Firebase secret is empty or is not a service account (`client_email` and `private_key`).
+3. **Before the container is replaced.** `deploy-remote.sh` prints the folder listing (owner, mode, size, name; never contents) and stops with an error when the database CA file is unreadable. The check follows the order in `server/db.ts`: an inline `DATABASE_SSL_CA`, then `DATABASE_SSL_CA_FILE`, then `sslrootcert` in `DATABASE_URL`.
+4. **If the new build does not become healthy.** The script runs a throwaway container as the image's user and lists which files in `/app/certs` it can read, shows the container log, puts back the last image that passed its health check (`return-app:previous`, saved by image ID from the healthy container) and leaves the run red. The rollback has never run in production.
+5. **After every deploy.** Open `https://return.youthnic.shop/api/health`. It must show `"ok": true` and `"evidenceStorage": true`. `evidenceStorage: false` means the Firebase key is missing or invalid: phone photos and videos then answer 503 and stay queued on the phones.
+6. **Rotating a certificate.** Replace the GitHub secret (`DATABASE_SSL_CA`, `SHOPIFY_SSL_CA`, `PAYMENT_SSL_CA` or `FIREBASE_SERVICE_ACCOUNT_JSON`) and re-run the deploy; never edit files on the server by hand, the next deploy overwrites them. The server logs a warning at start-up from 60 days before the database CA expires.
+7. **Never.** `chmod a+r certs/*`; `|| true` on the cert copy; skipping the guard; a rebuild that bypasses the health check. The guard test is `server/tests/deploy-cert-guard.test.ts`; it runs from `ci.yml` and `deploy.yml`, not from `npm test`, because editing `package.json` also triggers a desktop release.

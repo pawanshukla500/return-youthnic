@@ -1,9 +1,10 @@
+import { spawnSync } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { connectionSettingsFor } from "../db.js"
+import { caExpiryWarning, connectionSettingsFor } from "../db.js"
 
 // Synthetic values only (SYN-*). No real host, user, password, or certificate.
 const REMOTE = "postgresql://SYN-USER:SYN-PASS@db.syn.test:5432/SYN-DB"
@@ -56,6 +57,36 @@ test("a CA file from DATABASE_SSL_CA_FILE or sslrootcert is read, and the check 
 test("a CA file that cannot be read is an error", () => {
   const missing = path.join(os.tmpdir(), "syn-missing-dir", "syn-ca.pem")
   assert.throws(() => connectionSettingsFor(REMOTE, { DATABASE_SSL_CA_FILE: missing }), /cannot be read/)
+})
+
+test("an unreadable CA file names the reason and the path, never the URL", () => {
+  const missing = path.join(os.tmpdir(), "syn-missing-dir", "syn-ca.pem")
+  assert.throws(
+    () => connectionSettingsFor(REMOTE, { DATABASE_SSL_CA_FILE: missing }),
+    (error: Error) => /ENOENT/.test(error.message) && error.message.includes(missing) && !error.message.includes("SYN-PASS"),
+  )
+})
+
+test("caExpiryWarning flags an expired or soon-expiring CA and ignores a good or unreadable one", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "syn-ca-expiry-"))
+  try {
+    const make = (days: number) => {
+      const key = path.join(dir, "k.pem")
+      const crt = path.join(dir, `c${days}.pem`)
+      const r = spawnSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key, "-out", crt, "-subj", "/CN=SYN-CA", "-days", String(days)])
+      assert.equal(r.status, 0)
+      return fs.readFileSync(crt, "utf8")
+    }
+    const soon = make(10)
+    const far = make(3650)
+    const now = new Date()
+    assert.match(caExpiryWarning(soon, now) ?? "", /expires in \d+ day/)
+    assert.match(caExpiryWarning(soon, new Date(now.getTime() + 30 * 86_400_000)) ?? "", /expired \d+ day/)
+    assert.equal(caExpiryWarning(far, now), null)
+    assert.equal(caExpiryWarning("SYN-NOT-A-CERT", now), null)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 test("a value that is not a postgresql URL is refused", () => {
