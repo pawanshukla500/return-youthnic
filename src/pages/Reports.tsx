@@ -665,7 +665,10 @@ export function Reports() {
   // Excel-like selection: click a cell, shift+click or shift+arrows to extend, Ctrl/Cmd+C copies the block as text.
   const cellText = (row: number, col: number): string => {
     const cell = gridRef.current?.querySelector<HTMLElement>(`[data-r="${row}"][data-c="${col}"]`)
-    return (cell?.dataset.copy ?? cell?.textContent ?? "").trim()
+    if (!cell) return ""
+    // A cell with controls inside (the ticket status) names its own copy text, one per ticket.
+    const named = [...cell.querySelectorAll<HTMLElement>("[data-copy]")].map((node) => node.dataset.copy ?? "")
+    return (named.length ? named.join("; ") : (cell.dataset.copy ?? cell.textContent ?? "")).trim()
   }
   const copyRange = async () => {
     if (!range) return

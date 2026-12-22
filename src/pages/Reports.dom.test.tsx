@@ -133,6 +133,17 @@ describe("Excel-style return register", () => {
     assert.match(await screen.findByText(/Copied 2 rows × 2 columns/, undefined, WAIT).then((el) => el.textContent ?? ""), /Copied 2 rows/)
   })
 
+  it("copies the ticket status as its name, not the badge text plus every option of the dropdown", async () => {
+    let copied = ""
+    Object.defineProperty(globalThis.navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copied = text } } })
+    const { container } = render(<Reports />)
+    await screen.findByLabelText("Change status of SYN-T-9", undefined, WAIT)
+    const statusCol = [...container.querySelectorAll("th")].findIndex((th) => th.textContent?.includes("Ticket ID Status"))
+    fireEvent.mouseDown(container.querySelector(`[data-r="0"][data-c="${statusCol}"]`) as HTMLElement)
+    fireEvent.keyDown(container.querySelector(".register-excel") as HTMLElement, { key: "c", ctrlKey: true })
+    await waitFor(() => assert.equal(copied, "Raised"), WAIT)
+  })
+
   it("changes a ticket status from the grid through the audited ticket endpoint, and asks for a reason on Rejected", async () => {
     render(<Reports />)
     const select = (await screen.findByLabelText("Change status of SYN-T-9", undefined, WAIT)) as HTMLSelectElement
