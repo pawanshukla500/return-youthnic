@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { caExpiryWarning, connectionSettingsFor } from "../db.js"
+import { caExpiryWarning, connectionSettingsFor, poolSettings } from "../db.js"
 
 // Synthetic values only (SYN-*). No real host, user, password, or certificate.
 const REMOTE = "postgresql://SYN-USER:SYN-PASS@db.syn.test:5432/SYN-DB"
@@ -326,4 +326,15 @@ test("applySchema's safety guard can be exercised from a unit test", () => {
       `${file} contains a destructive statement; the apply would refuse to run`,
     )
   }
+})
+
+test("the pool defaults to 20 connections and a 15 s wait, and a bad override falls back instead of breaking the pool", () => {
+  assert.deepEqual(poolSettings({}), { max: 20, min: 2, connectionTimeoutMillis: 15000, idleTimeoutMillis: 30000, keepAlive: true })
+  assert.equal(poolSettings({ DB_POOL_MAX: "35" }).max, 35)
+  assert.equal(poolSettings({ DB_CONNECT_TIMEOUT_MS: "30000" }).connectionTimeoutMillis, 30000)
+  // Out of range, fractional, empty or not a number: the default.
+  for (const bad of ["0", "4", "61", "7.5", "", "abc", "-3"]) assert.equal(poolSettings({ DB_POOL_MAX: bad }).max, 20, bad)
+  for (const bad of ["100", "70000", "", "x"]) assert.equal(poolSettings({ DB_CONNECT_TIMEOUT_MS: bad }).connectionTimeoutMillis, 15000, bad)
+  // The minimum never exceeds the maximum.
+  assert.equal(poolSettings({ DB_POOL_MAX: "5" }).min, 2)
 })

@@ -11,6 +11,8 @@ Copy `.env.example` to `.env` to start. `.env` is listed in `.gitignore`, so it 
 |---|---|---|---|---|
 | `DATABASE_URL` | **Required** for database features | none | `server/db.ts` | PostgreSQL connection string. End it with `?sslmode=verify-full`, or `&sslmode=verify-full` if it already has a `?`. Without it the server still starts, but database routes answer HTTP 503 and the log asks for this value. See [Database SSL](#database-ssl). |
 | `DATABASE_SSL_CA_FILE` | Optional | none | `server/db.ts` | Path to a PEM file with the certificate authority (CA) that signed the database's certificate. Needed only when Node does not trust that authority. |
+| `DB_POOL_MAX` | Optional | `20` | `server/db.ts` | Most database connections the server opens at once (5 to 60). One dashboard load runs about 13 queries together, so 10 was too few under load. |
+| `DB_CONNECT_TIMEOUT_MS` | Optional | `15000` | `server/db.ts` | How long a request waits for a free database connection before it fails (2,000 to 60,000). |
 | `PORT` | Optional | `3001` | `server/index.ts`, `vite.config.ts` | Port for the API. The Vite dev proxy forwards `/api` to the same port. |
 | `OMSGURU_API_TOKEN` | **Required** for OMSGuru commands | none | `server/oms/client.ts` | Bearer token for the OMSGuru API. Not in `.env.example`. |
 | `OMSGURU_CLIENT_ID` | **Required** for OMSGuru commands | none | `server/oms/client.ts` | Sent in the `Oms-Cid` header. Not in `.env.example`. |

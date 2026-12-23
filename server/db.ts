@@ -171,6 +171,26 @@ export function caExpiryWarning(pem: string, now: Date = new Date(), warnDays = 
   return null
 }
 
+// Pool size and the wait for a free connection. One dashboard load runs about 13 queries at once and the register
+// several more, so ten connections queued behind each other and the 8 s wait ran out (Sentry RETURN-APP-3 and others).
+// PostgreSQL allows 100 connections by default, so 20 leaves room for the scripts and psql. DB_POOL_MAX and
+// DB_CONNECT_TIMEOUT_MS override these; a bad value falls back to the default instead of starting a broken pool.
+export function poolSettings(env: NodeJS.ProcessEnv = process.env) {
+  const whole = (raw: string | undefined, fallback: number, min: number, max: number) => {
+    const value = Number(raw)
+    return Number.isInteger(value) && value >= min && value <= max ? value : fallback
+  }
+  const max = whole(env.DB_POOL_MAX, 20, 5, 60)
+  return {
+    max,
+    min: Math.min(2, max),
+    connectionTimeoutMillis: whole(env.DB_CONNECT_TIMEOUT_MS, 15000, 2000, 60000),
+    idleTimeoutMillis: 30000,
+    // Detects a connection the host dropped (a PostgreSQL restart) instead of waiting for the next query to fail.
+    keepAlive: true,
+  }
+}
+
 let pool: pg.Pool | null = null
 
 export function getPool() {
@@ -183,10 +203,7 @@ export function getPool() {
     pool = new Pool({
       connectionString: connection.connectionString,
       ssl: connection.ssl,
-      connectionTimeoutMillis: 8000,
-      max: 10,
-      min: 2,
-      idleTimeoutMillis: 30000,
+      ...poolSettings(),
     })
     pool.on("error", (err) => {
       console.warn("[PostgreSQL Pool] Idle client error (reconnecting automatically):", err.message)

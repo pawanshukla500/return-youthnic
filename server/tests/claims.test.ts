@@ -6,6 +6,8 @@ import assert from "node:assert/strict"
 import { EventEmitter } from "node:events"
 import type pg from "pg"
 import {
+  MAX_CLAIM_AMOUNT,
+  claimAmountError,
   CLAIM_STATUSES,
   claimDescriptionError,
   claimReasonError,
@@ -531,3 +533,17 @@ test("tracking claims can prepare evidence uploads without a receipt scan", asyn
   assert.equal(target.duplicateMediaId, null)
 })
 
+
+test("claim amounts: a figure the numeric(12,2) column cannot hold is refused with a message, never sent to PostgreSQL", () => {
+  assert.equal(claimAmountError(null, "x"), null)
+  assert.equal(claimAmountError(undefined, "x"), null)
+  assert.equal(claimAmountError(0, "x"), null)
+  assert.equal(claimAmountError(1234.56, "x"), null)
+  assert.equal(claimAmountError(MAX_CLAIM_AMOUNT, "x"), null)
+  assert.match(claimAmountError(-1, "x") ?? "", /cannot be negative/)
+  assert.match(claimAmountError(Number.NaN, "The paid amount") ?? "", /The paid amount must be a number/)
+  assert.match(claimAmountError(Infinity, "x") ?? "", /must be a number/)
+  // An order or ticket number typed into the amount box, the case behind Sentry RETURN-APP-A.
+  assert.match(claimAmountError(20261208000000000000001, "The approved amount") ?? "", /cannot be more than 9,999,999,999\.99/)
+  assert.match(claimAmountError(10_000_000_000, "x") ?? "", /cannot be more than/)
+})
