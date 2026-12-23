@@ -1161,8 +1161,6 @@ export async function createClaim(
       dueDate = prepared.dueDate
       missingAmount = prepared.missingAmount
     }
-    const missingAmountErr = claimAmountError(missingAmount, "The missing item amount")
-    if (missingAmountErr) throw new ServiceError(400, missingAmountErr)
     const reasonErr = claimReasonError(claimReason)
     if (reasonErr) throw new ServiceError(400, reasonErr)
     const titleErr = claimTitleError(claimTitle)
@@ -1179,6 +1177,9 @@ export async function createClaim(
       ? await amazonSafeTFor(client, input.receiptScanId, marketplaceIssueCode, input.safeTBody ?? {})
       : null
     if (safeT?.subReason === AMAZON_MISSING_SUB_REASON) missingAmount = Number(safeT.amount) || 0
+    // After every source has set it (the phone, Meesho's prepared claim, Amazon's bench parts), so none can overflow the column.
+    const missingAmountErr = claimAmountError(missingAmount, "The missing item amount")
+    if (missingAmountErr) throw new ServiceError(400, missingAmountErr)
 
     const result = await client.query<{ id: number }>(
       `INSERT INTO claims
