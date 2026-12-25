@@ -714,13 +714,12 @@ function ClaimDetailModal({
                 </Badge>
               )}
             </div>
+            {error && <div className="form-error" role="alert" style={{ marginTop: 8 }}>{error}</div>}
           </div>
           <button className="btn-icon" onClick={onClose} title="Close"><Icon name="close" /></button>
         </div>
 
         <div className="modal-body" style={{ display: "grid", gap: 18 }}>
-          {error && <div className="form-error">{error}</div>}
-
           {/* Details 2-Column Responsive Grid */}
           <div className="claim-detail-grid">
             {/* Left Card: Shipment & Order */}

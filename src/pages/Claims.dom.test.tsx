@@ -254,6 +254,7 @@ before(() => {
       CLAIMS[15].followUp!.marketplaceClaimId = String(body.incidentId)
       return json(200, { ok: true, from: "20261208000000000000001", to: body.incidentId, changed: true })
     }
+    if (/^\/api\/claims\/\d+\/status$/.test(url.pathname)) return json(400, { error: "SYN amount refused" })
     if (url.pathname === "/api/sync/state") return json(200, { cursor: 1 })
     return json(404, { error: "not stubbed" })
   }) as typeof fetch
@@ -327,6 +328,17 @@ describe("claim queue", () => {
     fireEvent.click(save)
     await waitFor(() => assert.ok(calls.some((c) => c.path === "/api/claims/11/manual-resolve")))
     assert.deepEqual(calls.find((c) => c.path === "/api/claims/11/manual-resolve")?.body, { marketplaceClaimId: "SYN-TICKET-1" })
+  })
+
+  it("shows a refused status change in the pop-up header, which stays in view above the Update button", async () => {
+    await mountQueue()
+    await openDetails(0)
+    const select = screen.getByRole("option", { name: "Select new status…" }).parentElement as HTMLSelectElement
+    fireEvent.change(select, { target: { value: (select.options[1] as HTMLOptionElement).value } })
+    fireEvent.click(screen.getByRole("button", { name: "Update Status" }))
+    const alert = await screen.findByRole("alert")
+    assert.equal(alert.textContent, "SYN amount refused")
+    assert.ok(alert.closest(".claim-modal-head"), "the header is sticky, the body scrolls away")
   })
 
   it("shows a filed claim's deleted evidence as a note, with no ticket entry and no ZIP", async () => {
