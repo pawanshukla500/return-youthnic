@@ -72,7 +72,8 @@ export type SupplierBrowserApi = {
   connectToPage(port: number): Promise<void>
   send(method: string, params?: Record<string, unknown>): Promise<unknown>
   navigate(url: string): Promise<void>
-  evaluate<T>(expression: string): Promise<T>
+  /** `timeoutMs`: for a read that waits on the network (default 20 s). */
+  evaluate<T>(expression: string, timeoutMs?: number): Promise<T>
   captureScreenshot(outputPath: string): Promise<string>
   detectCaptchaOrOtp(): Promise<{ challengeDetected: boolean; reason?: string }>
   delay(ms?: number): Promise<void>

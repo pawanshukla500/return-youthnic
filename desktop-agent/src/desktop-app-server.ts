@@ -15,7 +15,7 @@ import { BrowserRunner, findSystemBrowser } from "./browser-runner.js"
 import { getAutomationEngine, isMarketplaceSupported } from "./marketplaces/registry.js"
 import type { MarketplaceAutomationResult } from "./marketplaces/base-automation.js"
 import { currentOperator, loginOperator, logoutOperator } from "./operator-session.js"
-import { clearPortalLoginHold, closePortalLoginBrowser, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, READ_PORTAL_PAGE_SCRIPT, requeueMarketplaceJobs, SIGN_IN_IN_PROGRESS_SCRIPT, resolvePortalLoginUrl, savedPortalLoginForOperator, savePortalLogin, secretFromAdminApi, testPortalLogin } from "./portal-login.js"
+import { clearPortalLoginHold, closePortalLoginBrowser, completePortalLogin, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, READ_PORTAL_PAGE_SCRIPT, requeueMarketplaceJobs, SIGN_IN_IN_PROGRESS_SCRIPT, resolvePortalLoginUrl, savedPortalLoginForOperator, savePortalLogin, secretFromAdminApi, testPortalLogin } from "./portal-login.js"
 import {
   activeSupplierTabPanelKey,
   attachSupplierViewForBackground,
@@ -72,6 +72,7 @@ import { revealProviderKey } from "./ai-provider-store.js"
 import { runAgentCycle } from "./claim-agent/worker.js"
 import { configuredModels, ProviderHealth } from "./claim-agent/models.js"
 import { TrackingStore } from "./tracking-state.js"
+import { collectRecalls, msUntilRecallStart } from "./flipkart-recall.js"
 import { corsAllowedOrigin, corsHeadersFor } from "./cors.js"
 import { evidenceStreamHeaders, isValidEvidenceClaimId, listEvidenceFiles, resolveEvidenceFile } from "./evidence-files.js"
 
@@ -1287,6 +1288,78 @@ async function runIdleSessionCheck(ticketChecked: boolean): Promise<void> {
 }
 
 /**
+ * One turn of the nightly Flipkart recall collection (flipkart-recall.ts), ahead of the ticket check on the same timer.
+ * It owns the supplier profile the same way (followUpInFlight), so it never overlaps filing or a check (rule 14). The
+ * server decides when a collection is due. Returns whether more recalls wait.
+ */
+async function runRecallTurn(): Promise<boolean> {
+  if (!isWorkerRunning || !operatorSignedIn) return false
+  if (engineBusy() || holdPortalBrowser() || agentDecideInFlight) return false
+  const panel = CLAIM_PANELS.find((candidate) => candidate.key === "flipkart")!
+  followUpInFlight = true
+  ++cycleGeneration
+  let abandoned = false
+  const turn = async (): Promise<boolean> => {
+    if (isPanelHeld(panel.key) || (await panelMidSignIn(panel.key))) return false
+    const work = await client.recallNext()
+    if (!work || abandoned) return false
+    const sessionDir = supplierSessionDir(config.userDataDir, panel.name, resolveBrowserAdapterKind())
+    const login = await ticketCheckLogin(true, filingCredentials.get(panel.key), () => secretFromAdminApi(panel.name))
+    const handle = await openSupplierBrowser({
+      panelKey: panel.key,
+      profileDir: profileDirFor(config.userDataDir, panel.name),
+      headless: config.browserMode === "headless",
+      background: true,
+    })
+    try {
+      const result = await collectRecalls({
+        work,
+        browser: handle.browser,
+        api: client.recallApi(),
+        signIn: async () =>
+          Boolean(login) &&
+          (await completePortalLogin(handle.browser, {
+            marketplace: panel.name,
+            portalUrl: resolvePortalLoginUrl(panel.name, panel.portalUrl),
+            username: login!.username,
+            password: login!.password,
+            failFastOnManualPrompt: true,
+            waitMs: 90_000,
+            sessionDir,
+          })).ok,
+        abandoned: () => abandoned,
+      })
+      logger.info(`Flipkart recalls: run #${work.id} ${result.outcome}, ${result.remaining} still to download, ${result.failures} failed.`)
+      if (result.outcome === "needs_login") {
+        recordSessionCheck(sessionDir, false)
+        // With a saved login already tried, a person takes it; without one, the next claim signs the panel in.
+        if (login) {
+          markPanelResult(panel.key, "manual_action", "Flipkart is signed out. Sign in on the Flipkart tab.", { loginRequired: true })
+          scheduleReloginWatch(panel.key)
+        }
+        return false
+      }
+      return result.outcome === "batch" && result.remaining > 0
+    } finally {
+      await handle.close().catch(() => undefined)
+    }
+  }
+  try {
+    const more = await withCycleTimeout(turn(), FOLLOW_UP_CYCLE_TIMEOUT_MS, () => {
+      abandoned = true
+      followUpInFlight = false
+      logger.error("Flipkart recall turn hung and was force-reset after 8 minutes; a later turn carries on.")
+    })
+    return more === CYCLE_TIMEOUT ? false : more
+  } catch (err) {
+    logger.warn(`Flipkart recall turn failed: ${err instanceof Error ? err.message : String(err)}`)
+    return false
+  } finally {
+    followUpInFlight = false
+  }
+}
+
+/**
  * Schedule the next follow-up look-up. Like the filing chain, the timer is cleared when the worker pauses and
  * restarted by engineStart(), so a pause cannot leave a follow-up check running behind it.
  */
@@ -1295,14 +1368,18 @@ function scheduleNextFollowUp(delayMs: number): void {
   followUpTimer = setTimeout(() => {
     void (async () => {
       let checked = false
+      let moreRecalls = false
       try {
+        moreRecalls = await runRecallTurn()
         checked = await pollAndProcessFollowUp()
         // A slot that checked no ticket may check one saved panel session (no timer of its own, rule 14).
         await runIdleSessionCheck(checked)
       } catch (err) {
         logger.error("Follow-up cycle failed.", err)
       }
-      if (isWorkerRunning) scheduleNextFollowUp(nextFollowUpDelayMs(checked, config.followUpCheckIntervalMs))
+      const delay = nextFollowUpDelayMs(checked || moreRecalls, config.followUpCheckIntervalMs)
+      // Never sleep past 03:00 India time, when the recall collection is due.
+      if (isWorkerRunning) scheduleNextFollowUp(Math.min(delay, msUntilRecallStart(new Date())))
       else followUpTimer = null
     })()
   }, delayMs)

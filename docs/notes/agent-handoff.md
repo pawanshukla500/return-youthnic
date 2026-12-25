@@ -4972,3 +4972,10 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Ran:** see the pull request.
 - **Not built:** recall receiving (scanning), other marketplaces, Google Sheet export or import.
 - **Next agent must not:** key a recall line by its position in the file, merge equal rows, or treat Flipkart "Completed" as received.
+
+### 2026-12-25, Claude Code (Sonnet 5.6), Flipkart recall collector on the desktop (`desktop-app` 1.3.102)
+
+- **Added:** `desktop-agent/src/flipkart-recall.ts` (with `flipkart-recall.test.ts`), `runRecallTurn` in the engine's follow-up chain, recall calls in `agent-client.ts`, and an optional timeout on the supplier browser's `evaluate`. Server routes and the Recall Scan page are in PR #229 (`web-app`); until that is deployed the desktop's recall check gets a 404 and does nothing.
+- **Ran:** `npm run typecheck`, `npm test`, `npm run build`, `desktop:renderer:build`, `desktop:build` (results in the pull request). The in-page download script against the signed-in Flipkart Seller Hub in a browser (read-only: one bulk report, one detail file, nothing saved). The engine's client and collector against a local server with a synthetic database and a fake Flipkart page.
+- **Not run:** the collector inside the installed Windows app, the warehouse PC, the installer, a real import of Flipkart files into any database.
+- **Next agent must not:** give the collector its own timer or login store (one engine, one supplier profile, rule 14), or let it click anything on the recall page.
