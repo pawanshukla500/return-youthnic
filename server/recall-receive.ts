@@ -248,7 +248,8 @@ export async function receiveScan(
     if (match.kind === "unknown") {
       const key = recallKey(code)
       const other = key ? await findRecall(client, scope, key) : null
-      if (other !== null && other !== orderId) return { kind: "other_recall", recallId: other }
+      // Also the open recall's own ID: it reopens the screen and must never be offered as a wrong item.
+      if (other !== null) return { kind: "other_recall", recallId: other }
       // With no expected items yet every code looks unknown, so none may be recorded as a wrong item.
       if (!order.itemsAt) throw new ServiceError(409, "This recall's items have not been collected yet. Use Sync now, then scan again.")
       // Nothing is recorded for a code that is not on the recall unless the operator says it is a wrong item.

@@ -78,9 +78,9 @@ const count = (value: number | null) => value ?? "—"
 // Scan is the bench; Register is what the desktop app collected, with Sync now. The bench fills the screen, so App is told which.
 export function RecallScan({ bench, onBenchChange }: { bench: boolean; onBenchChange: (bench: boolean) => void }) {
   const tabs = (
-    <div className="recall-tabs" role="tablist" aria-label="Recall view">
+    <div className="recall-tabs" role="group" aria-label="Recall view">
       {([["Scan", true], ["Register", false]] as const).map(([label, value]) => (
-        <button key={label} type="button" role="tab" aria-selected={bench === value} className={`btn ${bench === value ? "primary" : "secondary"}`} onClick={() => onBenchChange(value)}>
+        <button key={label} type="button" aria-pressed={bench === value} className={`btn ${bench === value ? "primary" : "secondary"}`} onClick={() => onBenchChange(value)}>
           {label}
         </button>
       ))}

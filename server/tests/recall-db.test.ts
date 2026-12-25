@@ -219,6 +219,9 @@ test("receiving a recall: WSN once, FSN up to the expected quantity, issues, rev
   assert.deepEqual([listed.scannedUnits, Boolean(listed.completedAt)], [3, true])
   assert.equal((await web(`${id}/reopen`, {})).body.recall.closedAt, null)
 
+  const own = await scan(`SP_${first}`, { unlisted: true })
+  assert.deepEqual([own.body.result, own.body.view.units.length], [{ kind: "other_recall", recallId: id }, 3])
+
   await pool.query("UPDATE recall_orders SET detail_imported_at = NULL WHERE id = $1", [id])
   assert.equal((await scan("SYN-STRANGER-2", { unlisted: true })).status, 409)
 
