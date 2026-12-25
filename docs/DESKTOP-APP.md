@@ -409,7 +409,7 @@ optionally Z.ai or Meta) in **AI Center → Providers**; without a key it decide
 by rules alone. It never runs alongside filing or a ticket check. Details:
 [CLAIM-AGENT.md](CLAIM-AGENT.md).
 
-### Flipkart recall collection (1.3.101)
+### Flipkart recall collection (1.3.102)
 
 Every night from 03:00 India time the desktop downloads Flipkart's FBF recall reports with the Flipkart panel's own sign-in and sends them to the server, which shows them on **Recall Scan**. It only reads: it never creates a recall or requests a report.
 
