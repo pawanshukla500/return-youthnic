@@ -4964,3 +4964,10 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not run:** any real portal; the warehouse PC (its version, panel chips and follow-up errors were not seen, so which of these it was hitting is not confirmed); the Windows installer.
 - **Not changed:** Ajio has no status reader by design. Three failed page loads in a row still stop a ticket (`repeated_errors`). An abandoned "Sign in and save cookies" window holds filing and tracking until signed in or restarted (read in code, not reproduced).
 - **Next agent must not:** cache the saved login that a ticket check reads (a corrected password must be picked up).
+
+### 2026-12-25, Claude Code (Sonnet 5.6), Flipkart recall collector on the desktop (`desktop-app` 1.3.101)
+
+- **Added:** `desktop-agent/src/flipkart-recall.ts` (with `flipkart-recall.test.ts`), `runRecallTurn` in the engine's follow-up chain, recall calls in `agent-client.ts`, and an optional timeout on the supplier browser's `evaluate`. Server routes and the Recall Scan page are in PR #229 (`web-app`); until that is deployed the desktop's recall check gets a 404 and does nothing.
+- **Ran:** `npm run typecheck`, `npm test`, `npm run build`, `desktop:renderer:build`, `desktop:build` (results in the pull request). The in-page download script against the signed-in Flipkart Seller Hub in a browser (read-only: one bulk report, one detail file, nothing saved). The engine's client and collector against a local server with a synthetic database and a fake Flipkart page.
+- **Not run:** the collector inside the installed Windows app, the warehouse PC, the installer, a real import of Flipkart files into any database.
+- **Next agent must not:** give the collector its own timer or login store (one engine, one supplier profile, rule 14), or let it click anything on the recall page.

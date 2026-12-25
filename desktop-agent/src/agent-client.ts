@@ -10,6 +10,7 @@ import { logger } from "./logger.js"
 import { getPanelStatuses } from "./panel-queue.js"
 import type { DecisionPost, PendingBatch } from "./claim-agent/worker.js"
 import type { TrackingEntry } from "./tracking-state.js"
+import { RecallRejected, type RecallApi, type RecallWork } from "./flipkart-recall.js"
 
 
 const appVersion = (): string => process.env.RETURN_APP_VERSION || process.env.npm_package_version || "1.1.0"
@@ -332,6 +333,48 @@ export class AgentBackendClient {
    * The server only hands out a row when one is actually due (every 2 days by default), so an empty answer is
    * the normal case for most cycles.
    */
+  /** The recall collection that is due, or null: nothing due, not the active desktop, or a server without recalls. */
+  async recallNext(): Promise<RecallWork | null> {
+    if (!this.isRegistered && !(await this.register())) return null
+    try {
+      const data = (await this.recallPost("next", "{}", "application/json")) as { run?: RecallWork | null }
+      return data.run ?? null
+    } catch (err) {
+      logger.debug("Recall check failed:", err)
+      return null
+    }
+  }
+
+  recallApi(): RecallApi {
+    return {
+      bulk: async (runId, csv, sellerId) =>
+        ((await this.recallPost(`runs/${runId}/bulk`, csv, "text/csv", { "X-Seller-Id": sellerId, "X-File-Name": "flipkart-recall.csv" })) as { pending: string[] }).pending,
+      detail: async (runId, key, file) => {
+        await this.recallPost(`runs/${runId}/details/${key}`, new Uint8Array(file), "application/octet-stream")
+      },
+      report: async (runId, outcome, error, failures) =>
+        ((await this.recallPost(`runs/${runId}/report`, JSON.stringify({ outcome, error, failures }), "application/json")) as { remaining: number }).remaining,
+    }
+  }
+
+  private async recallPost(route: string, body: string | Uint8Array<ArrayBuffer>, type: string, headers: Record<string, string> = {}): Promise<unknown> {
+    const res = await this.fetchWithTimeout(
+      `${this.config.backendUrl}/api/automation/recall/${route}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": type, "X-Agent-UUID": this.config.agentUuid, "X-Agent-Key": this.apiKey, ...headers },
+        body,
+      },
+      60_000,
+    )
+    const data = (await res.json().catch(() => ({}))) as { error?: unknown }
+    if (res.ok) return data
+    if (res.status === 401) this.isRegistered = false
+    const message = String(data.error || `HTTP ${res.status}`)
+    if (res.status >= 400 && res.status < 500 && res.status !== 401) throw new RecallRejected(message)
+    throw new Error(message)
+  }
+
   async pollFollowUp(): Promise<FollowUpPollResult> {
     if (!this.isRegistered) {
       const ok = await this.register()

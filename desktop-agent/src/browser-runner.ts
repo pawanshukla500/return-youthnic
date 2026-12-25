@@ -283,12 +283,12 @@ export class BrowserRunner {
     await new Promise((r) => setTimeout(r, 2000))
   }
 
-  async evaluate<T = any>(expression: string): Promise<T> {
+  async evaluate<T = any>(expression: string, timeoutMs = 20_000): Promise<T> {
     const result = await this.send("Runtime.evaluate", {
       expression,
       returnByValue: true,
       awaitPromise: true,
-    }, 20_000)
+    }, timeoutMs)
     return result?.result?.value as T
   }
 

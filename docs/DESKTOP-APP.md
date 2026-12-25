@@ -409,6 +409,16 @@ optionally Z.ai or Meta) in **AI Center → Providers**; without a key it decide
 by rules alone. It never runs alongside filing or a ticket check. Details:
 [CLAIM-AGENT.md](CLAIM-AGENT.md).
 
+### Flipkart recall collection (1.3.101)
+
+Every night from 03:00 India time the desktop downloads Flipkart's FBF recall reports with the Flipkart panel's own sign-in and sends them to the server, which shows them on **Recall Scan**. It only reads: it never creates a recall or requests a report.
+
+- A night the PC was asleep or closed, or the bot was paused, is collected as soon as the engine runs again. The first collection starts right after this update is installed and downloads every recall that has no items yet, 20 at a time.
+- It runs in the follow-up slot (`runRecallTurn`), so it never overlaps filing, a ticket check or a sign-in test. An open Flipkart tab is not moved if it is already on Seller Hub.
+- Signed out: the saved login is tried once; if that does not work the Flipkart panel asks for a sign-in, and the collection is tried again an hour later (three attempts a day).
+- **Sync now** on the Recall Scan page is picked up within 30 minutes. A server that does not have the Recall Scan page yet is left alone.
+- Each turn logs `Flipkart recalls: run #…` in the app log.
+
 ## 4. What each panel does today
 
 | Panel | Mode | Confirmation rule |
