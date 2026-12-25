@@ -10,6 +10,7 @@ import { Claims } from "./pages/Claims"
 import { Dashboard } from "./pages/Dashboard"
 import { Login } from "./pages/Login"
 import { Reports } from "./pages/Reports"
+import { RecallScan } from "./pages/RecallScan"
 import { ReturnTracking } from "./pages/ReturnTracking"
 import { IronTracking } from "./pages/IronTracking"
 import { ScanReturns } from "./pages/ScanReturns"
@@ -19,6 +20,7 @@ import { WorkspaceContext, type WorkspaceValue } from "./workspace"
 const PAGE_TITLES: Record<Page, string> = {
   dashboard: "Overview · Return Operations",
   scan: "Scan Returns · Return Operations",
+  recall: "Recall Scan · Return Operations",
   reports: "Return Register · Return Operations",
   tracking: "Return Tracking · Return Operations",
   iron: "Iron Tracking · Return Operations",
@@ -166,6 +168,7 @@ export default function App() {
           <Header page={page} />
           {page === "dashboard" && <Dashboard />}
           {page === "scan" && <ScanReturns />}
+          {page === "recall" && <RecallScan />}
           {page === "reports" && <Reports />}
           {page === "tracking" && <ReturnTracking />}
           {page === "iron" && <IronTracking />}

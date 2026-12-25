@@ -4,6 +4,7 @@ import type { Page } from "./types"
 export const PAGE_PATH: Record<Page, string> = {
   dashboard: "/",
   scan: "/scan",
+  recall: "/recall",
   reports: "/register",
   tracking: "/tracking",
   iron: "/iron",

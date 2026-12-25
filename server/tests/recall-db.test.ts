@@ -1,0 +1,152 @@
+import { after, before, test } from "node:test"
+import assert from "node:assert/strict"
+import express from "express"
+import pg from "pg"
+import * as XLSX from "xlsx"
+import { applySchema, connectionSettingsFor, getPool } from "../db.js"
+import { ensureReferenceData } from "../reference-data.js"
+import { scopeFor } from "../access.js"
+import { BULK_HEADERS, DETAIL_HEADERS } from "../recall-parse.js"
+import { nextRecallWork, recallLines, recallOverview, reportRecallRun, requestRecallSync } from "../recall.js"
+import { mountRecallRoutes } from "../recall-routes.js"
+import { registerOrUpdateAgent } from "../claim-automation-service.js"
+
+const url = process.env.TEST_DATABASE_URL || ""
+const skip = !url || !/test/i.test(new URL(url).pathname) ? "Requires a dedicated TEST_DATABASE_URL" : false
+if (!skip) process.env.DATABASE_URL = url
+
+const stamp = Date.now()
+const SELLER = `SYN-SELLER-${stamp}`
+const uuid = `SYN-RECALL-${stamp}`
+const key = "SYN-RECALL-AGENT-KEY-0123456789"
+const first = `${stamp}1`
+const second = `${stamp}2`
+let pool: pg.Pool
+let server: ReturnType<express.Express["listen"]>
+let base = ""
+let flipkart = 0
+let actor = 0
+
+before(async () => {
+  if (skip) return
+  const settings = connectionSettingsFor(url)
+  pool = new pg.Pool({ connectionString: settings.connectionString, ssl: settings.ssl })
+  await applySchema(pool)
+  await ensureReferenceData(pool)
+  // The first test expects no earlier run: earlier runs of this file on this database stay, under another adapter name.
+  await pool.query("UPDATE recall_sync_runs SET adapter = 'syn_old' WHERE adapter = 'flipkart_fbf' AND seller_id LIKE 'SYN-%'")
+  await pool.query("UPDATE recall_orders SET adapter = 'syn_old_' || id WHERE adapter = 'flipkart_fbf' AND source_row->>'Seller Id' LIKE 'SYN-%'")
+  // Earlier test files leave desktops that still hold a lease; this file's desktop must be the active one.
+  await pool.query("UPDATE claim_automation_agents SET last_heartbeat_at = now() - interval '1 day'")
+  await pool.query("UPDATE claim_automation_jobs SET lease_expires_at = now() - interval '1 second' WHERE lease_expires_at > now()")
+  flipkart = Number((await pool.query("SELECT id FROM marketplaces WHERE code = 'FLIP'")).rows[0].id)
+  actor = Number((await pool.query(`INSERT INTO users (initials,name,email,password_hash,role,sidebar_label,has_all_marketplaces)
+    VALUES ('SY','SYN-Recall Admin',$1,'SYN-HASH','Admin','SYN',true) RETURNING id`, [`syn-recall-${stamp}@example.test`])).rows[0].id)
+  await registerOrUpdateAgent(pool, { agentUuid: uuid, agentName: "SYN-PC", hostname: "SYN", platform: "win32",
+    version: "0.0.0", apiKey: key, registeredByUserId: actor })
+  const app = express()
+  app.use(express.json())
+  mountRecallRoutes(app, (_req, res) => { res.status(401).json({ error: "no session" }) })
+  server = app.listen(0)
+  base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+})
+after(async () => {
+  if (!pool) return
+  server.close()
+  await getPool().end()
+  await pool.end()
+})
+
+async function post(path: string, body?: string | Buffer, headers: Record<string, string> = {}) {
+  const res = await fetch(`${base}/api/automation/recall/${path}`, {
+    method: "POST",
+    headers: { "x-agent-uuid": uuid, "x-agent-key": key, ...headers },
+    body: body as BodyInit | undefined,
+  })
+  return { status: res.status, body: await res.json() as any }
+}
+const json = (path: string, body: unknown) => post(path, JSON.stringify(body), { "content-type": "application/json" })
+const csv = (rows: Array<[string, string]>, seller = SELLER) => [BULK_HEADERS.join(","), ...rows.map(([id, status]) =>
+  BULK_HEADERS.map((h) => ({ "Recall Id": `SP_${id}`, "Seller Id": seller, "Current Status": status,
+    "Last Action Taken On": "2026-12-01T10:00:00.000", "Requested Units": "3" } as Record<string, string>)[h] ?? "").join(","))].join("\n")
+const sendBulk = (runId: number, text: string, seller = SELLER) =>
+  post(`runs/${runId}/bulk`, text, { "content-type": "text/csv", "x-seller-id": seller, "x-file-name": "SYN-report.csv" })
+function workbook(wsns: string[]): Buffer {
+  const book = XLSX.utils.book_new()
+  const rows = wsns.map((wsn) => DETAIL_HEADERS.map((h) => ({ "Product Name": "SYN-Kurta", "SKU Id": "SYN-SKU_M", WSN: wsn,
+    "Requested Quantity": "1", "Dispatched Quantity": "1", "Delivered Quantity": "0" } as Record<string, string>)[h] ?? ""))
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([DETAIL_HEADERS, ...rows]), "Sheet1")
+  return XLSX.write(book, { type: "buffer", bookType: "xlsx" }) as Buffer
+}
+const sendDetail = (runId: number, id: string, file: Buffer) =>
+  post(`runs/${runId}/details/${id}`, file, { "content-type": "application/octet-stream" })
+const all = () => scopeFor({ role: "Admin", hasAllMarketplaces: true, marketplaceIds: [] })
+const none = () => scopeFor({ role: "Scanner", hasAllMarketplaces: false, marketplaceIds: [] })
+
+test("a run collects the report, then each eligible recall once, and closes", { skip }, async () => {
+  const work = (await post("next")).body.run
+  assert.equal(work.needsBulk, true)
+  const report = csv([[first, "COMPLETED"], [second, "PL_DISPATCHED"], [`${stamp}3`, "CANCELLED"]])
+  assert.deepEqual((await sendBulk(work.id, report)).body.pending.sort(), [first, second])
+
+  const file = workbook(["SYN-W1", "SYN-W2"])
+  assert.deepEqual((await sendDetail(work.id, first, file)).body, { lines: 2, duplicate: false })
+  assert.deepEqual((await sendDetail(work.id, first, file)).body, { lines: 2, duplicate: true })
+  assert.equal((await sendDetail(work.id, `${stamp}3`, file)).status, 404) // cancelled: not eligible
+  assert.equal((await sendDetail(work.id, second, Buffer.from("<html>Login</html>"))).status, 422)
+
+  const batch = await json(`runs/${work.id}/report`, { outcome: "batch", failures: [{ recallKey: second, reason: "SYN-refused" }] })
+  assert.deepEqual(batch.body, { status: "partial", remaining: 0 })
+  assert.equal((await sendDetail(work.id, second, file)).status, 409) // the run is closed
+  assert.deepEqual((await post("next")).body, { run: null }) // done for today
+
+  const overview = await recallOverview(pool, all(), {})
+  const run = overview.runs[0]
+  assert.deepEqual([run.importedRecalls, run.importedLines, run.eligibleRows, run.bulkRows, run.failed.length], [1, 2, 2, 3, 1])
+  const recall = overview.recalls.find((r: any) => r.recallId === `SP_${first}`)
+  assert.deepEqual([recall.lines, recall.dispatchedUnits, recall.requestedUnits], [2, 2, 3])
+  assert.equal((await recallLines(pool, all(), recall.id)).length, 2)
+  assert.equal((await recallOverview(pool, all(), { search: `SP_${first}` })).total, 1)
+})
+
+test("the next manual run skips what is imported, retries the failure and follows a status change", { skip }, async () => {
+  await requestRecallSync(pool, all(), actor)
+  await assert.rejects(requestRecallSync(pool, all(), actor), /already queued/)
+  const work = (await post("next")).body.run
+  assert.equal(work.needsBulk, true)
+  assert.equal((await sendBulk(work.id, csv([[first, "COMPLETED"]], "SYN-OTHER"), "SYN-OTHER")).status, 409)
+  const pending = (await sendBulk(work.id, csv([[first, "COMPLETED"], [second, "COMPLETED"]]))).body.pending
+  assert.deepEqual(pending, [second])
+  assert.equal((await sendDetail(work.id, second, workbook(["SYN-W3"]))).status, 200)
+  assert.deepEqual((await json(`runs/${work.id}/report`, { outcome: "batch" })).body, { status: "success", remaining: 0 })
+  assert.equal((await recallOverview(pool, all(), {})).runs[0].skippedRecalls, 1)
+  const events = await pool.query(
+    "SELECT e.status FROM recall_status_events e JOIN recall_orders o ON o.id = e.recall_order_id WHERE o.recall_key = $1 ORDER BY e.id", [second])
+  assert.deepEqual(events.rows.map((r) => r.status), ["PL_DISPATCHED", "COMPLETED"])
+})
+
+test("a retried run tries the recalls that failed in it again", { skip }, async () => {
+  const third = `${stamp}4`
+  await requestRecallSync(pool, all(), actor)
+  const work = (await post("next")).body.run
+  await sendBulk(work.id, csv([[third, "COMPLETED"]]))
+  const failures = [{ recallKey: third, reason: "SYN-refused" }]
+  await reportRecallRun(pool, { runId: work.id, scope: all(), outcome: "needs_login", failures })
+  const agentId = Number((await pool.query("SELECT id FROM claim_automation_agents WHERE agent_uuid = $1", [uuid])).rows[0].id)
+  const later = new Date(Date.now() + 2 * 60 * 60_000)
+  const retry = (await nextRecallWork(pool, agentId, all(), later)).run
+  assert.ok(retry)
+  // After 03:00 India time the retry is the next day's new run; either way the failed recall is asked for again.
+  const pending = retry.needsBulk ? (await sendBulk(retry.id, csv([[third, "COMPLETED"]]))).body.pending : retry.pending
+  assert.ok(pending.includes(third))
+  assert.equal((await sendDetail(retry.id, third, workbook(["SYN-W4"]))).status, 200)
+  await json(`runs/${retry.id}/report`, { outcome: "batch" })
+})
+
+test("an account outside the scope and a wrong agent key see nothing", { skip }, async () => {
+  await assert.rejects(recallOverview(pool, none(), {}), /do not have access/)
+  await assert.rejects(requestRecallSync(pool, none(), actor), /do not have access/)
+  const order = Number((await pool.query("SELECT id FROM recall_orders WHERE marketplace_id = $1 LIMIT 1", [flipkart])).rows[0].id)
+  await assert.rejects(recallLines(pool, none(), order), /not found/)
+  assert.equal((await post("next", undefined, { "x-agent-key": "SYN-WRONG" })).status, 401)
+})
