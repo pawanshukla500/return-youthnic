@@ -834,3 +834,18 @@ button.iron-stat:hover { border-color: #94a3b8; }
 .trk-optional { margin-top: 12px; }
 .trk-optional > summary { cursor: pointer; font-size: 13px; font-weight: 600; color: #475569; margin-bottom: 8px; }
 .trk-upload-preview-bar { justify-content: flex-start; }
+
+/* Recall Scan (src/pages/RecallScan.tsx) */
+.recall-page { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
+.recall-note { margin: 12px 19px; font-size: 13px; }
+.recall-page .panel-head { gap: 12px; flex-wrap: wrap; }
+/* The title block gives way first; the controls drop below it only when the panel is too narrow for both. */
+.recall-page .panel-head > div { flex: 1 1 320px; }
+.recall-page .panel-head .btn { flex-shrink: 0; white-space: nowrap; }
+.recall-page .data-table th, .recall-page .data-table td { padding-left: 12px; padding-right: 12px; }
+.recall-sub { display: block; color: #6b7672; }
+.recall-page .recall-problems, .recall-page .recall-wrap { max-width: 280px; white-space: normal; }
+.recall-page .recall-sub { white-space: nowrap; }
+.recall-filters { display: flex; flex-wrap: wrap; gap: 8px; }
+.recall-filters input, .recall-filters select { height: 38px; padding: 0 11px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
+.recall-filters input { width: 260px; max-width: 100%; }

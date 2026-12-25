@@ -1,0 +1,129 @@
+// Recall routes. /api/recall/* serves the web screen; /api/automation/recall/* serves the active desktop, which only
+// downloads the reports and posts the files here unchanged.
+
+import express, { type Express, type Request, type RequestHandler } from "express"
+import { authenticateAutomationAgent, isActiveFilingAgent, scopeForAutomationAgent } from "./claim-automation-service.js"
+import { getPool } from "./db.js"
+import { actorOf, requireSupervisorOrAdmin, scopeOf, sendError } from "./http.js"
+import {
+  importBulkReport, importDetailFile, nextRecallWork, recallLines, recallOverview, reportRecallRun, requestRecallSync,
+} from "./recall.js"
+import { recallKey } from "./recall-parse.js"
+import { ServiceError } from "./register-service.js"
+
+function positiveId(value: unknown): number {
+  const id = Number(value)
+  if (!Number.isInteger(id) || id <= 0) throw new ServiceError(404, "Not found.")
+  return id
+}
+
+const header = (req: Request, name: string) => String(req.headers[name] ?? "").trim()
+
+export function mountRecallRoutes(app: Express, requireUser: RequestHandler): void {
+  app.get("/api/recall", requireUser, async (req, res, next) => {
+    try {
+      const q = req.query as Record<string, unknown>
+      res.json(await recallOverview(getPool(), scopeOf(req), {
+        search: typeof q.search === "string" ? q.search : "",
+        status: typeof q.status === "string" ? q.status : "",
+        page: Number(q.page) || 1,
+      }))
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.get("/api/recall/:id/lines", requireUser, async (req, res, next) => {
+    try {
+      res.json({ lines: await recallLines(getPool(), scopeOf(req), positiveId(req.params.id)) })
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.post("/api/recall/sync", requireUser, requireSupervisorOrAdmin, async (req, res, next) => {
+    try {
+      res.json(await requestRecallSync(getPool(), scopeOf(req), actorOf(req).id))
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  // One desktop leases work at a time, the same one that files claims.
+  const agent = async (req: Request) => {
+    const db = getPool()
+    const uuid = header(req, "x-agent-uuid")
+    const found = await authenticateAutomationAgent(db, uuid, header(req, "x-agent-key"))
+    if (!(await isActiveFilingAgent(db, found.id))) return null
+    return { db, id: found.id, scope: await scopeForAutomationAgent(db, uuid) }
+  }
+  type Agent = NonNullable<Awaited<ReturnType<typeof agent>>>
+  // Runs before a route's body parser, so a caller without the desktop's key never has a large body read.
+  const activeAgent: RequestHandler = async (req, res, next) => {
+    try {
+      const found = await agent(req)
+      if (!found) throw new ServiceError(409, "Another desktop is the active one.")
+      res.locals.agent = found
+      next()
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  }
+
+  app.post("/api/automation/recall/next", async (req, res, next) => {
+    try {
+      const found = await agent(req)
+      res.json(found ? await nextRecallWork(found.db, found.id, found.scope) : { run: null })
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.post("/api/automation/recall/runs/:id/bulk", activeAgent, express.text({ type: "text/csv", limit: "10mb" }), async (req, res, next) => {
+    try {
+      const found = res.locals.agent as Agent
+      if (typeof req.body !== "string" || !req.body) throw new ServiceError(400, "The recall report is empty.")
+      res.json(await importBulkReport(found.db, {
+        runId: positiveId(req.params.id),
+        scope: found.scope,
+        csv: req.body,
+        sellerId: header(req, "x-seller-id"),
+        filename: header(req, "x-file-name"),
+      }))
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.post(
+    "/api/automation/recall/runs/:id/details/:key",
+    activeAgent,
+    express.raw({ type: "application/octet-stream", limit: "5mb" }),
+    async (req, res, next) => {
+      try {
+        const found = res.locals.agent as Agent
+        const key = recallKey(String(req.params.key))
+        if (!key || !Buffer.isBuffer(req.body)) throw new ServiceError(400, "A recall number and its file are required.")
+        res.json(await importDetailFile(found.db, { runId: positiveId(req.params.id), scope: found.scope, key, file: req.body }))
+      } catch (error) {
+        sendError(res, error, next)
+      }
+    },
+  )
+
+  app.post("/api/automation/recall/runs/:id/report", activeAgent, async (req, res, next) => {
+    try {
+      const found = res.locals.agent as Agent
+      const body = (req.body ?? {}) as { outcome?: unknown; error?: unknown; failures?: unknown }
+      res.json(await reportRecallRun(found.db, {
+        runId: positiveId(req.params.id),
+        scope: found.scope,
+        outcome: body.outcome as "batch",
+        error: typeof body.error === "string" ? body.error : "",
+        failures: Array.isArray(body.failures) ? (body.failures as Array<{ recallKey: string; reason: string }>) : [],
+      }))
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+}

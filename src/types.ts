@@ -1,4 +1,4 @@
-export type Page = "dashboard" | "scan" | "reports" | "tracking" | "iron" | "claims" | "uploads" | "admin"
+export type Page = "dashboard" | "scan" | "recall" | "reports" | "tracking" | "iron" | "claims" | "uploads" | "admin"
 
 export type IconName =
   | "grid"
