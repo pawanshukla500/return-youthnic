@@ -104,6 +104,8 @@ function followUpRowKey(row: FollowUpRow): string {
   return [row.marketplace, row.accountName, row.orderNumber, row.marketplaceClaimId, row.checkCount].join('|')
 }
 
+const NOTHING_DUE_REASON = 'No ticket is due now. The nightly run starts at 23:00 IST.'
+
 /** True when a check has nothing to do. A search narrows the summary too, so with one typed nothing is known. */
 export function nothingDue(summary: { due?: number } | undefined, search: string): boolean {
   return !search && summary?.due === 0
@@ -418,15 +420,18 @@ export default function FollowUpsPage() {
           ) : null}
         </div>
         <div className="flex items-center gap-2">
+          {/* A disabled button takes no focus and may show no tooltip, so the reason is on the page too. */}
+          {noneDue ? (
+            <span id="follow-ups-nothing-due" className="text-xs text-muted">
+              {NOTHING_DUE_REASON}
+            </span>
+          ) : null}
           <button
             type="button"
             onClick={() => void triggerFollowUpCheck()}
             disabled={checkBusy || noneDue}
-            title={
-              noneDue
-                ? 'No ticket is due now. The nightly run starts at 23:00 IST.'
-                : 'Check the next due marketplace ticket immediately'
-            }
+            aria-describedby={noneDue ? 'follow-ups-nothing-due' : undefined}
+            title={noneDue ? NOTHING_DUE_REASON : 'Check the next due marketplace ticket immediately'}
             className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-ink shadow-sm transition-colors hover:bg-surface-2 disabled:opacity-60"
           >
             {checkBusy ? 'Checking...' : 'Check tickets now'}
@@ -537,6 +542,7 @@ export default function FollowUpsPage() {
             <button
               key={mp}
               type="button"
+              aria-pressed={marketplaceFilter === mp}
               onClick={() => setMarketplaceFilter(mp)}
               className={`rounded-md px-2 py-0.5 text-xs font-medium capitalize transition-colors ${
                 marketplaceFilter === mp
