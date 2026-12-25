@@ -257,6 +257,19 @@ export function claimRemarksError(remarks: string): string | null {
   return null
 }
 
+// The claim amount columns are numeric(12,2): they hold up to 9,999,999,999.99. A larger figure (a pasted order or ticket
+// number in an amount box, say) made PostgreSQL raise "numeric field overflow" and the API answer 500 (Sentry RETURN-APP-A).
+export const MAX_CLAIM_AMOUNT = 9_999_999_999.99
+
+// null when the amount can be stored as it is; otherwise the message for a 400.
+export function claimAmountError(value: number | null | undefined, label: string): string | null {
+  if (value === null || value === undefined) return null
+  if (!Number.isFinite(value)) return `${label} must be a number.`
+  if (value < 0) return "Claim amounts cannot be negative."
+  if (value > MAX_CLAIM_AMOUNT) return `${label} cannot be more than ${MAX_CLAIM_AMOUNT.toLocaleString("en-US", { minimumFractionDigits: 2 })}. Check that the figure is an amount and not an ID.`
+  return null
+}
+
 export function statusReasonError(reason: string): string | null {
   if (reason.length > MAX_STATUS_REASON) return `The reason must be ${MAX_STATUS_REASON} characters or fewer.`
   return null
@@ -1164,6 +1177,9 @@ export async function createClaim(
       ? await amazonSafeTFor(client, input.receiptScanId, marketplaceIssueCode, input.safeTBody ?? {})
       : null
     if (safeT?.subReason === AMAZON_MISSING_SUB_REASON) missingAmount = Number(safeT.amount) || 0
+    // After every source has set it (the phone, Meesho's prepared claim, Amazon's bench parts), so none can overflow the column.
+    const missingAmountErr = claimAmountError(missingAmount, "The missing item amount")
+    if (missingAmountErr) throw new ServiceError(400, missingAmountErr)
 
     const result = await client.query<{ id: number }>(
       `INSERT INTO claims
@@ -1283,9 +1299,8 @@ export async function updateClaimStatus(
     const paidAmount = Number.isFinite(input.paidAmount) ? Number(input.paidAmount) : null
     const payoutReference = (input.payoutReference || "").trim().slice(0, 200)
     const payoutDate = input.payoutDate && /^\d{4}-\d{2}-\d{2}$/.test(input.payoutDate) ? input.payoutDate : null
-    if ((approvedAmount !== null && approvedAmount < 0) || (paidAmount !== null && paidAmount < 0)) {
-      throw new ServiceError(400, "Claim amounts cannot be negative.")
-    }
+    const amountErr = claimAmountError(approvedAmount, "The approved amount") ?? claimAmountError(paidAmount, "The paid amount")
+    if (amountErr) throw new ServiceError(400, amountErr)
     if (approvedAmount !== null && input.status !== "approved") {
       throw new ServiceError(400, "The approved amount can only be recorded when approving a claim.")
     }
