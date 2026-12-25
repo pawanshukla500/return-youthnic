@@ -47,6 +47,14 @@ test("the bulk report is read, keyed by recall and counted by status", () => {
   assert.deepEqual(report.warnings, [])
 })
 
+test("of two rows for one recall the latest dated one is kept, and an undated row never wins over a dated one", () => {
+  const dated = { "Current Status": "COMPLETED" }
+  const undated = { "Current Status": "CANCELLED", "Last Action Taken On": "N/A" }
+  for (const rows of [[dated, undated], [undated, dated]]) {
+    assert.equal(parseBulkReport(bulk(rows), SELLER).recalls[0].status, "COMPLETED")
+  }
+})
+
 test("a wrong account, a missing column or a web page stops the import; a new column is reported", () => {
   assert.throws(() => parseBulkReport(bulk([{ "Seller Id": "SYN-OTHER" }]), SELLER), /different seller account/)
   assert.throws(() => parseBulkReport(bulk([{}], BULK_HEADERS.filter((h) => h !== "Current Status")), SELLER), /missing columns: Current Status/)

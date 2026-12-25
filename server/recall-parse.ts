@@ -111,7 +111,7 @@ export function parseBulkReport(csv: string, sellerId: string): BulkReport {
       row: kept,
     }
     const seen = byKey.get(key)
-    if (!seen || String(next.actionAt) >= String(seen.actionAt)) byKey.set(key, next)
+    if (!seen || (next.actionAt ?? "") >= (seen.actionAt ?? "")) byKey.set(key, next)
   }
   const warnings: string[] = []
   if (extra.length) warnings.push(`New columns in the report: ${extra.join(", ")}.`)
