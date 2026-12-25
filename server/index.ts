@@ -58,6 +58,7 @@ import { makeRequireUser, scopeOfRow, userSelect, type SessionRequest, type User
 import { enrollUntrackedClaims } from "./claim-follow-up-service.js"
 import { rejectRefusedByPolicy } from "./claim-automation-service.js"
 import { mountReturnTrackingRoutes } from "./return-tracking-routes.js"
+import { mountRecallRoutes } from "./recall-routes.js"
 import { attachLiveServer, closeLiveServer } from "./live.js"
 import type { IncomingMessage } from "node:http"
 
@@ -402,6 +403,7 @@ mountClaimsRoutes(app, requireUser)
 
 // Return tracking: monthly returns upload, SPF policy v5.1 aging, and claim reconciliation live in return-tracking-routes.ts.
 mountReturnTrackingRoutes(app, requireUser)
+mountRecallRoutes(app, requireUser)
 
 // ---- Administrator pages. Every route here needs the Admin role. ----
 

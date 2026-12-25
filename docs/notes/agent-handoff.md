@@ -4964,3 +4964,11 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not run:** any real portal; the warehouse PC (its version, panel chips and follow-up errors were not seen, so which of these it was hitting is not confirmed); the Windows installer.
 - **Not changed:** Ajio has no status reader by design. Three failed page loads in a row still stop a ticket (`repeated_errors`). An abandoned "Sign in and save cookies" window holds filing and tracking until signed in or restarted (read in code, not reproduced).
 - **Next agent must not:** cache the saved login that a ticket check reads (a corrected password must be picked up).
+
+### 2026-12-25, Claude Code (Sonnet 5.6), Recall Scan: Flipkart FBF storage and console page (`web-app`)
+
+- **Asked (owner):** collect Flipkart FBF recalls with the desktop app's session every night at 03:00. This pull request is the server and console half; the collector is on `desktop-app`. `RECALL_RUNBOOK.md` was not on the PC or in `scraper-youthnic`; the owner's spec section 6 and the live page were used.
+- **Changed:** new `server/schema-recall.sql` (additive), `recall-parse.ts`, `recall.ts`, `recall-routes.ts`, `src/pages/RecallScan.tsx` (sidebar **Recall Scan**), `docs/RECALL.md`; `db.ts`, `index.ts` and the navigation files.
+- **Ran:** see the pull request.
+- **Not built:** recall receiving (scanning), other marketplaces, Google Sheet export or import.
+- **Next agent must not:** key a recall line by its position in the file, merge equal rows, or treat Flipkart "Completed" as received.

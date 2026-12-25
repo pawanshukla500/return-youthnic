@@ -982,6 +982,20 @@ Iron Send is an operational category (`receipt_issue_categories.is_operational`)
 
 A bench correction (`POST /api/scan/correct`) writes the issues it replaces to `register_audit_log` (`scan.issues_replaced`) before replacing them, and is refused with 409 when the Inward Team has already received ironed units for that return. `POST /api/scan/complete` and `/correct` now also return `scan.marketplaceId`, `scan.shipmentId`, `scan.outcome` and `ironSendQty`; `issueCount` counts return issues only. `shift.ironSend` is today's Iron Send units.
 
+## Recall Scan
+
+Account scoped to the Flipkart account. Details: [RECALL.md](RECALL.md).
+
+| Route | Who | Purpose |
+|---|---|---|
+| `GET /api/recall?search=&status=&page=` | signed-in user | Totals, the last 20 runs, recalls (50 a page), next run time |
+| `GET /api/recall/:id/lines` | signed-in user | A recall's expected items |
+| `POST /api/recall/sync` | Supervisor, Admin | Queue a manual collection; 409 while one is queued or running |
+| `POST /api/automation/recall/next` | active desktop | The work due now: `{run: null}` or `{run: {id, needsBulk, pending}}` |
+| `POST /api/automation/recall/runs/:id/bulk` | active desktop | Bulk CSV (`text/csv`, header `x-seller-id`); answers the recalls to download |
+| `POST /api/automation/recall/runs/:id/details/:recall` | active desktop | One recall XLSX (`application/octet-stream`) |
+| `POST /api/automation/recall/runs/:id/report` | active desktop | `{outcome: "batch" \| "needs_login" \| "failed", error, failures}` |
+
 ## Routes outside `/api`
 
 When `dist/` exists (after `npm run build`), every path that does not start with `/api` returns `dist/index.html`, so the web app's own routes work when it is served by the API. The web app is otherwise served by Vite on port 5173, which proxies `/api` to the API.
