@@ -4,7 +4,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import type { SupplierBrowserApi } from "./src/browser-adapter.ts"
-import { followUpSignInGate, pickSessionCheckPanel, readPortalSession, runSessionCheck, SESSION_CHECK_INTERVAL_MS } from "./src/session-check.ts"
+import { followUpSignInGate, pickSessionCheckPanel, readPortalSession, runSessionCheck, SESSION_CHECK_INTERVAL_MS, ticketCheckLogin } from "./src/session-check.ts"
 
 const NOW = Date.parse("2026-12-09T12:00:00.000Z")
 const HOUR = 60 * 60_000
@@ -209,9 +209,9 @@ test("a check that throws frees the profile and reports the error", async () => 
 
 test("a ticket check asks a person to sign in only when the bot cannot sign the panel in itself (owner, 2026-12-13)", () => {
   const gate = (over: Partial<Parameters<typeof followUpSignInGate>[0]>) =>
-    followUpSignInGate({ sessionSaved: false, markerSignedOut: true, loginInMemory: false, automated: true, signedOutForMs: HOUR, ...over })
+    followUpSignInGate({ sessionSaved: false, markerSignedOut: true, loginAvailable: false, automated: true, signedOutForMs: HOUR, ...over })
   assert.equal(gate({ sessionSaved: true }), "check", "a saved session is read")
-  assert.equal(gate({ loginInMemory: true }), "check", "a login in memory is typed by the reader")
+  assert.equal(gate({ loginAvailable: true }), "check", "a login in memory is typed by the reader")
   // After a restart the engine has no login in memory until a claim brings one: the next claim signs Meesho in itself.
   assert.equal(gate({}), "postpone", "a filing panel found signed out waits for its next claim, no task")
   assert.equal(gate({ automated: false }), "ask", "a panel the bot never signs in to (Amazon, Ajio) needs a person")
@@ -247,4 +247,18 @@ test("the marker keeps the first signed-out reading of a run, and a sign-in ends
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test("a ticket check after a restart signs in with the saved login, read fresh and never for an assisted panel", async () => {
+  const claim = { username: "SYN-claim-user", password: "SYN-claim-pass" }
+  const saved = { username: "SYN-saved-user", password: "SYN-saved-pass", accountName: "SYN", portalUrl: "" }
+  let reads = 0
+  const read = async () => { reads += 1; return saved }
+  assert.deepEqual(await ticketCheckLogin(true, claim, read), claim)
+  assert.equal(reads, 0, "the last claim's login is enough")
+  assert.deepEqual(await ticketCheckLogin(true, undefined, read), { username: saved.username, password: saved.password })
+  assert.equal(await ticketCheckLogin(false, undefined, read), undefined, "a person signs Amazon in")
+  assert.equal(reads, 1)
+  assert.equal(await ticketCheckLogin(true, undefined, async () => null), undefined, "nothing saved, or not an Admin")
+  assert.equal(await ticketCheckLogin(true, undefined, async () => { throw new Error("SYN signed out") }), undefined)
 })

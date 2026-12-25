@@ -16,7 +16,7 @@ import assert from "node:assert/strict"
 import pg from "pg"
 import { applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
-import { enrollUntrackedClaims, leaseNextDueFollowUp, recordFollowUpResult } from "../claim-follow-up-service.js"
+import { enrollUntrackedClaims, leaseNextDueFollowUp, listFollowUps, recordFollowUpResult } from "../claim-follow-up-service.js"
 import { deleteTrackingEntry, readTrackingBackup, trackingKey, writeTrackingEntry } from "../tracking-backup.js"
 
 const rawUrl = process.env.TEST_DATABASE_URL?.trim() || ""
@@ -144,6 +144,22 @@ test("a nightly run hands out due checks one marketplace at a time and reschedul
   } finally {
     await pool.query(`UPDATE claim_automation_jobs SET stage = 'completed', lease_expires_at = NULL WHERE id = $1`, [Number(job.rows[0].id)])
   }
+})
+
+test("the list puts tracked tickets first, then the finished ones newest first", { skip: skip || false }, async () => {
+  const account = `SYN list order ${run}`
+  // A stopped row keeps its old due time, so ordering by next_check_at put the ticket that just finished last.
+  const old = await followUp("Meesho", { account, isActive: false, stopReason: "ticket_resolved", nextCheckAt: "2020-01-01T00:00:00Z", lastCheckedAt: "2020-01-02T00:00:00Z" })
+  const fresh = await followUp("Meesho", { account, isActive: false, stopReason: "ticket_resolved", nextCheckAt: "2021-01-01T00:00:00Z", lastCheckedAt: "2021-01-02T00:00:00Z" })
+  const later = await followUp("Meesho", { account, nextCheckAt: "2031-01-01T00:00:00Z" })
+  const sooner = await followUp("Meesho", { account, nextCheckAt: "2030-01-01T00:00:00Z" })
+  const { rows } = await listFollowUps(pool, ALL, { search: account })
+  assert.deepEqual(rows.map((r) => r.id), [sooner, later, fresh, old].map((f) => f.followUpId))
+  // A settled claim sits on the Resolved tab, so the tab's count must include it.
+  await followUp("Meesho", { account, isActive: false, stopReason: "claim_settled" })
+  const { summary } = await listFollowUps(pool, ALL, { search: account })
+  assert.equal(summary.resolved, 3)
+  assert.equal(summary.stopped, 0)
 })
 
 test("start-up moves scheduled checks to the start of their run and resumes Meesho tickets the 1.3.87 timeouts stopped, once", { skip: skip || false }, async () => {

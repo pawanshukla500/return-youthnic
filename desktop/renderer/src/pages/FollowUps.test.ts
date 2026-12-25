@@ -7,6 +7,7 @@ import {
   followUpsUrl,
   isResponseNeeded,
   whenText,
+  nothingDue,
 } from './FollowUps.js'
 import type { FollowUpRow } from '../types/engine.js'
 
@@ -315,5 +316,29 @@ describe('followUpsUrl', () => {
     assert.equal(followUpsUrl(''), '/api/follow-ups?pageSize=500')
     assert.equal(followUpsUrl('  '), '/api/follow-ups?pageSize=500')
     assert.equal(followUpsUrl(' SYN-TICKET 9&x '), '/api/follow-ups?pageSize=500&search=SYN-TICKET+9%26x')
+  })
+})
+
+describe('tickets that need an answer, per marketplace', () => {
+  it('flags the words Flipkart and Myntra use while the ticket is still tracked', () => {
+    for (const lastStatusText of ['Awaiting your Response', 'Awaiting Seller Response']) {
+      assert.equal(isResponseNeeded({ claimStatus: 'under_review', lastStatusText, isActive: true }), true, lastStatusText)
+    }
+    assert.equal(isResponseNeeded({ claimStatus: 'under_review', lastStatusText: 'Awaiting Agent Response', isActive: true }), false)
+  })
+
+  it('never flags a ticket that is no longer tracked', () => {
+    const lastStatusText = 'Closed for No Response | Reason: closed without a seller response'
+    assert.equal(isResponseNeeded({ claimStatus: 'rejected', lastStatusText, isActive: false }), false)
+  })
+})
+
+describe('check tickets now', () => {
+  it('is off only when the whole list has nothing due', () => {
+    assert.equal(nothingDue({ due: 0 }, ''), true)
+    assert.equal(nothingDue({ due: 2 }, ''), false)
+    // The server's summary follows the search, so a search that matches no due ticket says nothing about the rest.
+    assert.equal(nothingDue({ due: 0 }, 'SYN-123'), false)
+    assert.equal(nothingDue(undefined, ''), false)
   })
 })

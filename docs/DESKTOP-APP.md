@@ -332,12 +332,16 @@ that marker. The engine now re-checks each saved session on its own:
   the hold but does not queue a stopped claim again: retry it from the claim. A
   ticket check skipped during the hold is tried in the next nightly run
   (23:00 IST, 1.3.92; [TICKET-TRACKING.md](TICKET-TRACKING.md) §2.3).
-- **A ticket check does not ask a person to sign in to a filing panel.** The
-  saved login is held in memory only after a claim has used it. A ticket check
-  on Meesho, Flipkart or Myntra that finds the portal signed out before then
-  puts no hold on the panel and asks nobody; the next claim signs in with the
-  saved login. When the panel was last found signed out (by a session check, a
-  ticket check or a claim) and no login is in memory, ticket checks postpone
+- **A ticket check signs a filing panel in itself (1.3.100).** On Meesho,
+  Flipkart and Myntra it uses the login of the latest claim on that panel,
+  and after a restart it reads the saved login with the signed-in **Admin**'s
+  own sign-in (not kept in memory), so tracking no longer waits for a new claim.
+  Log in is pressed at most twice per panel in 30 minutes, a refused password is
+  not tried again, and a captcha or code holds the panel for a person. When no
+  login can be read (the operator is not an Admin, or none is saved), a check
+  that finds the portal signed out puts no hold on the panel and asks nobody.
+  When the panel was last found signed out (by a session check, a ticket check
+  or a claim) and no login can be read, ticket checks postpone
   instead of asking for 24 hours from the first signed-out reading; each
   postponed ticket is tried in the next nightly run (23:00 IST, 1.3.92). A
   check after those 24 hours asks a person as before. Amazon ticket checks still
@@ -378,10 +382,11 @@ Since v1.3.25, the page includes:
 - **Stat cards**: Total Tracked, Active Tracking, Action Required, Approved / Resolved (with total settled payout in ₹).
 - **Search bar**: Instantly searches by Ticket ID, Sub-Order ID, AWB, Order number, or Account name.
 - **Status tabs**: All, Action Required, Active, and Resolved.
-- **Marketplace pills**: Filter by Meesho, Flipkart, Myntra, or All.
+- **Marketplace pills**: Filter by Meesho, Flipkart, Myntra, Amazon, Ajio, or All.
 - **1-Click Ticket ID Copy**: Copies the marketplace ticket number to the clipboard with visual checkmark feedback.
 - **Detailed Order Context**: Displays the 18-digit Meesho Sub-Order ID, AWB, and approved settlement amounts (+₹).
-- **Check tickets now (`1.3.27`)**: Triggers `POST /api/follow-ups/poll-now` for an immediate one-shot follow-up check (works even if the worker is paused or `FOLLOWUP_NIGHTLY_ONLY=1` is enabled; returns 409 if the worker is busy).
+- **Check tickets now (`1.3.27`)**: Triggers `POST /api/follow-ups/poll-now` for an immediate one-shot follow-up check (works even if the worker is paused or `FOLLOWUP_NIGHTLY_ONLY=1` is enabled; returns 409 if the worker is busy). It checks a ticket that is **due**; when none is, the button is disabled and says the run starts at 23:00 IST (1.3.100).
+- **Action Required** (1.3.100): tracked tickets whose last words ask the seller for something, including Flipkart's *Awaiting your Response*. A finished ticket is never flagged, and each marketplace's notification carries its own name.
 See [docs/TICKET-TRACKING.md](TICKET-TRACKING.md) for the full ticket tracking architecture, database tables, and live audit metrics.
 
 The check stops by itself when there is nothing left to chase:
@@ -391,7 +396,7 @@ The check stops by itself when there is nothing left to chase:
 | Ticket approved / rejected / paid / reconciled | *Finished — ticket resolved*; the claim status moves with it |
 | Three checks in a row fail | *Stopped — the check kept failing*; look at the ticket once by hand |
 | The panel has no automatic status reader yet | *Paused — this panel has no automatic check yet* (see [section 4](#4-what-each-panel-does-today)) |
-| The saved session expired | The bot signs in again with the login from the latest filing on that panel (kept in memory, so none after an engine restart or an operator sign-out until a claim on that panel runs; §2); if a person is needed the ticket stays active and the panel shows *Needs sign-in* |
+| The saved session expired | The bot signs in again with the login of the latest claim on that panel, else the saved login read with the signed-in Admin's sign-in (1.3.100); if a person is needed the ticket stays active and the panel shows *Needs sign-in* |
 
 Follow-up checks never run while a claim is being filed, and filing never runs
 while a check is open: both use the same supplier browser profile.

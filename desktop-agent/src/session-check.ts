@@ -34,21 +34,38 @@ export type SessionCheckCandidate = {
 
 /**
  * What a ticket check does about the panel's sign-in before it opens a browser. "check": there is a saved session or a
- * login in memory to type. "postpone": a panel the bot signs in to itself was found signed out and the engine has no
- * login in memory (it restarted): its next claim signs in with the claim's saved login, so nobody is asked and the panel
- * is not held (owner, 2026-12-13: Meesho asked for a login after every restart). "ask": only a person can sign it in.
+ * login to type (ticketCheckLogin). "postpone": a panel the bot signs in to itself was found signed out and there is no
+ * login to type (the engine restarted and the operator may not read saved logins): its next claim signs in with the
+ * claim's login, so nobody is asked and the panel is not held (owner, 2026-12-13: Meesho asked for a login after every restart). "ask": only a person can sign it in.
  */
 export function followUpSignInGate(input: {
   sessionSaved: boolean
   markerSignedOut: boolean
-  loginInMemory: boolean
+  loginAvailable: boolean
   automated: boolean
   /** How long the checks have found the panel signed out (0 when unknown). */
   signedOutForMs: number
 }): "check" | "postpone" | "ask" {
-  if (input.sessionSaved || input.loginInMemory) return "check"
+  if (input.sessionSaved || input.loginAvailable) return "check"
   // A day with no claim to sign it in (a marketplace the server does not file, such as Myntra EJ): a person is asked.
   return input.markerSignedOut && input.automated && input.signedOutForMs < SIGNED_OUT_POSTPONE_MS ? "postpone" : "ask"
+}
+
+/**
+ * The login a ticket check may sign in with: the one the last claim used, else the saved one, read with the signed-in
+ * Admin's own sign-in and not kept (so a corrected password is picked up). The login of a claim is in memory only, so
+ * without this a restarted engine could not sign an ended session in until a new claim was filed on that panel, and
+ * its ticket checks waited for as long as there was none. A panel only a person signs in to (Amazon, Ajio) gets none.
+ */
+export async function ticketCheckLogin(
+  automated: boolean,
+  lastClaimLogin: { username: string; password: string } | undefined,
+  readSavedLogin: () => Promise<{ username: string; password: string } | null>,
+): Promise<{ username: string; password: string } | undefined> {
+  if (!automated) return undefined
+  if (lastClaimLogin) return lastClaimLogin
+  const saved = await readSavedLogin().catch(() => null)
+  return saved ? { username: saved.username, password: saved.password } : undefined
 }
 
 /** How long a signed-out filing panel's ticket checks wait for a claim to sign it in before a person is asked. */

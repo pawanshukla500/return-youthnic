@@ -1,4 +1,5 @@
 import type { FollowUpRow } from '../types/engine'
+import { isResponseNeeded } from './FollowUps'
 
 /**
  * Pure diff for follow-up ticket notifications (no DOM, no timers — node:test
@@ -13,9 +14,8 @@ import type { FollowUpRow } from '../types/engine'
  *      - claimStatus becomes approved or paid (case-insensitive) → "Claim approved"
  *      - claimStatus becomes rejected → "Claim rejected"
  *      - lastStatusText (the portal's own words; statusAtLastCheck is only the
- *        normalized key) asks for a response — the same trigger words the
- *        engine classifier uses (provide / upload / reply / action) →
- *        "Meesho needs a response"
+ *        normalized key) asks for a response, on a ticket still tracked (the
+ *        Follow-ups page's own rule) → "<marketplace> needs a response"
  *
  * Every notification carries a stable key — the identity the App.tsx Set
  * dedupes on — so one state is reported once even across 60s polls.
@@ -26,9 +26,6 @@ export type FollowUpNotification = {
   title: string
   body: string
 }
-
-/** Same response/action wording the engine ticket-page classifier keys on. */
-const RESPONSE_TRIGGER_WORDS = ['provide', 'upload', 'reply', 'action'] as const
 
 /** Match a row across polls: backend id, else the marketplace ticket id, else a composite. */
 function rowIdentity(row: FollowUpRow): string {
@@ -62,7 +59,8 @@ export function detectFollowUpNotifications(prev: FollowUpRow[] | null, next: Fo
 
   for (const row of next) {
     if (firstBatch) {
-      if (row.marketplaceClaimId) {
+      // A stopped follow-up is not "being tracked".
+      if (row.marketplaceClaimId && row.isActive !== false) {
         notifications.push({
           key: notificationKey(row),
           title: 'Ticket tracking started',
@@ -92,10 +90,10 @@ export function detectFollowUpNotifications(prev: FollowUpRow[] | null, next: Fo
         title: 'Claim rejected',
         body: `${ticketLabel(row)} — ${row.claimStatus}.`,
       })
-    } else if (noteChanged && RESPONSE_TRIGGER_WORDS.some((word) => (row.lastStatusText || '').toLowerCase().includes(word))) {
+    } else if (noteChanged && isResponseNeeded(row)) {
       notifications.push({
         key: notificationKey(row),
-        title: 'Meesho needs a response',
+        title: `${row.marketplace || 'Marketplace'} needs a response`,
         body: `${ticketLabel(row)}: ${row.lastStatusText}`,
       })
     }
