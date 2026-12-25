@@ -4951,3 +4951,8 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Ran:** typecheck (4 projects), build, `npm test` against PostgreSQL 16: 1,955 tests, 1,954 pass, 0 fail, 1 skipped. New tests: `claimAmountError` (claims.test.ts) and `poolSettings` (database-ssl.test.ts).
 - **Not done:** the flaky `Reports.dom.test.tsx` (failed on four CI runs on 2026-12-22 08:32 to 08:41 UTC, never reproduced in 25 local runs; the test now names the requests it saw on a failed wait). The host PostgreSQL restarts behind RETURN-APP-4 and -B were not investigated (no way to reach the VPS shell). Sentry issues were not resolved: that waits for the deploy.
 - **Next agent must not:** lower the pool below the dashboard's concurrent queries without capping them; add a statement timeout without checking the exports and the product-master import first.
+
+### 2026-12-25, Claude Code (Sonnet 5.6), two follow-ups to PR #226 (`web-app`)
+
+- **Changed:** `POST /api/claims/unified-create` refuses a `totalPrice` or `missingAmount` the claim columns cannot hold with a 400, before anything is written (it answered 500, and a new claim with a huge total price was saved anyway). The claim pop-up shows its error in the sticky header, so a refused **Update Status** is visible from the bottom of the pop-up. Version 1.3.99.
+- **Not changed:** `PATCH /api/claims/:id/status` still ignores an approved or paid amount that is not a number.

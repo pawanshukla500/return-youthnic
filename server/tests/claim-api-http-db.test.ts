@@ -291,6 +291,21 @@ describe("http: the phone's claim calls", () => {
     assert.equal(await claimsForScan(meeshoScanId), 1, "the second call updates the claim and adds none")
   })
 
+  test("http: unified-create refuses an amount the database cannot hold, and saves nothing", { skip: skip || false }, async () => {
+    const ret = await makeReturn("AMOUNT", flipkartId, courierId, skuId)
+    const scanId = await benchScan(ret, supervisorActor, { all: true })
+    const send = (extra: Record<string, unknown>) => call("/api/claims/unified-create", {
+      method: "POST", token: supervisorToken,
+      body: { receiptScanId: scanId, claimTitle: "SYN amount", claimDescription: "SYN amount", awb: ret.tracking, ...extra },
+    })
+    const bad = [{ totalPrice: 1e13 }, { missingAmount: 1e13 }, { totalPrice: -1e13 }]
+    for (const extra of bad) assert.equal((await send(extra)).status, 400, `new claim, ${JSON.stringify(extra)}`)
+    assert.equal(await claimsForScan(scanId), 0, "a refused claim is not half saved")
+    const made = await send({ totalPrice: 9999999999.99 })
+    assert.equal(made.status, 201, await made.clone().text())
+    for (const extra of bad) assert.equal((await send(extra)).status, 400, `existing claim, ${JSON.stringify(extra)}`)
+  })
+
   test("http: unified-create refuses a scan in another account and writes nothing", { skip: skip || false }, async () => {
     const res = await call("/api/claims/unified-create", {
       method: "POST",

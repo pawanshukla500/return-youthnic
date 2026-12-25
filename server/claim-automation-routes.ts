@@ -33,6 +33,7 @@ import {
   isEvidenceStorageConfigured,
   purgeFiledClaimEvidenceFor,
   setClaimPacketState,
+  claimAmountError,
 } from "./claims-service.js"
 import { sendStoredEvidence } from "./evidence-stream.js"
 import { accessibleAccounts, ServiceError } from "./register-service.js"
@@ -99,6 +100,11 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
   app.post("/api/claims/unified-create", requireUser, async (req, res, next) => {
     try {
       const body = (req.body ?? {}) as Record<string, unknown>
+      // Before anything is written: this route stores both figures itself, so a later refusal would leave half a claim.
+      const amountErr = claimAmountError(Number(body.missingAmount) || 0, "The missing item amount")
+        // Only the size is checked: a negative price was always accepted here and must not start blocking a phone's claim.
+        ?? claimAmountError(Math.abs(Number(body.totalPrice) || 0), "The total price")
+      if (amountErr) throw new ServiceError(400, amountErr)
       const db = getPool()
       const actor = actorOf(req)
       const scope = scopeOf(req)
