@@ -133,3 +133,19 @@ describe("detectFollowUpNotifications — keys", () => {
     assert.deepEqual(second, []) // unchanged rows never re-fire
   })
 })
+
+describe("detectFollowUpNotifications — every marketplace", () => {
+  it("names the marketplace whose ticket waits for an answer", () => {
+    for (const [marketplace, lastStatusText] of [["Flipkart", "Awaiting your Response"], ["Myntra VB", "Awaiting Seller Response"]]) {
+      const before = row({ marketplace, lastStatusText: "Processing" })
+      const notes = detectFollowUpNotifications([before], [row({ marketplace, lastStatusText })])
+      assert.deepEqual(notes.map((n) => n.title), [`${marketplace} needs a response`])
+    }
+  })
+
+  it("says nothing about a finished ticket on start-up or when it stops", () => {
+    const stopped = row({ isActive: false, lastStatusText: "Closed | Reason: please upload a video" })
+    assert.equal(detectFollowUpNotifications(null, [stopped]).length, 0)
+    assert.equal(detectFollowUpNotifications([row()], [stopped]).length, 0)
+  })
+})

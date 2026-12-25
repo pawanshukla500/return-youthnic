@@ -2,7 +2,7 @@ import { Component, useCallback, useEffect, useMemo, useRef, useState, type Comp
 import DashboardPage from './pages/Dashboard'
 import ClaimsPage from './pages/Claims'
 import BrowsersPage from './pages/Browsers'
-import FollowUpsPage from './pages/FollowUps'
+import FollowUpsPage, { followUpsUrl } from './pages/FollowUps'
 import AiCenterPage from './pages/AiCenter'
 import SettingsPage from './pages/Settings'
 import UpdatesPage, { readAutoUpdatesPreference, safeLocalStorage } from './pages/Updates'
@@ -344,10 +344,11 @@ function readFiredFollowUpKeys(): string[] {
   }
 }
 
+// Keeps well over one page of tickets (500), or a restart would report the forgotten ones again.
 function markFollowUpNotificationFired(key: string): void {
   firedFollowUpNotificationKeys.add(key)
   try {
-    localStorage.setItem(FIRED_FOLLOW_UP_KEYS_STORAGE_KEY, JSON.stringify(Array.from(firedFollowUpNotificationKeys).slice(-200)))
+    localStorage.setItem(FIRED_FOLLOW_UP_KEYS_STORAGE_KEY, JSON.stringify(Array.from(firedFollowUpNotificationKeys).slice(-1000)))
   } catch {
     // Best-effort persistence; the in-memory Set still guards this session.
   }
@@ -371,7 +372,8 @@ function useFollowUpNotifications(): void {
 
     const tick = async () => {
       try {
-        const result = await apiGet<FollowUpsResponse>('/api/follow-ups?pageSize=100')
+        // The widest page: a ticket that just finished must still be in it to be reported.
+        const result = await apiGet<FollowUpsResponse>(followUpsUrl(''))
         if (cancelled) return
         const rows = Array.isArray(result?.rows) ? result.rows : []
         for (const note of detectFollowUpNotifications(prevRows, rows)) {

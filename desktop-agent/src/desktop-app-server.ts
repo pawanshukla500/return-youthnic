@@ -56,7 +56,7 @@ import { isSafeToSubmitBundle } from "./submit-guard.js"
 import { crashedJobProgress, manualStopTaskTitle, settledJobProgress } from "./job-progress.js"
 import { describeBrowserAdapter, openSupplierBrowser, resolveBrowserAdapterKind, type SupplierBrowserHandle } from "./browser-adapter.js"
 import { profileDirFor, readSessionMarker, readSessionSavedAt, recordSessionCheck, supplierSessionDir, writeSessionMarker } from "./supplier-session.js"
-import { followUpSignInGate, pickSessionCheckPanel, readPortalSession, runSessionCheck } from "./session-check.js"
+import { followUpSignInGate, pickSessionCheckPanel, readPortalSession, runSessionCheck, ticketCheckLogin } from "./session-check.js"
 import { aiUsageSnapshot, ASSIST_SYSTEM_PROMPT, buildDiagnosticPrompt, decideFollowUpAssist, loadAiAssistConfig, providerFromConfig, requestAiProposal, validateAiProposal, type AssistanceContext } from "./ai-assistant.js"
 import { findApprovedProcedure, isCacheStale, loadLocalMemory, markSynced, pruneLocalEvents, recordLocalEvent, saveLocalMemory, upsertCachedProcedure } from "./ai-memory-cache.js"
 import type { CachedProcedure } from "./ai-memory-cache.js"
@@ -1021,10 +1021,11 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
     const automatedPanel = CLAIM_PANELS.find((p) => p.key === panelKey)?.automated === true
     const marker = readSessionMarker(sessionDir)
     const signedOutSince = Date.parse(marker?.signedOutSince || "")
+    const login = await ticketCheckLogin(automatedPanel, filingCredentials.get(panelKey), () => secretFromAdminApi(followUp.marketplace))
     const gate = followUpSignInGate({
       sessionSaved: Boolean(readSessionSavedAt(sessionDir)),
       markerSignedOut: marker?.valid === false,
-      loginInMemory: filingCredentials.has(panelKey),
+      loginAvailable: Boolean(login),
       automated: automatedPanel,
       signedOutForMs: Number.isNaN(signedOutSince) ? 0 : Date.now() - signedOutSince,
     })
@@ -1094,7 +1095,7 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
           portalUrl: followUp.portalUrl,
           trackingId: followUp.trackingId,
           subOrderId: followUp.subOrderId,
-          credentials: filingCredentials.get(panelKey),
+          credentials: login,
         }),
         new Map(),
         path.join(config.workDir, `follow-up-${followUp.followUpId}`),
@@ -1142,13 +1143,13 @@ async function pollAndProcessFollowUp(manual = false): Promise<boolean> {
         }
         if (!statusText) {
           const isLoginExpired = result.loginRequired === true || String(result.note || "").toLowerCase().includes("session expired")
-          // With no login in memory (the engine restarted and no claim has run yet) the reader could not sign in; a filing
-          // panel's next claim signs in with its saved login, so the panel is not held and nobody is asked (owner, 2026-12-13).
-          const botSignsInLater = isLoginExpired && !filingCredentials.has(panelKey) && automatedPanel
+          // With no login to type (none in memory, and the saved one could not be read) the reader could not sign in; a
+          // filing panel's next claim signs in with its own login, so the panel is not held and nobody is asked (owner, 2026-12-13).
+          const botSignsInLater = isLoginExpired && !login && automatedPanel
           if (isLoginExpired) {
             recordSessionCheck(supplierSessionDir(config.userDataDir, followUp.marketplace, resolveBrowserAdapterKind()), false)
             if (!botSignsInLater) {
-              // The reader already signed in once with the cached login and read again; a person takes it now.
+              // The reader already tried the login once; a person takes it now.
               markPanelResult(panelKey, "manual_action", result.note || "Session expired — log in again to continue.", { loginRequired: true })
               scheduleReloginWatch(panelKey)
             }

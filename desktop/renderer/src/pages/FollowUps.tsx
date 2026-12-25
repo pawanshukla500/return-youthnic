@@ -30,6 +30,7 @@ const STOP_REASON_LABELS: Record<string, string> = {
   check_not_supported: 'tracking not supported',
   repeated_errors: 'stopped: repeated errors',
   max_checks_reached: 'stopped: max checks',
+  claim_settled: 'settled',
 }
 
 /**
@@ -58,12 +59,16 @@ const RESPONSE_TRIGGER_WORDS = [
   'waiting for you',
   'share proof',
   'seller response',
+  // Flipkart's card name: "Awaiting your Response".
+  'your response',
 ] as const
 
 /**
- * Detects if a ticket follow-up requires action or response from the seller.
+ * Detects if a ticket follow-up requires action or response from the seller. A stopped follow-up never does: its last
+ * words ("Closed for No Response", a reason that says to upload a video) are history.
  */
-export function isResponseNeeded(row: Pick<FollowUpRow, 'claimStatus' | 'lastStatusText'> & { statusAtLastCheck?: string }): boolean {
+export function isResponseNeeded(row: Pick<FollowUpRow, 'claimStatus' | 'lastStatusText'> & { statusAtLastCheck?: string; isActive?: boolean }): boolean {
+  if (row.isActive === false) return false
   const combined = `${row.claimStatus || ''} ${row.lastStatusText || ''}`.toLowerCase()
   return RESPONSE_TRIGGER_WORDS.some((word) => combined.includes(word))
 }
@@ -99,8 +104,16 @@ function followUpRowKey(row: FollowUpRow): string {
   return [row.marketplace, row.accountName, row.orderNumber, row.marketplaceClaimId, row.checkCount].join('|')
 }
 
+const NOTHING_DUE_REASON = 'No ticket is due now. The nightly run starts at 23:00 IST.'
+
+/** True when a check has nothing to do. A search narrows the summary too, so with one typed nothing is known. */
+export function nothingDue(summary: { due?: number } | undefined, search: string): boolean {
+  return !search && summary?.due === 0
+}
+
 export type StatusTab = 'all' | 'action_required' | 'active' | 'resolved'
-export type MarketplaceFilter = 'all' | 'meesho' | 'flipkart' | 'myntra'
+const MARKETPLACE_FILTERS = ['all', 'meesho', 'flipkart', 'myntra', 'amazon', 'ajio'] as const
+export type MarketplaceFilter = (typeof MARKETPLACE_FILTERS)[number]
 
 /**
  * Pure filter function for follow-up rows, used both in the UI and in tests.
@@ -132,6 +145,7 @@ export function filterFollowUps(
         const isResolved =
           !row.isActive &&
           (row.stopReason === 'ticket_resolved' ||
+            row.stopReason === 'claim_settled' ||
             row.claimStatus?.toLowerCase() === 'approved' ||
             row.claimStatus?.toLowerCase() === 'rejected')
         if (!isResolved) return false
@@ -378,6 +392,7 @@ export default function FollowUpsPage() {
   const activeCount = summary?.active ?? rows.filter((r) => r.isActive).length
   const needsResponseCount = rows.filter((r) => isResponseNeeded(r)).length
   const resolvedCount = summary?.resolved ?? rows.filter((r) => !r.isActive).length
+  const noneDue = nothingDue(summary, serverSearch)
   const settledPayout = rows.reduce((sum, r) => sum + (Number(r.approvedAmount) || 0), 0)
 
   // Filtered rows
@@ -405,11 +420,18 @@ export default function FollowUpsPage() {
           ) : null}
         </div>
         <div className="flex items-center gap-2">
+          {/* A disabled button takes no focus and may show no tooltip, so the reason is on the page too. */}
+          {noneDue ? (
+            <span id="follow-ups-nothing-due" className="text-xs text-muted">
+              {NOTHING_DUE_REASON}
+            </span>
+          ) : null}
           <button
             type="button"
             onClick={() => void triggerFollowUpCheck()}
-            disabled={checkBusy}
-            title="Check the next due marketplace ticket immediately"
+            disabled={checkBusy || noneDue}
+            aria-describedby={noneDue ? 'follow-ups-nothing-due' : undefined}
+            title={noneDue ? NOTHING_DUE_REASON : 'Check the next due marketplace ticket immediately'}
             className="rounded-lg border border-line bg-surface px-3 py-1.5 text-xs font-semibold text-ink shadow-sm transition-colors hover:bg-surface-2 disabled:opacity-60"
           >
             {checkBusy ? 'Checking...' : 'Check tickets now'}
@@ -422,8 +444,8 @@ export default function FollowUpsPage() {
         </p>
       ) : null}
       <p className="mt-1 max-w-3xl text-sm text-muted">
-        Once a claim is submitted, the automation engine checks the marketplace ticket every 48 hours until approved,
-        rejected, or paid. Search, filter and monitor all ticket outcomes below.
+        Once a claim is submitted, the automation engine checks the marketplace ticket every 2 days, in the run that
+        starts at 23:00 IST, until approved, rejected, or paid. Search, filter and monitor all ticket outcomes below.
       </p>
 
       {/* Metric Stat Cards */}
@@ -516,10 +538,11 @@ export default function FollowUpsPage() {
         {/* Marketplace Filter Pills */}
         <div className="flex flex-wrap items-center gap-1">
           <span className="mr-1 text-[11px] font-medium text-muted">Portal:</span>
-          {(['all', 'meesho', 'flipkart', 'myntra'] as const).map((mp) => (
+          {MARKETPLACE_FILTERS.map((mp) => (
             <button
               key={mp}
               type="button"
+              aria-pressed={marketplaceFilter === mp}
               onClick={() => setMarketplaceFilter(mp)}
               className={`rounded-md px-2 py-0.5 text-xs font-medium capitalize transition-colors ${
                 marketplaceFilter === mp

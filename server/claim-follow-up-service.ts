@@ -1441,8 +1441,8 @@ export async function listFollowUps(
        (COUNT(*) FILTER (WHERE f.is_active))::int AS active,
        (COUNT(*) FILTER (WHERE f.is_active AND f.next_check_at <= now()))::int AS due,
        (COUNT(*) FILTER (WHERE f.is_active AND f.next_check_at <= now() + make_interval(hours => 24)))::int AS due_soon,
-       (COUNT(*) FILTER (WHERE NOT f.is_active AND f.stop_reason = 'ticket_resolved'))::int AS resolved,
-       (COUNT(*) FILTER (WHERE NOT f.is_active AND f.stop_reason <> 'ticket_resolved'))::int AS stopped,
+       (COUNT(*) FILTER (WHERE NOT f.is_active AND f.stop_reason IN ('ticket_resolved', 'claim_settled')))::int AS resolved,
+       (COUNT(*) FILTER (WHERE NOT f.is_active AND f.stop_reason NOT IN ('ticket_resolved', 'claim_settled')))::int AS stopped,
        (COUNT(*) FILTER (WHERE f.error_streak > 0))::int AS with_errors
      FROM claim_automation_follow_ups f
      JOIN claims c ON c.id = f.claim_id
@@ -1481,7 +1481,9 @@ export async function listFollowUps(
      LEFT JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
      LEFT JOIN expected_returns er ON er.id = rs.expected_return_id
      WHERE ${where}
-     ORDER BY f.is_active DESC, f.next_check_at ASC, f.id DESC
+     -- Tracked tickets by next check, then finished ones newest first: a stopped row keeps its old due time, so by
+     -- next_check_at the ticket that just finished would be last, past the desktop's page of 500.
+     ORDER BY f.is_active DESC, CASE WHEN f.is_active THEN f.next_check_at END ASC, f.last_checked_at DESC NULLS LAST, f.id DESC
      LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`,
     listParams,
   )

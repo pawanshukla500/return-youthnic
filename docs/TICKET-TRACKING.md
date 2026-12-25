@@ -69,7 +69,7 @@ Ticket IDs, sub-order IDs and AWBs are customer data and are not recorded in thi
 
 ### 2.1 The Two Engine Loops
 1. **Filing Loop**: Leases filing jobs (claims `ready_for_claim`, `processing`, `reclaim` or `escalated`) for the marketplaces in `CLAIM_AUTOMATION_MARKETPLACES`, opens the panel's persistent supplier profile, fills the form, attaches photo/video evidence, and reads the portal's own ticket ID (Meesho: My Tickets by exact sub order; Flipkart: the Incident ID from the claim's details panel).
-2. **Follow-Up Loop**: Leases active rows from `claim_automation_follow_ups` that are due for checking (`next_check_at <= NOW()`). Re-opens the supplier portal using saved session cookies (signing in again with the login from the latest filing on that panel, held in memory only, when the session has ended), inspects ticket status, updates audit records, and triggers desktop OS notifications. When no ticket is due, the same slot may run one read-only **session check** of a saved supplier session (desktop 1.3.64, each panel at most every 6 hours; [DESKTOP-APP.md](DESKTOP-APP.md) §3).
+2. **Follow-Up Loop**: Leases active rows from `claim_automation_follow_ups` that are due for checking (`next_check_at <= NOW()`). Re-opens the supplier portal using saved session cookies (signing in again when the session has ended, with the login of the latest claim on that panel or the saved login read with the signed-in Admin's sign-in, 1.3.100), inspects ticket status, updates audit records, and triggers desktop OS notifications. When no ticket is due, the same slot may run one read-only **session check** of a saved supplier session (desktop 1.3.64, each panel at most every 6 hours; [DESKTOP-APP.md](DESKTOP-APP.md) §3).
 
 *Rule 14 Enforcement*: The two loops never run concurrently; `poll-guard.ts` ensures only one task operates the supplier browser at a time. Only the active desktop (one PC at a time) gets filing jobs, due follow-ups and claim-agent readings.
 
@@ -148,7 +148,7 @@ The bundled desktop renderer provides operators with full visibility into all 11
   - `Action Required`: Filter for tickets demanding immediate operator response.
   - `Active`: Show tickets actively awaiting portal decisions.
   - `Resolved`: Show tickets with completed resolutions (approved or rejected).
-- **Portal Filter Pills**: Filter by `Meesho`, `Flipkart`, `Myntra`, or `All`.
+- **Portal Filter Pills**: Filter by `Meesho`, `Flipkart`, `Myntra`, `Amazon`, `Ajio`, or `All`.
 
 ### 4.3 1-Click Ticket ID Copy
 Every Ticket ID features a dedicated clipboard copy button with visual checkmark feedback, allowing instant pasting into portal support pages.
