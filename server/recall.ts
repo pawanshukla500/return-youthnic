@@ -339,7 +339,9 @@ export async function recallOverview(
             o.warehouse_id AS "warehouseId", o.requested_units AS "requestedUnits", o.action_at AS "actionAt",
             o.detail_imported_at AS "detailImportedAt", o.detail_error AS "detailError",
             (o.source_status = ANY($${params.length + 1}::text[])) AS eligible,
-            count(l.id)::int AS lines, sum(l.dispatched_qty)::int AS "dispatchedUnits", sum(l.delivered_qty)::int AS "deliveredUnits"
+            count(l.id)::int AS lines, sum(l.dispatched_qty)::int AS "dispatchedUnits", sum(l.delivered_qty)::int AS "deliveredUnits",
+            (SELECT count(*)::int FROM recall_receipt_units r WHERE r.recall_order_id = o.id AND r.voided_at IS NULL) AS "scannedUnits",
+            o.received_closed_at AS "completedAt"
        FROM recall_orders o LEFT JOIN recall_lines l ON l.recall_order_id = o.id AND l.superseded_at IS NULL
       WHERE ${condition}
       GROUP BY o.id ORDER BY o.action_at DESC NULLS LAST, o.id DESC

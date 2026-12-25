@@ -1,7 +1,8 @@
-import { Fragment, useCallback, useEffect, useState, type FormEvent } from "react"
+import { Fragment, useCallback, useEffect, useState, type FormEvent, type ReactNode } from "react"
 import { isSupervisorOrAdminUser } from "../access"
 import { api } from "../api"
 import { Loading, PageError } from "../shell"
+import { RecallBench } from "./recall/RecallBench"
 import { useWorkspace } from "../workspace"
 
 type Run = {
@@ -30,6 +31,8 @@ type Recall = {
   actionAt: string | null
   detailImportedAt: string | null
   detailError: string
+  scannedUnits: number
+  completedAt: string | null
   eligible: boolean
   lines: number
   dispatchedUnits: number | null
@@ -72,7 +75,21 @@ const when = (value: string | null) =>
 const words = (value: string) => value.replaceAll("_", " ").toLowerCase().replace(/^./, (c) => c.toUpperCase()).replace(/^(Pl|Qc) /, (c) => c.toUpperCase())
 const count = (value: number | null) => value ?? "—"
 
-export function RecallScan() {
+// Scan is the bench; Register is what the desktop app collected, with Sync now. The bench fills the screen, so App is told which.
+export function RecallScan({ bench, onBenchChange }: { bench: boolean; onBenchChange: (bench: boolean) => void }) {
+  const tabs = (
+    <div className="recall-tabs" role="tablist" aria-label="Recall view">
+      {([["Scan", true], ["Register", false]] as const).map(([label, value]) => (
+        <button key={label} type="button" role="tab" aria-selected={bench === value} className={`btn ${bench === value ? "primary" : "secondary"}`} onClick={() => onBenchChange(value)}>
+          {label}
+        </button>
+      ))}
+    </div>
+  )
+  return bench ? <RecallBench tabs={tabs} /> : <RecallRegister tabs={tabs} />
+}
+
+function RecallRegister({ tabs }: { tabs: ReactNode }) {
   const { user } = useWorkspace()
   const [data, setData] = useState<Overview | null>(null)
   const [error, setError] = useState("")
@@ -139,6 +156,7 @@ export function RecallScan() {
   const pages = Math.max(1, Math.ceil(data.total / data.pageSize))
   return (
     <div className="page-content recall-page">
+      {tabs}
       {error && <div className="form-error" role="alert">{error}</div>}
       <section className="panel">
         <div className="panel-head">
@@ -206,7 +224,7 @@ export function RecallScan() {
         </div>
         <div className="table-wrap">
           <table className="data-table">
-            <thead><tr>{["Recall", "Flipkart status", "Type / warehouse", "Last action", "Requested", "Dispatched", "Delivered", "Items"].map((h) => <th key={h}>{h}</th>)}</tr></thead>
+            <thead><tr>{["Recall", "Flipkart status", "Type / warehouse", "Last action", "Requested", "Dispatched", "Delivered", "Scanned here", "Items"].map((h) => <th key={h}>{h}</th>)}</tr></thead>
             <tbody>
               {data.recalls.map((recall) => (
                 <Fragment key={recall.id}>
@@ -218,6 +236,7 @@ export function RecallScan() {
                     <td>{count(recall.requestedUnits)}</td>
                     <td>{count(recall.dispatchedUnits)}</td>
                     <td>{count(recall.deliveredUnits)}</td>
+                    <td>{recall.scannedUnits || "—"}{recall.completedAt && <small className="recall-sub">Completed</small>}</td>
                     <td className="recall-wrap">
                       {recall.lines > 0 ? (
                         <button className="btn-row-details" aria-expanded={open?.id === recall.id} onClick={() => void toggle(recall.id)}>
@@ -228,7 +247,7 @@ export function RecallScan() {
                   </tr>
                   {open?.id === recall.id && (
                     <tr>
-                      <td colSpan={8}>
+                      <td colSpan={9}>
                         {!open.lines ? "Loading items…" : (
                           <table className="data-table">
                             <thead><tr>{["SKU", "Product", "Size / colour", "WSN", "Order", "Requested", "Dispatched", "Delivered"].map((h) => <th key={h}>{h}</th>)}</tr></thead>
@@ -253,7 +272,7 @@ export function RecallScan() {
                   )}
                 </Fragment>
               ))}
-              {!data.recalls.length && <tr><td colSpan={8}>{query.search || query.status ? "No recall matches." : "No recalls collected yet."}</td></tr>}
+              {!data.recalls.length && <tr><td colSpan={9}>{query.search || query.status ? "No recall matches." : "No recalls collected yet."}</td></tr>}
             </tbody>
           </table>
         </div>

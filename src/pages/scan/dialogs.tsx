@@ -76,8 +76,9 @@ export function IssueDetailDialog({
   saveRef,
   onSave,
   onCancel,
+  claimNote = true,
 }: {
-  item: LookupItem
+  item: Pick<LookupItem, "marketplaceSku" | "productName">
   category: IssueCategory
   line: LineForm
   subIssues: SubIssue[]
@@ -87,6 +88,8 @@ export function IssueDetailDialog({
   saveRef: MutableRefObject<(() => void) | null>
   onSave: (next: LineForm, notes: string) => void
   onCancel: () => void
+  // Recall Scan files no claims, so it has no note for the claim team.
+  claimNote?: boolean
 }) {
   const issue = line.issues.find((entry) => entry.categoryCode === category.code)
   const [subIssueId, setSubIssueId] = useState(issue?.subIssueId ?? "")
@@ -156,15 +159,17 @@ export function IssueDetailDialog({
           <span>Note on this issue</span>
           <input value={issueNotes} maxLength={500} placeholder="Optional" onChange={(event) => setIssueNotes(event.target.value)} />
         </label>
-        <label className="bench-field">
-          <span>Note for the claim team</span>
-          <input
-            value={claimNotes}
-            maxLength={500}
-            placeholder="Optional"
-            onChange={(event) => setClaimNotes(event.target.value)}
-          />
-        </label>
+        {claimNote && (
+          <label className="bench-field">
+            <span>Note for the claim team</span>
+            <input
+              value={claimNotes}
+              maxLength={500}
+              placeholder="Optional"
+              onChange={(event) => setClaimNotes(event.target.value)}
+            />
+          </label>
+        )}
       </div>
     </ScanDialog>
   )

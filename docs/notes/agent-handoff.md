@@ -4979,3 +4979,12 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Ran:** `npm run typecheck`, `npm test`, `npm run build`, `desktop:renderer:build`, `desktop:build` (results in the pull request). The in-page download script against the signed-in Flipkart Seller Hub in a browser (read-only: one bulk report, one detail file, nothing saved). The engine's client and collector against a local server with a synthetic database and a fake Flipkart page.
 - **Not run:** the collector inside the installed Windows app, the warehouse PC, the installer, a real import of Flipkart files into any database.
 - **Next agent must not:** give the collector its own timer or login store (one engine, one supplier profile, rule 14), or let it click anything on the recall page.
+
+### 2026-12-25, Claude Code (Sonnet 5.6), recall bench receiving (`web-app`)
+
+- **Added:** `server/recall-receive.ts` (matching, allocation, totals, receiving), routes in `server/recall-routes.ts`, table `recall_receipt_units` and two columns on `recall_orders` (additive), `src/pages/recall/RecallBench.tsx`, `src/pages/scan/useScannerWedge.ts` (moved out of `ScanReturns.tsx`, same behaviour). `ScanBar`, `IssueTray` and `IssueDetailDialog` take a few optional props. Rules: `docs/RECALL.md`.
+- **Not built:** unmatched receipts, evidence, recall Iron Send on the Iron tracking page, claims, recall reports.
+- **Ran (local, PostgreSQL 16, synthetic data):** `npm test` on a fresh database: 1,994 tests, 1,994 pass. After the last review fixes: typecheck, build and the 48 recall and scan tests pass. Schema rehearsal on a database built by `main`'s code: applied twice, additions only, rows in existing tables unchanged. A second `npm test` on an already used database fails claim-lease tests, with `main`'s code too. Local preview of the Scan and Register tabs and of Return Scan.
+- **Not run:** a real scanner or label; production backup and restore proof (needed before merge); `/understand` refresh (the `.ua` graph is far behind `HEAD`); `deploy-cert-guard.test.ts` passes 2 of 6 on this PC, the same as on `main`.
+- **Open, ask the owner:** a photo of the item and consignment labels (which barcode the bench really scans); whether recall Iron Send must reach the Inward Team's page.
+- **Next agent must not:** delete a `recall_receipt_units` row, mix recall units into the return register or claims, or count an unscanned unit as short before the recall is completed.

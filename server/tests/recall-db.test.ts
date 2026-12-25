@@ -8,6 +8,7 @@ import { ensureReferenceData } from "../reference-data.js"
 import { scopeFor } from "../access.js"
 import { BULK_HEADERS, DETAIL_HEADERS } from "../recall-parse.js"
 import { nextRecallWork, recallLines, recallOverview, reportRecallRun, requestRecallSync } from "../recall.js"
+import { receiptView } from "../recall-receive.js"
 import { mountRecallRoutes } from "../recall-routes.js"
 import { registerOrUpdateAgent } from "../claim-automation-service.js"
 
@@ -46,7 +47,13 @@ before(async () => {
     version: "0.0.0", apiKey: key, registeredByUserId: actor })
   const app = express()
   app.use(express.json())
-  mountRecallRoutes(app, (_req, res) => { res.status(401).json({ error: "no session" }) })
+  // A stand-in session: the header names the role of a signed-in user with every account.
+  mountRecallRoutes(app, (req, res, next) => {
+    const role = req.header("x-syn-role")
+    if (!role) { res.status(401).json({ error: "no session" }); return }
+    Object.assign(req, { user: { id: actor, name: "SYN-User", role, scope: scopeFor({ role, hasAllMarketplaces: true, marketplaceIds: [] }) } })
+    next()
+  })
   server = app.listen(0)
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
 })
@@ -149,4 +156,76 @@ test("an account outside the scope and a wrong agent key see nothing", { skip },
   const order = Number((await pool.query("SELECT id FROM recall_orders WHERE marketplace_id = $1 LIMIT 1", [flipkart])).rows[0].id)
   await assert.rejects(recallLines(pool, none(), order), /not found/)
   assert.equal((await post("next", undefined, { "x-agent-key": "SYN-WRONG" })).status, 401)
+})
+
+async function web(path: string, body?: unknown, role = "Admin") {
+  const res = await fetch(`${base}/api/recall/${path}`, {
+    method: body === undefined ? "GET" : "POST",
+    headers: { "x-syn-role": role, "content-type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  })
+  return { status: res.status, body: await res.json() as any }
+}
+
+test("receiving a recall: WSN once, FSN up to the expected quantity, issues, reversal and completion", { skip }, async () => {
+  const opened = await web("receive", { code: `sp-${first}` })
+  assert.equal(opened.status, 200)
+  const id = opened.body.recall.id
+  assert.deepEqual([opened.body.totals.expected, opened.body.totals.pending, opened.body.units.length], [2, 2, 0])
+  assert.equal((await web("receive", { code: "SYN-NOT-AN-ID" })).status, 400)
+  assert.equal((await web("receive", { code: `SP_${stamp}999` })).status, 404)
+
+  let n = 0
+  const scan = async (code: string, extra: Record<string, unknown> = {}) =>
+    web(`${id}/scan`, { code, clientScanKey: `SYN-KEY-${stamp}-${++n}`, ...extra })
+  const one = await scan("syn-w1")
+  assert.equal(one.body.result.kind, "counted")
+  // The same request sent again saves nothing new; the same WSN scanned again is refused.
+  const retried = await web(`${id}/scan`, { code: "SYN-W1", clientScanKey: `SYN-KEY-${stamp}-1` })
+  assert.deepEqual([retried.body.result.unitId, retried.body.view.units.length], [one.body.result.unitId, 1])
+  assert.equal((await scan("SYN-W1")).body.result.kind, "duplicate")
+
+  assert.equal((await scan("SYN-SKU_M")).body.result.kind, "counted")
+  const third = await scan("SYN-SKU_M")
+  assert.equal(third.body.result.kind, "extra")
+  assert.deepEqual([third.body.view.totals.received, third.body.view.totals.pending, third.body.view.totals.extra], [2, 0, 1])
+
+  const unknown = await scan("SYN-STRANGER")
+  assert.deepEqual([unknown.body.result.kind, unknown.body.view.units.length], ["unknown", 3])
+  const wrong = await scan("SYN-STRANGER", { unlisted: true })
+  const stranger = wrong.body.result.unitId
+  assert.equal(wrong.body.view.units.find((u: any) => u.id === stranger).categoryCode, "wrong_product")
+  assert.equal((await web(`${id}/units/${stranger}/issue`, { categoryCode: "" })).status, 400)
+
+  const unit = one.body.result.unitId
+  assert.equal((await web(`${id}/units/${unit}/issue`, { categoryCode: "missing_component" })).status, 400)
+  const part = Number((await pool.query(
+    "INSERT INTO missing_component_options (label, category_code, sort_order) VALUES ($1, 'missing_component', 999) RETURNING id", [`SYN-Part-${stamp}`])).rows[0].id)
+  const marked = await web(`${id}/units/${unit}/issue`, { categoryCode: "missing_component", subIssueId: part, notes: "SYN-note" })
+  assert.deepEqual([marked.body.totals.received, marked.body.totals.missing], [1, 1])
+  const ironed = await web(`${id}/units/${unit}/issue`, { categoryCode: "iron_send" })
+  assert.deepEqual([ironed.body.totals.received, ironed.body.totals.ironSend, ironed.body.totals.issues], [2, 1, 1])
+
+  await pool.query("UPDATE recall_receipt_units SET received_by = NULL WHERE id = $1", [stranger])
+  assert.equal((await web(`${id}/units/${stranger}/remove`, {}, "Scanner")).status, 403)
+  assert.equal((await web(`${id}/units/${stranger}/remove`, {})).body.units.length, 3)
+  assert.equal(Number((await pool.query("SELECT count(*) FROM recall_receipt_units WHERE recall_order_id = $1", [id])).rows[0].count), 4)
+
+  assert.equal((await web(`${id}/complete`, {}, "Scanner")).status, 403)
+  assert.ok((await web(`${id}/complete`, {})).body.recall.closedAt)
+  assert.equal((await scan("SYN-W2")).status, 409)
+  assert.equal((await web(`${id}/units/${unit}/remove`, {})).status, 409)
+  const listed = (await recallOverview(pool, all(), { search: `SP_${first}` })).recalls[0]
+  assert.deepEqual([listed.scannedUnits, Boolean(listed.completedAt)], [3, true])
+  assert.equal((await web(`${id}/reopen`, {})).body.recall.closedAt, null)
+
+  await pool.query("UPDATE recall_orders SET detail_imported_at = NULL WHERE id = $1", [id])
+  assert.equal((await scan("SYN-STRANGER-2", { unlisted: true })).status, 409)
+
+  // A Recall ID scanned while another recall is open points at that recall.
+  assert.equal((await scan(`SP_${second}`)).body.result.kind, "other_recall")
+  const audit = await pool.query("SELECT DISTINCT action FROM register_audit_log WHERE action LIKE 'recall.%' ORDER BY 1")
+  assert.deepEqual(audit.rows.map((r) => r.action), ["recall.completed", "recall.reopened", "recall.unit_issue", "recall.unit_removed"])
+
+  await assert.rejects(receiptView(pool, none(), id), /not found/)
 })

@@ -1,6 +1,6 @@
 # Recall Scan
 
-Marketplace recalls (stock the marketplace sends back from its own warehouses) are kept apart from customer returns and RTO. Flipkart FBF is the first source. Receiving recalls at the bench is not built yet; this covers collection, storage and the console page.
+Marketplace recalls (stock the marketplace sends back from its own warehouses) are kept apart from customer returns and RTO. Flipkart FBF is the first source. This covers collection, storage, the console page and bench receiving.
 
 ## Flipkart FBF collection
 
@@ -19,9 +19,24 @@ The column layouts were checked on the live portal on 2026-12-25. The files go t
 
 Run statuses: queued, running, needs_login, partial (some recalls failed), failed, success.
 
+## Bench receiving
+
+**Recall Scan → Scan** uses the Return Scan bench: scan the Recall ID, then one code for each item. The issue buttons apply to the unit just scanned (or one picked from the list). The rules are in `server/recall-receive.ts`.
+
+- **WSN:** one unit. The same WSN is refused a second time. An export that lists one WSN on two rows expects two units of it.
+- **FSN, SKU ID or Listing ID:** a product. Each scan is one unit, counted up to the expected quantity; more is **Extra**. Lines without a WSN are filled first, and the order of scans does not change the result.
+- **Expected** is the dispatched quantity, or the requested quantity when Flipkart gives no dispatched one.
+- **One scan per item.** An item scanned by both its FSN and its WSN can count twice. The screen says to scan the WSN if there is one, otherwise the FSN.
+- **Not on the recall:** nothing is counted until the operator presses **Record as wrong item**. A recall whose items are not collected yet refuses item scans. Wrong and extra units never reduce what is still pending.
+- **Issues:** the same categories and "what is missing" choices as Return Scan. A missing-part issue means the unit is not counted as received. Iron Send is recorded on the recall but is **not** listed on the Iron tracking page. No claim or claim ticket is made.
+- **Pending and short:** unscanned units stay pending across days. A supervisor or Admin presses **Mark complete**; only then are they short. A completed recall takes no scans until it is reopened.
+- **Corrections:** **Remove scan** marks the unit removed (the person who scanned it, a supervisor or an Admin). Issue changes, removals, completion and reopening are written to the audit log.
+
+Not built: unmatched receipts for a consignment with no Recall ID in the system, photo or video evidence, and recall totals in reports.
+
 ## Stored data (`server/schema-recall.sql`)
 
-`recall_sync_runs` (runs, counts, checksums, failures), `recall_orders` (one per recall and account; the destination address is not stored), `recall_status_events` (each status or action-date change), `recall_lines` (expected items). Rows that differ only by WSN, and fully equal rows, are each kept; identity does not depend on the row's position in the file.
+`recall_sync_runs` (runs, counts, checksums, failures), `recall_orders` (one per recall and account; the destination address is not stored), `recall_status_events` (each status or action-date change), `recall_lines` (expected items), `recall_receipt_units` (one per unit scanned at the bench). Rows that differ only by WSN, and fully equal rows, are each kept; identity does not depend on the row's position in the file.
 
 Downloading a file never credits inventory. Flipkart's "Completed" is not proof that the warehouse checked the units.
 
