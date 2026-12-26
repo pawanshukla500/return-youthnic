@@ -79,10 +79,10 @@ const csv = (rows: Array<[string, string]>, seller = SELLER) => [BULK_HEADERS.jo
     "Last Action Taken On": "2026-12-01T10:00:00.000", "Requested Units": "3", "Recall Creation Date": "2026-12-01 09:00:00" } as Record<string, string>)[h] ?? "").join(","))].join("\n")
 const sendBulk = (runId: number, text: string, seller = SELLER) =>
   post(`runs/${runId}/bulk`, text, { "content-type": "text/csv", "x-seller-id": seller, "x-file-name": "SYN-report.csv" })
-function workbook(wsns: string[]): Buffer {
+function workbook(wsns: string[], over: Record<string, string> = {}): Buffer {
   const book = XLSX.utils.book_new()
   const rows = wsns.map((wsn) => DETAIL_HEADERS.map((h) => ({ "Product Name": "SYN-Kurta", "SKU Id": "SYN-SKU_M", WSN: wsn,
-    "Requested Quantity": "1", "Dispatched Quantity": "1", "Delivered Quantity": "0" } as Record<string, string>)[h] ?? ""))
+    "Requested Quantity": "1", "Dispatched Quantity": "1", "Delivered Quantity": "0", ...over } as Record<string, string>)[h] ?? ""))
   XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([DETAIL_HEADERS, ...rows]), "Sheet1")
   return XLSX.write(book, { type: "buffer", bookType: "xlsx" }) as Buffer
 }
@@ -253,4 +253,48 @@ test("the sheet register lists each line with its bench result, searched and dow
 
   assert.equal((await fetch(`${base}/api/recall/sheet/export`)).status, 401)
   assert.deepEqual((await recallSheetPage(pool, none(), "", 1)).rows, [])
+})
+
+test("a file collected before Completed is collected once more, and bench scans stay on their lines", { skip }, async () => {
+  const [changes, same, late] = [`${stamp}5`, `${stamp}6`, `${stamp}7`]
+  const nextRun = async (rows: Array<[string, string]>) => {
+    await requestRecallSync(pool, all(), actor)
+    const id: number = (await post("next")).body.run.id
+    return { id, pending: ((await sendBulk(id, csv(rows))).body.pending as string[]).sort() }
+  }
+  const close = async (id: number) =>
+    assert.deepEqual((await json(`runs/${id}/report`, { outcome: "batch" })).body, { status: "success", remaining: 0 })
+
+  const early = workbook(["SYN-W5"])
+  const unchanged = workbook(["SYN-W6"])
+  const one = await nextRun([[changes, "PL_DISPATCHED"], [same, "READY_FOR_PICK_UP"], [late, "COMPLETED"]])
+  for (const k of one.pending) {
+    const file = k === changes ? early : k === same ? unchanged : workbook([`SYN-X${k}`])
+    assert.equal((await sendDetail(one.id, k, file)).status, 200)
+  }
+  await close(one.id)
+  const id = (await web("receive", { code: `SP_${changes}` })).body.recall.id
+  const scanned = await web(`${id}/scan`, { code: "SYN-W5", clientScanKey: `SYN-KEY-${stamp}-late` })
+  const lineId = scanned.body.view.units[0].lineId
+
+  const completed: Array<[string, string]> = [[changes, "COMPLETED"], [same, "COMPLETED"], [late, "COMPLETED"]]
+  const two = await nextRun(completed)
+  assert.deepEqual(two.pending, [changes, same])
+  const overview = await recallOverview(pool, all(), {})
+  assert.deepEqual([overview.totals.pending, overview.runs[0].skippedRecalls], [2, 1])
+  const later = workbook(["SYN-W5"], { "Delivered Quantity": "1", SPF: "10.5", "Return Reason": "SYN-LATER" })
+  assert.equal((await sendDetail(two.id, changes, later)).body.duplicate, false)
+  // Flipkart can return the very same file: it still counts as collected again.
+  assert.equal((await sendDetail(two.id, same, unchanged)).body.duplicate, true)
+  await close(two.id)
+
+  const view = (await web("receive", { code: `SP_${changes}` })).body
+  assert.deepEqual([view.lines.map((l: any) => l.id), view.units[0].lineId, view.units[0].scannedLineId], [[lineId], lineId, lineId])
+  const row = (await web(`sheet?search=SP_${changes}`)).body.rows[0]
+  assert.deepEqual(["Delivered Quantity", "SPF", "Return Reason", "Delivered Status"].map((h) => row[SHEET_HEADERS.indexOf(h)]),
+    [1, "10.5", "SYN-LATER", "Received"])
+
+  const three = await nextRun(completed)
+  assert.deepEqual(three.pending, [])
+  await close(three.id)
 })

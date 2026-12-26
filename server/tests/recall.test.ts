@@ -176,4 +176,7 @@ test("sheet rows: A to V as the file gave them, W to Z from the bench scans", ()
   assert.deepEqual(pick(recallRows(order, lines, units, categories, "SYN-W2")).map((r) => r[1]), ["SYN-W2"])
   assert.deepEqual(pick(recallRows(order, lines, units, categories, "SYN-STRANGER")).map((r) => r[3]), ["Extra (not expected)"])
   assert.equal(recallRows(order, lines, units, categories, "SP_123").length, 4)
+  // An extra unit marked missing shows no received date, as on a line.
+  const extra = recallRows(order, [], [unit(4, "SYN-X", { kind: "unlisted", categoryCode: "missing_component" })], categories)
+  assert.equal(extra[0][SHEET_HEADERS.indexOf("Delivered Date")], "")
 })

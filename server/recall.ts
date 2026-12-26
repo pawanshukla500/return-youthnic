@@ -52,12 +52,17 @@ async function latestRun(client: pg.PoolClient, marketplaceId: number): Promise<
   )).rows[0] ?? null
 }
 
-/** Eligible recalls with no detail file yet, leaving out the ones that already failed in this run. */
+// A detail file is collected once, and once more when the recall turns Completed after that: its quantities, SPF and
+// reasons can still change until then. The first Completed event dates the change. `o` is recall_orders.
+const NEEDS_DETAIL = `(o.detail_imported_at IS NULL OR (o.source_status = 'COMPLETED' AND o.detail_imported_at <
+  (SELECT min(e.seen_at) FROM recall_status_events e WHERE e.recall_order_id = o.id AND e.status = 'COMPLETED')))`
+
+/** Eligible recalls still to collect, leaving out the ones that already failed in this run. */
 async function pendingKeys(client: pg.PoolClient, marketplaceId: number, runId: number): Promise<string[]> {
   const rows = (await client.query(
-    `SELECT recall_key FROM recall_orders
+    `SELECT recall_key FROM recall_orders o
       WHERE marketplace_id = $1 AND adapter = $2 AND source_status = ANY($3::text[])
-        AND detail_imported_at IS NULL AND detail_failed_run_id IS DISTINCT FROM $4
+        AND ${NEEDS_DETAIL} AND detail_failed_run_id IS DISTINCT FROM $4
       ORDER BY action_at NULLS LAST, id`,
     [marketplaceId, ADAPTER, ELIGIBLE_STATUSES, runId],
   )).rows
@@ -163,8 +168,8 @@ export async function importBulkReport(
     }
     for (const recall of report.recalls) await upsertOrder(client, marketplaceId, input.runId, recall)
     const eligible = report.recalls.filter((r) => ELIGIBLE_STATUSES.includes(r.status))
-    const skipped = Number((await client.query(
-      "SELECT count(*) FROM recall_orders WHERE marketplace_id = $1 AND adapter = $2 AND recall_key = ANY($3::text[]) AND detail_imported_at IS NOT NULL",
+    const skipped = eligible.length - Number((await client.query(
+      `SELECT count(*) FROM recall_orders o WHERE marketplace_id = $1 AND adapter = $2 AND recall_key = ANY($3::text[]) AND ${NEEDS_DETAIL}`,
       [marketplaceId, ADAPTER, eligible.map((r) => r.recallKey)],
     )).rows[0].count)
     await client.query(
@@ -194,8 +199,11 @@ export async function importDetailFile(
       [run.marketplace_id, ADAPTER, input.key, ELIGIBLE_STATUSES],
     )).rows[0]
     if (!order) throw new ServiceError(404, "This recall is not waiting for a detail file.")
-    // A retried upload of the same file changes and counts nothing.
-    if (order.detail_checksum === checksum) return { lines: lines.length, duplicate: true }
+    // The same file again changes and counts no lines. If the recall was waiting to be collected again, it now has been.
+    if (order.detail_checksum === checksum) {
+      await client.query(`UPDATE recall_orders o SET detail_imported_at = now(), detail_error = '' WHERE o.id = $1 AND ${NEEDS_DETAIL}`, [order.id])
+      return { lines: lines.length, duplicate: true }
+    }
     await client.query("UPDATE recall_lines SET superseded_at = now() WHERE recall_order_id = $1 AND superseded_at IS NULL", [order.id])
     for (const line of lines) {
       const row = line.row
@@ -307,8 +315,8 @@ export async function recallOverview(
   const totals = (await db.query(
     `SELECT count(*)::int AS recalls,
             count(*) FILTER (WHERE detail_imported_at IS NOT NULL)::int AS imported,
-            count(*) FILTER (WHERE detail_imported_at IS NULL AND source_status = ANY($3::text[]))::int AS pending
-       FROM recall_orders WHERE marketplace_id = $1 AND adapter = $2`,
+            count(*) FILTER (WHERE source_status = ANY($3::text[]) AND ${NEEDS_DETAIL})::int AS pending
+       FROM recall_orders o WHERE marketplace_id = $1 AND adapter = $2`,
     [account.id, ADAPTER, ELIGIBLE_STATUSES],
   )).rows[0]
   const statuses = (await db.query(

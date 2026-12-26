@@ -57,8 +57,9 @@ export function recallRows(order: SheetOrder, lines: SheetLine[], units: SheetUn
   ])
   for (const unit of units) {
     if (counted.get(unit.id) != null || !matches(unit.code)) continue
-    const [, , qc, notes] = benchCells(1, [unit], order.closed, categories)
-    rows.push([...head, ...DETAIL_HEADERS.map(() => ""), "Extra (not expected)", unit.at, qc,
+    // Same date rule as a line: a missing-type issue means it was not received.
+    const [, received, qc, notes] = benchCells(1, [unit], order.closed, categories)
+    rows.push([...head, ...DETAIL_HEADERS.map(() => ""), "Extra (not expected)", received, qc,
       [`Scanned ${unit.code}`, notes].filter(Boolean).join("; ")])
   }
   return rows

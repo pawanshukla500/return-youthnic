@@ -4993,7 +4993,7 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 
 - **Asked (owner):** keep recall data in the layout of the team's Google Sheet, with receiving filled in from bench scans. Collection at 03:00 on the desktop already existed and was not changed.
 - **Added:** `server/recall-sheet.ts`, `GET /api/recall/sheet` and `/sheet/export`, `src/pages/recall/RecallSheet.tsx` (Recall Scan → Sheet). No schema change. Rules: `docs/RECALL.md#sheet-view`.
-- **Found:** a detail file is never downloaded again, so a recall first collected before `COMPLETED` keeps that day's quantities. Reproduced on a synthetic database; not checked on production rows. Not changed: the owner decides whether to download once more at `COMPLETED`.
+- **Found and fixed (owner: "Add the fix", relayed by the parent session):** a detail file was never downloaded again, so a recall collected before `COMPLETED` kept that day's quantities. `server/recall.ts` now asks for it once more after the first `COMPLETED` status event, including recalls already in that state (20 a turn). No schema change, desktop unchanged. Not checked on production rows or a real Flipkart file.
 - **Not done:** import of the old sheet's history (not approved); nothing writes to the Google Sheet; no real recall file or scanner was used.
 - **Next agent must not:** drop the "Extra (not expected)" rows, or show "Not received" for an unscanned line of a recall that is still open.
 
