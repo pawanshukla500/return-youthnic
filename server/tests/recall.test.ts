@@ -6,6 +6,7 @@ import {
   recallDayStart, recallKey,
 } from "../recall-parse.js"
 import { allocate, matchCode, receiptTotals } from "../recall-receive.js"
+import { recallRows, SHEET_HEADERS } from "../recall-sheet.js"
 
 const SELLER = "SYN-SELLER"
 const cell = (value: string) => `"${value.replaceAll('"', '""')}"`
@@ -143,4 +144,36 @@ test("receipt totals read issues as Return Scan does", () => {
   const counted = new Map<number, number | null>([[1, 1], [2, 1], [3, 1], [4, null]])
   assert.deepEqual(receiptTotals([receiveLine(1, "", 5)], units, counted, categories),
     { expected: 5, arrived: 3, received: 2, pending: 2, missing: 1, extra: 1, issues: 1, ironSend: 1 })
+})
+
+test("sheet rows: A to V as the file gave them, W to Z from the bench scans", () => {
+  const order = { id: 1, key: "123", recallId: "SP_123", warehouseId: "SYN-WH", date: "2026-12-01 09:00:00", closed: false }
+  const sheetLine = (id: number, wsn: string, expected: number) =>
+    ({ ...receiveLine(id, wsn, expected), row: line({ WSN: wsn, "Requested Quantity": String(expected), "Delivered Quantity": "", SPF: "NA" }) })
+  const unit = (id: number, code: string, over: Record<string, unknown> = {}) => ({ id, kind: "wsn" as const, code,
+    categoryCode: null, categoryLabel: "", subIssueLabel: "", notes: "", at: `2026-12-02 10:00:0${id}`, ...over })
+  const categories = [{ code: "missing_component", isMissing: true }, { code: "damaged_product", isMissing: false }] as any[]
+  const lines = [sheetLine(1, "SYN-W1", 2), sheetLine(2, "SYN-W2", 1), sheetLine(3, "SYN-W3", 1)]
+  const units = [
+    unit(1, "SYN-W1", { categoryCode: "damaged_product", categoryLabel: "Damaged", notes: "SYN-torn" }),
+    unit(2, "SYN-W2", { categoryCode: "missing_component", categoryLabel: "Missing part", subIssueLabel: "SYN-Belt" }),
+    unit(3, "SYN-STRANGER", { kind: "unlisted", categoryCode: "wrong_product", categoryLabel: "Wrong product" }),
+  ]
+  const pick = (rows: (string | number)[][]) => rows.map((r) =>
+    ["Recall ID", "WSN", "Requested Quantity", "Delivered Status", "Delivered Date", "QC Pass Status", "Any Remark"].map((h) => r[SHEET_HEADERS.indexOf(h)]))
+  const open = recallRows(order, lines, units, categories)
+  assert.equal(SHEET_HEADERS.length, 26)
+  assert.ok(open.every((r) => r.length === 26))
+  assert.deepEqual(open[0].slice(0, 4), ["SYN-WH", "SP_123", "2026-12-01 09:00:00", "SYN-Kurta"])
+  assert.deepEqual(pick(open), [
+    ["SP_123", "SYN-W1", 2, "Part received (1 of 2)", "2026-12-02 10:00:01", "Damaged", "SYN-torn"],
+    ["SP_123", "SYN-W2", 1, "Not received", "", "Missing part: SYN-Belt", ""],
+    ["SP_123", "SYN-W3", 1, "", "", "", ""],
+    ["SP_123", "", "", "Extra (not expected)", "2026-12-02 10:00:03", "Wrong product", "Scanned SYN-STRANGER"],
+  ])
+  // Completing the recall turns "still to come" into "Not received".
+  assert.equal(pick(recallRows({ ...order, closed: true }, lines, units, categories))[2][3], "Not received")
+  assert.deepEqual(pick(recallRows(order, lines, units, categories, "SYN-W2")).map((r) => r[1]), ["SYN-W2"])
+  assert.deepEqual(pick(recallRows(order, lines, units, categories, "SYN-STRANGER")).map((r) => r[3]), ["Extra (not expected)"])
+  assert.equal(recallRows(order, lines, units, categories, "SP_123").length, 4)
 })

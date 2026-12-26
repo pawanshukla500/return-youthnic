@@ -1,6 +1,6 @@
 # Recall Scan
 
-Marketplace recalls (stock the marketplace sends back from its own warehouses) are kept apart from customer returns and RTO. Flipkart FBF is the first source. This covers collection, storage, the console page and bench receiving.
+Marketplace recalls (stock the marketplace sends back from its own warehouses) are kept apart from customer returns and RTO. Flipkart FBF is the first source. This covers collection, storage, the console page, bench receiving and the sheet view.
 
 ## Flipkart FBF collection
 
@@ -33,6 +33,23 @@ Run statuses: queued, running, needs_login, partial (some recalls failed), faile
 - **Corrections:** **Remove scan** marks the unit removed (the person who scanned it, a supervisor or an Admin). Issue changes, removals, completion and reopening are written to the audit log.
 
 Not built: unmatched receipts for a consignment with no Recall ID in the system, photo or video evidence, and recall totals in reports.
+
+## Sheet view
+
+**Recall Scan → Sheet** shows the collected items in the layout of the team's "Flipkart Recall" sheet: one row per item line, columns A to Z (`server/recall-sheet.ts`). A screen page holds 10 recalls, newest first. **Download Excel** has every match, oldest first. Search takes a Recall ID, a WSN or an FSN.
+
+| Columns | Source |
+|---|---|
+| Warehouse ID, Recall ID, Date | the bulk report, refreshed every night; Date is the recall's creation date |
+| Product Name to SPF (D to V) | the recall's detail file, as Flipkart wrote it |
+| Delivered Status | Received, Part received (n of m), Not received, or blank while still to come. "Not received" without a scan appears only after **Mark complete** |
+| Delivered Date | India time of the latest received scan |
+| QC Pass Status | the scan's issue, otherwise OK; Iron Send reads OK (Iron Send) |
+| Any Remark | the scan's notes |
+
+A scanned unit that counts against no line (wrong or surplus item) is a row of its own, "Extra (not expected)".
+
+**Known limit:** a recall's detail file is downloaded once. A recall first collected while `PL_DISPATCHED` or `READY_FOR_PICK_UP` keeps the Dispatched and Delivered Quantity, SPF and reasons of that day after Flipkart marks it `COMPLETED`.
 
 ## Stored data (`server/schema-recall.sql`)
 

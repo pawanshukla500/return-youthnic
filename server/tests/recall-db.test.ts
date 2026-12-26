@@ -10,6 +10,7 @@ import { BULK_HEADERS, DETAIL_HEADERS } from "../recall-parse.js"
 import { nextRecallWork, recallLines, recallOverview, reportRecallRun, requestRecallSync } from "../recall.js"
 import { receiptView } from "../recall-receive.js"
 import { mountRecallRoutes } from "../recall-routes.js"
+import { recallSheetPage, SHEET_HEADERS } from "../recall-sheet.js"
 import { registerOrUpdateAgent } from "../claim-automation-service.js"
 
 const url = process.env.TEST_DATABASE_URL || ""
@@ -75,7 +76,7 @@ async function post(path: string, body?: string | Buffer, headers: Record<string
 const json = (path: string, body: unknown) => post(path, JSON.stringify(body), { "content-type": "application/json" })
 const csv = (rows: Array<[string, string]>, seller = SELLER) => [BULK_HEADERS.join(","), ...rows.map(([id, status]) =>
   BULK_HEADERS.map((h) => ({ "Recall Id": `SP_${id}`, "Seller Id": seller, "Current Status": status,
-    "Last Action Taken On": "2026-12-01T10:00:00.000", "Requested Units": "3" } as Record<string, string>)[h] ?? "").join(","))].join("\n")
+    "Last Action Taken On": "2026-12-01T10:00:00.000", "Requested Units": "3", "Recall Creation Date": "2026-12-01 09:00:00" } as Record<string, string>)[h] ?? "").join(","))].join("\n")
 const sendBulk = (runId: number, text: string, seller = SELLER) =>
   post(`runs/${runId}/bulk`, text, { "content-type": "text/csv", "x-seller-id": seller, "x-file-name": "SYN-report.csv" })
 function workbook(wsns: string[]): Buffer {
@@ -231,4 +232,25 @@ test("receiving a recall: WSN once, FSN up to the expected quantity, issues, rev
   assert.deepEqual(audit.rows.map((r) => r.action), ["recall.completed", "recall.reopened", "recall.unit_issue", "recall.unit_removed"])
 
   await assert.rejects(receiptView(pool, none(), id), /not found/)
+})
+
+test("the sheet register lists each line with its bench result, searched and downloaded in the same order", { skip }, async () => {
+  const col = (name: string) => SHEET_HEADERS.indexOf(name)
+  const mine = async (search: string) =>
+    ((await web(`sheet?search=${search}`)).body.rows as any[][]).filter((r) => r[col("Recall ID")] === `SP_${first}`)
+  const rows = (await mine(`SP_${first}`)).sort((a, b) => String(a[col("WSN")]).localeCompare(String(b[col("WSN")])))
+  assert.deepEqual(rows.map((r) => [r[col("WSN")], r[col("Delivered Status")], r[col("QC Pass Status")]]),
+    [["", "Extra (not expected)", "OK"], ["SYN-W1", "Received", "OK (Iron Send)"], ["SYN-W2", "Received", "OK"]])
+  assert.deepEqual([rows[1][col("Date")], rows[1][col("Requested Quantity")], rows[1][col("SKU Id")]], ["2026-12-01 09:00:00", 1, "SYN-SKU_M"])
+  assert.match(rows[1][col("Delivered Date")], /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/)
+  assert.deepEqual((await mine("syn-w2")).map((r) => r[col("WSN")]), ["SYN-W2"])
+
+  const res = await fetch(`${base}/api/recall/sheet/export?search=SP_${first}`, { headers: { "x-syn-role": "Scanner" } })
+  assert.equal(res.status, 200)
+  const book = XLSX.read(Buffer.from(await res.arrayBuffer()), { type: "buffer" })
+  const file = XLSX.utils.sheet_to_json<unknown[]>(book.Sheets.Flipkart, { header: 1 })
+  assert.deepEqual([file[0], file.length], [SHEET_HEADERS, 4])
+
+  assert.equal((await fetch(`${base}/api/recall/sheet/export`)).status, 401)
+  assert.deepEqual((await recallSheetPage(pool, none(), "", 1)).rows, [])
 })

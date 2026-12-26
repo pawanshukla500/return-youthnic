@@ -3,6 +3,7 @@ import { isSupervisorOrAdminUser } from "../access"
 import { api } from "../api"
 import { Loading, PageError } from "../shell"
 import { RecallBench } from "./recall/RecallBench"
+import { RecallSheet } from "./recall/RecallSheet"
 import { useWorkspace } from "../workspace"
 
 type Run = {
@@ -75,18 +76,23 @@ const when = (value: string | null) =>
 const words = (value: string) => value.replaceAll("_", " ").toLowerCase().replace(/^./, (c) => c.toUpperCase()).replace(/^(Pl|Qc) /, (c) => c.toUpperCase())
 const count = (value: number | null) => value ?? "—"
 
-// Scan is the bench; Register is what the desktop app collected, with Sync now. The bench fills the screen, so App is told which.
+// Scan is the bench; Register is what the desktop app collected, with Sync now; Sheet is the item rows. The bench fills
+// the screen, so App is told which.
 export function RecallScan({ bench, onBenchChange }: { bench: boolean; onBenchChange: (bench: boolean) => void }) {
+  const [sheet, setSheet] = useState(false)
+  const view = bench ? "Scan" : sheet ? "Sheet" : "Register"
   const tabs = (
     <div className="recall-tabs" role="group" aria-label="Recall view">
-      {([["Scan", true], ["Register", false]] as const).map(([label, value]) => (
-        <button key={label} type="button" aria-pressed={bench === value} className={`btn ${bench === value ? "primary" : "secondary"}`} onClick={() => onBenchChange(value)}>
+      {(["Scan", "Register", "Sheet"] as const).map((label) => (
+        <button key={label} type="button" aria-pressed={view === label} className={`btn ${view === label ? "primary" : "secondary"}`}
+          onClick={() => { setSheet(label === "Sheet"); onBenchChange(label === "Scan") }}>
           {label}
         </button>
       ))}
     </div>
   )
-  return bench ? <RecallBench tabs={tabs} /> : <RecallRegister tabs={tabs} />
+  if (bench) return <RecallBench tabs={tabs} />
+  return sheet ? <RecallSheet tabs={tabs} /> : <RecallRegister tabs={tabs} />
 }
 
 function RecallRegister({ tabs }: { tabs: ReactNode }) {

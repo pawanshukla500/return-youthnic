@@ -846,6 +846,9 @@ button.iron-stat:hover { border-color: #94a3b8; }
 .recall-sub { display: block; color: #6b7672; }
 .recall-page .recall-problems, .recall-page .recall-wrap { max-width: 280px; white-space: normal; }
 .recall-page .recall-sub { white-space: nowrap; }
+.recall-sheet { max-height: 65vh; overflow: auto; }
+.recall-sheet th { position: sticky; top: 0; }
+.recall-sheet th, .recall-sheet td { height: 34px; white-space: nowrap; max-width: 240px; overflow: hidden; text-overflow: ellipsis; }
 .recall-filters { display: flex; flex-wrap: wrap; gap: 8px; }
 .recall-filters input, .recall-filters select { height: 38px; padding: 0 11px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }
 .recall-filters input { width: 260px; max-width: 100%; }
