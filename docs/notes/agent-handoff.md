@@ -4988,3 +4988,12 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not run:** a real scanner or label; production backup and restore proof (needed before merge); `/understand` refresh (the `.ua` graph is far behind `HEAD`); `deploy-cert-guard.test.ts` passes 2 of 6 on this PC, the same as on `main`.
 - **Open, ask the owner:** a photo of the item and consignment labels (which barcode the bench really scans); whether recall Iron Send must reach the Inward Team's page.
 - **Next agent must not:** delete a `recall_receipt_units` row, mix recall units into the return register or claims, or count an unscanned unit as short before the recall is completed.
+
+### 2026-12-26, Claude Code (Sonnet 5.6), recall sheet view (`web-app`)
+
+- **Asked (owner):** keep recall data in the layout of the team's Google Sheet, with receiving filled in from bench scans. Collection at 03:00 on the desktop already existed and was not changed.
+- **Added:** `server/recall-sheet.ts`, `GET /api/recall/sheet` and `/sheet/export`, `src/pages/recall/RecallSheet.tsx` (Recall Scan → Sheet). No schema change. Rules: `docs/RECALL.md#sheet-view`.
+- **Found and fixed (owner: "Add the fix", relayed by the parent session):** a detail file was never downloaded again, so a recall collected before `COMPLETED` kept that day's quantities. `server/recall.ts` now asks for it once more after the first `COMPLETED` status event, including recalls already in that state (20 a turn). No schema change, desktop unchanged. Not checked on production rows or a real Flipkart file.
+- **Not done:** import of the old sheet's history (not approved); nothing writes to the Google Sheet; no real recall file or scanner was used.
+- **Next agent must not:** drop the "Extra (not expected)" rows, or show "Not received" for an unscanned line of a recall that is still open.
+

@@ -1,17 +1,18 @@
 # Recall Scan
 
-Marketplace recalls (stock the marketplace sends back from its own warehouses) are kept apart from customer returns and RTO. Flipkart FBF is the first source. This covers collection, storage, the console page and bench receiving.
+Marketplace recalls (stock the marketplace sends back from its own warehouses) are kept apart from customer returns and RTO. Flipkart FBF is the first source. This covers collection, storage, the console page, bench receiving and the sheet view.
 
 ## Flipkart FBF collection
 
 The desktop engine collects with the Flipkart supplier panel's own session. It reads only; it never creates a recall or requests a report.
 
 1. `GET /napi/fbf/recall/downloadRecallV2Report?sellerId=…`: the bulk CSV (26 columns).
-2. `GET /napi/inventory-rest/recall/bulk/download?seller_return_id=…&sellerId=…`: one XLSX (19 columns) for each recall in `PL_DISPATCHED`, `READY_FOR_PICK_UP` or `COMPLETED` that has no items stored yet.
+2. `GET /napi/inventory-rest/recall/bulk/download?seller_return_id=…&sellerId=…`: one XLSX (19 columns) for each recall in `PL_DISPATCHED`, `READY_FOR_PICK_UP` or `COMPLETED` that has no items stored yet, and once more for a recall collected before it turned `COMPLETED`.
 
 The column layouts were checked on the live portal on 2026-12-25. The files go to the server unchanged; the server parses and checks them (`server/recall-parse.ts`). A missing or changed column, a web page in place of a file, or a report for another seller account is refused.
 
 - **Schedule:** due from 03:00 India time, once a day. A day the desktop missed (asleep, closed, worker paused) is collected as soon as it asks again. The first collection runs right after the desktop is updated.
+- **Once more at Completed:** Dispatched and Delivered Quantity, SPF and reasons can change until then. A recall collected earlier is downloaded again the first run after the bulk report shows `COMPLETED`, including ones that completed before this rule. It happens once, even when the new file is the same. Lines are matched by Return ID, Order ID, WSN, Listing ID, SKU Id and FSN, so bench scans stay on them.
 - **Batches:** 20 detail files per turn, in the engine's follow-up slot, so a collection never overlaps filing or a ticket check.
 - **Retries:** a recall that fails is tried again in the next run. A run that fails or needs a sign-in is retried after an hour, three attempts in all.
 - **Manual:** **Sync now** on the Recall Scan page (Supervisor or Admin); the desktop picks it up within 30 minutes.
@@ -33,6 +34,21 @@ Run statuses: queued, running, needs_login, partial (some recalls failed), faile
 - **Corrections:** **Remove scan** marks the unit removed (the person who scanned it, a supervisor or an Admin). Issue changes, removals, completion and reopening are written to the audit log.
 
 Not built: unmatched receipts for a consignment with no Recall ID in the system, photo or video evidence, and recall totals in reports.
+
+## Sheet view
+
+**Recall Scan → Sheet** shows the collected items in the layout of the team's "Flipkart Recall" sheet: one row per item line, columns A to Z (`server/recall-sheet.ts`). A screen page holds 10 recalls, newest first. **Download Excel** has every match, oldest first. Search takes a Recall ID, a WSN or an FSN.
+
+| Columns | Source |
+|---|---|
+| Warehouse ID, Recall ID, Date | the bulk report, refreshed every night; Date is the recall's creation date |
+| Product Name to SPF (D to V) | the recall's detail file, as Flipkart wrote it |
+| Delivered Status | Received, Part received (n of m), Not received, or blank while still to come. "Not received" without a scan appears only after **Mark complete** |
+| Delivered Date | India time of the latest received scan |
+| QC Pass Status | the scan's issue, otherwise OK; Iron Send reads OK (Iron Send) |
+| Any Remark | the scan's notes |
+
+A scanned unit that counts against no line (wrong or surplus item) is a row of its own, "Extra (not expected)".
 
 ## Stored data (`server/schema-recall.sql`)
 

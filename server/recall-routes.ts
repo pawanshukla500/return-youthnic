@@ -10,6 +10,7 @@ import {
 } from "./recall.js"
 import { recallKey } from "./recall-parse.js"
 import { openRecall, receiptView, receiveScan, removeUnit, setRecallComplete, setUnitIssue } from "./recall-receive.js"
+import { recallSheetFile, recallSheetPage } from "./recall-sheet.js"
 import { ServiceError } from "./register-service.js"
 
 function positiveId(value: unknown): number {
@@ -29,6 +30,27 @@ export function mountRecallRoutes(app: Express, requireUser: RequestHandler): vo
         status: typeof q.status === "string" ? q.status : "",
         page: Number(q.page) || 1,
       }))
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.get("/api/recall/sheet", requireUser, async (req, res, next) => {
+    try {
+      const q = req.query as Record<string, unknown>
+      res.json(await recallSheetPage(getPool(), scopeOf(req), typeof q.search === "string" ? q.search : "", Number(q.page) || 1))
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.get("/api/recall/sheet/export", requireUser, async (req, res, next) => {
+    try {
+      const q = req.query as Record<string, unknown>
+      const file = await recallSheetFile(getPool(), scopeOf(req), typeof q.search === "string" ? q.search : "")
+      res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+      res.setHeader("Content-Disposition", "attachment; filename=flipkart-recall.xlsx")
+      res.send(file)
     } catch (error) {
       sendError(res, error, next)
     }

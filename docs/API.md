@@ -990,6 +990,8 @@ Account scoped to the Flipkart account. Details: [RECALL.md](RECALL.md).
 |---|---|---|
 | `GET /api/recall?search=&status=&page=` | signed-in user | Totals, the last 20 runs, recalls (50 a page), next run time |
 | `GET /api/recall/:id/lines` | signed-in user | A recall's expected items |
+| `GET /api/recall/sheet?search=&page=` | signed-in user | Item rows in the sheet's A to Z order, 10 recalls a page; search is a Recall ID, WSN or FSN |
+| `GET /api/recall/sheet/export?search=` | signed-in user | The same rows, all matches, as XLSX |
 | `POST /api/recall/sync` | Supervisor, Admin | Queue a manual collection; 409 while one is queued or running |
 | `POST /api/recall/receive` | signed-in user | `{code}`: open a recall by its Recall ID; answers the receipt (lines, units, totals) |
 | `GET /api/recall/:id/receipt` | signed-in user | The same receipt |
