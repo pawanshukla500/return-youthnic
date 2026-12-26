@@ -23,6 +23,7 @@ import {
 import { ScanSidebar, type RecentScan, type SessionOutcome } from "./scan/ScanSidebar"
 import { playScanChime, type ChimeKind } from "./scan/scan-sound"
 import { useEvidenceCamera } from "./scan/useEvidenceCamera"
+import { useScannerWedge } from "./scan/useScannerWedge"
 import { VerifyDialog, type VerifyStep } from "./scan/VerifyDialog"
 
 export type ScannerState =
@@ -48,9 +49,6 @@ const STATE_LABELS: Record<ScannerState, string> = {
 
 // Barcodes that arrive while a parcel is open wait here, in order. A full buffer refuses loudly, never silently.
 const QUEUE_LIMIT = 10
-// A hardware scanner types each character within this many ms of the previous one, then Enter right after.
-const SCANNER_GAP_MS = 80
-const SCANNER_ENTER_MS = 250
 
 type Flyer = { id: string; state: "scanned" | "unavailable" }
 type Failure = { message: string; details: string[] }
@@ -99,7 +97,6 @@ export function ScanReturns() {
   const stateRef = useRef<ScannerState>("READY")
   const [queue, setQueue] = useState<string[]>([])
   const queueRef = useRef<string[]>([])
-  const keyBuffer = useRef({ text: "", lastTime: 0 })
   const lookupSeq = useRef(0)
 
   const [tracking, setTracking] = useState("")
@@ -231,31 +228,6 @@ export function ScanReturns() {
       setRemoteSaved(`This return (${current.trackingId}) was just saved on another device. Scan the next parcel.`)
     }
   }, 300)
-
-  // A click on an empty part of the page puts the cursor back in the scan box.
-  useEffect(() => {
-    const onPointerUp = (event: PointerEvent) => {
-      const target = event.target as HTMLElement | null
-      if (!target || target.closest("input, textarea, select, button, a, label, [role='dialog'], .modal-backdrop, video")) return
-      if (window.getSelection()?.toString()) return
-      focusScanInput()
-    }
-    document.addEventListener("pointerup", onPointerUp)
-    return () => document.removeEventListener("pointerup", onPointerUp)
-  }, [focusScanInput])
-
-  // Focus watchdog: when the bench is idle and focus drifted to a button or the page, it goes back to the scan box.
-  // Text fields, selects and open dialogs are never interrupted.
-  useEffect(() => {
-    const timer = window.setInterval(() => {
-      if (!document.hasFocus()) return
-      const active = document.activeElement as HTMLElement | null
-      if (active && ["INPUT", "TEXTAREA", "SELECT"].includes(active.tagName)) return
-      if (document.querySelector(".modal-backdrop")) return
-      focusScanInput()
-    }, 1000)
-    return () => window.clearInterval(timer)
-  }, [focusScanInput])
 
   useEffect(() => {
     if (!toast) return
@@ -636,9 +608,6 @@ export function ScanReturns() {
     }
     if (idle) processNextOrReady()
   }
-  const handleBarcodeRef = useRef(handleBarcodeScan)
-  handleBarcodeRef.current = handleBarcodeScan
-
   // The scan box is cleared only here, when it is submitted. Clearing it from a lookup or save callback would wipe the
   // first characters of the next barcode the scanner is already typing.
   const submitLookup = (event: FormEvent) => {
@@ -648,63 +617,7 @@ export function ScanReturns() {
     if (value) handleBarcodeScan(value)
   }
 
-  // Hardware scanner input while focus is not in a text field. Runs in the capture phase so a scanner's Enter is taken
-  // before any button or dialog sees it: a scan can never click a focused button or save a dialog.
-  // A burst also survives focus moving mid-scan: characters typed outside the scan box just before focus reached it
-  // are put in front of what the box gets, and characters typed in the box just before focus left it are carried on.
-  const lastScanBoxKey = useRef(0)
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null
-      const now = performance.now()
-      const printable = event.key.length === 1 && !event.ctrlKey && !event.altKey && !event.metaKey
-      const box = scanInput.current
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT" || target.isContentEditable)) {
-        const buffered = keyBuffer.current
-        const carry =
-          target === box && box && buffered.text &&
-          ((printable && now - buffered.lastTime < SCANNER_GAP_MS) || (event.key === "Enter" && now - buffered.lastTime <= SCANNER_ENTER_MS))
-        if (carry && box) {
-          // The native setter keeps React's value tracker in step, so onChange sees the carried characters too. On Enter
-          // the form submit reads the box, so a scan typed before focus arrived is looked up whole.
-          box.value = buffered.text + box.value
-          setTracking(box.value)
-        }
-        if (target === box) lastScanBoxKey.current = now
-        keyBuffer.current = { text: "", lastTime: 0 }
-        return
-      }
-      if (event.key === "Enter") {
-        const buffered = keyBuffer.current
-        keyBuffer.current = { text: "", lastTime: 0 }
-        // Focus left the scan box just before the Enter: the characters are still in the box.
-        const typed = !buffered.text && box?.value && now - lastScanBoxKey.current <= SCANNER_ENTER_MS ? box.value : ""
-        const code = buffered.text || typed
-        if (code.length >= 4 && now - (buffered.text ? buffered.lastTime : lastScanBoxKey.current) <= SCANNER_ENTER_MS) {
-          event.preventDefault()
-          event.stopPropagation()
-          if (typed && box) {
-            box.value = ""
-            setTracking("")
-          }
-          handleBarcodeRef.current(code)
-        }
-        return
-      }
-      if (printable) {
-        const buffered = keyBuffer.current
-        if (buffered.text === "" && box?.value && now - lastScanBoxKey.current < SCANNER_GAP_MS) {
-          // Focus left the scan box in the middle of a scan (a dialog opened): carry its characters into the buffer.
-          keyBuffer.current = { text: box.value + event.key, lastTime: now }
-          box.value = ""
-          setTracking("")
-        } else if (buffered.text === "" || now - buffered.lastTime < SCANNER_GAP_MS) keyBuffer.current = { text: buffered.text + event.key, lastTime: now }
-        else keyBuffer.current = { text: event.key, lastTime: now }
-      }
-    }
-    window.addEventListener("keydown", onKeyDown, true)
-    return () => window.removeEventListener("keydown", onKeyDown, true)
-  }, [])
+  useScannerWedge(scanInput, setTracking, handleBarcodeScan, focusScanInput)
 
   // Enter without a text field: retry a failed save, or clear a duplicate. Returns whether it acted; otherwise Enter is
   // left alone for the open dialog (the verification dialog saves on Enter).

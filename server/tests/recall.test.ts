@@ -5,6 +5,7 @@ import {
   BULK_HEADERS, DETAIL_HEADERS, identifyLines, nextRecallStep, parseBulkReport, parseDetailWorkbook, parseFlipkartDate,
   recallDayStart, recallKey,
 } from "../recall-parse.js"
+import { allocate, matchCode, receiptTotals } from "../recall-receive.js"
 
 const SELLER = "SYN-SELLER"
 const cell = (value: string) => `"${value.replaceAll('"', '""')}"`
@@ -107,4 +108,39 @@ test("one collection a day from 03:00 India time, with a missed day caught up an
   assert.equal(step(signedOut, "2026-12-25T04:10:00"), "start")
   assert.equal(step(run("failed", "2026-12-25T03:05:00", "2026-12-25T03:05:00", 3), "2026-12-25T09:00:00"), null)
   assert.equal(step(run("partial", "2026-12-25T03:05:00"), "2026-12-25T09:00:00"), null)
+})
+
+const receiveLine = (id: number, wsn: string, expected = 1) =>
+  ({ id, skuId: "SYN-SKU_M", fsn: "SYN-FSN", listingId: "SYN-LISTING", wsn, expected })
+
+test("a WSN counts once; an FSN counts up to what is expected, whatever the scan order", () => {
+  const lines = [receiveLine(1, "SYN-W1"), receiveLine(2, "SYN-W2"), receiveLine(3, "")]
+  assert.deepEqual(matchCode(lines, [], "SYN-W2"), { kind: "wsn", lineId: 2 })
+  assert.deepEqual(matchCode(lines, [{ id: 1, kind: "wsn", code: "SYN-W2" }], "SYN-W2"), { kind: "duplicate" })
+  assert.deepEqual(matchCode(lines, [], "SYN-FSN"), { kind: "product", lineId: 1 })
+  assert.deepEqual(matchCode(lines, [], "SYN-NOT-HERE"), { kind: "unknown" })
+  // The product scan first takes the line with no WSN, then never the line a later WSN scan names.
+  const units = [
+    { id: 1, kind: "product" as const, code: "SYN-FSN" },
+    { id: 2, kind: "product" as const, code: "SYN-SKU_M" },
+    { id: 3, kind: "wsn" as const, code: "SYN-W1" },
+    { id: 4, kind: "product" as const, code: "SYN-FSN" },
+    { id: 5, kind: "unlisted" as const, code: "SYN-OTHER" },
+  ]
+  assert.deepEqual([...allocate(lines, units)].sort(([a], [b]) => a - b), [[1, 3], [2, 2], [3, 1], [4, null], [5, null]])
+  // One WSN on two exported rows expects two units of it.
+  const twice = [receiveLine(1, "SYN-W1"), receiveLine(2, "SYN-W1")]
+  assert.equal(matchCode(twice, [{ id: 1, kind: "wsn", code: "SYN-W1" }], "SYN-W1").kind, "wsn")
+})
+
+test("receipt totals read issues as Return Scan does", () => {
+  const categories = [
+    { code: "missing_component", isMissing: true, isOperational: false },
+    { code: "iron_send", isMissing: false, isOperational: true },
+    { code: "damaged_product", isMissing: false, isOperational: false },
+  ]
+  const units = ["missing_component", "iron_send", "damaged_product", null].map((categoryCode, i) => ({ id: i + 1, categoryCode }))
+  const counted = new Map<number, number | null>([[1, 1], [2, 1], [3, 1], [4, null]])
+  assert.deepEqual(receiptTotals([receiveLine(1, "", 5)], units, counted, categories),
+    { expected: 5, arrived: 3, received: 2, pending: 2, missing: 1, extra: 1, issues: 1, ironSend: 1 })
 })

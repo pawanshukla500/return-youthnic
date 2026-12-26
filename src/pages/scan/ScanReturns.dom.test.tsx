@@ -5,6 +5,7 @@ import assert from "node:assert/strict"
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import type { IssueCategory, LookupItem, LookupShipment, ObdInfo, ScanReceipt } from "../../types"
 import { WorkspaceContext, type WorkspaceValue } from "../../workspace"
+import { RecallBench, type Receipt } from "../recall/RecallBench"
 import { ScanReturns } from "../ScanReturns"
 import { OBD_MESSAGE, OBD_TITLE } from "./steps"
 
@@ -180,6 +181,15 @@ before(() => {
       return json(200, found ? { status: "found", trackingId: tracking, shipment: found } : { status: "not_found", trackingId: tracking })
     }
     if (url.pathname === "/api/scan/complete" || url.pathname === "/api/scan/correct") return json(200, receipt(body))
+    if (url.pathname === "/api/recall/receive") return json(200, recallReceipt([]))
+    if (url.pathname === "/api/recall/5/scan") {
+      const code = String(body.code)
+      if (code !== "SYN-WSN-1" && body.unlisted !== true) return json(200, { result: { kind: "unknown" }, view: recallReceipt([]) })
+      return json(200, { result: { kind: "counted", unitId: 61 }, view: recallReceipt([recallUnit(code)]) })
+    }
+    if (url.pathname === "/api/recall/5/units/61/issue") {
+      return json(200, recallReceipt([recallUnit("SYN-WSN-1", String(body.categoryCode) || null)]))
+    }
     return json(404, { error: "not stubbed" })
   }) as typeof fetch
 })
@@ -618,5 +628,79 @@ describe("scan bench", () => {
     assert.ok(!screen.queryByText(/NOT taken/), "no scan was refused")
     assert.ok(!screen.queryByRole("button", { name: /Next parcel/ }), "there is no Next button to press")
     assert.ok(!screen.queryByRole("button", { name: /Confirm & save/ }), "there is no Confirm & save to press")
+  })
+})
+
+function recallUnit(code: string, categoryCode: string | null = null): Receipt["units"][number] {
+  return { id: 61, code, lineId: 41, scannedLineId: 41, extra: false, categoryCode, subIssueId: null, subIssueLabel: "", notes: "", receivedByName: "SYN Admin" }
+}
+
+function recallReceipt(units: Receipt["units"]): Receipt {
+  return {
+    recall: { id: 5, recallId: "SP_123456", account: "Flipkart", status: "COMPLETED", warehouseId: "SYN-WH", itemsAt: "2026-12-25T00:00:00Z", itemsError: "", closedAt: null, closedBy: null },
+    lines: [{ id: 41, skuId: "SYN-RECALL-SKU_M", masterSku: "SYN-MASTER_M", imageUrl: "", fsn: "SYN-FSN", wsn: "SYN-WSN-1", orderId: "", productName: "SYN Kurta", size: "M", color: "", expected: 1 }],
+    units,
+    totals: { expected: 1, received: units.length, pending: 1 - units.length, missing: 0, extra: 0, issues: 0, ironSend: 0 },
+  }
+}
+
+async function scanRecall(code: string) {
+  const input = document.querySelector<HTMLInputElement>(".bench-input input")!
+  fireEvent.change(input, { target: { value: code } })
+  fireEvent.submit(input.closest("form")!)
+}
+
+async function mountRecall() {
+  render(
+    <WorkspaceContext.Provider value={workspace}>
+      <RecallBench tabs={null} />
+    </WorkspaceContext.Provider>,
+  )
+  await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/scan/session")))
+  await scanRecall("sp_123456")
+  await waitFor(() => assert.ok(screen.getByText("SP_123456")))
+}
+
+describe("recall receiving on the scan bench", () => {
+  it("counts an item scan and records a tapped issue on that unit", async () => {
+    await mountRecall()
+    assert.deepEqual(posts("/api/recall/receive")[0].body, { code: "SP_123456" })
+    await scanRecall("syn-wsn-1")
+    await waitFor(() => assert.ok(screen.getByText(/Saved · SYN Admin/)))
+    assert.equal(posts("/api/recall/5/scan")[0].body.code, "SYN-WSN-1")
+    await waitFor(() => assert.equal((screen.getByRole("button", { name: /Damaged/ }) as HTMLButtonElement).disabled, false))
+    press(screen.getByRole("button", { name: /Damaged/ }))
+    await waitFor(() => assert.equal(posts("/api/recall/5/units/61/issue").length, 1))
+    assert.equal(posts("/api/recall/5/units/61/issue")[0].body.categoryCode, "damaged_product")
+  })
+
+  it("refuses the next scan while what is missing has not been chosen", async () => {
+    await mountRecall()
+    await scanRecall("SYN-WSN-1")
+    await waitFor(() => assert.equal((screen.getByRole("button", { name: /Missing/ }) as HTMLButtonElement).disabled, false))
+    press(screen.getByRole("button", { name: /Missing/ }))
+    await untilDialogHasFocus()
+    scannerBurst("SYN-WSN-1")
+    await waitFor(() => assert.ok(screen.getByText(/SYN-WSN-1 was NOT taken/)))
+    assert.equal(posts("/api/recall/5/scan").length, 1)
+  })
+
+  it("counts nothing for an unknown code until it is recorded as a wrong item", async () => {
+    await mountRecall()
+    await scanRecall("SYN-STRANGER")
+    await waitFor(() => assert.ok(screen.getByText("This code is not in the expected items")))
+    assert.equal(posts("/api/recall/5/scan")[0].body.unlisted, false)
+    press(screen.getByRole("button", { name: "Record as wrong item" }))
+    await waitFor(() => assert.equal(posts("/api/recall/5/scan").length, 2))
+    assert.deepEqual([posts("/api/recall/5/scan")[1].body.code, posts("/api/recall/5/scan")[1].body.unlisted], ["SYN-STRANGER", true])
+  })
+
+  it("resends a scan once with the same key, and lists a scan that still did not save", async () => {
+    await mountRecall()
+    failNext["/api/recall/5/scan"] = 2
+    await scanRecall("SYN-WSN-1")
+    await waitFor(() => assert.ok(screen.getByText(/NOT saved, scan again: SYN-WSN-1/)), { timeout: 3000 })
+    const sent = posts("/api/recall/5/scan")
+    assert.deepEqual([sent.length, sent[0].body.clientScanKey === sent[1].body.clientScanKey], [2, true])
   })
 })

@@ -37,6 +37,7 @@ export default function App() {
   const [headerDate, setHeaderDate] = useState("")
   const [page, setPage] = useState<Page>(() => pageFromPath(window.location.pathname))
   const [collapsed, setCollapsed] = useState(false)
+  const [recallBench, setRecallBench] = useState(true)
   const [booting, setBooting] = useState(true)
   const [connectionError, setConnectionError] = useState<string | null>(null)
 
@@ -156,7 +157,7 @@ export default function App() {
     <WorkspaceContext.Provider value={workspace}>
       <div className="app-shell">
         <Sidebar page={page} collapsed={collapsed} setCollapsed={setCollapsed} logout={logout} />
-        <main className={page === "scan" ? "main-area scan-main" : "main-area"}>
+        <main className={page === "scan" || (page === "recall" && recallBench) ? "main-area scan-main" : "main-area"}>
           {connectionError && (
             <div className="network-warning-banner" role="alert">
               <span>{connectionError}</span>
@@ -168,7 +169,7 @@ export default function App() {
           <Header page={page} />
           {page === "dashboard" && <Dashboard />}
           {page === "scan" && <ScanReturns />}
-          {page === "recall" && <RecallScan />}
+          {page === "recall" && <RecallScan bench={recallBench} onBenchChange={setRecallBench} />}
           {page === "reports" && <Reports />}
           {page === "tracking" && <ReturnTracking />}
           {page === "iron" && <IronTracking />}

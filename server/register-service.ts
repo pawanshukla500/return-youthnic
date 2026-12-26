@@ -200,7 +200,7 @@ export async function workspaceUi(
 // Reference rules (issue categories and sub-issues)
 // ---------------------------------------------------------------------------------------------------------------
 
-async function loadCategoryRules(client: pg.PoolClient): Promise<CategoryRule[]> {
+export async function loadCategoryRules(client: pg.PoolClient): Promise<CategoryRule[]> {
   const result = await client.query(
     `SELECT code, label, is_clear, is_missing, requires_ticket, allows_sub_issue, requires_sub_issue, active,
             COALESCE(is_operational, false) AS is_operational
@@ -220,7 +220,7 @@ async function loadCategoryRules(client: pg.PoolClient): Promise<CategoryRule[]>
   }))
 }
 
-async function loadSubIssueRules(client: pg.PoolClient): Promise<SubIssueRule[]> {
+export async function loadSubIssueRules(client: pg.PoolClient): Promise<SubIssueRule[]> {
   const result = await client.query(
     "SELECT id, label, category_code, active FROM missing_component_options ORDER BY sort_order, id",
   )

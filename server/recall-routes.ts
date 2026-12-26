@@ -4,11 +4,12 @@
 import express, { type Express, type Request, type RequestHandler } from "express"
 import { authenticateAutomationAgent, isActiveFilingAgent, scopeForAutomationAgent } from "./claim-automation-service.js"
 import { getPool } from "./db.js"
-import { actorOf, requireSupervisorOrAdmin, scopeOf, sendError } from "./http.js"
+import { actorOf, requireSupervisorOrAdmin, scopeOf, sendError, userOf } from "./http.js"
 import {
   importBulkReport, importDetailFile, nextRecallWork, recallLines, recallOverview, reportRecallRun, requestRecallSync,
 } from "./recall.js"
 import { recallKey } from "./recall-parse.js"
+import { openRecall, receiptView, receiveScan, removeUnit, setRecallComplete, setUnitIssue } from "./recall-receive.js"
 import { ServiceError } from "./register-service.js"
 
 function positiveId(value: unknown): number {
@@ -48,6 +49,36 @@ export function mountRecallRoutes(app: Express, requireUser: RequestHandler): vo
       sendError(res, error, next)
     }
   })
+
+  // Bench receiving. Any signed-in user with the account can scan; completing or reopening needs a supervisor.
+  const bench = (handle: (req: Request) => Promise<unknown>): RequestHandler => async (req, res, next) => {
+    try {
+      res.json(await handle(req))
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  }
+  const body = (req: Request) => (req.body ?? {}) as Record<string, unknown>
+  const text = (value: unknown) => (typeof value === "string" ? value : "")
+
+  app.post("/api/recall/receive", requireUser, bench((req) => openRecall(getPool(), scopeOf(req), text(body(req).code))))
+  app.get("/api/recall/:id/receipt", requireUser, bench((req) => receiptView(getPool(), scopeOf(req), positiveId(req.params.id))))
+  app.post("/api/recall/:id/scan", requireUser, bench((req) =>
+    receiveScan(getPool(), scopeOf(req), userOf(req), positiveId(req.params.id), {
+      code: text(body(req).code), clientScanKey: text(body(req).clientScanKey), unlisted: body(req).unlisted === true,
+    })))
+  app.post("/api/recall/:id/units/:unitId/issue", requireUser, bench((req) =>
+    setUnitIssue(getPool(), scopeOf(req), userOf(req), positiveId(req.params.id), positiveId(req.params.unitId), {
+      categoryCode: text(body(req).categoryCode),
+      subIssueId: body(req).subIssueId ? positiveId(body(req).subIssueId) : null,
+      notes: text(body(req).notes),
+    })))
+  app.post("/api/recall/:id/units/:unitId/remove", requireUser, bench((req) =>
+    removeUnit(getPool(), scopeOf(req), userOf(req), positiveId(req.params.id), positiveId(req.params.unitId))))
+  for (const [path, complete] of [["complete", true], ["reopen", false]] as const) {
+    app.post(`/api/recall/:id/${path}`, requireUser, requireSupervisorOrAdmin, bench((req) =>
+      setRecallComplete(getPool(), scopeOf(req), userOf(req), positiveId(req.params.id), complete)))
+  }
 
   // One desktop leases work at a time, the same one that files claims.
   const agent = async (req: Request) => {

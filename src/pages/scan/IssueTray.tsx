@@ -14,20 +14,23 @@ export function IssueTray({
   onTap,
   onDetails,
   onEditVerification,
+  emptyReason = "Scan a return first",
 }: {
   categories: IssueCategory[]
-  shipment: LookupShipment | null
+  // Only the quantities matter here; Recall Scan passes the one unit just scanned.
+  shipment: { items: Array<{ expectedQty: number }> } | null
   line: LineForm | undefined
   saved: boolean
   busy: boolean
   onTap: (category: IssueCategory) => void
   onDetails: () => void
   onEditVerification: () => void
+  emptyReason?: string
 }) {
-  const multi = Boolean(shipment && needsVerification(shipment))
+  const multi = Boolean(shipment && needsVerification(shipment as LookupShipment))
   const current = line?.issues[0]?.categoryCode ?? ""
   const disabledReason = !shipment
-    ? "Scan a return first"
+    ? emptyReason
     : categories.length === 0
       ? "Issue choices have not loaded yet"
       : busy

@@ -95,3 +95,28 @@ CREATE TABLE IF NOT EXISTS recall_lines (
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (recall_order_id, line_key, occurrence)
 );
+
+-- Bench receiving. One row per unit scanned; a mistake is marked removed, never deleted. What a unit counts against is
+-- worked out when read (server/recall-receive.ts). Completing a recall is what makes a shortage final.
+ALTER TABLE recall_orders ADD COLUMN IF NOT EXISTS received_closed_at timestamptz;
+ALTER TABLE recall_orders ADD COLUMN IF NOT EXISTS received_closed_by integer REFERENCES users(id) ON DELETE SET NULL;
+
+CREATE TABLE IF NOT EXISTS recall_receipt_units (
+  id serial PRIMARY KEY,
+  recall_order_id integer NOT NULL REFERENCES recall_orders(id) ON DELETE RESTRICT,
+  recall_line_id integer REFERENCES recall_lines(id) ON DELETE RESTRICT,
+  client_scan_key text NOT NULL UNIQUE,
+  kind text NOT NULL,
+  code text NOT NULL,
+  category_code text REFERENCES receipt_issue_categories(code),
+  category_label text NOT NULL DEFAULT '',
+  sub_issue_id integer REFERENCES missing_component_options(id) ON DELETE SET NULL,
+  sub_issue_label text NOT NULL DEFAULT '',
+  notes text NOT NULL DEFAULT '',
+  received_by integer REFERENCES users(id) ON DELETE SET NULL,
+  received_at timestamptz NOT NULL DEFAULT now(),
+  voided_at timestamptz,
+  voided_by integer REFERENCES users(id) ON DELETE SET NULL,
+  CONSTRAINT recall_receipt_units_kind_check CHECK (kind IN ('wsn', 'product', 'unlisted'))
+);
+CREATE INDEX IF NOT EXISTS recall_receipt_units_order ON recall_receipt_units (recall_order_id, id);

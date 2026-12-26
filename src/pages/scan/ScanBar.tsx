@@ -28,33 +28,49 @@ export function ScanBar({
   onSoundChange,
   fullscreen,
   onFullscreen,
+  fixedAccount,
+  formLabel = "Scan a return",
+  inputLabel = "Tracking ID, AWB or Order ID",
+  placeholder = "Scan tracking ID / AWB or Order ID, then Enter",
 }: {
   inputRef: RefObject<HTMLInputElement | null>
   value: string
   onChange: (value: string) => void
   onSubmit: (event: FormEvent) => void
   onFocusChange: (focused: boolean) => void
-  accounts: AccountOption[]
-  account: string
-  onAccountChange: (value: string) => void
+  accounts?: AccountOption[]
+  account?: string
+  onAccountChange?: (value: string) => void
   sound: boolean
   onSoundChange: (value: boolean) => void
   fullscreen: boolean
   onFullscreen: () => void
+  // Recall Scan has one account and nothing to choose.
+  fixedAccount?: string
+  formLabel?: string
+  inputLabel?: string
+  placeholder?: string
 }) {
   return (
-    <form className="bench-bar" onSubmit={onSubmit} aria-label="Scan a return">
-      <label className="bench-account">
-        <i style={{ background: accountDot(account) }} aria-hidden="true" />
-        <select aria-label="Marketplace account" value={account} onChange={(event) => onAccountChange(event.target.value)}>
-          <option value="Auto detect">Auto detect</option>
-          {accounts.map((entry) => (
-            <option key={entry.id} value={entry.name}>
-              {entry.name}
-            </option>
-          ))}
-        </select>
-      </label>
+    <form className="bench-bar" onSubmit={onSubmit} aria-label={formLabel}>
+      {fixedAccount !== undefined ? (
+        <span className="bench-account fixed">
+          <i style={{ background: accountDot(fixedAccount) }} aria-hidden="true" />
+          {fixedAccount}
+        </span>
+      ) : (
+        <label className="bench-account">
+          <i style={{ background: accountDot(account ?? "") }} aria-hidden="true" />
+          <select aria-label="Marketplace account" value={account} onChange={(event) => onAccountChange?.(event.target.value)}>
+            <option value="Auto detect">Auto detect</option>
+            {accounts?.map((entry) => (
+              <option key={entry.id} value={entry.name}>
+                {entry.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
       <div className="bench-input">
         <Icon name="scan" size={20} />
         <input
@@ -63,8 +79,8 @@ export function ScanBar({
           value={value}
           autoComplete="off"
           spellCheck={false}
-          aria-label="Tracking ID, AWB or Order ID"
-          placeholder="Scan tracking ID / AWB or Order ID, then Enter"
+          aria-label={inputLabel}
+          placeholder={placeholder}
           onFocus={() => onFocusChange(true)}
           onBlur={() => onFocusChange(false)}
           onChange={(event) => onChange(event.target.value)}

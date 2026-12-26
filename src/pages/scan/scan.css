@@ -384,3 +384,23 @@
   .bench-verify, .bench-verify-item { grid-template-columns: 1fr; }
   .bench-dialog.size-full, .bench-dialog.size-lg { height: auto; }
 }
+
+/* ---- Recall Scan (src/pages/recall/RecallBench.tsx) on the same bench ---- */
+.bench-account.fixed { height: 44px; min-width: 120px; padding: 0 12px 0 25px; border: 1px solid var(--bench-line); border-radius: 9px; font-size: 13px; font-weight: 600; }
+.recall-bench .bench-side { grid-template-rows: auto auto minmax(0, 1fr); }
+.recall-bench .bench-main { grid-template-columns: minmax(0, 1fr); }
+.recall-bench .bench-stage > .bench-alert { flex: 0 0 auto; }
+.recall-tabs { display: flex; gap: 6px; }
+.recall-bench .recall-tabs .btn { flex: 1; }
+.recall-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.recall-actions .bench-btn { min-height: 34px; padding: 0 10px; font-size: 12px; }
+.recall-closed { margin: 6px 0 0; font-size: 12px; color: #cfe9de; }
+.recall-failed { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.recall-expected { flex: 1; min-height: 0; overflow: auto; border: 1px solid var(--bench-line); border-radius: 12px; }
+.recall-expected small { display: block; color: #5f6b67; }
+.recall-expected .data-table { width: 100%; }
+.recall-expected .data-table th, .recall-expected .data-table td { padding: 8px 10px; white-space: normal; }
+.recall-expected .data-table td.mono { white-space: nowrap; }
+.recall-expected tr.done td { background: #f3faf7; }
+.bench-recent li button { display: flex; flex-direction: column; min-width: 0; padding: 0; border: 0; background: none; text-align: left; cursor: pointer; font: inherit; color: inherit; }
+.bench-recent li.current { outline: 2px solid var(--green); }

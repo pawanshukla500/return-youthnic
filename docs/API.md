@@ -991,6 +991,12 @@ Account scoped to the Flipkart account. Details: [RECALL.md](RECALL.md).
 | `GET /api/recall?search=&status=&page=` | signed-in user | Totals, the last 20 runs, recalls (50 a page), next run time |
 | `GET /api/recall/:id/lines` | signed-in user | A recall's expected items |
 | `POST /api/recall/sync` | Supervisor, Admin | Queue a manual collection; 409 while one is queued or running |
+| `POST /api/recall/receive` | signed-in user | `{code}`: open a recall by its Recall ID; answers the receipt (lines, units, totals) |
+| `GET /api/recall/:id/receipt` | signed-in user | The same receipt |
+| `POST /api/recall/:id/scan` | signed-in user | `{code, clientScanKey, unlisted}`: one unit; `result.kind` is `counted`, `extra`, `duplicate`, `unknown` or `other_recall` |
+| `POST /api/recall/:id/units/:unit/issue` | signed-in user | `{categoryCode, subIssueId, notes}`; empty category clears it |
+| `POST /api/recall/:id/units/:unit/remove` | who scanned it, Supervisor, Admin | Mark a scan removed |
+| `POST /api/recall/:id/complete`, `/reopen` | Supervisor, Admin | Close a recall (unscanned units become short) or open it again |
 | `POST /api/automation/recall/next` | active desktop | The work due now: `{run: null}` or `{run: {id, needsBulk, pending}}` |
 | `POST /api/automation/recall/runs/:id/bulk` | active desktop | Bulk CSV (`text/csv`, header `x-seller-id`); answers the recalls to download |
 | `POST /api/automation/recall/runs/:id/details/:recall` | active desktop | One recall XLSX (`application/octet-stream`) |
