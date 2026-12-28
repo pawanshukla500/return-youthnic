@@ -50,6 +50,29 @@ export function matchCode(lines: ReceiveLine[], units: ReceiveUnit[], code: stri
   return product ? { kind: "product", lineId: product.id } : { kind: "unknown" }
 }
 
+/** Expected, scanned and still to come for each product of the recall, across all its boxes. */
+export function productProgress(
+  lines: Array<ReceiveLine & { productName: string }>,
+  counted: Map<number, number | null>,
+) {
+  const groups = new Map<string, { key: string; fsn: string; skuId: string; productName: string; lineIds: number[]; expected: number; scanned: number }>()
+  const groupOfLine = new Map<number, string>()
+  for (const line of lines) {
+    const key = norm(line.fsn || line.skuId || line.listingId || line.wsn) || `LINE ${line.id}`
+    const group = groups.get(key)
+      ?? { key, fsn: line.fsn, skuId: line.skuId, productName: line.productName, lineIds: [], expected: 0, scanned: 0 }
+    group.lineIds.push(line.id)
+    group.expected += line.expected
+    groups.set(key, group)
+    groupOfLine.set(line.id, key)
+  }
+  for (const lineId of counted.values()) {
+    const group = lineId === null ? undefined : groups.get(groupOfLine.get(lineId) ?? "")
+    if (group) group.scanned += 1
+  }
+  return [...groups.values()].map((group) => ({ ...group, remaining: group.expected - group.scanned }))
+}
+
 type Flags = Pick<CategoryRule, "code" | "isMissing" | "isOperational">
 
 /** The same reading of an issue as Return Scan: a missing-type issue is not received, Iron Send is not an issue. */
@@ -141,6 +164,7 @@ async function loadLines(db: Db, orderId: number): Promise<LineRow[]> {
 }
 
 type UnitRow = ReceiveUnit & {
+  boxId: number | null
   lineId: number | null
   categoryCode: string | null
   categoryLabel: string
@@ -154,7 +178,7 @@ type UnitRow = ReceiveUnit & {
 
 async function loadUnits(db: Db, orderId: number): Promise<UnitRow[]> {
   return (await db.query<UnitRow>(
-    `SELECT r.id, r.kind, r.code, r.recall_line_id AS "lineId", r.category_code AS "categoryCode",
+    `SELECT r.id, r.kind, r.code, r.box_id AS "boxId", r.recall_line_id AS "lineId", r.category_code AS "categoryCode",
             r.category_label AS "categoryLabel", r.sub_issue_id AS "subIssueId", r.sub_issue_label AS "subIssueLabel",
             r.notes, r.received_by AS "receivedBy", u.name AS "receivedByName", r.received_at AS "receivedAt"
        FROM recall_receipt_units r LEFT JOIN users u ON u.id = r.received_by
@@ -163,7 +187,22 @@ async function loadUnits(db: Db, orderId: number): Promise<UnitRow[]> {
   )).rows
 }
 
-/** The recall with its expected lines, the units scanned so far and the totals. */
+export type BoxMedia = { id: number; mimeType: string; sizeBytes: number; filename: string; uploadedAt: string }
+type Box = { id: number; code: string; createdByName: string | null; media: BoxMedia[] }
+
+async function loadBoxes(db: Db, orderId: number): Promise<Box[]> {
+  return (await db.query<Box>(
+    `SELECT b.id, b.code, u.name AS "createdByName",
+            COALESCE((SELECT json_agg(json_build_object('id', m.id, 'mimeType', m.mime_type, 'sizeBytes', m.size_bytes,
+                        'filename', m.original_filename, 'uploadedAt', m.uploaded_at) ORDER BY m.id)
+                       FROM recall_box_media m WHERE m.box_id = b.id), '[]') AS media
+       FROM recall_boxes b LEFT JOIN users u ON u.id = b.created_by
+      WHERE b.recall_order_id = $1 AND b.voided_at IS NULL ORDER BY b.id`,
+    [orderId],
+  )).rows
+}
+
+/** The recall with its expected lines, boxes, the units scanned so far and the totals. */
 export async function receiptView(db: pg.Pool, scope: AccountScope, orderId: number) {
   const order = await loadOrder(db, scope, orderId)
   const client = await db.connect()
@@ -186,6 +225,8 @@ export async function receiptView(db: pg.Pool, scope: AccountScope, orderId: num
         ...unit, scannedLineId: lineId, lineId: counted.get(unit.id) ?? null, extra: counted.get(unit.id) == null,
       })),
       totals: receiptTotals(lines, units, counted, categories),
+      products: productProgress(lines, counted),
+      boxes: await loadBoxes(client, orderId),
     }
   } finally {
     client.release()
@@ -217,13 +258,131 @@ export type ScanResult =
   | { kind: "counted" | "extra" | "duplicate"; unitId: number }
   | { kind: "unknown" }
   | { kind: "other_recall"; recallId: number }
+  | { kind: "box"; boxId: number }
+
+async function findBox(db: Db, orderId: number, code: string): Promise<number | null> {
+  const row = (await db.query(
+    "SELECT id FROM recall_boxes WHERE recall_order_id = $1 AND code = $2 AND voided_at IS NULL", [orderId, code],
+  )).rows[0]
+  return row ? Number(row.id) : null
+}
+
+/** A box of this recall that is still in use. */
+async function liveBox(db: Db, orderId: number, boxId: number, lock = false): Promise<{ id: number; code: string }> {
+  const row = (await db.query<{ id: number; code: string }>(
+    `SELECT id, code FROM recall_boxes WHERE id = $1 AND recall_order_id = $2 AND voided_at IS NULL${lock ? " FOR UPDATE" : ""}`,
+    [boxId, orderId],
+  )).rows[0]
+  if (!row) throw new ServiceError(409, "That box is no longer on the recall. Scan its label again.")
+  return row
+}
+
+/** Scanning a box label: opens the box, creating it the first time. Items are never taken as box labels. */
+export async function openBox(
+  db: pg.Pool,
+  scope: AccountScope,
+  user: User,
+  orderId: number,
+  input: string,
+): Promise<{ result: Extract<ScanResult, { kind: "box" | "other_recall" }>; view: ReceiptView }> {
+  const code = norm(input)
+  if (!code || code.length > 100) throw new ServiceError(400, "Scan the box label.")
+  const result = await inTransaction(db, async (client): Promise<Extract<ScanResult, { kind: "box" | "other_recall" }>> => {
+    const order = await loadOrder(client, scope, orderId, true)
+    const key = recallKey(code)
+    const recall = key ? await findRecall(client, scope, key) : null
+    if (recall === orderId) throw new ServiceError(400, "That is the Recall ID. Scan the box label.")
+    if (recall !== null) return { kind: "other_recall", recallId: recall }
+    const existing = await findBox(client, orderId, code)
+    if (existing !== null) return { kind: "box", boxId: existing }
+    assertOpen(order)
+    if (matchCode(await loadLines(client, orderId), [], code).kind !== "unknown") {
+      throw new ServiceError(409, "That is an item code, not a box label. Scan the box label first, or choose Without a box.")
+    }
+    const boxId = Number((await client.query(
+      "INSERT INTO recall_boxes (recall_order_id, code, created_by) VALUES ($1,$2,$3) RETURNING id", [orderId, code, user.id],
+    )).rows[0].id)
+    await writeAudit(client, user.id, "recall.box_opened", "recall_box", String(boxId), { recallOrderId: orderId, code })
+    return { kind: "box", boxId }
+  })
+  return { result, view: await receiptView(db, scope, orderId) }
+}
+
+/** A box scanned by mistake. Only one with nothing in it goes; the row is kept, marked removed. */
+export async function removeBox(db: pg.Pool, scope: AccountScope, user: User, orderId: number, boxId: number): Promise<ReceiptView> {
+  await inTransaction(db, async (client) => {
+    assertOpen(await loadOrder(client, scope, orderId, true))
+    // Locked against a file being recorded on it at the same moment (addBoxMedia takes the same lock).
+    const box = await liveBox(client, orderId, boxId, true)
+    const used = (await client.query(
+      `SELECT EXISTS (SELECT 1 FROM recall_receipt_units WHERE box_id = $1 AND voided_at IS NULL)
+           OR EXISTS (SELECT 1 FROM recall_box_media WHERE box_id = $1) AS used`, [boxId],
+    )).rows[0].used
+    if (used) throw new ServiceError(409, "Only an empty box can be removed: this one has scans, photos or videos.")
+    await client.query("UPDATE recall_boxes SET voided_at = now(), voided_by = $2 WHERE id = $1", [boxId, user.id])
+    await writeAudit(client, user.id, "recall.box_removed", "recall_box", String(boxId), { recallOrderId: orderId, code: box.code })
+  })
+  return receiptView(db, scope, orderId)
+}
+
+/** Where a box's file goes. A completed recall still takes evidence: a recording can finish after completion. */
+export async function boxMediaTarget(db: pg.Pool, scope: AccountScope, orderId: number, boxId: number) {
+  const order = await loadOrder(db, scope, orderId)
+  const box = await liveBox(db, orderId, boxId)
+  return { marketplaceId: order.marketplaceId, recallId: order.recallId, boxCode: box.code }
+}
+
+/** Records an uploaded file. The same bytes sent again for a box return the row already there. */
+export async function addBoxMedia(
+  db: pg.Pool,
+  user: User,
+  orderId: number,
+  boxId: number,
+  file: { objectPath: string; contentHash: string; sizeBytes: number; mimeType: string; filename: string },
+): Promise<number> {
+  return inTransaction(db, async (client) => {
+    // The box is locked so it cannot be removed while its file is being recorded.
+    const box = (await client.query(
+      "SELECT 1 FROM recall_boxes WHERE id = $1 AND recall_order_id = $2 AND voided_at IS NULL FOR UPDATE", [boxId, orderId],
+    )).rows[0]
+    if (!box) throw new ServiceError(409, "That box is no longer on the recall.")
+    const added = (await client.query(
+      `INSERT INTO recall_box_media (box_id, storage_object_path, content_hash, size_bytes, mime_type, original_filename, uploaded_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (box_id, content_hash) DO NOTHING RETURNING id`,
+      [boxId, file.objectPath, file.contentHash, file.sizeBytes, file.mimeType, file.filename, user.id],
+    )).rows[0]
+    if (added) {
+      await writeAudit(client, user.id, "recall.box_media_added", "recall_box", String(boxId), {
+        recallOrderId: orderId, mediaId: Number(added.id), mimeType: file.mimeType, sizeBytes: file.sizeBytes,
+      })
+      return Number(added.id)
+    }
+    return Number((await client.query(
+      "SELECT id FROM recall_box_media WHERE box_id = $1 AND content_hash = $2", [boxId, file.contentHash],
+    )).rows[0].id)
+  })
+}
+
+export async function boxMediaMeta(db: pg.Pool, scope: AccountScope, mediaId: number) {
+  const params: unknown[] = [mediaId]
+  const condition = accountCondition(scope, "o.marketplace_id", params)
+  const meta = (await db.query<{ storageObjectPath: string; mimeType: string; sizeBytes: number; originalFilename: string }>(
+    `SELECT m.storage_object_path AS "storageObjectPath", m.mime_type AS "mimeType", m.size_bytes::float8 AS "sizeBytes",
+            m.original_filename AS "originalFilename"
+       FROM recall_box_media m JOIN recall_boxes b ON b.id = m.box_id JOIN recall_orders o ON o.id = b.recall_order_id
+      WHERE m.id = $1 AND ${condition}`,
+    params,
+  )).rows[0]
+  if (!meta) throw new ServiceError(404, "File not found.")
+  return meta
+}
 
 export async function receiveScan(
   db: pg.Pool,
   scope: AccountScope,
   user: User,
   orderId: number,
-  input: { code: string; clientScanKey: string; unlisted: boolean },
+  input: { code: string; clientScanKey: string; unlisted: boolean; boxId: number | null },
 ): Promise<{ result: ScanResult; view: ReceiptView }> {
   const code = norm(input.code)
   if (!code || code.length > 100) throw new ServiceError(400, "Scan an item code.")
@@ -239,6 +398,7 @@ export async function receiveScan(
       return { kind: "counted", unitId: Number(replay.id) }
     }
     assertOpen(order)
+    if (input.boxId !== null) await liveBox(client, orderId, input.boxId)
     const lines = await loadLines(client, orderId)
     const units = await loadUnits(client, orderId)
     const match = matchCode(lines, units, code)
@@ -250,6 +410,9 @@ export async function receiveScan(
       const other = key ? await findRecall(client, scope, key) : null
       // Also the open recall's own ID: it reopens the screen and must never be offered as a wrong item.
       if (other !== null) return { kind: "other_recall", recallId: other }
+      // Another box's label scanned while one is open moves to that box.
+      const box = await findBox(client, orderId, code)
+      if (box !== null) return { kind: "box", boxId: box }
       // With no expected items yet every code looks unknown, so none may be recorded as a wrong item.
       if (!order.itemsAt) throw new ServiceError(409, "This recall's items have not been collected yet. Use Sync now, then scan again.")
       // Nothing is recorded for a code that is not on the recall unless the operator says it is a wrong item.
@@ -261,10 +424,10 @@ export async function receiveScan(
       if (!wrong) throw new ServiceError(409, "The Wrong product issue is switched off in Admin.")
     }
     const id = Number((await client.query(
-      `INSERT INTO recall_receipt_units (recall_order_id, recall_line_id, client_scan_key, kind, code, category_code, category_label, received_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+      `INSERT INTO recall_receipt_units (recall_order_id, recall_line_id, client_scan_key, kind, code, category_code, category_label, received_by, box_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id`,
       [orderId, match.kind === "unknown" ? null : match.lineId, input.clientScanKey,
-        match.kind === "unknown" ? "unlisted" : match.kind, code, wrong?.code ?? null, wrong?.label ?? "", user.id],
+        match.kind === "unknown" ? "unlisted" : match.kind, code, wrong?.code ?? null, wrong?.label ?? "", user.id, input.boxId],
     )).rows[0].id)
     return { kind: "counted", unitId: id }
   })

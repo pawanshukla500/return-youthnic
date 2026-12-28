@@ -1,5 +1,6 @@
-// Recall receiving, on the Return Scan bench: scan the Recall ID, then each item's WSN or FSN. One scan is one unit, and
-// the issue buttons apply to the unit just scanned (or one picked from the list). The server decides what a scan is.
+// Recall receiving, on the Return Scan bench: scan the Recall ID, a box label, then each item's WSN or FSN. One scan is
+// one unit, and the issue buttons apply to the unit just scanned (or one picked from the list). Photos and videos are
+// kept with the open box. The server decides what a scan is.
 import { type FormEvent, type ReactNode, useCallback, useEffect, useRef, useState } from "react"
 import { isSupervisorOrAdminUser } from "../../access"
 import { ApiError, api } from "../../api"
@@ -13,8 +14,11 @@ import { ScanAlert, ScanBar, type AlertTone } from "../scan/ScanBar"
 import { ScanDialog } from "../scan/ScanDialog"
 import { type LineForm, sizeFromSku } from "../scan/scan-logic"
 import { playScanChime, type ChimeKind } from "../scan/scan-sound"
+import { useEvidenceCamera } from "../scan/useEvidenceCamera"
 import { useScannerWedge } from "../scan/useScannerWedge"
 import { ZoomImage, catalogImageSrc } from "../scan/ZoomImage"
+import { ProductProgress, RecallBoxes } from "./RecallBoxes"
+import { queueUpload, sendUpload, useRecallUploads, type BoxTarget } from "./recall-uploads"
 
 export type ReceiptLine = {
   id: number
@@ -40,6 +44,23 @@ export type ReceiptUnit = {
   subIssueLabel: string
   notes: string
   receivedByName: string | null
+  boxId: number | null
+}
+export type ReceiptBox = {
+  id: number
+  code: string
+  createdByName: string | null
+  media: Array<{ id: number; mimeType: string; filename: string }>
+}
+export type ReceiptProduct = {
+  key: string
+  fsn: string
+  skuId: string
+  productName: string
+  lineIds: number[]
+  expected: number
+  scanned: number
+  remaining: number
 }
 export type Receipt = {
   recall: {
@@ -55,15 +76,23 @@ export type Receipt = {
   }
   lines: ReceiptLine[]
   units: ReceiptUnit[]
+  boxes: ReceiptBox[]
+  products: ReceiptProduct[]
   totals: { expected: number; received: number; pending: number; missing: number; extra: number; issues: number; ironSend: number }
 }
 type ScanResult =
   | { kind: "counted" | "extra" | "duplicate"; unitId: number }
   | { kind: "unknown" }
   | { kind: "other_recall"; recallId: number }
+  | { kind: "box"; boxId: number }
+type BoxReply = { result: Extract<ScanResult, { kind: "box" | "other_recall" }>; view: Receipt }
+
+// A recording is cut into parts of this length, so each uploads on its own and a crash loses little.
+const SEGMENT_SECONDS = 120
 
 type Dialog = { kind: "issue"; categoryCode: string } | { kind: "complete" } | { kind: "remove" } | { kind: "image"; src: string; alt: string } | null
 type Alert = { tone: AlertTone; eyebrow: string; title: string; code: string; detail: string; wrongItem?: boolean }
+type ListView = "products" | "items" | "boxes"
 
 const RECALL_ID = /^(SP[_-]?)?\d+$/
 
@@ -81,6 +110,20 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
   }
   const [unitId, setUnitId] = useState<number | null>(null)
   const [showList, setShowList] = useState(false)
+  const [list, setList] = useState<ListView>("products")
+  // The open box. A ref too, because queued scans read it after the render that set it.
+  const [boxId, setBoxState] = useState<number | null>(null)
+  const boxRef = useRef<number | null>(null)
+  const [loose, setLooseState] = useState(false)
+  const looseRef = useRef(false)
+  const uploads = useRecallUploads()
+  const camera = useEvidenceCamera({
+    storageKey: "recall_camera_enabled",
+    videoBitsPerSecond: 1_000_000,
+    onMedia: (blob, label) => queueUpload(JSON.parse(label) as BoxTarget, blob),
+  })
+  const recording = camera.status === "recording"
+  const cameraOn = recording || camera.status === "ready"
   const [categories, setCategories] = useState<IssueCategory[]>([])
   const [subIssues, setSubIssues] = useState<SubIssue[]>([])
   const [alert, setAlert] = useState<Alert | null>(null)
@@ -136,7 +179,25 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
   }
   const sayError = (error: Error) => setNotice(error.message)
 
+  // Leaving a box finishes its recording, so the video stays with the box it was started on.
+  const setBox = (next: number | null) => {
+    if (next !== boxRef.current) void camera.stopRecording()
+    boxRef.current = next
+    setBoxState(next)
+  }
+  const setLoose = (next: boolean) => {
+    if (next) setBox(null)
+    looseRef.current = next
+    setLooseState(next)
+  }
+  const leaveRecall = () => {
+    setBox(null)
+    setLoose(false)
+    setList("products")
+  }
+
   const show = (next: Receipt, current: number | null) => {
+    if (next.recall.id !== viewRef.current?.recall.id) leaveRecall()
     setView(next)
     setUnitId(current)
     setShowList(false)
@@ -152,6 +213,36 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
     }
   }
 
+  function enterBox(next: Receipt, id: number) {
+    setBox(id)
+    setUnitId(null)
+    setShowList(false)
+    chime("success")
+    setNotice(`Box ${next.boxes.find((b) => b.id === id)?.code ?? ""} is open. Scan its items.`)
+  }
+
+  async function openBox(code: string) {
+    const current = viewRef.current
+    if (!current) return
+    setAlert(null)
+    let reply: BoxReply
+    try {
+      reply = await send<BoxReply>(`/api/recall/${current.recall.id}/boxes`, { code })
+    } catch (error) {
+      if (!(error instanceof ApiError) || error.status >= 500) throw error
+      chime("error")
+      setAlert({ tone: "warning", eyebrow: "Box not opened", title: error.message, code, detail: "Nothing was counted." })
+      return
+    }
+    if (reply.result.kind === "other_recall") {
+      show(await api<Receipt>(`/api/recall/${reply.result.recallId}/receipt`), null)
+      chime("success")
+    } else {
+      setView(reply.view)
+      enterBox(reply.view, reply.result.boxId)
+    }
+  }
+
   async function scanItem(code: string, unlisted = false) {
     const current = viewRef.current
     setAlert(null)
@@ -162,7 +253,9 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
       setAlert({ tone: "warning", eyebrow: "Completed", title: "This recall is marked complete", code, detail: "Not counted. A supervisor can reopen it." })
       return
     }
-    const body = { code, clientScanKey: crypto.randomUUID(), unlisted }
+    // "Record as wrong item" is never a box label.
+    if (boxRef.current === null && !looseRef.current && !unlisted) return openBox(code)
+    const body = { code, clientScanKey: crypto.randomUUID(), unlisted, boxId: boxRef.current }
     const path = `/api/recall/${current.recall.id}/scan`
     let reply: { result: ScanResult; view: Receipt }
     try {
@@ -177,15 +270,23 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
     if (result.kind === "other_recall") {
       show(await api<Receipt>(`/api/recall/${result.recallId}/receipt`), null)
       chime("success")
+    } else if (result.kind === "box") {
+      setView(next)
+      enterBox(next, result.boxId)
     } else if (result.kind === "unknown") {
       setView(next)
       chime("error")
       setAlert({ tone: "notfound", eyebrow: "Not on this recall", title: "This code is not in the expected items", code,
-        detail: "Nothing was counted. If the item really came in this recall, record it as a wrong item.", wrongItem: true })
+        detail: boxRef.current === null
+          ? "Nothing was counted. If the item really came in this recall, record it as a wrong item."
+          : "Nothing was counted. If this is the next box's label, open it as a new box. If the item came in this box, record it as a wrong item.",
+        wrongItem: true })
     } else if (result.kind === "duplicate") {
       show(next, result.unitId)
       chime("error")
-      setAlert({ tone: "duplicate", eyebrow: "Already scanned", title: "This WSN is already counted", code, detail: "Nothing was counted twice." })
+      const inBox = next.boxes.find((b) => b.id === next.units.find((u) => u.id === result.unitId)?.boxId)
+      setAlert({ tone: "duplicate", eyebrow: "Already scanned", title: `This WSN is already counted${inBox ? ` in box ${inBox.code}` : ""}`, code,
+        detail: "Nothing was counted twice." })
     } else {
       show(next, result.unitId)
       chime(result.kind === "extra" ? "warning" : unlisted ? "issue" : "success")
@@ -211,6 +312,21 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
 
   useScannerWedge(scanInput, setTracking, handleCode, refocus)
 
+  // A saved file appears on its box.
+  useEffect(() => {
+    const id = viewRef.current?.recall.id
+    if (!uploads.saved || !id) return
+    run(async () => {
+      const next = await api<Receipt>(`/api/recall/${id}/receipt`)
+      if (viewRef.current?.recall.id === id) setView(next)
+    }, sayError)
+  }, [uploads.saved])
+
+  useEffect(() => {
+    // beginReturn stops the running part, which uploads it, and starts the next one.
+    if (recording && camera.seconds >= SEGMENT_SECONDS) void camera.beginReturn(camera.activeAwb.current)
+  }, [recording, camera.seconds])
+
   const submit = (event: FormEvent) => {
     event.preventDefault()
     const value = (scanInput.current?.value ?? tracking).trim()
@@ -221,6 +337,14 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
   const unit = view?.units.find((u) => u.id === unitId) ?? null
   const line = view && unit ? (view.lines.find((l) => l.id === (unit.lineId ?? unit.scannedLineId)) ?? null) : null
   const closed = Boolean(view?.recall.closedAt)
+  const box = view?.boxes.find((b) => b.id === boxId) ?? null
+  const awaitingBox = Boolean(view) && !closed && !loose && !box
+  const boxLabel = () => JSON.stringify({ orderId: view?.recall.id, boxId: box?.id, boxCode: box?.code })
+  const describe = (u: ReceiptUnit) => {
+    const item = view?.lines.find((l) => l.id === (u.lineId ?? u.scannedLineId))
+    return [item?.skuId, labelOf(u.categoryCode), u.subIssueLabel, u.extra ? "EXTRA" : ""].filter(Boolean).join(" · ")
+  }
+  const failedUploads = uploads.items.filter((item) => item.error)
   const labelOf = (code: string | null) => {
     const category = categories.find((c) => c.code === code)
     return category ? chipLabel(category) : code ? code : "Healthy"
@@ -276,8 +400,8 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
           onFocusChange={setFocused}
           fixedAccount={view?.recall.account ?? "Flipkart"}
           formLabel="Scan a recall"
-          inputLabel={view ? "Item WSN or FSN" : "Recall ID"}
-          placeholder={view ? "Scan each item's WSN (or FSN), then Enter" : "Scan the Recall ID, then Enter"}
+          inputLabel={awaitingBox ? "Box ID" : view ? "Item WSN or FSN" : "Recall ID"}
+          placeholder={awaitingBox ? "Scan the box label, then Enter" : view ? "Scan each item's WSN (or FSN), then Enter" : "Scan the Recall ID, then Enter"}
           sound={sound}
           onSoundChange={(value) => {
             setSound(value)
@@ -291,7 +415,7 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
         />
 
         <div className="bench-strip" role="status" aria-live="polite">
-          <span className="bench-state">{pending ? "Saving…" : view ? (closed ? "Recall completed" : "Scan items") : "Ready to scan"}</span>
+          <span className="bench-state">{pending ? "Saving…" : view ? (closed ? "Recall completed" : awaitingBox ? "Scan a box" : "Scan items") : "Ready to scan"}</span>
           <button
             type="button"
             className={`bench-beacon${focused ? " on" : ""}`}
@@ -304,12 +428,63 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
             <span className={`bench-notice${/NOT taken|EXTRA/.test(notice) ? " danger" : ""}`}>{notice}</span>
           ) : (
             <span className="bench-hint">
-              {closed ? "No more items are taken. Scan another Recall ID, or reopen this one." : view ? "Scan one code per item: its WSN if it has one, otherwise its FSN. Tap an issue only if it is not healthy." : "Scan the Recall ID on the consignment."}
+              {closed ? "No more items are taken. Scan another Recall ID, or reopen this one." : awaitingBox ? "Scan the label of the box you are opening. For loose items, choose Without a box." : view ? "Scan one code per item: its WSN if it has one, otherwise its FSN. Tap an issue only if it is not healthy." : "Scan the Recall ID on the consignment."}
             </span>
           )}
         </div>
 
         <div className="bench-stage">
+          {view && (
+            <div className="recall-box-bar" role="group" aria-label="Box, photo and video">
+              <strong>{box ? `Box ${box.code}` : loose ? "Without a box" : "No box open"}</strong>
+              <span>{box ? `${view.units.filter((u) => u.boxId === box.id).length} unit(s) · ${box.media.length} file(s)` : ""}</span>
+              {!cameraOn ? (
+                <button type="button" className="bench-btn" disabled={camera.status === "connecting"}
+                  onClick={() => { camera.setEnabled(true); void camera.connect() }}>
+                  {camera.status === "error" ? "Camera blocked: try again" : "Turn on camera"}
+                </button>
+              ) : (
+                <>
+                  <button type="button" className="bench-btn" disabled={!box} title={box ? "Save a photo to this box" : "Scan a box label first"}
+                    onClick={() => camera.capturePhoto(boxLabel())}>
+                    Take photo
+                  </button>
+                  {recording ? (
+                    <button type="button" className="bench-btn recall-rec" onClick={() => void camera.stopRecording()}>Stop video {camera.recordingTime}</button>
+                  ) : (
+                    <button type="button" className="bench-btn" disabled={!box} title={box ? "Record a video of this box" : "Scan a box label first"}
+                      onClick={() => void camera.beginReturn(boxLabel())}>
+                      Record video
+                    </button>
+                  )}
+                  <button type="button" className="bench-btn" onClick={() => void camera.disconnect()}>Camera off</button>
+                </>
+              )}
+              {box && (
+                <button type="button" className="bench-btn primary" disabled={pending > 0} title={pending ? "A scan is still saving" : "Close this box and scan the next label"}
+                  onClick={() => { setBox(null); setUnitId(null); setAlert(null); setNotice("") }}>
+                  Next box
+                </button>
+              )}
+              {!closed && !box && (
+                <button type="button" className="bench-btn" disabled={pending > 0} onClick={() => setLoose(!loose)}>
+                  {loose ? "Scan boxes" : "Without a box"}
+                </button>
+              )}
+            </div>
+          )}
+          {uploads.items.length > 0 && (
+            <div className={`bench-banner recall-failed${failedUploads.length ? " danger" : ""}`} role="status">
+              {failedUploads.length ? (
+                <>
+                  <span>{failedUploads.length} photo/video file(s) NOT saved ({failedUploads.map((f) => `box ${f.boxCode}: ${f.error}`).join(", ")}). Keep this tab open.</span>
+                  <button type="button" className="bench-btn" onClick={() => failedUploads.forEach((f) => void sendUpload(f))}>Retry</button>
+                </>
+              ) : (
+                <span>Saving {uploads.items.length} photo/video file(s)… keep this tab open.</span>
+              )}
+            </div>
+          )}
           {failed.length > 0 && (
             <div className="bench-banner danger recall-failed" role="alert">
               <span>NOT saved, scan again: {failed.map((f) => `${f.code} (${f.message})`).join(", ")}</span>
@@ -330,6 +505,11 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
               detail={alert.detail}
               actions={
                 <>
+                  {alert.wrongItem && boxId !== null && (
+                    <button type="button" className="bench-btn" onClick={() => run(() => openBox(alert.code), scanFailed(alert.code))}>
+                      Open as a new box
+                    </button>
+                  )}
                   {alert.wrongItem && (
                     <button type="button" className="bench-btn primary" onClick={() => run(() => scanItem(alert.code, true), scanFailed(alert.code))}>
                       Record as wrong item
@@ -346,7 +526,7 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
             <div className="bench-empty">
               <Icon name="box" size={34} />
               <strong>Waiting for a Recall ID</strong>
-              <span>The recall's expected items appear here. Then scan each item's WSN or FSN.</span>
+              <span>The recall's expected items appear here. Then scan a box label, and each item in it.</span>
             </div>
           ) : unit && !showList ? (
             <UnitPanel
@@ -360,6 +540,20 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
             />
           ) : (
             <div className="recall-expected">
+              <div className="recall-tabs" role="group" aria-label="Recall contents">
+                {([["products", "By FSN"], ["items", "All lines"], ["boxes", `Boxes (${view.boxes.length})`]] as const).map(([id, label]) => (
+                  <button key={id} type="button" aria-pressed={list === id} className={`bench-btn${list === id ? " primary" : ""}`} onClick={() => setList(id)}>
+                    {label}
+                  </button>
+                ))}
+              </div>
+              {list === "products" ? (
+                <ProductProgress view={view} boxId={boxId} />
+              ) : list === "boxes" ? (
+                <RecallBoxes view={view} boxId={boxId} busy={pending > 0} describe={describe}
+                  onOpen={(target) => { setLoose(false); enterBox(view, target.id) }}
+                  onRemove={(target) => change(`boxes/${target.id}/remove`, () => { if (boxRef.current === target.id) setBox(null) })} />
+              ) : (
               <table className="data-table">
                 <thead><tr>{["SKU", "Product", "Size", "WSN", "Expected", "Scanned"].map((h) => <th key={h}>{h}</th>)}</tr></thead>
                 <tbody>
@@ -387,6 +581,7 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
                   })}
                 </tbody>
               </table>
+              )}
             </div>
           )}
         </div>
@@ -448,13 +643,20 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
               <button type="button" className="bench-btn" onClick={() => setShowList((v) => !v)} disabled={!unit} title={unit ? "Expected items or the last item" : "The expected items are showing"}>
                 {showList ? "Item" : "All items"}
               </button>
-              <button type="button" className="bench-btn" disabled={pending > 0} onClick={() => { setView(null); setUnitId(null); setAlert(null); setNotice("") }}
+              <button type="button" className="bench-btn" disabled={pending > 0} onClick={() => { leaveRecall(); setView(null); setUnitId(null); setAlert(null); setNotice("") }}
                 title={pending ? "A scan is still saving" : "Scans are kept; scan the Recall ID again to continue"}>
                 Close
               </button>
             </div>
           )}
           {view?.recall.closedAt && <p className="recall-closed">Completed{view.recall.closedBy ? ` by ${view.recall.closedBy}` : ""}.</p>}
+        </section>
+        {/* Always in the page, so the camera has a video element to attach to when it is turned on. */}
+        <section className="bench-card" hidden={!cameraOn && camera.status !== "connecting"}>
+          <div className="bench-camera">
+            <video ref={camera.videoRef} muted playsInline aria-label="Camera preview" />
+            {recording && <span className="bench-rec">REC {camera.recordingTime}</span>}
+          </div>
         </section>
         <section className="bench-card recent">
           <div className="bench-card-head">
@@ -464,14 +666,13 @@ export function RecallBench({ tabs }: { tabs: ReactNode }) {
           {view && view.units.length ? (
             <ul className="bench-recent">
               {[...view.units].reverse().map((u) => {
-                const item = view.lines.find((l) => l.id === (u.lineId ?? u.scannedLineId))
                 const tone = !u.categoryCode ? (u.extra ? "problem" : "") : u.categoryCode === "iron_send" ? "iron" : "issue"
                 return (
                   <li key={u.id} className={`${tone}${u.id === unitId ? " current" : ""}`}>
                     <i />
                     <button type="button" onClick={() => { setUnitId(u.id); setShowList(false) }}>
                       <b>{u.code}</b>
-                      <span>{[item?.skuId, labelOf(u.categoryCode), u.subIssueLabel, u.extra ? "EXTRA" : ""].filter(Boolean).join(" · ")}</span>
+                      <span>{[view.boxes.find((b) => b.id === u.boxId)?.code, describe(u)].filter(Boolean).join(" · ")}</span>
                     </button>
                   </li>
                 )
@@ -548,7 +749,7 @@ function UnitPanel({ view, unit, line, condition, closed, onRemove, onOpenImage 
   onRemove: () => void
   onOpenImage: (src: string, alt: string) => void
 }) {
-  const counted = view.units.filter((u) => u.lineId === line?.id).length
+  const product = view.products.find((p) => line && p.lineIds.includes(line.id))
   const alt = `Catalog photo of ${line?.productName || unit.code}`
   return (
     <section className="bench-product" aria-label="Recall item">
@@ -572,12 +773,14 @@ function UnitPanel({ view, unit, line, condition, closed, onRemove, onOpenImage 
         {line && (
           <div className="bench-qty-row">
             <div className="bench-qty size"><span>Size</span><b>{line.size || sizeFromSku(line.skuId) || "—"}</b></div>
-            <div className="bench-qty"><span>Expected</span><b>{line.expected}</b></div>
-            <div className={`bench-qty ${counted >= line.expected ? "full" : "short"}`}><span>Scanned</span><b>{counted}</b></div>
+            <div className="bench-qty"><span>FSN expected</span><b>{product?.expected ?? "—"}</b></div>
+            <div className="bench-qty"><span>Scanned</span><b>{product?.scanned ?? "—"}</b></div>
+            <div className={`bench-qty ${product && product.remaining <= 0 ? "full" : "short"}`}><span>Remaining</span><b>{product?.remaining ?? "—"}</b></div>
           </div>
         )}
         <dl className="bench-facts">
           <div><dt>Recall ID</dt><dd className="mono">{view.recall.recallId}</dd></div>
+          <div><dt>Box ID</dt><dd className="mono">{view.boxes.find((b) => b.id === unit.boxId)?.code ?? "—"}</dd></div>
           <div><dt>Scanned code</dt><dd className="mono">{unit.code}</dd></div>
           <div><dt>WSN</dt><dd className="mono">{line?.wsn || "—"}</dd></div>
           <div><dt>FSN</dt><dd className="mono">{line?.fsn || "—"}</dd></div>

@@ -22,7 +22,7 @@ Run statuses: queued, running, needs_login, partial (some recalls failed), faile
 
 ## Bench receiving
 
-**Recall Scan → Scan** uses the Return Scan bench: scan the Recall ID, then one code for each item. The issue buttons apply to the unit just scanned (or one picked from the list). The rules are in `server/recall-receive.ts`.
+**Recall Scan → Scan** uses the Return Scan bench: scan the Recall ID, a box label, then one code for each item. The issue buttons apply to the unit just scanned (or one picked from the list). The rules are in `server/recall-receive.ts`.
 
 - **WSN:** one unit. The same WSN is refused a second time. An export that lists one WSN on two rows expects two units of it.
 - **FSN, SKU ID or Listing ID:** a product. Each scan is one unit, counted up to the expected quantity; more is **Extra**. Lines without a WSN are filled first, and the order of scans does not change the result.
@@ -33,11 +33,21 @@ Run statuses: queued, running, needs_login, partial (some recalls failed), faile
 - **Pending and short:** unscanned units stay pending across days. A supervisor or Admin presses **Mark complete**; only then are they short. A completed recall takes no scans until it is reopened.
 - **Corrections:** **Remove scan** marks the unit removed (the person who scanned it, a supervisor or an Admin). Issue changes, removals, completion and reopening are written to the audit log.
 
-Not built: unmatched receipts for a consignment with no Recall ID in the system, photo or video evidence, and recall totals in reports.
+Not built: unmatched receipts for a consignment with no Recall ID in the system, and recall totals in reports.
+
+## Boxes, photos and videos
+
+- **Box first:** after the Recall ID, the next scan is the box label. Any code that is not an item on the recall and not a Recall ID can be a box label; an item code is refused. **Without a box** takes loose items as before.
+- **Changing box:** press **Next box**, or scan the label of a box already opened. An unknown code while a box is open can be opened as a new box or recorded as a wrong item.
+- **Counts:** each FSN shows expected, scanned and remaining across all boxes of the recall (**All items → By FSN**, and on the item just scanned).
+- **Camera:** **Turn on camera**, **Take photo** and **Record video** need an open box. There is no sound. A recording is cut into 2-minute parts, and leaving the box stops it.
+- **Saving:** files upload as they are made and are kept in evidence storage under `recall-evidence/<account>/<recall>/box-<id>/`. A failed one stays on screen with **Retry** while the tab is open; closing the tab is warned about. It is lost if the tab is closed anyway.
+- **For a claim:** **All items → Boxes** lists each box with its units, issues, photos and videos to view or download. A completed recall still shows them.
+- **Kept:** nothing deletes recall photos or videos. An empty box scanned by mistake can be removed; the row stays, marked removed.
 
 ## Sheet view
 
-**Recall Scan → Sheet** shows the collected items in the layout of the team's "Flipkart Recall" sheet: one row per item line, columns A to Z (`server/recall-sheet.ts`). A screen page holds 10 recalls, newest first. **Download Excel** has every match, oldest first. Search takes a Recall ID, a WSN or an FSN.
+**Recall Scan → Sheet** shows the collected items in the layout of the team's "Flipkart Recall" sheet: one row per item line, columns A to Z, then **Box ID** (`server/recall-sheet.ts`). A screen page holds 10 recalls, newest first. **Download Excel** has every match, oldest first. Search takes a Recall ID, a WSN or an FSN.
 
 | Columns | Source |
 |---|---|
@@ -52,7 +62,7 @@ A scanned unit that counts against no line (wrong or surplus item) is a row of i
 
 ## Stored data (`server/schema-recall.sql`)
 
-`recall_sync_runs` (runs, counts, checksums, failures), `recall_orders` (one per recall and account; the destination address is not stored), `recall_status_events` (each status or action-date change), `recall_lines` (expected items), `recall_receipt_units` (one per unit scanned at the bench). Rows that differ only by WSN, and fully equal rows, are each kept; identity does not depend on the row's position in the file.
+`recall_sync_runs` (runs, counts, checksums, failures), `recall_orders` (one per recall and account; the destination address is not stored), `recall_status_events` (each status or action-date change), `recall_lines` (expected items), `recall_receipt_units` (one per unit scanned at the bench), `recall_boxes` and `recall_box_media` (each box and its files). Rows that differ only by WSN, and fully equal rows, are each kept; identity does not depend on the row's position in the file.
 
 Downloading a file never credits inventory. Flipkart's "Completed" is not proof that the warehouse checked the units.
 

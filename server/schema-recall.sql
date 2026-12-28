@@ -120,3 +120,29 @@ CREATE TABLE IF NOT EXISTS recall_receipt_units (
   CONSTRAINT recall_receipt_units_kind_check CHECK (kind IN ('wsn', 'product', 'unlisted'))
 );
 CREATE INDEX IF NOT EXISTS recall_receipt_units_order ON recall_receipt_units (recall_order_id, id);
+
+-- Box-wise receiving: a unit may name the box it was found in, and photos and videos are kept per box for claims.
+CREATE TABLE IF NOT EXISTS recall_boxes (
+  id serial PRIMARY KEY,
+  recall_order_id integer NOT NULL REFERENCES recall_orders(id) ON DELETE RESTRICT,
+  code text NOT NULL,
+  created_by integer REFERENCES users(id) ON DELETE SET NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  voided_at timestamptz,
+  voided_by integer REFERENCES users(id) ON DELETE SET NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS recall_boxes_code ON recall_boxes (recall_order_id, code) WHERE voided_at IS NULL;
+ALTER TABLE recall_receipt_units ADD COLUMN IF NOT EXISTS box_id integer REFERENCES recall_boxes(id) ON DELETE RESTRICT;
+
+CREATE TABLE IF NOT EXISTS recall_box_media (
+  id serial PRIMARY KEY,
+  box_id integer NOT NULL REFERENCES recall_boxes(id) ON DELETE RESTRICT,
+  storage_object_path text NOT NULL,
+  content_hash text NOT NULL,
+  size_bytes bigint NOT NULL,
+  mime_type text NOT NULL,
+  original_filename text NOT NULL,
+  uploaded_by integer REFERENCES users(id) ON DELETE SET NULL,
+  uploaded_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (box_id, content_hash)
+);
