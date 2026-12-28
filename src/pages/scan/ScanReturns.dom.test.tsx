@@ -182,6 +182,7 @@ before(() => {
     }
     if (url.pathname === "/api/scan/complete" || url.pathname === "/api/scan/correct") return json(200, receipt(body))
     if (url.pathname === "/api/recall/receive") return json(200, recallReceipt([]))
+    if (url.pathname === "/api/recall/5/boxes") return json(200, { result: { kind: "box", boxId: 71 }, view: recallReceipt([]) })
     if (url.pathname === "/api/recall/5/scan") {
       const code = String(body.code)
       if (code !== "SYN-WSN-1" && body.unlisted !== true) return json(200, { result: { kind: "unknown" }, view: recallReceipt([]) })
@@ -632,7 +633,7 @@ describe("scan bench", () => {
 })
 
 function recallUnit(code: string, categoryCode: string | null = null): Receipt["units"][number] {
-  return { id: 61, code, lineId: 41, scannedLineId: 41, extra: false, categoryCode, subIssueId: null, subIssueLabel: "", notes: "", receivedByName: "SYN Admin" }
+  return { id: 61, code, lineId: 41, scannedLineId: 41, extra: false, categoryCode, subIssueId: null, subIssueLabel: "", notes: "", receivedByName: "SYN Admin", boxId: null }
 }
 
 function recallReceipt(units: Receipt["units"]): Receipt {
@@ -640,6 +641,8 @@ function recallReceipt(units: Receipt["units"]): Receipt {
     recall: { id: 5, recallId: "SP_123456", account: "Flipkart", status: "COMPLETED", warehouseId: "SYN-WH", itemsAt: "2026-12-25T00:00:00Z", itemsError: "", closedAt: null, closedBy: null },
     lines: [{ id: 41, skuId: "SYN-RECALL-SKU_M", masterSku: "SYN-MASTER_M", imageUrl: "", fsn: "SYN-FSN", wsn: "SYN-WSN-1", orderId: "", productName: "SYN Kurta", size: "M", color: "", expected: 1 }],
     units,
+    boxes: [{ id: 71, code: "SYN-BOX-1", createdByName: "SYN Admin", media: [] }],
+    products: [{ key: "SYN-FSN", fsn: "SYN-FSN", skuId: "SYN-RECALL-SKU_M", productName: "SYN Kurta", lineIds: [41], expected: 1, scanned: units.length, remaining: 1 - units.length }],
     totals: { expected: 1, received: units.length, pending: 1 - units.length, missing: 0, extra: 0, issues: 0, ironSend: 0 },
   }
 }
@@ -650,7 +653,7 @@ async function scanRecall(code: string) {
   fireEvent.submit(input.closest("form")!)
 }
 
-async function mountRecall() {
+async function mountRecall(withoutBox = true) {
   render(
     <WorkspaceContext.Provider value={workspace}>
       <RecallBench tabs={null} />
@@ -659,9 +662,28 @@ async function mountRecall() {
   await waitFor(() => assert.ok(calls.some((call) => call.path === "/api/scan/session")))
   await scanRecall("sp_123456")
   await waitFor(() => assert.ok(screen.getByText("SP_123456")))
+  // Loose items: these tests are about item scans, which otherwise wait for a box label.
+  if (withoutBox) press(screen.getByRole("button", { name: "Without a box" }))
 }
 
 describe("recall receiving on the scan bench", () => {
+  it("takes the first scan as the box label, then counts items into that box", async () => {
+    await mountRecall(false)
+    await scanRecall("syn-box-1")
+    await waitFor(() => assert.ok(screen.getByText("Box SYN-BOX-1")))
+    assert.deepEqual(posts("/api/recall/5/boxes")[0].body, { code: "SYN-BOX-1" })
+    assert.equal(posts("/api/recall/5/scan").length, 0)
+    await scanRecall("syn-wsn-1")
+    await waitFor(() => assert.equal(posts("/api/recall/5/scan").length, 1))
+    assert.equal(posts("/api/recall/5/scan")[0].body.boxId, 71)
+    // Next box: the following scan is a label again.
+    await waitFor(() => assert.equal((screen.getByRole("button", { name: "Next box" }) as HTMLButtonElement).disabled, false))
+    press(screen.getByRole("button", { name: "Next box" }))
+    await scanRecall("SYN-BOX-2")
+    await waitFor(() => assert.equal(posts("/api/recall/5/boxes").length, 2))
+    assert.equal(posts("/api/recall/5/scan").length, 1)
+  })
+
   it("counts an item scan and records a tapped issue on that unit", async () => {
     await mountRecall()
     assert.deepEqual(posts("/api/recall/receive")[0].body, { code: "SP_123456" })

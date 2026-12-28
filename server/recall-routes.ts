@@ -2,6 +2,9 @@
 // downloads the reports and posts the files here unchanged.
 
 import express, { type Express, type Request, type RequestHandler } from "express"
+import { evidenceContentError, isEvidenceStorageConfigured } from "./claims-service.js"
+import { evidenceUpload, removeEvidenceTempFile, sendStoredEvidence, type EvidenceTempFile } from "./evidence-stream.js"
+import { uploadFileToFirebaseStorage } from "./firebase-storage.js"
 import { authenticateAutomationAgent, isActiveFilingAgent, scopeForAutomationAgent } from "./claim-automation-service.js"
 import { getPool } from "./db.js"
 import { actorOf, requireSupervisorOrAdmin, scopeOf, sendError, userOf } from "./http.js"
@@ -9,7 +12,9 @@ import {
   importBulkReport, importDetailFile, nextRecallWork, recallLines, recallOverview, reportRecallRun, requestRecallSync,
 } from "./recall.js"
 import { recallKey } from "./recall-parse.js"
-import { openRecall, receiptView, receiveScan, removeUnit, setRecallComplete, setUnitIssue } from "./recall-receive.js"
+import {
+  addBoxMedia, boxMediaMeta, boxMediaTarget, openBox, openRecall, receiptView, receiveScan, removeBox, removeUnit, setRecallComplete, setUnitIssue,
+} from "./recall-receive.js"
 import { recallSheetFile, recallSheetPage } from "./recall-sheet.js"
 import { ServiceError } from "./register-service.js"
 
@@ -21,7 +26,12 @@ function positiveId(value: unknown): number {
 
 const header = (req: Request, name: string) => String(req.headers[name] ?? "").trim()
 
-export function mountRecallRoutes(app: Express, requireUser: RequestHandler): void {
+const fileStamp = () => new Date().toLocaleString("sv-SE", { timeZone: "Asia/Kolkata" }).replace(/[-:]/g, "").replace(" ", "-")
+
+export type RecallStorage = { configured: () => boolean; upload: typeof uploadFileToFirebaseStorage }
+const firebase: RecallStorage = { configured: isEvidenceStorageConfigured, upload: uploadFileToFirebaseStorage }
+
+export function mountRecallRoutes(app: Express, requireUser: RequestHandler, storage: RecallStorage = firebase): void {
   app.get("/api/recall", requireUser, async (req, res, next) => {
     try {
       const q = req.query as Record<string, unknown>
@@ -88,7 +98,52 @@ export function mountRecallRoutes(app: Express, requireUser: RequestHandler): vo
   app.post("/api/recall/:id/scan", requireUser, bench((req) =>
     receiveScan(getPool(), scopeOf(req), userOf(req), positiveId(req.params.id), {
       code: text(body(req).code), clientScanKey: text(body(req).clientScanKey), unlisted: body(req).unlisted === true,
+      boxId: body(req).boxId ? positiveId(body(req).boxId) : null,
     })))
+  app.post("/api/recall/:id/boxes", requireUser, bench((req) =>
+    openBox(getPool(), scopeOf(req), userOf(req), positiveId(req.params.id), text(body(req).code))))
+  app.post("/api/recall/:id/boxes/:boxId/remove", requireUser, bench((req) =>
+    removeBox(getPool(), scopeOf(req), userOf(req), positiveId(req.params.id), positiveId(req.params.boxId))))
+
+  // A box's photos and videos, one file per request, kept in evidence storage.
+  app.post("/api/recall/:id/boxes/:boxId/media", requireUser, evidenceUpload(), async (req, res, next) => {
+    const file = req.file as EvidenceTempFile | undefined
+    try {
+      const orderId = positiveId(req.params.id)
+      const boxId = positiveId(req.params.boxId)
+      if (!file) throw new ServiceError(400, "Choose a photo or video to upload.")
+      if (!storage.configured()) throw new ServiceError(503, "Evidence storage is not configured.")
+      const kind = file.mimetype.startsWith("video/") ? "video" : "image"
+      const contentError = evidenceContentError(kind, file.head)
+      if (contentError) throw new ServiceError(400, contentError)
+      const target = await boxMediaTarget(getPool(), scopeOf(req), orderId, boxId)
+      const extension = file.originalname.slice(file.originalname.lastIndexOf("."))
+      const objectPath = `recall-evidence/${target.marketplaceId}/${recallKey(target.recallId)}/box-${boxId}/${file.contentHash.slice(0, 32)}${extension}`
+      const uploaded = await storage.upload(objectPath, file.path, file.mimetype)
+      const safe = (value: string) => value.replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 40)
+      const id = await addBoxMedia(getPool(), userOf(req), orderId, boxId, {
+        objectPath,
+        contentHash: file.contentHash,
+        sizeBytes: uploaded.size || file.size,
+        mimeType: file.mimetype,
+        filename: `${safe(target.recallId)}_${safe(target.boxCode)}_${fileStamp()}${extension}`,
+      })
+      res.status(201).json({ id })
+    } catch (error) {
+      sendError(res, error, next)
+    } finally {
+      removeEvidenceTempFile(file)
+    }
+  })
+  app.get("/api/recall/media/:mediaId", requireUser, async (req, res, next) => {
+    try {
+      const meta = await boxMediaMeta(getPool(), scopeOf(req), positiveId(req.params.mediaId))
+      if (!storage.configured()) throw new ServiceError(503, "Evidence storage is not configured.")
+      await sendStoredEvidence(req, res, meta)
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
   app.post("/api/recall/:id/units/:unitId/issue", requireUser, bench((req) =>
     setUnitIssue(getPool(), scopeOf(req), userOf(req), positiveId(req.params.id), positiveId(req.params.unitId), {
       categoryCode: text(body(req).categoryCode),

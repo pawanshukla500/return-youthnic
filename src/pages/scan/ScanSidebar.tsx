@@ -172,7 +172,7 @@ export function ScanSidebar({
                   <button
                     type="button"
                     className="bench-btn"
-                    onClick={camera.capturePhoto}
+                    onClick={() => camera.capturePhoto()}
                     disabled={camera.status !== "recording"}
                     title={camera.status === "recording" ? "Capture a photo of this return" : "Photos are captured while a return is recording"}
                   >

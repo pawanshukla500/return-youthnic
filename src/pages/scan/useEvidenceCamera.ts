@@ -4,18 +4,23 @@ export type CameraStatus = "idle" | "connecting" | "ready" | "recording" | "erro
 
 const STORAGE_KEY = "scanner_video_recording_enabled"
 
-function storedEnabled(): boolean {
+function storedEnabled(key: string): boolean {
   try {
-    return localStorage.getItem(STORAGE_KEY) === "true"
+    return localStorage.getItem(key) === "true"
   } catch {
     return false
   }
 }
 
-// The workstation webcam for unboxing evidence. The video stays on this workstation; only the photo count and whether
-// a video exists are saved with the return. Recording uses refs, not React state, so callbacks see the live recorder.
-export function useEvidenceCamera() {
-  const [enabled, setEnabledState] = useState<boolean>(storedEnabled)
+// Recall boxes keep their files: `onMedia` receives each photo and finished video with the label given to beginReturn.
+type Options = { storageKey?: string; videoBitsPerSecond?: number; onMedia?: (blob: Blob, label: string) => void }
+
+// The workstation webcam for unboxing evidence. Without `onMedia` (Return Scan) the video stays on this workstation and
+// only the photo count and whether a video exists are saved. Recording uses refs, so callbacks see the live recorder.
+export function useEvidenceCamera({ storageKey = STORAGE_KEY, videoBitsPerSecond, onMedia }: Options = {}) {
+  const [enabled, setEnabledState] = useState<boolean>(() => storedEnabled(storageKey))
+  const onMediaRef = useRef(onMedia)
+  onMediaRef.current = onMedia
   const enabledRef = useRef(enabled)
   enabledRef.current = enabled
   const [status, setStatus] = useState<CameraStatus>("idle")
@@ -112,13 +117,13 @@ export function useEvidenceCamera() {
     (value: boolean) => {
       setEnabledState(value)
       try {
-        localStorage.setItem(STORAGE_KEY, String(value))
+        localStorage.setItem(storageKey, String(value))
       } catch {
         // Storage blocked: the choice lasts for this page only.
       }
       if (!value) void disconnect()
     },
-    [disconnect],
+    [disconnect, storageKey],
   )
 
   // Starts recording for one return.
@@ -132,13 +137,15 @@ export function useEvidenceCamera() {
       activeAwb.current = awb
       videoReady.current = false
       setSeconds(0)
-      const next = new MediaRecorder(media)
+      const next = new MediaRecorder(media, videoBitsPerSecond ? { videoBitsPerSecond } : {})
       next.ondataavailable = (event) => {
         if (event.data.size) chunks.current.push(event.data)
       }
       next.onstop = () => {
         const blob = new Blob(chunks.current, { type: next.mimeType || "video/webm" })
-        if (blob.size) {
+        if (blob.size && onMediaRef.current) {
+          onMediaRef.current(blob, activeAwb.current)
+        } else if (blob.size) {
           videoReady.current = true
           if (lastUrl.current) URL.revokeObjectURL(lastUrl.current)
           lastUrl.current = URL.createObjectURL(blob)
@@ -158,7 +165,7 @@ export function useEvidenceCamera() {
     } catch {
       setStatus("error")
     }
-  }, [])
+  }, [videoBitsPerSecond])
 
   // A new return: finish the previous recording, forget its photos and start recording this one.
   const beginReturn = useCallback(
@@ -176,13 +183,17 @@ export function useEvidenceCamera() {
     [startRecording, stopRecording],
   )
 
-  const capturePhoto = useCallback(() => {
+  const capturePhoto = useCallback((label = "") => {
     const video = videoRef.current
     if (!video || !video.videoWidth) return
     const canvas = document.createElement("canvas")
     canvas.width = video.videoWidth
     canvas.height = video.videoHeight
     canvas.getContext("2d")?.drawImage(video, 0, 0)
+    if (onMediaRef.current) {
+      canvas.toBlob((blob) => blob && onMediaRef.current?.(blob, label), "image/jpeg", 0.86)
+      return
+    }
     setPhotos((list) => [...list, canvas.toDataURL("image/jpeg", 0.86)].slice(-4))
   }, [])
 
@@ -201,6 +212,7 @@ export function useEvidenceCamera() {
     enabled,
     setEnabled,
     status,
+    seconds,
     recordingTime,
     photos,
     savedCount,

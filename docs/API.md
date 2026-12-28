@@ -993,9 +993,13 @@ Account scoped to the Flipkart account. Details: [RECALL.md](RECALL.md).
 | `GET /api/recall/sheet?search=&page=` | signed-in user | Item rows in the sheet's A to Z order, 10 recalls a page; search is a Recall ID, WSN or FSN |
 | `GET /api/recall/sheet/export?search=` | signed-in user | The same rows, all matches, as XLSX |
 | `POST /api/recall/sync` | Supervisor, Admin | Queue a manual collection; 409 while one is queued or running |
-| `POST /api/recall/receive` | signed-in user | `{code}`: open a recall by its Recall ID; answers the receipt (lines, units, totals) |
+| `POST /api/recall/receive` | signed-in user | `{code}`: open a recall by its Recall ID; answers the receipt (lines, units, boxes, per-FSN `products`, totals) |
 | `GET /api/recall/:id/receipt` | signed-in user | The same receipt |
-| `POST /api/recall/:id/scan` | signed-in user | `{code, clientScanKey, unlisted}`: one unit; `result.kind` is `counted`, `extra`, `duplicate`, `unknown` or `other_recall` |
+| `POST /api/recall/:id/scan` | signed-in user | `{code, clientScanKey, unlisted, boxId}`: one unit, into a box or none (`null`); `result.kind` is `counted`, `extra`, `duplicate`, `unknown`, `other_recall` or `box` (another box's label: nothing counted) |
+| `POST /api/recall/:id/boxes` | signed-in user | `{code}`: open the box with this label, creating it; 409 for an item code; `result.kind` is `box` or `other_recall` |
+| `POST /api/recall/:id/boxes/:box/remove` | signed-in user | Mark an empty box removed; 409 if it has scans or files |
+| `POST /api/recall/:id/boxes/:box/media` | signed-in user | Multipart `file`: one JPEG, PNG, WebP, MP4 or WebM, up to 200 MB; the same bytes again answer the same id |
+| `GET /api/recall/media/:mediaId` | signed-in user | A box's photo or video, with byte ranges |
 | `POST /api/recall/:id/units/:unit/issue` | signed-in user | `{categoryCode, subIssueId, notes}`; empty category clears it |
 | `POST /api/recall/:id/units/:unit/remove` | who scanned it, Supervisor, Admin | Mark a scan removed |
 | `POST /api/recall/:id/complete`, `/reopen` | Supervisor, Admin | Close a recall (unscanned units become short) or open it again |

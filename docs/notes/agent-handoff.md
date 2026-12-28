@@ -4997,3 +4997,10 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not done:** import of the old sheet's history (not approved); nothing writes to the Google Sheet; no real recall file or scanner was used.
 - **Next agent must not:** drop the "Extra (not expected)" rows, or show "Not received" for an unscanned line of a recall that is still open.
 
+### 2026-12-28: Recall box-wise scanning with photo and video (web-app)
+
+- **Asked (user):** box-level scanning under an SP_ recall (box label, then FSN/WSN), scanned and remaining counts per FSN, video and photo capture in the screen, everything stored box by box for claims, PR and merge.
+- **Changed:** `recall_boxes`, `recall_box_media` and `recall_receipt_units.box_id` (additive, `server/schema-recall.sql`); `server/recall-receive.ts` (`openBox`, `removeBox`, media rows, `productProgress`); four routes in `server/recall-routes.ts`; **Box ID** as column AA of the sheet view; `RecallBench.tsx`, new `RecallBoxes.tsx` and `recall-uploads.ts`; `useEvidenceCamera` takes `onMedia` (Return Scan unchanged).
+- **Run:** typecheck and build exit 0; `npm test` 2,000/2,000 on a fresh PostgreSQL, 0 skipped. Local preview with a stand-in camera and stand-in Google Storage: 50 expected, 10 scanned, 40 remaining; photo and video saved and played back; the 2-minute cut made two parts; a failed upload warned on close and Retry saved it; no sideways scroll at 375px.
+- **Not run:** a real webcam, scanner or box label; real Firebase upload of these paths; the signed-in live page.
+- **Keep:** a failed upload stays in memory until Retry; do not move that state into the screen component. An item code is never accepted as a box label. Nothing deletes recall media.

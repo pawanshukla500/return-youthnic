@@ -5,7 +5,7 @@ import {
   BULK_HEADERS, DETAIL_HEADERS, identifyLines, nextRecallStep, parseBulkReport, parseDetailWorkbook, parseFlipkartDate,
   recallDayStart, recallKey,
 } from "../recall-parse.js"
-import { allocate, matchCode, receiptTotals } from "../recall-receive.js"
+import { allocate, matchCode, productProgress, receiptTotals } from "../recall-receive.js"
 import { recallRows, SHEET_HEADERS } from "../recall-sheet.js"
 
 const SELLER = "SYN-SELLER"
@@ -146,12 +146,20 @@ test("receipt totals read issues as Return Scan does", () => {
     { expected: 5, arrived: 3, received: 2, pending: 2, missing: 1, extra: 1, issues: 1, ironSend: 1 })
 })
 
+test("products: one total per FSN across its lines, and what is still to come", () => {
+  const lines = [[1, "SYN-W1", 1], [2, "SYN-W2", 49]].map(([id, wsn, expected]) =>
+    ({ ...receiveLine(Number(id), String(wsn), Number(expected)), fsn: "SYN-FSN1", productName: "SYN-Kurta" }))
+  const counted = new Map<number, number | null>([...Array.from({ length: 10 }, (_, i) => [i + 1, 2] as [number, number]), [11, null]])
+  assert.deepEqual(productProgress(lines, counted).map((p) => [p.fsn, p.expected, p.scanned, p.remaining, p.lineIds]),
+    [["SYN-FSN1", 50, 10, 40, [1, 2]]])
+})
+
 test("sheet rows: A to V as the file gave them, W to Z from the bench scans", () => {
   const order = { id: 1, key: "123", recallId: "SP_123", warehouseId: "SYN-WH", date: "2026-12-01 09:00:00", closed: false }
   const sheetLine = (id: number, wsn: string, expected: number) =>
     ({ ...receiveLine(id, wsn, expected), row: line({ WSN: wsn, "Requested Quantity": String(expected), "Delivered Quantity": "", SPF: "NA" }) })
   const unit = (id: number, code: string, over: Record<string, unknown> = {}) => ({ id, kind: "wsn" as const, code,
-    categoryCode: null, categoryLabel: "", subIssueLabel: "", notes: "", at: `2026-12-02 10:00:0${id}`, ...over })
+    categoryCode: null, categoryLabel: "", subIssueLabel: "", notes: "", box: "", at: `2026-12-02 10:00:0${id}`, ...over })
   const categories = [{ code: "missing_component", isMissing: true }, { code: "damaged_product", isMissing: false }] as any[]
   const lines = [sheetLine(1, "SYN-W1", 2), sheetLine(2, "SYN-W2", 1), sheetLine(3, "SYN-W3", 1)]
   const units = [
@@ -162,8 +170,8 @@ test("sheet rows: A to V as the file gave them, W to Z from the bench scans", ()
   const pick = (rows: (string | number)[][]) => rows.map((r) =>
     ["Recall ID", "WSN", "Requested Quantity", "Delivered Status", "Delivered Date", "QC Pass Status", "Any Remark"].map((h) => r[SHEET_HEADERS.indexOf(h)]))
   const open = recallRows(order, lines, units, categories)
-  assert.equal(SHEET_HEADERS.length, 26)
-  assert.ok(open.every((r) => r.length === 26))
+  assert.deepEqual([SHEET_HEADERS.length, SHEET_HEADERS.at(-1)], [27, "Box ID"])
+  assert.ok(open.every((r) => r.length === 27))
   assert.deepEqual(open[0].slice(0, 4), ["SYN-WH", "SP_123", "2026-12-01 09:00:00", "SYN-Kurta"])
   assert.deepEqual(pick(open), [
     ["SP_123", "SYN-W1", 2, "Part received (1 of 2)", "2026-12-02 10:00:01", "Damaged", "SYN-torn"],
@@ -176,6 +184,9 @@ test("sheet rows: A to V as the file gave them, W to Z from the bench scans", ()
   assert.deepEqual(pick(recallRows(order, lines, units, categories, "SYN-W2")).map((r) => r[1]), ["SYN-W2"])
   assert.deepEqual(pick(recallRows(order, lines, units, categories, "SYN-STRANGER")).map((r) => r[3]), ["Extra (not expected)"])
   assert.equal(recallRows(order, lines, units, categories, "SP_123").length, 4)
+  // A line names each box its units were scanned in, once.
+  const boxed = recallRows(order, lines, [unit(1, "SYN-W1", { box: "SYN-BOX-1" }), unit(5, "SYN-W1", { box: "SYN-BOX-1" })], categories)
+  assert.equal(boxed[0].at(-1), "SYN-BOX-1")
   // An extra unit marked missing shows no received date, as on a line.
   const extra = recallRows(order, [], [unit(4, "SYN-X", { kind: "unlisted", categoryCode: "missing_component" })], categories)
   assert.equal(extra[0][SHEET_HEADERS.indexOf("Delivered Date")], "")

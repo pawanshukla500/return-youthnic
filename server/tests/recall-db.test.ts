@@ -1,5 +1,6 @@
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
+import { statSync } from "node:fs"
 import express from "express"
 import pg from "pg"
 import * as XLSX from "xlsx"
@@ -8,7 +9,7 @@ import { ensureReferenceData } from "../reference-data.js"
 import { scopeFor } from "../access.js"
 import { BULK_HEADERS, DETAIL_HEADERS } from "../recall-parse.js"
 import { nextRecallWork, recallLines, recallOverview, reportRecallRun, requestRecallSync } from "../recall.js"
-import { receiptView } from "../recall-receive.js"
+import { boxMediaMeta, receiptView } from "../recall-receive.js"
 import { mountRecallRoutes } from "../recall-routes.js"
 import { recallSheetPage, SHEET_HEADERS } from "../recall-sheet.js"
 import { registerOrUpdateAgent } from "../claim-automation-service.js"
@@ -28,6 +29,7 @@ let server: ReturnType<express.Express["listen"]>
 let base = ""
 let flipkart = 0
 let actor = 0
+const stored: string[] = []
 
 before(async () => {
   if (skip) return
@@ -54,6 +56,13 @@ before(async () => {
     if (!role) { res.status(401).json({ error: "no session" }); return }
     Object.assign(req, { user: { id: actor, name: "SYN-User", role, scope: scopeFor({ role, hasAllMarketplaces: true, marketplaceIds: [] }) } })
     next()
+  }, {
+    // Evidence storage without Firebase: the path is remembered, the file's own size is reported.
+    configured: () => true,
+    upload: async (objectPath, filePath) => {
+      stored.push(objectPath)
+      return { url: objectPath, size: statSync(filePath).size }
+    },
   })
   server = app.listen(0)
   base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
@@ -297,4 +306,63 @@ test("a file collected before Completed is collected once more, and bench scans 
   const three = await nextRun(completed)
   assert.deepEqual(three.pending, [])
   await close(three.id)
+})
+
+test("box by box: a box label opens it, items count into it and down the recall's total, files stay with it", { skip }, async () => {
+  const recall = `${stamp}9`
+  await requestRecallSync(pool, all(), actor)
+  const run: number = (await post("next")).body.run.id
+  await sendBulk(run, csv([[recall, "COMPLETED"]]))
+  // Three units of one FSN, each with its own WSN.
+  await sendDetail(run, recall, workbook(["SYN-B1", "SYN-B2", "SYN-B3"], { FSN: "SYN-FSN-BOX" }))
+  await json(`runs/${run}/report`, { outcome: "batch" })
+  const id = (await web("receive", { code: `SP_${recall}` })).body.recall.id
+
+  assert.equal((await web(`${id}/boxes`, { code: "SYN-B1" })).status, 409) // an item is not a box
+  assert.equal((await web(`${id}/boxes`, { code: `SP_${recall}` })).status, 400)
+  assert.equal((await web(`${id}/boxes`, { code: `SP_${first}` })).body.result.kind, "other_recall")
+  const one = (await web(`${id}/boxes`, { code: "syn-box-1" })).body.result.boxId
+  assert.equal((await web(`${id}/boxes`, { code: "SYN-BOX-1" })).body.result.boxId, one)
+
+  let n = 0
+  const scan = (code: string, boxId: number | null) => web(`${id}/scan`, { code, boxId, clientScanKey: `SYN-BOXKEY-${stamp}-${++n}` })
+  const counted = await scan("SYN-B1", one)
+  assert.equal(counted.body.view.units[0].boxId, one)
+  assert.deepEqual(counted.body.view.products.map((p: any) => [p.fsn, p.expected, p.scanned, p.remaining]), [["SYN-FSN-BOX", 3, 1, 2]])
+
+  const two = (await web(`${id}/boxes`, { code: "SYN-BOX-2" })).body.result.boxId
+  // The first box's label scanned while the second is open goes back to it; nothing is counted.
+  assert.deepEqual((await scan("SYN-BOX-1", two)).body.result, { kind: "box", boxId: one })
+  assert.equal((await scan("SYN-FSN-BOX", two)).body.view.products[0].remaining, 1)
+
+  const upload = async (boxId: number, bytes: number[], name: string) => {
+    const form = new FormData()
+    form.append("file", new Blob([new Uint8Array(bytes)]), name)
+    const res = await fetch(`${base}/api/recall/${id}/boxes/${boxId}/media`, { method: "POST", headers: { "x-syn-role": "Scanner" }, body: form })
+    return { status: res.status, body: await res.json() as any }
+  }
+  const webm = [0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4]
+  const video = await upload(one, webm, "x.bin")
+  assert.equal(video.status, 201)
+  assert.equal((await upload(one, webm, "again.webm")).body.id, video.body.id) // a resend records nothing twice
+  assert.equal((await upload(one, [1, 2, 3, 4], "x.jpg")).status, 400)
+  assert.match(stored[0], new RegExp(`^recall-evidence/${flipkart}/${recall}/box-${one}/[0-9a-f]{32}\\.webm$`))
+
+  const boxes = (await web(`${id}/receipt`)).body.boxes
+  assert.deepEqual(boxes.map((b: any) => [b.code, b.media.length]), [["SYN-BOX-1", 1], ["SYN-BOX-2", 0]])
+  assert.match(boxes[0].media[0].filename, new RegExp(`^SP_${recall}_SYN-BOX-1_\\d{8}-\\d{6}\\.webm$`))
+  await assert.rejects(boxMediaMeta(pool, none(), video.body.id), /not found/i)
+  const sheet = (await web(`sheet?search=SP_${recall}`)).body.rows as any[][]
+  assert.deepEqual(sheet.map((r) => r.at(-1)).sort(), ["", "SYN-BOX-1", "SYN-BOX-2"])
+
+  // Only an empty box can be removed; a box with a scan or a file stays.
+  assert.equal((await web(`${id}/boxes/${one}/remove`, {})).status, 409)
+  const junk = (await web(`${id}/boxes`, { code: "SYN-JUNK" })).body.result.boxId
+  assert.equal((await web(`${id}/boxes/${junk}/remove`, {})).body.boxes.length, 2)
+  assert.equal((await scan("SYN-B2", junk)).status, 409)
+
+  // Completed: no new box and no scan, but a recording that finishes late is still kept.
+  await web(`${id}/complete`, {})
+  assert.equal((await web(`${id}/boxes`, { code: "SYN-BOX-3" })).status, 409)
+  assert.equal((await upload(two, [0xff, 0xd8, 0xff, 0xe0], "late.jpg")).status, 201)
 })
