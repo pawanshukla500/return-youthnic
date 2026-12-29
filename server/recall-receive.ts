@@ -332,6 +332,17 @@ export async function boxMediaTarget(db: pg.Pool, scope: AccountScope, orderId: 
   return { marketplaceId: order.marketplaceId, recallId: order.recallId, boxCode: box.code }
 }
 
+/** A box's files, oldest first, for one download. */
+export async function boxFiles(db: pg.Pool, scope: AccountScope, orderId: number, boxId: number) {
+  const target = await boxMediaTarget(db, scope, orderId, boxId)
+  const files = (await db.query<{ storageObjectPath: string; filename: string }>(
+    `SELECT storage_object_path AS "storageObjectPath", original_filename AS filename
+       FROM recall_box_media WHERE box_id = $1 ORDER BY id`,
+    [boxId],
+  )).rows
+  return { ...target, files }
+}
+
 /** Records an uploaded file. The same bytes sent again for a box return the row already there. */
 export async function addBoxMedia(
   db: pg.Pool,

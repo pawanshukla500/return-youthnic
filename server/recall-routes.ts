@@ -4,7 +4,7 @@
 import express, { type Express, type Request, type RequestHandler } from "express"
 import { evidenceContentError, isEvidenceStorageConfigured } from "./claims-service.js"
 import { evidenceUpload, removeEvidenceTempFile, sendStoredEvidence, type EvidenceTempFile } from "./evidence-stream.js"
-import { uploadFileToFirebaseStorage } from "./firebase-storage.js"
+import { openFirebaseStorageDownload, uploadFileToFirebaseStorage } from "./firebase-storage.js"
 import { authenticateAutomationAgent, isActiveFilingAgent, scopeForAutomationAgent } from "./claim-automation-service.js"
 import { getPool } from "./db.js"
 import { actorOf, requireSupervisorOrAdmin, scopeOf, sendError, userOf } from "./http.js"
@@ -13,10 +13,11 @@ import {
 } from "./recall.js"
 import { recallKey } from "./recall-parse.js"
 import {
-  addBoxMedia, boxMediaMeta, boxMediaTarget, openBox, openRecall, receiptView, receiveScan, removeBox, removeUnit, setRecallComplete, setUnitIssue,
+  addBoxMedia, boxFiles, boxMediaMeta, boxMediaTarget, openBox, openRecall, receiptView, receiveScan, removeBox, removeUnit, setRecallComplete, setUnitIssue,
 } from "./recall-receive.js"
 import { recallSheetFile, recallSheetPage } from "./recall-sheet.js"
 import { ServiceError } from "./register-service.js"
+import { writeZip } from "./zip-stream.js"
 
 function positiveId(value: unknown): number {
   const id = Number(value)
@@ -28,8 +29,12 @@ const header = (req: Request, name: string) => String(req.headers[name] ?? "").t
 
 const fileStamp = () => new Date().toLocaleString("sv-SE", { timeZone: "Asia/Kolkata" }).replace(/[-:]/g, "").replace(" ", "-")
 
-export type RecallStorage = { configured: () => boolean; upload: typeof uploadFileToFirebaseStorage }
-const firebase: RecallStorage = { configured: isEvidenceStorageConfigured, upload: uploadFileToFirebaseStorage }
+export type RecallStorage = {
+  configured: () => boolean
+  upload: typeof uploadFileToFirebaseStorage
+  open: typeof openFirebaseStorageDownload
+}
+const firebase: RecallStorage = { configured: isEvidenceStorageConfigured, upload: uploadFileToFirebaseStorage, open: openFirebaseStorageDownload }
 
 export function mountRecallRoutes(app: Express, requireUser: RequestHandler, storage: RecallStorage = firebase): void {
   app.get("/api/recall", requireUser, async (req, res, next) => {
@@ -133,6 +138,36 @@ export function mountRecallRoutes(app: Express, requireUser: RequestHandler, sto
       sendError(res, error, next)
     } finally {
       removeEvidenceTempFile(file)
+    }
+  })
+  // All of a box's photos and videos as one ZIP, streamed from storage file by file.
+  app.get("/api/recall/:id/boxes/:boxId/zip", requireUser, async (req, res, next) => {
+    try {
+      const box = await boxFiles(getPool(), scopeOf(req), positiveId(req.params.id), positiveId(req.params.boxId))
+      if (!box.files.length) throw new ServiceError(404, "This box has no photos or videos.")
+      if (!storage.configured()) throw new ServiceError(503, "Evidence storage is not configured.")
+      const name = `${box.recallId}_${box.boxCode}`.replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 80)
+      res.setHeader("Content-Type", "application/zip")
+      res.setHeader("Content-Disposition", `attachment; filename="${name}.zip"`)
+      res.setHeader("Cache-Control", "private, no-store")
+      await writeZip(res, box.files.map((file, index) => ({
+        // Numbered: two photos taken in the same second share a name.
+        name: `${index + 1}_${file.filename}`,
+        open: async () => {
+          const download = await storage.open(file.storageObjectPath)
+          // A claim's ZIP must not look complete with a file missing, so the download fails instead.
+          if (!download) throw new Error(`Recall file missing from storage: ${file.storageObjectPath}`)
+          return download.body
+        },
+      })))
+      res.end()
+    } catch (error) {
+      // Once the ZIP has started, an error can only cut the download short.
+      if (res.headersSent) res.destroy(error instanceof Error ? error : new Error(String(error)))
+      else {
+        res.removeHeader("Content-Disposition") // an error reply must not be saved as the ZIP
+        sendError(res, error, next)
+      }
     }
   })
   app.get("/api/recall/media/:mediaId", requireUser, async (req, res, next) => {

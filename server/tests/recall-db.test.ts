@@ -1,6 +1,7 @@
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
-import { statSync } from "node:fs"
+import { readFileSync, statSync } from "node:fs"
+import { Readable } from "node:stream"
 import express from "express"
 import pg from "pg"
 import * as XLSX from "xlsx"
@@ -30,6 +31,7 @@ let base = ""
 let flipkart = 0
 let actor = 0
 const stored: string[] = []
+const contents = new Map<string, Buffer>()
 
 before(async () => {
   if (skip) return
@@ -61,7 +63,12 @@ before(async () => {
     configured: () => true,
     upload: async (objectPath, filePath) => {
       stored.push(objectPath)
+      contents.set(objectPath, readFileSync(filePath))
       return { url: objectPath, size: statSync(filePath).size }
+    },
+    open: async (objectPath) => {
+      const file = contents.get(objectPath)
+      return file ? { status: 200, contentLength: String(file.length), contentRange: null, body: Readable.from([file]) } : null
     },
   })
   server = app.listen(0)
@@ -352,6 +359,28 @@ test("box by box: a box label opens it, items count into it and down the recall'
   assert.deepEqual(boxes.map((b: any) => [b.code, b.media.length]), [["SYN-BOX-1", 1], ["SYN-BOX-2", 0]])
   assert.match(boxes[0].media[0].filename, new RegExp(`^SP_${recall}_SYN-BOX-1_\\d{8}-\\d{6}\\.webm$`))
   await assert.rejects(boxMediaMeta(pool, none(), video.body.id), /not found/i)
+  assert.equal((await upload(one, [0xff, 0xd8, 0xff, 0xe1], "photo.jpg")).status, 201)
+  const zip = (boxId: number) => fetch(`${base}/api/recall/${id}/boxes/${boxId}/zip`, { headers: { "x-syn-role": "Scanner" } })
+  const archive = await zip(one)
+  assert.equal(archive.status, 200)
+  assert.match(archive.headers.get("content-disposition") ?? "", new RegExp(`filename="SP_${recall}_SYN-BOX-1\\.zip"`))
+  const bytes = Buffer.from(await archive.arrayBuffer())
+  assert.equal(bytes.readUInt32LE(0), 0x04034b50)
+  assert.ok(bytes.includes(`1_${boxes[0].media[0].filename}`), "the box's video is in the ZIP")
+  assert.ok(bytes.includes(`2_SP_${recall}_SYN-BOX-1_`), "and its photo")
+  assert.equal((await zip(two)).status, 404) // nothing in that box yet
+  // A file storage has lost fails the download: never a short ZIP that looks complete.
+  const lose = async (path: string, check: () => Promise<unknown>) => {
+    const kept = contents.get(path)!
+    contents.delete(path)
+    await check()
+    contents.set(path, kept)
+  }
+  await lose(stored.at(-1)!, () => assert.rejects(zip(one).then((r) => r.arrayBuffer()))) // the second file: cut off
+  await lose(stored[0], async () => {
+    const failed = await zip(one) // the first file: nothing sent yet, so an ordinary error
+    assert.deepEqual([failed.status, failed.headers.get("content-disposition")], [500, null])
+  })
   const sheet = (await web(`sheet?search=SP_${recall}`)).body.rows as any[][]
   assert.deepEqual(sheet.map((r) => r.at(-1)).sort(), ["", "SYN-BOX-1", "SYN-BOX-2"])
 

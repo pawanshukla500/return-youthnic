@@ -49,6 +49,11 @@ export function RecallBoxes({ view, boxId, busy, describe, onOpen, onRemove }: {
               {empty && !closed ? (
                 <button type="button" className="bench-btn" disabled={busy} onClick={() => onRemove(box)}>Remove empty box</button>
               ) : null}
+              {box.media.length > 0 && (
+                <a className="bench-btn" href={`/api/recall/${view.recall.id}/boxes/${box.id}/zip`} download title="Every photo and video of this box as one ZIP">
+                  Download ZIP
+                </a>
+              )}
               <button type="button" className="bench-btn" disabled={closed || box.id === boxId}
                 title={closed ? "This recall is marked complete" : box.id === boxId ? "This box is open" : "Scan items into this box"}
                 onClick={() => onOpen(box)}>
