@@ -42,7 +42,7 @@ Not built: unmatched receipts for a consignment with no Recall ID in the system,
 - **Counts:** each FSN shows expected, scanned and remaining across all boxes of the recall (**All items → By FSN**, and on the item just scanned).
 - **Camera:** **Turn on camera**, **Take photo** and **Record video** need an open box. There is no sound. A recording is cut into 2-minute parts, and leaving the box stops it.
 - **Saving:** files upload as they are made and are kept in evidence storage under `recall-evidence/<account>/<recall>/box-<id>/`. A failed one stays on screen with **Retry** while the tab is open; closing the tab is warned about. It is lost if the tab is closed anyway.
-- **For a claim:** **All items → Boxes** lists each box with its units, issues, photos and videos to view or download. A completed recall still shows them.
+- **For a claim:** **All items → Boxes** lists each box with its units, issues, photos and videos to view or download. **Download ZIP** takes all of one box's files at once; if storage has lost one, the download fails rather than leaving a short ZIP. A completed recall still shows them.
 - **Kept:** nothing deletes recall photos or videos. An empty box scanned by mistake can be removed; the row stays, marked removed.
 
 ## Sheet view

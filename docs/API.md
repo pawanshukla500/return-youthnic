@@ -999,6 +999,7 @@ Account scoped to the Flipkart account. Details: [RECALL.md](RECALL.md).
 | `POST /api/recall/:id/boxes` | signed-in user | `{code}`: open the box with this label, creating it; 409 for an item code; `result.kind` is `box` or `other_recall` |
 | `POST /api/recall/:id/boxes/:box/remove` | signed-in user | Mark an empty box removed; 409 if it has scans or files |
 | `POST /api/recall/:id/boxes/:box/media` | signed-in user | Multipart `file`: one JPEG, PNG, WebP, MP4 or WebM, up to 200 MB; the same bytes again answer the same id |
+| `GET /api/recall/:id/boxes/:box/zip` | signed-in user | All of a box's files as one ZIP, numbered in upload order; 404 when it has none |
 | `GET /api/recall/media/:mediaId` | signed-in user | A box's photo or video, with byte ranges |
 | `POST /api/recall/:id/units/:unit/issue` | signed-in user | `{categoryCode, subIssueId, notes}`; empty category clears it |
 | `POST /api/recall/:id/units/:unit/remove` | who scanned it, Supervisor, Admin | Mark a scan removed |

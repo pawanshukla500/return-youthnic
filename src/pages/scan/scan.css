@@ -401,6 +401,7 @@
 .recall-box header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .recall-box header span { margin-right: auto; font-size: 12px; color: #5f6b67; }
 .recall-box header .bench-btn { height: 30px; padding: 0 10px; font-size: 12px; }
+.recall-box header a.bench-btn { text-decoration: none; }
 .recall-box ul { margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
 .recall-media { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .recall-media figure { margin: 0; width: 160px; font-size: 12px; }
