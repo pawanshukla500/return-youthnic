@@ -50,7 +50,7 @@ export function RecallBoxes({ view, boxId, busy, describe, onOpen, onRemove }: {
                 <button type="button" className="bench-btn" disabled={busy} onClick={() => onRemove(box)}>Remove empty box</button>
               ) : null}
               {box.media.length > 0 && (
-                <a className="bench-btn" href={`/api/recall/${view.recall.id}/boxes/${box.id}/zip`} download title="Every photo and video of this box as one ZIP">
+                <a className="bench-btn" href={`/api/recall/${view.recall.id}/boxes/${box.id}/zip`} download title="Every photo and video of this box as one ZIP" aria-label={`Download ZIP for box ${box.code}`}>
                   Download ZIP
                 </a>
               )}
