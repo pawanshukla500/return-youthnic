@@ -184,6 +184,18 @@ function analytics(params: URLSearchParams) {
     previous: metrics(8, 3, 3, 1, 1, 8000),
     months: Array.from({ length: months }, (_, i) => ({ month: `2026-${String(i + 1).padStart(2, "0")}`, ...metrics(i, i ? 1 : 0, 0, 0, i ? i - 1 : 0, 100 * i) })),
     marketplaces: [{ marketplaceId: 6, name: "Amazon", previousRaised: 8, ...metrics(12, 6, 2, 3, 1, 12000) }],
+    statement: [
+      { month: "2026-12", marketplaceId: 6, name: "Amazon", filed: 7, filedValue: 7000, approved: 2, approvedValue: 1900, rejected: 1, rejectedValue: 300, received: 1, receivedValue: 850 },
+      { month: "2026-12", marketplaceId: 2, name: "Flipkart", filed: 3, filedValue: 3000, approved: 0, approvedValue: 0, rejected: 1, rejectedValue: 200, received: 0, receivedValue: 0 },
+    ],
+    unpaid: { count: 1, value: 950, withoutAmount: 0 },
+    rejectionReasons: [
+      { reason: "SYN reason one", count: 4, value: 400, named: true, example: "SYN wording one" },
+      { reason: "SYN reason two", count: 3, value: 300, named: true, example: "" },
+      { reason: "SYN reason three", count: 2, value: 200, named: true, example: "" },
+      { reason: "SYN reason four", count: 1, value: 100, named: true, example: "" },
+      { reason: "SYN no reason", count: 5, value: 500, named: false, example: "" },
+    ],
   }
 }
 
@@ -382,6 +394,20 @@ describe("claims overview", () => {
     assert.equal(screen.getByRole("group", { name: "Claims raised per month" }).querySelectorAll("[role=img][tabindex='0']").length, 12)
   })
 
+  it("shows what was filed and received by month, and only the top three rejection reasons", async () => {
+    await mountQueue()
+    fireEvent.click(screen.getByRole("button", { name: /Overview & Analytics/ }))
+    await waitFor(() => assert.ok(screen.getByText("Top 3 rejection reasons")))
+    const table = screen.getByText("Filed, approved, rejected and received").closest("section") as HTMLElement
+    const total = [...table.querySelectorAll("tbody tr")].at(-1) as HTMLElement
+    assert.match(total.textContent ?? "", /All marketplaces.*₹10,000.*10 claims.*₹1,900.*2 claims.*₹500.*2 claims.*₹850.*1 claim/)
+    assert.match(table.textContent ?? "", /1 claims? approved in this period \(₹950\) are not marked Paid yet/)
+    assert.ok(screen.getByText("SYN reason three"))
+    assert.equal(screen.queryByText("SYN reason four"), null)
+    assert.ok(screen.getByText(/SYN no reason: 5 claims \(₹500\)\. 1 more reason\./))
+    assert.ok(screen.getByText("SYN wording one"))
+  })
+
   it("asks for both custom dates before it loads anything", async () => {
     await mountQueue()
     fireEvent.click(screen.getByRole("button", { name: /Overview & Analytics/ }))
@@ -394,7 +420,7 @@ describe("claims overview", () => {
     fireEvent.change(screen.getByLabelText("From date"), { target: { value: "2000-01-09" } })
     await waitFor(() => assert.ok(screen.getByRole("alert").textContent?.includes("on or before")))
     assert.equal(calls.filter((c) => c.path === "/api/claims/analytics").length, 0, "a backwards range is never sent")
-    const download = screen.getByRole("button", { name: /Download summary/ }) as HTMLButtonElement
+    const download = screen.getByRole("button", { name: /Download report/ }) as HTMLButtonElement
     assert.equal(download.disabled, true)
   })
 })

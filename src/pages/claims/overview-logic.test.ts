@@ -1,7 +1,7 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { analyticsRange } from "../../../server/claim-analytics.js"
-import { chartScale, formatInr, formatRange, metricChange, monthLabel, presetRange, todayIst } from "./overview-logic.js"
+import { chartScale, formatInr, formatRange, metricChange, monthLabel, presetRange, statementTable, todayIst } from "./overview-logic.js"
 
 test("the presets give this month to date and whole months before it", () => {
   assert.deepEqual(presetRange("this_month", "2026-12-05"), { from: "2026-12-01", to: "2026-12-05" })
@@ -43,4 +43,19 @@ test("dates read the Indian way", () => {
   assert.equal(formatInr(123456.4), "₹1,23,456")
   assert.match(formatRange("2026-12-01", "2026-12-05"), /^1 Dec 2026 – 5 Dec 2026$/)
   assert.match(monthLabel("2026-11"), /Nov 2026/)
+})
+
+test("the statement table subtotals a month with several marketplaces and totals several months", () => {
+  const row = (month: string, marketplaceId: number, filed: number) => ({
+    month, marketplaceId, name: `SYN-${marketplaceId}`, filed, filedValue: filed * 100, approved: 0, approvedValue: 0, rejected: 0, rejectedValue: 0, received: 0, receivedValue: 0,
+  })
+  assert.deepEqual(statementTable([]), [])
+  assert.deepEqual(statementTable([row("2026-12", 1, 2)]).map((r) => r.name), ["SYN-1"])
+  assert.deepEqual(statementTable([row("2026-12", 1, 2), row("2026-12", 2, 3), row("2026-11", 1, 4)]).map((r) => [r.month, r.name, r.filed, r.filedValue]), [
+    ["2026-12", "SYN-1", 2, 200],
+    ["2026-12", "SYN-2", 3, 300],
+    ["2026-12", "All marketplaces", 5, 500],
+    ["2026-11", "SYN-1", 4, 400],
+    ["", "All months", 9, 900],
+  ])
 })

@@ -10,6 +10,7 @@ import {
   emptyMetrics,
   loadClaimAnalytics,
   metricsFromRow,
+  statementFromEvents,
   todayIst,
   trendMonths,
   type ClaimAnalytics,
@@ -17,6 +18,7 @@ import {
 import { applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
 import { ServiceError } from "../register-service.js"
+import { NO_REASON, OTHER_REASON, rejectionCategory, rejectionReasons, rejectionText } from "../claim-rejections.js"
 import type { AccountScope } from "../access.js"
 
 test("a month-to-date period is compared with the same days of the month before", () => {
@@ -55,6 +57,62 @@ test("metrics: the approval rate counts only decided claims", () => {
   assert.deepEqual(metricsFromRow(undefined), emptyMetrics())
 })
 
+test("rejection wording is grouped under named reasons", () => {
+  const cases: [string, string][] = [
+    ["Package And Label Not Linked - Forward Team Mistake", "Package and label not linked (Meesho policy)"],
+    ["Meesho RTO Policy: RTO claims require genuine barcoded packet & AWB barcode scanned", "RTO policy: barcoded packet not scanned"],
+    ["OBD issue Not Marked", "OBD issue not marked at delivery"],
+    ["Sealed Flyer Returned Intact (No Inside Proof)", "Sealed packet returned intact, no proof inside"],
+    ["Wrong Claim / Sub Claim Selected", "Wrong claim type selected"],
+    ["VMS Forward Video Not Recorded", "Packing video not recorded or unclear"],
+    ["Outer packaging video does not clearly show the reverse waybill tracking barcode.", "Packing video not recorded or unclear"],
+    ["AWB / Reverse waybill barcode is not clear or missing", "AWB or barcode not clear in the proof"],
+    ["No Issue Found in Doorstep & Return Verification", "No issue found on verification"],
+    ["Missing Required Product Image / Proof", "Images or proof missing or unclear"],
+    ["Wrong Product Shipped From Seller End", "Wrong product shipped from our end"],
+    ["closed without a seller response", "No response from our side"],
+    ["Not Approved | Reason: We Regret To Inform You That Your Claim Has Not Been Approved.", NO_REASON],
+    ["Rejected on marketplace portal", NO_REASON],
+    ["", NO_REASON],
+    ["SYN something else entirely", OTHER_REASON],
+  ]
+  for (const [text, reason] of cases) assert.equal(rejectionCategory(text), reason, text)
+})
+
+test("the clearest stored wording wins, and the top reasons come first", () => {
+  assert.equal(rejectionText({ ticketReason: "Rejected on marketplace portal", historyReason: "Follow-up check: Rejected - Reason: SYN image blurred" }), "SYN image blurred")
+  assert.equal(rejectionText({ ticketReason: "", remarks: "SYN note | Rejection reason: SYN video missing" }), "SYN video missing")
+  assert.equal(rejectionText({}), "")
+  const reasons = rejectionReasons([
+    { text: "SYN video missing", value: 10 },
+    { text: "SYN video unclear", value: 20 },
+    { text: "SYN video missing", value: 5 },
+    { text: "SYN image blurred", value: 100 },
+    { text: "", value: 1 },
+    { text: "", value: 1 },
+    { text: "", value: 1 },
+    { text: "", value: 1 },
+  ])
+  assert.deepEqual(reasons.map((r) => [r.reason, r.count, r.value, r.example]), [
+    ["Packing video not recorded or unclear", 3, 35, "SYN video missing"],
+    ["Images or proof missing or unclear", 1, 100, "SYN image blurred"],
+    [NO_REASON, 4, 4, ""],
+  ])
+  assert.equal(reasons.at(-1)?.named, false, "the most common group, but never ahead of a real reason")
+})
+
+test("the statement has one row per month and marketplace, and totals what is not yet paid", () => {
+  const row = (kind: string, n: number, amount: number, month = "2026-12") => ({ month, marketplace_id: 3, name: "SYN-Ajio", kind, n, amount })
+  const { statement, unpaid } = statementFromEvents([
+    row("filed", 4, 400), row("approved", 2, 150), row("received", 1, 90), row("unpaid", 1, 60), row("no_amount", 1, 0), row("rejected", 1, 50, "2026-11"),
+  ])
+  assert.deepEqual(statement.map((r) => [r.month, r.filed, r.filedValue, r.approved, r.approvedValue, r.rejected, r.receivedValue]), [
+    ["2026-12", 4, 400, 2, 150, 0, 90],
+    ["2026-11", 0, 0, 0, 0, 1, 0],
+  ])
+  assert.deepEqual(unpaid, { count: 1, value: 60, withoutAmount: 1 })
+})
+
 test("the Excel summary has the period, the comparison and the change", () => {
   const data: ClaimAnalytics = {
     range: { from: "2026-12-01", to: "2026-12-05", previousFrom: "2026-11-01", previousTo: "2026-11-05" },
@@ -63,9 +121,16 @@ test("the Excel summary has the period, the comparison and the change", () => {
     previous: { ...emptyMetrics(), raised: 8 },
     months: [{ month: "2026-12", ...emptyMetrics(), raised: 12 }],
     marketplaces: [{ marketplaceId: 1, name: "SYN-Meesho", previousRaised: 8, ...emptyMetrics(), raised: 12 }],
+    statement: [{ month: "2026-12", marketplaceId: 1, name: "SYN-Meesho", filed: 5, filedValue: 500, approved: 3, approvedValue: 300, rejected: 1, rejectedValue: 90, received: 1, receivedValue: 80 }],
+    unpaid: { count: 2, value: 220, withoutAmount: 0 },
+    rejectionReasons: [{ reason: "Images or proof missing or unclear", count: 1, value: 90, named: true, example: "SYN image blurred" }],
+    rejectedClaims: [{ day: "2026-12-02", marketplace: "SYN-Meesho", claimId: 7, orderId: "SYN-ORD", awb: "SYN-AWB", ticket: "SYN-TKT", value: 90, text: "SYN image blurred" }],
   }
   const sheets = analyticsSheets(data, "All marketplaces")
-  assert.deepEqual(Object.keys(sheets), ["Summary", "Month by month", "By marketplace"])
+  assert.deepEqual(Object.keys(sheets), ["Summary", "Marketplace by month", "Rejection reasons", "Rejected claims", "Month by month", "By marketplace"])
+  assert.deepEqual(sheets["Marketplace by month"][1], ["2026-12", "SYN-Meesho", 5, 500, 3, 300, 1, 90, 1, 80])
+  assert.deepEqual(sheets["Rejection reasons"][1], ["Images or proof missing or unclear", 1, 100, 90, "SYN image blurred"])
+  assert.deepEqual(sheets["Rejected claims"][1], ["2026-12-02", "SYN-Meesho", 7, "SYN-ORD", "SYN-AWB", "SYN-TKT", 90, "Images or proof missing or unclear", "SYN image blurred"])
   assert.deepEqual(sheets.Summary[1], ["Period", "2026-12-01 to 2026-12-05"])
   assert.deepEqual(sheets.Summary[7], ["Claims raised", 12, 8, 4, 50])
   assert.deepEqual(sheets.Summary[12], ["Approval rate %", 75, "", "", ""], "no change against an undecided period")
@@ -80,12 +145,14 @@ test("every query is limited to the user's accounts and the chosen marketplace",
       queries.push({ sql, params })
       if (sql.includes("'current' AS period")) return { rows: [{ period: "current", raised: 5, approved: 2, rejected: 2 }, { period: "previous", raised: 4 }] }
       if (sql.includes("to_char(a.day, 'YYYY-MM')")) return { rows: [{ month: "2026-11", raised: 7 }] }
+      if (sql.includes("AS e(kind, day, amount)")) return { rows: [{ month: "2026-12", marketplace_id: 3, name: "SYN-Ajio", kind: "filed", n: 2, amount: "25.50" }] }
+      if (sql.includes("a.ticket_reason")) return { rows: [{ day: "2026-12-01", name: "SYN-Ajio", claim_id: 9, claim_value: "10", ticket_reason: "SYN video missing" }] }
       return { rows: [{ marketplace_id: 3, name: "SYN-Ajio", raised: 5, previous_raised: 4 }] }
     },
   } as unknown as pg.Pool
   const scope: AccountScope = { all: false, marketplaceIds: [3] }
   const result = await loadClaimAnalytics(pool, scope, { marketplaceId: 3 }, "2026-12-05")
-  assert.equal(queries.length, 3)
+  assert.equal(queries.length, 5)
   for (const q of queries) {
     assert.match(q.sql, /c\.marketplace_id = ANY\(\$1::integer\[\]\)/, "claims are scoped")
     assert.match(q.sql, /er\.marketplace_id = ANY\(\$2::integer\[\]\)/, "register tickets are scoped")
@@ -95,6 +162,8 @@ test("every query is limited to the user's accounts and the chosen marketplace",
   assert.equal(result.previous.raised, 4)
   assert.deepEqual(result.months.map((m) => [m.month, m.raised]), [["2026-07", 0], ["2026-08", 0], ["2026-09", 0], ["2026-10", 0], ["2026-11", 7], ["2026-12", 0]])
   assert.deepEqual(result.marketplaces, [{ marketplaceId: 3, name: "SYN-Ajio", previousRaised: 4, ...emptyMetrics(), raised: 5 }])
+  assert.deepEqual(result.statement.map((r) => [r.name, r.filed, r.filedValue]), [["SYN-Ajio", 2, 25.5]])
+  assert.deepEqual(result.rejectionReasons.map((r) => [r.reason, r.count]), [["Packing video not recorded or unclear", 1]])
 })
 
 // ---- Real PostgreSQL ----
@@ -196,4 +265,65 @@ test("db: claims count in the month they were raised, by their queue outcome", {
   assert.equal((april?.raised ?? 0) - (aprilBefore?.raised ?? 0), 6)
   assert.equal(result.marketplaces.length, 1)
   assert.equal(result.marketplaces[0].name, "Ajio")
+})
+
+test("db: the statement counts each step on the day it happened, with the rejection wording", { skip: skip || false }, async () => {
+  const flipkartId = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = 'Flipkart'`)).rows[0].id)
+  const user = await pool.query(
+    `INSERT INTO users (initials, name, email, password_hash, role, sidebar_label, has_all_marketplaces)
+     VALUES ('SS', $1, $2, 'SYN-HASH', 'Admin', 'Admin', true) RETURNING id`,
+    [`SYN statement ${run}`, `syn-statement-${run}@example.test`],
+  )
+  const actorId = Number(user.rows[0].id)
+  const courier = await pool.query(`INSERT INTO couriers (name) VALUES ($1) RETURNING id`, [`SYN-${run}-ST-C`])
+  const scope: AccountScope = { all: true }
+  const input = { from: "2002-04-01", to: "2002-05-31", marketplaceId: flipkartId }
+  const before = await loadClaimAnalytics(pool, scope, input, "2002-06-10")
+
+  const claim = async (label: string, status: string, amounts: { claim: number; approved?: number; paid?: number; payoutDate?: string }, history: [string, string, string?][]) => {
+    const er = await pool.query(
+      `INSERT INTO expected_returns (tracking_id, marketplace_id, order_number, courier_id, return_type, matched_from)
+       VALUES ($1, $2, $3, $4, 'Customer Return', 'SYN') RETURNING id`,
+      [`SYN-${run}-${label}-AWB`, flipkartId, `SYN-${run}-${label}-ORD`, Number(courier.rows[0].id)],
+    )
+    const scan = await pool.query(
+      `INSERT INTO receipt_scans (expected_return_id, scanned_by, scanned_time_label, outcome, issue_label, status)
+       VALUES ($1, $2, 'SYN', 'issue', 'SYN damaged', 'Raised') RETURNING id`,
+      [Number(er.rows[0].id), actorId],
+    )
+    const row = await pool.query(
+      `INSERT INTO claims (receipt_scan_id, marketplace_id, claim_reason, created_by, status, claim_amount, approved_amount, paid_amount, payout_date, created_at)
+       VALUES ($1, $2, 'SYN statement', $3, $4, $5, $6, $7, $8, '2002-03-20T10:00:00+05:30') RETURNING id`,
+      [Number(scan.rows[0].id), flipkartId, actorId, status, amounts.claim, amounts.approved ?? 0, amounts.paid ?? 0, amounts.payoutDate ?? null],
+    )
+    for (const [to, at, reason] of history) {
+      await pool.query(
+        `INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_at) VALUES ($1, NULL, $2, $3, $4::timestamptz)`,
+        [Number(row.rows[0].id), to, reason ?? "", at],
+      )
+    }
+  }
+  // Filed in April, approved and paid in May.
+  await claim("P1", "paid", { claim: 500, approved: 450, paid: 440, payoutDate: "2002-05-20" }, [
+    ["submitted", "2002-04-05T10:00:00+05:30"], ["approved", "2002-05-02T10:00:00+05:30"], ["paid", "2002-05-21T10:00:00+05:30"],
+  ])
+  // Filed in April, rejected in May with a reason.
+  await claim("R1", "rejected", { claim: 200 }, [
+    ["submitted", "2002-04-06T10:00:00+05:30"], ["rejected", "2002-05-03T10:00:00+05:30", "Follow-up check: Rejected - Reason: SYN images blurred"],
+  ])
+  // Refused before it was ever filed: rejected, not filed.
+  await claim("R2", "rejected", { claim: 90 }, [["rejected", "2002-05-04T10:00:00+05:30", "Package And Label Not Linked - Forward Team Mistake"]])
+
+  const result = await loadClaimAnalytics(pool, scope, input, "2002-06-10")
+  const sum = (data: typeof result, month: string, key: "filed" | "filedValue" | "approved" | "approvedValue" | "rejected" | "rejectedValue" | "received" | "receivedValue") =>
+    data.statement.filter((r) => r.month === month).reduce((total, r) => total + r[key], 0)
+  const diff = (month: string, key: Parameters<typeof sum>[2]) => sum(result, month, key) - sum(before, month, key)
+  assert.deepEqual([diff("2002-04", "filed"), diff("2002-04", "filedValue"), diff("2002-05", "filed")], [2, 700, 0])
+  assert.deepEqual([diff("2002-05", "approved"), diff("2002-05", "approvedValue"), diff("2002-05", "received"), diff("2002-05", "receivedValue")], [1, 450, 1, 440])
+  assert.deepEqual([diff("2002-05", "rejected"), diff("2002-05", "rejectedValue")], [2, 290])
+  const mine = result.rejectedClaims.filter((c) => c.orderId.startsWith(`SYN-${run}-R`))
+  assert.deepEqual(mine.map((c) => [c.day, c.text]), [
+    ["2002-05-04", "Package And Label Not Linked - Forward Team Mistake"],
+    ["2002-05-03", "SYN images blurred"],
+  ])
 })
