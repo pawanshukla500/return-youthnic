@@ -314,16 +314,62 @@ test("db: the statement counts each step on the day it happened, with the reject
   // Refused before it was ever filed: rejected, not filed.
   await claim("R2", "rejected", { claim: 90 }, [["rejected", "2002-05-04T10:00:00+05:30", "Package And Label Not Linked - Forward Team Mistake"]])
 
+  // Approved, then escalated: the approval stays in April. Rejected, then reclaimed: the rejection stays in April, and
+  // the later note on a rejected claim (R4) does not move its rejection into May.
+  await claim("A1", "escalated", { claim: 100, approved: 60 }, [
+    ["submitted", "2002-04-07T10:00:00+05:30"], ["approved", "2002-04-08T10:00:00+05:30"], ["escalated", "2002-05-09T10:00:00+05:30"],
+  ])
+  await claim("R3", "reclaim", { claim: 30 }, [["rejected", "2002-04-09T10:00:00+05:30", "SYN old reason"], ["reclaim", "2002-05-10T10:00:00+05:30"]])
+  await claim("R4", "rejected", { claim: 40 }, [["rejected", "2002-04-10T10:00:00+05:30", "SYN first reason"]])
+  await pool.query(
+    `INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_at)
+     SELECT c.id, 'rejected', 'rejected', 'SYN later note', '2002-05-11T10:00:00+05:30'::timestamptz
+     FROM claims c JOIN receipt_scans rs ON rs.id = c.receipt_scan_id JOIN expected_returns er ON er.id = rs.expected_return_id
+     WHERE er.order_number = $1`,
+    [`SYN-${run}-R4-ORD`],
+  )
+
+  // Register tickets with no claim row. L1 was scanned in April but only Raised in May; L2 was never Raised.
+  const ticket = async (label: string, status: string, history: [string, string][]) => {
+    const er = await pool.query(
+      `INSERT INTO expected_returns (tracking_id, marketplace_id, order_number, courier_id, return_type, matched_from)
+       VALUES ($1, $2, $3, $4, 'Customer Return', 'SYN') RETURNING id`,
+      [`SYN-${run}-${label}-AWB`, flipkartId, `SYN-${run}-${label}-ORD`, Number(courier.rows[0].id)],
+    )
+    const scan = await pool.query(
+      `INSERT INTO receipt_scans (expected_return_id, scanned_by, scanned_time_label, scanned_at, outcome, issue_label, status)
+       VALUES ($1, $2, 'SYN', '2002-04-12T10:00:00+05:30', 'issue', 'SYN damaged', 'Raised') RETURNING id`,
+      [Number(er.rows[0].id), actorId],
+    )
+    const row = await pool.query(
+      `INSERT INTO claim_tickets (receipt_scan_id, ticket_code, status, rejection_reason, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id`,
+      [Number(scan.rows[0].id), `SYN-${run}-${label}-T`, status, status === "Rejected" ? "SYN ticket refusal" : "", actorId],
+    )
+    for (const [to, at] of history) {
+      await pool.query(
+        `INSERT INTO claim_ticket_history (claim_ticket_id, from_status, to_status, reason, changed_at) VALUES ($1, NULL, $2, 'SYN', $3::timestamptz)`,
+        [Number(row.rows[0].id), to, at],
+      )
+    }
+  }
+  await ticket("L1", "Raised", [["Draft", "2002-04-12T10:00:00+05:30"], ["Raised", "2002-05-13T10:00:00+05:30"]])
+  await ticket("L2", "Rejected", [["Draft", "2002-04-12T10:00:00+05:30"], ["Rejected", "2002-05-14T10:00:00+05:30"]])
+
   const result = await loadClaimAnalytics(pool, scope, input, "2002-06-10")
   const sum = (data: typeof result, month: string, key: "filed" | "filedValue" | "approved" | "approvedValue" | "rejected" | "rejectedValue" | "received" | "receivedValue") =>
     data.statement.filter((r) => r.month === month).reduce((total, r) => total + r[key], 0)
   const diff = (month: string, key: Parameters<typeof sum>[2]) => sum(result, month, key) - sum(before, month, key)
-  assert.deepEqual([diff("2002-04", "filed"), diff("2002-04", "filedValue"), diff("2002-05", "filed")], [2, 700, 0])
+  assert.deepEqual([diff("2002-04", "filed"), diff("2002-04", "filedValue"), diff("2002-05", "filed")], [3, 800, 1])
   assert.deepEqual([diff("2002-05", "approved"), diff("2002-05", "approvedValue"), diff("2002-05", "received"), diff("2002-05", "receivedValue")], [1, 450, 1, 440])
-  assert.deepEqual([diff("2002-05", "rejected"), diff("2002-05", "rejectedValue")], [2, 290])
+  assert.deepEqual([diff("2002-05", "rejected"), diff("2002-05", "rejectedValue")], [3, 290])
+  assert.deepEqual([diff("2002-04", "approved"), diff("2002-04", "approvedValue")], [1, 60])
+  assert.deepEqual([diff("2002-04", "rejected"), diff("2002-04", "rejectedValue")], [2, 70])
+  assert.equal(result.unpaid.count - before.unpaid.count, 1, "the escalated claim is approved and not paid")
   const mine = result.rejectedClaims.filter((c) => c.orderId.startsWith(`SYN-${run}-R`))
   assert.deepEqual(mine.map((c) => [c.day, c.text]), [
     ["2002-05-04", "Package And Label Not Linked - Forward Team Mistake"],
     ["2002-05-03", "SYN images blurred"],
+    ["2002-04-10", "SYN later note"],
+    ["2002-04-09", "SYN old reason"],
   ])
 })

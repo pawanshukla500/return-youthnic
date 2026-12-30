@@ -401,7 +401,7 @@ describe("claims overview", () => {
     const table = screen.getByText("Filed, approved, rejected and received").closest("section") as HTMLElement
     const total = [...table.querySelectorAll("tbody tr")].at(-1) as HTMLElement
     assert.match(total.textContent ?? "", /All marketplaces.*₹10,000.*10 claims.*₹1,900.*2 claims.*₹500.*2 claims.*₹850.*1 claim/)
-    assert.match(table.textContent ?? "", /1 claims? approved in this period \(₹950\) are not marked Paid yet/)
+    assert.match(table.textContent ?? "", /1 claim approved in this period \(₹950\) is not marked Paid yet/)
     assert.ok(screen.getByText("SYN reason three"))
     assert.equal(screen.queryByText("SYN reason four"), null)
     assert.ok(screen.getByText(/SYN no reason: 5 claims \(₹500\)\. 1 more reason\./))

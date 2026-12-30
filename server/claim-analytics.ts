@@ -6,7 +6,8 @@
 //
 // The statement is counted the other way, on the day each thing happened: filed (first status that proves it), approved,
 // rejected and received (marked Paid, on the payout date), so one claim can show in several months. The dates come from
-// the status history, so a decision is dated the day the app recorded it.
+// the status history, so a decision is dated the day the app recorded it, and stays counted after the claim moves on
+// (escalated, reclaim). Register tickets have free-form statuses, so their decision must still be the current one.
 
 import type pg from "pg"
 import { accountCondition, type AccountScope } from "./access.js"
@@ -184,8 +185,8 @@ function allClaimsCte(scope: AccountScope, params: unknown[]): string {
              COALESCE(c.approved_amount, 0) AS approved_value,
              CASE WHEN c.status = 'paid' THEN COALESCE(c.paid_amount, 0) ELSE 0 END AS recovered_value,
              ${day(`COALESCE(h.filed_at, CASE WHEN c.status = ANY(${filed}) OR (c.status = 'rejected' AND t.ticket_code !~* '^(CLM|NULL)-') THEN c.created_at END)`)} AS filed_day,
-             CASE WHEN c.status = ANY(${approved}) THEN ${day("COALESCE(h.approved_at, c.updated_at)")} END AS approved_day,
-             CASE WHEN c.status = ANY(${rejected}) THEN ${day("COALESCE(h.rejected_at, c.updated_at)")} END AS rejected_day,
+             ${day(`COALESCE(h.approved_at, CASE WHEN c.status = ANY(${approved}) THEN c.updated_at END)`)} AS approved_day,
+             ${day(`COALESCE(h.rejected_at, CASE WHEN c.status = ANY(${rejected}) THEN c.updated_at END)`)} AS rejected_day,
              CASE WHEN c.status = 'paid' THEN COALESCE(c.payout_date, ${day("COALESCE(h.paid_at, c.updated_at)")}) END AS paid_day,
              COALESCE(NULLIF(c.spf_ticket_number, ''), t.ticket_code, '') AS ticket_code,
              t.rejection_reason AS ticket_reason, h.rejected_reason AS history_reason, c.remarks
@@ -193,7 +194,8 @@ function allClaimsCte(scope: AccountScope, params: unknown[]): string {
       LEFT JOIN LATERAL (
         SELECT min(x.changed_at) FILTER (WHERE x.to_status = ANY(${filed})) AS filed_at,
                min(x.changed_at) FILTER (WHERE x.to_status = ANY(${approved})) AS approved_at,
-               max(x.changed_at) FILTER (WHERE x.to_status = ANY(${rejected})) AS rejected_at,
+               -- The last time it became rejected: a later note on a rejected claim does not move the day.
+               max(x.changed_at) FILTER (WHERE x.to_status = ANY(${rejected}) AND x.from_status IS DISTINCT FROM x.to_status) AS rejected_at,
                min(x.changed_at) FILTER (WHERE x.to_status = 'paid') AS paid_at,
                (array_agg(x.reason ORDER BY x.id DESC) FILTER (WHERE x.to_status = ANY(${rejected})))[1] AS rejected_reason
         FROM claim_status_history x WHERE x.claim_id = c.id
@@ -208,7 +210,7 @@ function allClaimsCte(scope: AccountScope, params: unknown[]): string {
              ${day("rs.scanned_at")},
              CASE ct.status WHEN 'Approved' THEN 'approved' WHEN 'Rejected' THEN 'rejected' WHEN 'Draft' THEN 'open' ELSE 'submitted' END,
              0, 0, 0,
-             CASE WHEN ct.status <> 'Draft' THEN ${day("rs.scanned_at")} END,
+             ${day("CASE WHEN h.changes = 0 AND ct.status <> 'Draft' THEN rs.scanned_at ELSE h.filed_at END")},
              CASE WHEN ct.status = 'Approved' THEN ${day("COALESCE(h.approved_at, ct.updated_at)")} END,
              CASE WHEN ct.status = 'Rejected' THEN ${day("COALESCE(h.rejected_at, ct.updated_at)")} END,
              NULL::date, ct.ticket_code, ct.rejection_reason, h.rejected_reason, ''
@@ -216,7 +218,9 @@ function allClaimsCte(scope: AccountScope, params: unknown[]): string {
       JOIN receipt_scans rs ON rs.id = ct.receipt_scan_id
       JOIN expected_returns er ON er.id = rs.expected_return_id
       LEFT JOIN LATERAL (
-        SELECT min(x.changed_at) FILTER (WHERE x.to_status = 'Approved') AS approved_at,
+        SELECT count(*) AS changes,
+               min(x.changed_at) FILTER (WHERE x.to_status IN ('Raised', 'Review', 'Approved')) AS filed_at,
+               min(x.changed_at) FILTER (WHERE x.to_status = 'Approved') AS approved_at,
                max(x.changed_at) FILTER (WHERE x.to_status = 'Rejected') AS rejected_at,
                (array_agg(x.reason ORDER BY x.id DESC) FILTER (WHERE x.to_status = 'Rejected'))[1] AS rejected_reason
         FROM claim_ticket_history x WHERE x.claim_ticket_id = ct.id
@@ -332,8 +336,8 @@ export async function loadClaimAnalytics(
           ('approved', a.approved_day, a.approved_value),
           ('rejected', a.rejected_day, a.claim_value),
           ('received', a.paid_day, a.recovered_value),
-          ('unpaid', CASE WHEN a.paid_day IS NULL THEN a.approved_day END, a.approved_value),
-          ('no_amount', CASE WHEN a.approved_value = 0 THEN a.approved_day END, 0)
+          ('unpaid', CASE WHEN a.paid_day IS NULL AND a.bucket IS DISTINCT FROM 'rejected' THEN a.approved_day END, a.approved_value),
+          ('no_amount', CASE WHEN a.approved_value = 0 AND a.bucket IS DISTINCT FROM 'rejected' THEN a.approved_day END, 0)
         ) AS e(kind, day, amount)
         WHERE e.day BETWEEN ${from}::date AND ${to}::date AND (${mp}::int IS NULL OR m.id = ${mp}::int)
         GROUP BY 1, m.id, m.name, m.sort_order, e.kind

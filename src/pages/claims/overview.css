@@ -77,8 +77,8 @@
 .ov-reasons li > div strong::before { content: counter(reason) ". "; color: var(--muted); }
 .ov-reasons span { color: #52514e; font-variant-numeric: tabular-nums; }
 .ov-reasons i { display: block; height: 6px; border-radius: 3px; background: #edf0ef; overflow: hidden; }
-.ov-reasons i b { display: block; height: 100%; background: #e34948; }
-.ov-reasons q { color: var(--muted); font-size: 12.5px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.ov-reasons i b { display: block; height: 100%; }
+.ov-reasons q { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
 
 @media (max-width: 1180px) { .ov-grid { grid-template-columns: 1fr; } }
 @media (max-width: 860px) { .ov-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .ov-filters > select { margin-left: 0; } }

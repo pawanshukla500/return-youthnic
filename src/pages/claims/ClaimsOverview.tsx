@@ -251,6 +251,9 @@ const STATEMENT_COLUMNS = [
   { key: "received", header: "Received", value: "receivedValue" },
 ] as const
 
+const claimCount = (n: number) => `${formatCount(n)} ${n === 1 ? "claim" : "claims"}`
+const REJECTED_COLOR = OUTCOMES.find((o) => o.key === "rejected")?.color
+
 function StatementPanel({ data }: { data: ClaimAnalytics }) {
   const { unpaid } = data
   return (
@@ -274,7 +277,7 @@ function StatementPanel({ data }: { data: ClaimAnalytics }) {
             render: (row: ClaimStatementRow) => (
               <span className="ov-money">
                 <strong>{formatInr(row[column.value])}</strong>
-                <small>{formatCount(row[column.key])} {row[column.key] === 1 ? "claim" : "claims"}</small>
+                <small>{claimCount(row[column.key])}</small>
               </span>
             ),
           })),
@@ -286,8 +289,8 @@ function StatementPanel({ data }: { data: ClaimAnalytics }) {
       {(unpaid.count > 0 || unpaid.withoutAmount > 0) && (
         <p className="ov-note">
           Received counts only claims marked <b>Paid</b>, on their payout date.
-          {unpaid.count > 0 && ` ${formatCount(unpaid.count)} claims approved in this period (${formatInr(unpaid.value)}) are not marked Paid yet.`}
-          {unpaid.withoutAmount > 0 && ` ${formatCount(unpaid.withoutAmount)} approved claims have no approved amount recorded.`}
+          {unpaid.count > 0 && ` ${claimCount(unpaid.count)} approved in this period (${formatInr(unpaid.value)}) ${unpaid.count === 1 ? "is" : "are"} not marked Paid yet.`}
+          {unpaid.withoutAmount > 0 && ` ${formatCount(unpaid.withoutAmount)} approved ${unpaid.withoutAmount === 1 ? "claim has" : "claims have"} no approved amount recorded.`}
         </p>
       )}
     </section>
@@ -304,28 +307,27 @@ function ReasonsPanel({ data }: { data: ClaimAnalytics }) {
       <div className="panel-head">
         <div>
           <h2>Top 3 rejection reasons</h2>
-          <p>{total ? `${formatCount(total)} claims were rejected in this period` : "Claims rejected in this period"}</p>
+          <p>{total ? `${claimCount(total)} ${total === 1 ? "was" : "were"} rejected in this period` : "Claims rejected in this period"}</p>
         </div>
       </div>
-      {total === 0 ? (
-        <p className="ov-note">No claims were rejected in this period.</p>
-      ) : (
+      {total === 0 && <p className="ov-note">No claims were rejected in this period.</p>}
+      {top.length > 0 && (
         <ol className="ov-reasons">
           {top.map((r) => (
             <li key={r.reason}>
               <div>
                 <strong>{r.reason}</strong>
-                <span>{formatCount(r.count)} {r.count === 1 ? "claim" : "claims"} · {Math.round((r.count / total) * 100)}% · {formatInr(r.value)}</span>
+                <span>{claimCount(r.count)} · {Math.round((r.count / total) * 100)}% · {formatInr(r.value)}</span>
               </div>
-              <i><b style={{ width: `${(r.count / total) * 100}%` }} /></i>
-              {r.example && <q title={r.example}>{r.example}</q>}
+              <i><b style={{ width: `${(r.count / total) * 100}%`, background: REJECTED_COLOR }} /></i>
+              {r.example && <q>{r.example}</q>}
             </li>
           ))}
         </ol>
       )}
       {total > 0 && (
         <p className="ov-note">
-          {unexplained.map((r) => `${r.reason}: ${formatCount(r.count)} ${r.count === 1 ? "claim" : "claims"} (${formatInr(r.value)}). `)}
+          {unexplained.map((r) => `${r.reason}: ${claimCount(r.count)} (${formatInr(r.value)}). `)}
           {more > 0 && `${more} more ${more === 1 ? "reason" : "reasons"}. `}
           Every rejected claim and its wording are in the Excel report.
         </p>
