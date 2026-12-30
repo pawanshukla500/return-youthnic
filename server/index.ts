@@ -70,10 +70,12 @@ const SENTRY_DSN =
   "https://6be0da3edbd48f45d0b35f15e290e6e5@o4512423893925888.ingest.de.sentry.io/4512423934558288"
 
 if (SENTRY_DSN) {
+  // Read from the file: the container starts `node server/dist.js`, so npm_package_version is not set there.
+  const { version } = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8")) as { version: string }
   Sentry.init({
     dsn: SENTRY_DSN,
     environment: process.env.NODE_ENV || "production",
-    release: process.env.npm_package_version ? `return-app@${process.env.npm_package_version}` : "return-app@1.3.0",
+    release: `return-app@${version}`,
     tracesSampleRate: process.env.NODE_ENV === "production" ? 0.2 : 1.0,
   })
 }
@@ -1088,6 +1090,7 @@ initDatabase()
     ready = false
     dbMessage = error instanceof Error ? error.message : "Database connection failed"
     console.error("PostgreSQL connection failed:", dbMessage)
+    Sentry.captureException(error)
   })
 
 function handleGracefulShutdown(signal: string) {

@@ -117,3 +117,17 @@ Production runs one container (`Return-App`) from `/opt/return-app/Return-App` o
 5. **After every deploy.** Open `https://return.youthnic.shop/api/health`. It must show `"ok": true` and `"evidenceStorage": true`. `evidenceStorage: false` means the Firebase key is missing or invalid: phone photos and videos then answer 503 and stay queued on the phones.
 6. **Rotating a certificate.** Replace the GitHub secret (`DATABASE_SSL_CA`, `SHOPIFY_SSL_CA`, `PAYMENT_SSL_CA` or `FIREBASE_SERVICE_ACCOUNT_JSON`) and re-run the deploy; never edit files on the server by hand, the next deploy overwrites them. The server logs a warning at start-up from 60 days before the database CA expires.
 7. **Never.** `chmod a+r certs/*`; `|| true` on the cert copy; skipping the guard; a rebuild that bypasses the health check. The guard test is `server/tests/deploy-cert-guard.test.ts`; it runs from `ci.yml` and `deploy.yml`, not from `npm test`, because editing `package.json` also triggers a desktop release.
+
+## 8. Database boot order and "404 page not found"
+
+The production database is the **host** PostgreSQL 16 on port 5432, not the Docker `postgresql-6k6a` on 5433 that the other apps use. The container reaches it on `172.17.0.1`, which exists only once Docker is up, so `/etc/systemd/system/postgresql@16-main.service.d/after-docker.conf` must order PostgreSQL `After=docker.service`. Without it, a reboot leaves PostgreSQL on localhost only, `/api/health` answers 503, and Traefik drops the unhealthy container: every URL returns a bare `404 page not found`.
+
+For that 404, run these on the server. `ss` must list `172.17.0.1:5432`; if it does not, restart `postgresql@16-main`.
+
+```bash
+curl -s http://127.0.0.1:3001/api/health
+```
+
+```bash
+ss -ltn | grep ':5432'
+```

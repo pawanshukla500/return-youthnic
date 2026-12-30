@@ -5005,3 +5005,16 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not run:** a real webcam, scanner or box label; real Firebase upload of these paths; the signed-in live page.
 - **Keep:** a failed upload stays in memory until Retry; do not move that state into the screen component. An item code is never accepted as a box label. Nothing deletes recall media.
 - **Then (user, 2026-12-29): ZIP per box.** `GET /api/recall/:id/boxes/:box/zip` (reuses `zip-stream.ts`) and **Download ZIP** on the box. Typecheck, build and `npm test` 2,000/2,000 on a fresh database; a ZIP downloaded from a local preview with stand-in storage passed `unzip -t` and its files matched the uploads. Not run against real Firebase.
+
+### 2026-12-30: Production 404 after a VPS reboot (no code change)
+
+- **Outage:** `return.youthnic.shop` answered `404 page not found` from 2026-12-29 22:17 to 2026-12-30 about 06:12 UTC. The VPS rebooted, host PostgreSQL started before Docker, could not bind `172.17.0.1`, and the app's health check answered 503, so Traefik dropped the container. The deploy of PR #234 was not the cause.
+- **Changed on the server:** restarted `postgresql@16-main`, restarted `Return-App`, added the boot-order drop-in (docs/PRODUCTION-DEPLOYMENT.md §8). Docs edited in the repo: that section and this entry.
+- **Run:** after the restart `/`, `/claims`, `/api/health`, `/api/app/latest` and the fallback domain answered 200; `systemctl show` lists `docker.service` in `After`.
+- **Not run:** a reboot to prove the new order.
+- **Why no alert:** the Sentry uptime monitor (`Return App Production Health`, `/api/health`, every 60 s) did detect it at 22:18 UTC, but as a regression of the 22 Dec downtime issue. The only alert rule fired for new or escalating high-priority issues, so no email went out. The VPS watchdog's WhatsApp alert is also dead (no `WHATSAPP_*` secrets).
+- **Changed in Sentry:** new alert `Return App is down (every outage)` on that monitor (first seen, regression, reappeared; emails the owner); regression added to the project's high-priority alert; 13 stale issues resolved, each with its reason.
+- **Changed in code:** `server/index.ts` sends a failed startup database connection to Sentry, and the release is read from `package.json` (every event had said `return-app@1.3.0`).
+- **Checked:** bundled server with a closed database port and a local Sentry sink: nothing sent before, one event tagged `return-app@1.3.102` after; typecheck exit 0; `sentry.test.ts` 3/3.
+- **Not run:** a real outage or test email for the new alert; a reboot.
+- **Next agent must not:** point Return App at the Docker PostgreSQL on 5433, or remove the drop-in.
