@@ -1,11 +1,12 @@
-// Claims > Overview & Analytics: one period against the period before it, a monthly trend, the outcome split and the
-// marketplace split, with an Excel summary. Data: GET /api/claims/analytics (server/claim-analytics.ts).
+// Claims > Overview & Analytics: one period against the period before it, what was filed, approved, rejected and
+// received by month, the top rejection reasons, a monthly trend, the outcome split and the marketplace split, with an
+// Excel report. Data: GET /api/claims/analytics (server/claim-analytics.ts).
 import { useEffect, useState, type CSSProperties } from "react"
 import { api, downloadFile } from "../../api"
 import { DateField } from "../../date-field"
 import { useLiveChanges } from "../../live"
 import { Loading, PageError } from "../../shell"
-import type { AccountOption, ClaimAnalytics, ClaimMetrics } from "../../types"
+import type { AccountOption, ClaimAnalytics, ClaimMetrics, ClaimStatementRow } from "../../types"
 import { DataTable, MarketplaceBadge } from "../../ui"
 import {
   chartScale,
@@ -18,6 +19,7 @@ import {
   OUTCOMES,
   PERIOD_PRESETS,
   presetRange,
+  statementTable,
   todayIst,
   type MetricKey,
   type PeriodPreset,
@@ -118,9 +120,9 @@ export function ClaimsOverview() {
             className="btn primary"
             onClick={() => void download()}
             disabled={downloading || Boolean(customProblem) || !data}
-            title={customProblem || "Excel workbook: summary against the previous period, month by month, and by marketplace"}
+            title={customProblem || "Excel workbook for this period and marketplace: marketplace by month, rejection reasons, every rejected claim, and the summaries"}
           >
-            {downloading ? "Preparing…" : "⬇ Download summary (Excel)"}
+            {downloading ? "Preparing…" : "⬇ Download report (Excel)"}
           </button>
         </div>
       </div>
@@ -182,6 +184,9 @@ export function ClaimsOverview() {
             })}
           </section>
 
+          <StatementPanel data={data} />
+          <ReasonsPanel data={data} />
+
           <section className="ov-grid">
             <TrendPanel data={data} months={months} onMonths={setMonths} />
             <OutcomePanel metrics={data.current} />
@@ -190,8 +195,8 @@ export function ClaimsOverview() {
           <section className="panel ov-panel">
             <div className="panel-head">
               <div>
-                <h2>Month by month</h2>
-                <p>The last {months} months, each month counted by the day its claims were raised</p>
+                <h2>Claims by the month they were raised</h2>
+                <p>The last {months} months, with where those claims stand now</p>
               </div>
             </div>
             <DataTable
@@ -236,6 +241,98 @@ export function ClaimsOverview() {
         </>
       )}
     </div>
+  )
+}
+
+const STATEMENT_COLUMNS = [
+  { key: "filed", header: "Filed", value: "filedValue" },
+  { key: "approved", header: "Approved", value: "approvedValue" },
+  { key: "rejected", header: "Rejected", value: "rejectedValue" },
+  { key: "received", header: "Received", value: "receivedValue" },
+] as const
+
+const claimCount = (n: number) => `${formatCount(n)} ${n === 1 ? "claim" : "claims"}`
+const REJECTED_COLOR = OUTCOMES.find((o) => o.key === "rejected")?.color
+
+function StatementPanel({ data }: { data: ClaimAnalytics }) {
+  const { unpaid } = data
+  return (
+    <section className="panel ov-panel">
+      <div className="panel-head">
+        <div>
+          <h2>Filed, approved, rejected and received</h2>
+          <p>
+            {formatRange(data.range.from, data.range.to)}, by marketplace and month. Each column counts on the day it happened, so a
+            claim filed in one month can be approved or paid in a later one.
+          </p>
+        </div>
+      </div>
+      <DataTable
+        columns={[
+          { key: "month", header: "Month", render: (row) => <strong>{row.month ? monthLabel(row.month) : "Total"}</strong> },
+          { key: "name", header: "Marketplace", render: (row) => (row.marketplaceId ? <MarketplaceBadge name={row.name} /> : <strong className="ov-total">{row.name}</strong>) },
+          ...STATEMENT_COLUMNS.map((column) => ({
+            key: column.key,
+            header: column.header,
+            render: (row: ClaimStatementRow) => (
+              <span className="ov-money">
+                <strong>{formatInr(row[column.value])}</strong>
+                <small>{claimCount(row[column.key])}</small>
+              </span>
+            ),
+          })),
+        ]}
+        rows={statementTable(data.statement)}
+        rowKey={(row) => `${row.month}:${row.marketplaceId}`}
+        empty="Nothing was filed, approved, rejected or received in this period."
+      />
+      {(unpaid.count > 0 || unpaid.withoutAmount > 0) && (
+        <p className="ov-note">
+          Received counts only claims marked <b>Paid</b>, on their payout date.
+          {unpaid.count > 0 && ` ${claimCount(unpaid.count)} approved in this period (${formatInr(unpaid.value)}) ${unpaid.count === 1 ? "is" : "are"} not marked Paid yet.`}
+          {unpaid.withoutAmount > 0 && ` ${formatCount(unpaid.withoutAmount)} approved ${unpaid.withoutAmount === 1 ? "claim has" : "claims have"} no approved amount recorded.`}
+        </p>
+      )}
+    </section>
+  )
+}
+
+function ReasonsPanel({ data }: { data: ClaimAnalytics }) {
+  const total = data.rejectionReasons.reduce((sum, r) => sum + r.count, 0)
+  const top = data.rejectionReasons.filter((r) => r.named).slice(0, 3)
+  const unexplained = data.rejectionReasons.filter((r) => !r.named)
+  const more = data.rejectionReasons.length - top.length - unexplained.length
+  return (
+    <section className="panel ov-panel">
+      <div className="panel-head">
+        <div>
+          <h2>Top 3 rejection reasons</h2>
+          <p>{total ? `${claimCount(total)} ${total === 1 ? "was" : "were"} rejected in this period` : "Claims rejected in this period"}</p>
+        </div>
+      </div>
+      {total === 0 && <p className="ov-note">No claims were rejected in this period.</p>}
+      {top.length > 0 && (
+        <ol className="ov-reasons">
+          {top.map((r) => (
+            <li key={r.reason}>
+              <div>
+                <strong>{r.reason}</strong>
+                <span>{claimCount(r.count)} · {Math.round((r.count / total) * 100)}% · {formatInr(r.value)}</span>
+              </div>
+              <i><b style={{ width: `${(r.count / total) * 100}%`, background: REJECTED_COLOR }} /></i>
+              {r.example && <q>{r.example}</q>}
+            </li>
+          ))}
+        </ol>
+      )}
+      {total > 0 && (
+        <p className="ov-note">
+          {unexplained.map((r) => `${r.reason}: ${claimCount(r.count)} (${formatInr(r.value)}). `)}
+          {more > 0 && `${more} more ${more === 1 ? "reason" : "reasons"}. `}
+          Every rejected claim and its wording are in the Excel report.
+        </p>
+      )}
+    </section>
   )
 }
 

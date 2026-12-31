@@ -1,7 +1,7 @@
 // Pure rules for the claims overview (ClaimsOverview.tsx): the period presets, how a change is worded and toned, the
 // chart scale and the Indian number formats. The server owns the comparison period (server/claim-analytics.ts).
 
-import type { ClaimMetrics } from "../../types"
+import type { ClaimMetrics, ClaimStatementRow } from "../../types"
 
 export type PeriodPreset = "this_month" | "last_month" | "last_3_months" | "last_6_months" | "last_12_months" | "custom"
 
@@ -91,3 +91,21 @@ export const OUTCOMES: { key: "approved" | "submitted" | "open" | "rejected"; la
   { key: "open", label: "Open", color: "#eda100", hint: "Not filed yet: with the bot, or a person must file it" },
   { key: "rejected", label: "Rejected", color: "#e34948", hint: "Rejected by the marketplace" },
 ]
+
+const STATEMENT_KEYS = ["filed", "filedValue", "approved", "approvedValue", "rejected", "rejectedValue", "received", "receivedValue"] as const
+
+function addRows(month: string, name: string, rows: ClaimStatementRow[]): ClaimStatementRow {
+  const total: ClaimStatementRow = { month, marketplaceId: 0, name, filed: 0, filedValue: 0, approved: 0, approvedValue: 0, rejected: 0, rejectedValue: 0, received: 0, receivedValue: 0 }
+  for (const row of rows) for (const key of STATEMENT_KEYS) total[key] += row[key]
+  return total
+}
+
+/** The statement's table rows: a subtotal after each month that has several marketplaces, then a total over several months. */
+export function statementTable(rows: ClaimStatementRow[]): ClaimStatementRow[] {
+  const months = [...new Set(rows.map((row) => row.month))]
+  const table = months.flatMap((month) => {
+    const own = rows.filter((row) => row.month === month)
+    return own.length > 1 ? [...own, addRows(month, "All marketplaces", own)] : own
+  })
+  return months.length > 1 ? [...table, addRows("", "All months", rows)] : table
+}

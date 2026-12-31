@@ -5018,3 +5018,10 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Checked:** bundled server with a closed database port and a local Sentry sink: nothing sent before, one event tagged `return-app@1.3.102` after; typecheck exit 0; `sentry.test.ts` 3/3.
 - **Not run:** a real outage or test email for the new alert; a reboot.
 - **Next agent must not:** point Return App at the Docker PostgreSQL on 5433, or remove the drop-in.
+
+### 2026-12-30, Claude, Claims overview: monthly statement, top rejection reasons, fuller Excel report
+- **Asked (owner):** in the Overview tab, how much was claimed and how much received each month, the top 3 reasons for rejection, and a marketplace-wise, month-wise download with filed, approved, rejected and amounts.
+- **Changed:** `server/claim-analytics.ts` (statement by event date, unpaid totals, rejected claims; three new Excel sheets), `server/claim-rejections.ts` (new: reason grouping by keywords), `server/claims-routes.ts`, `src/pages/claims/ClaimsOverview.tsx`, `overview-logic.ts`, `overview.css`, `src/types.ts`, `docs/API.md`, tests, version 1.3.103 (rule 20: `server/claim*.ts` and `src/types.ts` trigger the desktop release).
+- **Ran:** `npm test` with PostgreSQL 16: 2005 tests, 2005 pass, 0 skipped (one Excel note line changed after it); then typecheck and build exit 0; analytics, overview and console tests 42/42 with PostgreSQL 16 (run again after the review fixes: a recorded decision stays in its month, register tickets are filed on their Raised date); the console checked on a local preview with synthetic claims.
+- **Not run:** against production data. The reason keywords come from the templates and samples in the repo, so real wording may land in "Other reason".
+- **Next agent must not:** count "received" from `approved_amount`; received is what a person marked Paid. Tiles and trend count by the raised date, the statement by the date each step was recorded.

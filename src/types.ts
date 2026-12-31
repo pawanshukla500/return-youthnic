@@ -978,6 +978,24 @@ export type ClaimAnalytics = {
   previous: ClaimMetrics
   months: (ClaimMetrics & { month: string })[]
   marketplaces: (ClaimMetrics & { marketplaceId: number; name: string; previousRaised: number })[]
+  /** Each column counted on the day it happened (filed, approved, rejected, marked Paid), newest month first. */
+  statement: ClaimStatementRow[]
+  unpaid: { count: number; value: number; withoutAmount: number }
+  rejectionReasons: { reason: string; count: number; value: number; named: boolean; example: string }[]
+}
+
+export type ClaimStatementRow = {
+  month: string
+  marketplaceId: number
+  name: string
+  filed: number
+  filedValue: number
+  approved: number
+  approvedValue: number
+  rejected: number
+  rejectedValue: number
+  received: number
+  receivedValue: number
 }
 
 export type ClaimListResult = {

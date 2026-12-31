@@ -2,7 +2,7 @@
 //
 //  GET    /api/claims/queue              the claims queue (scoped, with filters)
 //  GET    /api/claims/analytics          overview: a period against the previous one, monthly trend, by marketplace
-//  GET    /api/claims/analytics/export   the same overview as an Excel summary (three sheets)
+//  GET    /api/claims/analytics/export   the same overview as an Excel report (statement, rejection reasons, detail)
 //  GET    /api/claims/:id                one claim with media, status history and its ticket follow-up
 //  POST   /api/claims                    create a claim (duplicate prevention, immutable scan linkage)
 //  PATCH  /api/claims/:id/status         update claim status (audited)
@@ -167,7 +167,9 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
 
   app.get("/api/claims/analytics", requireUser, async (req, res, next) => {
     try {
-      res.json(await loadClaimAnalytics(getPool(), scopeOf(req), analyticsInput(req.query as Record<string, unknown>)))
+      // The rejected-claim rows are only for the Excel report.
+      const { rejectedClaims: _detail, ...data } = await loadClaimAnalytics(getPool(), scopeOf(req), analyticsInput(req.query as Record<string, unknown>))
+      res.json(data)
     } catch (error) {
       sendError(res, error, next)
     }
