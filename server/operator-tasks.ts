@@ -173,6 +173,25 @@ export async function createTask(
   return rowOf(res.rows[0])
 }
 
+/**
+ * Closes the claim's open tasks the desktop raised, once what they asked for is done. `needsReviewOnly` keeps the
+ * tasks that say what to do by hand and closes only the "<outcome> needs review" ones of a ticket check.
+ */
+export async function resolveWorkerTasks(
+  db: pg.Pool | pg.PoolClient,
+  claimId: number,
+  note: string,
+  opts: { needsReviewOnly?: boolean } = {},
+): Promise<void> {
+  await db.query(
+    `UPDATE operator_tasks
+     SET status = 'resolved', resolved_at = now(), updated_at = now(),
+         history = history || jsonb_build_array(jsonb_build_object('at', now(), 'by', 'server', 'note', $2::text))
+     WHERE claim_id = $1 AND status = 'open' AND source = 'worker' AND ($3::boolean = false OR title LIKE '% needs review')`,
+    [claimId, note, opts.needsReviewOnly === true],
+  )
+}
+
 export async function listTasks(
   db: pg.Pool,
   scope: AccountScope,

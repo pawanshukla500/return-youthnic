@@ -18,7 +18,8 @@ ALTER TABLE claims ADD COLUMN IF NOT EXISTS missing_item_amount numeric(12,2) NO
 CREATE INDEX IF NOT EXISTS claims_due_date_idx
   ON claims (claim_due_date) WHERE status <> 'submitted';
 
--- Ensure all Meesho templates have the exact 5 portal fields configured with 25MB limit
+-- Ensure all Meesho templates have the exact 5 portal fields. The video limit is Meesho's own: its upload box takes
+-- 23 MB, and the phone stops recording just under this limit. Every other slot is 25 MB.
 INSERT INTO claim_template_fields
   (template_id, field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
 SELECT t.id, v.field_key, v.field_label, v.field_type, v.required, v.min_count, v.max_count, v.max_file_size_mb, v.sort_order
@@ -28,7 +29,7 @@ CROSS JOIN (VALUES
   ('barcode_image', 'Barcode Image', 'image', false, 0, 1, 25, 1),
   ('product_images', 'Image of product received', 'image', true, 1, 10, 25, 2),
   ('reverse_waybill', 'Reverse Waybill', 'image', true, 1, 1, 25, 3),
-  ('unboxing_video', 'Unpacking Video', 'video', true, 1, 1, 25, 4),
+  ('unboxing_video', 'Unpacking Video', 'video', true, 1, 1, 23, 4),
   ('attachments', 'Attachments', 'document', false, 0, 5, 25, 5)
 ) AS v(field_key, field_label, field_type, required, min_count, max_count, max_file_size_mb, sort_order)
 WHERE m.name = 'Meesho'

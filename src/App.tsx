@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 import { api, ApiError } from "./api"
-import { isAdminUser } from "./access"
+import { isAdminUser, isSupervisorOrAdminUser } from "./access"
+import { PortalLoginAlert } from "./portal-login-alert"
 import { pageFromPath, PAGE_PATH } from "./routes"
 import { Header, PageError, Sidebar } from "./shell"
 import type { Page, SessionUser } from "./types"
@@ -177,6 +178,8 @@ export default function App() {
           {page === "uploads" && <Uploads />}
           {page === "admin" &&
             (isAdminUser(user) ? <Admin /> : <PageError message="Only an administrator can open this page." />)}
+          {/* Not over the scan benches: a pop-up there would take the focus from a scan. */}
+          {isSupervisorOrAdminUser(user) && page !== "scan" && page !== "recall" && <PortalLoginAlert />}
         </main>
       </div>
     </WorkspaceContext.Provider>
