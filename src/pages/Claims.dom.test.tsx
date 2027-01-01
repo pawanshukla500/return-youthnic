@@ -425,16 +425,26 @@ describe("claims overview", () => {
     assert.ok(screen.getByText("SYN-REJ-1"))
     assert.equal(screen.queryByText("SYN-REJ-2"), null, "a resolved one is not in the list to check")
     fireEvent.change(screen.getByLabelText("Note for SYN-REJ-1"), { target: { value: "SYN video added" } })
-    fireEvent.click(screen.getByRole("button", { name: "Mark resolved" }))
+    const resolve = () => screen.getByRole("button", { name: "Mark resolved for SYN-REJ-1" }) as HTMLButtonElement
+    resolve().focus()
+    fireEvent.click(resolve())
     await waitFor(() => assert.equal(saves().length, 1))
     assert.equal(saves()[0].method, "PATCH")
     assert.deepEqual(saves()[0].body, { claimId: 71, scanId: 701, department: "Forward Team", resolved: true, note: "SYN video added" })
-    await waitFor(() => assert.equal((screen.getByRole("button", { name: "Mark resolved" }) as HTMLButtonElement).disabled, false))
+    await waitFor(() => assert.equal(resolve().disabled, false))
+    await waitFor(() => assert.equal(document.activeElement, resolve(), "focus comes back after the save"))
     assert.equal((screen.getByLabelText("Note for SYN-REJ-1") as HTMLInputElement).value, "", "after a save the box shows the server's note, not the old draft")
     fireEvent.click(screen.getByRole("button", { name: "Return Team" }))
     assert.equal(screen.queryByText("SYN-REJ-1"), null, "the department filter applies to the list")
     fireEvent.click(screen.getByRole("button", { name: "All" }))
     assert.ok(screen.getByText("SYN-REJ-2"))
+    // A note on its own can be saved, without resolving or reopening anything.
+    assert.equal(screen.queryByRole("button", { name: /Save note/ }), null)
+    fireEvent.change(screen.getByLabelText("Note for SYN-REJ-2"), { target: { value: "SYN only a note" } })
+    fireEvent.click(screen.getByRole("button", { name: "Save note for SYN-REJ-2" }))
+    await waitFor(() => assert.equal(saves().length, 2))
+    assert.equal((saves()[1].body as { note: string; resolved: boolean }).note, "SYN only a note")
+    assert.equal((saves()[1].body as { note: string; resolved: boolean }).resolved, true)
   })
 
   it("asks for both custom dates before it loads anything", async () => {

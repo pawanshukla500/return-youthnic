@@ -420,6 +420,11 @@ test("db: the statement counts each step on the day it happened, with the reject
     [r1.claimId],
   )
   assert.equal((await readR1()).resolved, false)
+  // The same day counts by the hour: resolved before the evening rejection is not resolved, after it is.
+  for (const [hour, expected] of [["09", false], ["11", true]] as const) {
+    await pool.query(`UPDATE claim_mistake_reviews SET resolved_at = $2 WHERE receipt_scan_id = $1`, [r1.scanId, `2002-05-20T${hour}:00:00+05:30`])
+    assert.equal((await readR1()).resolved, expected)
+  }
   const audit = await pool.query(`SELECT count(*)::int AS n FROM register_audit_log WHERE action = 'claim.mistake_reviewed' AND actor_user_id = $1`, [actorId])
   assert.equal(audit.rows[0].n, 2)
 })

@@ -1,7 +1,7 @@
 // Claims > Overview: which department made the mistake behind each rejection, and whether it has been dealt with. The
 // department comes from the rejection reason (server/claim-rejections.ts); a supervisor or administrator can correct it,
 // add a note and mark it resolved (PATCH /api/claims/mistakes).
-import { useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { isSupervisorOrAdminUser } from "../../access"
 import { api } from "../../api"
 import type { ClaimAnalytics, ClaimRejection } from "../../types"
@@ -17,6 +17,8 @@ const STATUSES = [
 ] as const
 
 const keyOf = (c: ClaimRejection) => `${c.claimId ?? "ticket"}:${c.scanId ?? ""}:${c.ticket}`
+// Each row's controls are named after its return, so a screen reader can tell them apart.
+const nameOf = (c: ClaimRejection) => c.orderId || c.awb || `${c.marketplace} claim ${c.claimId ?? c.ticket}`
 
 export function MistakesPanel({ data, onSaved }: { data: ClaimAnalytics; onSaved: () => Promise<void> }) {
   const { user } = useWorkspace()
@@ -27,6 +29,15 @@ export function MistakesPanel({ data, onSaved }: { data: ClaimAnalytics; onSaved
   const [notes, setNotes] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState("")
+  const used = useRef<HTMLElement | null>(null)
+  const count = useRef<HTMLSpanElement>(null)
+
+  // Disabling the controls while saving drops keyboard focus: give it back, or to the count when the row left the list.
+  useEffect(() => {
+    if (saving || !used.current) return
+    ;(used.current.isConnected ? used.current : count.current)?.focus()
+    used.current = null
+  }, [saving])
 
   if (!data.rejectedClaims.length) return null
 
@@ -37,6 +48,7 @@ export function MistakesPanel({ data, onSaved }: { data: ClaimAnalytics; onSaved
 
   // Saving waits for the reload, so a second change never sends the values from before the first one.
   const save = async (claim: ClaimRejection, change: { department?: string; resolved?: boolean }) => {
+    used.current = document.activeElement as HTMLElement | null
     setSaving(true)
     try {
       await api("/api/claims/mistakes", {
@@ -108,7 +120,7 @@ export function MistakesPanel({ data, onSaved }: { data: ClaimAnalytics; onSaved
             </button>
           ))}
         </div>
-        <span className="ov-note">{formatCount(matching.length)} of {formatCount(data.rejectedClaims.length)} rejected claims</span>
+        <span className="ov-note" ref={count} tabIndex={-1}>{formatCount(matching.length)} of {formatCount(data.rejectedClaims.length)} rejected claims</span>
       </div>
       {error && <div className="form-error" role="alert">{error}</div>}
       <DataTable
@@ -139,7 +151,7 @@ export function MistakesPanel({ data, onSaved }: { data: ClaimAnalytics; onSaved
             key: "department",
             header: "Department",
             render: (c) => (
-              <select aria-label={`Department for ${c.orderId || c.awb}`} value={c.department} disabled={!canEdit || saving} title={why}
+              <select aria-label={`Department for ${nameOf(c)}`} value={c.department} disabled={!canEdit || saving} title={why}
                 onChange={(e) => void save(c, { department: e.target.value })}>
                 {DEPARTMENTS.map((name) => (
                   <option key={name} value={name}>{name}</option>
@@ -152,9 +164,15 @@ export function MistakesPanel({ data, onSaved }: { data: ClaimAnalytics; onSaved
             header: "Check",
             render: (c) => (
               <span className="ov-check">
-                <input aria-label={`Note for ${c.orderId || c.awb}`} placeholder="What was done" maxLength={500} disabled={!canEdit || saving} title={why}
+                <input aria-label={`Note for ${nameOf(c)}`} placeholder="What was done" maxLength={500} disabled={!canEdit || saving} title={why}
                   value={notes[keyOf(c)] ?? c.note} onChange={(e) => setNotes((n) => ({ ...n, [keyOf(c)]: e.target.value }))} />
+                {notes[keyOf(c)] !== undefined && notes[keyOf(c)] !== c.note && (
+                  <button type="button" className="btn secondary" aria-label={`Save note for ${nameOf(c)}`} disabled={saving} onClick={() => void save(c, {})}>
+                    Save note
+                  </button>
+                )}
                 <button type="button" className={c.resolved ? "btn secondary" : "btn primary"} disabled={!canEdit || saving} title={why}
+                  aria-label={`${c.resolved ? "Reopen" : "Mark resolved"} for ${nameOf(c)}`}
                   onClick={() => void save(c, { resolved: !c.resolved })}>
                   {c.resolved ? "Reopen" : "Mark resolved"}
                 </button>
