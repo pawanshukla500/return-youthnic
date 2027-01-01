@@ -458,7 +458,7 @@ object ClaimMarketplaceConfig {
 
     /**
      * Standard evidence fields matching the server's seeded templates:
-     *  - Meesho: schema-meesho-claims.sql (5 slots, 25 MB video limit)
+     *  - Meesho: schema-meesho-claims.sql (5 slots, 23 MB video limit: Meesho's own)
      *  - Flipkart: 2-section store — Evidence Images min 4 + Shipping Label (no video), schema-claim-automation.sql
      *  - Amazon: 3-category SAFE-T — Contents (max 2) + Package/Label (max 2) + Serial (max 1, optional, no video), schema-claim-automation.sql
      *  - Myntra VB/EJ: Shipping Label + Product & Outer Packing + damaged video (5 MB / 3 MB / 200 MB)
@@ -501,7 +501,7 @@ object ClaimMarketplaceConfig {
                     required = true,
                     minCount = 1,
                     maxCount = 1,
-                    maxFileSizeMb = 25
+                    maxFileSizeMb = 23
                 ),
                 ClaimFieldTemplate(
                     fieldKey = "attachments",
@@ -858,7 +858,7 @@ object ClaimMarketplaceConfig {
             "For Meesho Support tickets:\n" +
                 "• State of the packet starts on Tampered. Change it to Intact only if the parcel arrived sealed and untouched.\n" +
                 "• Turnaround time (TAT) is 7 calendar days inclusive.\n" +
-                "• Unpacking video must be recorded in 480p SD MP4 and under 25 MB.\n" +
+                "• Unpacking video must be recorded in 480p SD MP4 and under 23 MB.\n" +
                 "• Images of received product and reverse waybill are mandatory."
         Key.MYNTRA_VB, Key.MYNTRA_EJ ->
             "For ${spec.displayName} SPF Claims:\n" +
