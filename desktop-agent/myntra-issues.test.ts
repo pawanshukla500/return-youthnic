@@ -203,6 +203,8 @@ describe("Myntra form scripts on the live markup", () => {
     })
     assert.equal(describeMyntraBlockers(null, ["SYN-photo.jpg", "Please add the SYN video"]), 'Myntra shows "Please add the SYN video"')
     assert.equal(describeMyntraBlockers({ button: "enabled", empty: [], rejected: [], messages: [] }, []), "the button is enabled now, so it was only slow")
+    const relabelled = page(`<button id="btn">SYN Saving</button>`).run(myntraSubmitBlockersScript()) as Parameters<typeof describeMyntraBlockers>[0]
+    assert.equal(describeMyntraBlockers(JSON.parse(JSON.stringify(relabelled)), []), 'the button is labelled "SYN Saving"')
   })
 
   // Myntra's own select (aui-input-select): the list opens on a mousedown, or (without page focus) on the combobox's focus event.

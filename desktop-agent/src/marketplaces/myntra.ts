@@ -339,7 +339,7 @@ export function myntraConfirmSubmitScript(press: boolean): string {
 }
 
 /** What the form says while Submit is off. */
-export type MyntraSubmitBlockers = { button: "missing" | "disabled" | "enabled"; empty: string[]; rejected: string[]; messages: string[] }
+export type MyntraSubmitBlockers = { button: "missing" | "disabled" | "enabled" | `labelled ${string}`; empty: string[]; rejected: string[]; messages: string[] }
 
 /** Reads why Submit is off: the button, the visible fields left empty or rejected, and error or warning text. Presses nothing. */
 export function myntraSubmitBlockersScript(): string {
@@ -353,7 +353,9 @@ export function myntraSubmitBlockersScript(): string {
       .filter(shown).map((e) => clean(e.textContent).slice(0, 120)).filter(Boolean);
     const button = document.getElementById('btn');
     return {
-      button: !button ? 'missing' : button.disabled || button.getAttribute('aria-disabled') === 'true' ? 'disabled' : 'enabled',
+      // The same tests as myntraSubmitScript: "enabled" means the filer could press it now.
+      button: !button ? 'missing' : button.disabled || button.getAttribute('aria-disabled') === 'true' ? 'disabled'
+        : clean(button.textContent) === 'Submit' ? 'enabled' : 'labelled "' + clean(button.textContent).slice(0, 40) + '"',
       empty: fields.filter((e) => (e.type === 'checkbox' ? !e.checked : !e.value)).map(name).slice(0, 6),
       rejected: fields.filter((e) => e.getAttribute('aria-invalid') === 'true').map(name).slice(0, 6),
       messages: Array.from(new Set(messages)).slice(0, 4),
@@ -368,7 +370,8 @@ const MYNTRA_COMPLAINT = /requir|please|invalid|mandatory|must|should|cannot|can
 export function describeMyntraBlockers(read: MyntraSubmitBlockers | null, newLines: string[]): string {
   const said = [...new Set([...(read?.messages || []), ...newLines.filter((line) => MYNTRA_COMPLAINT.test(line))])].slice(0, 4)
   const detail = [
-    read?.button === "enabled" ? "the button is enabled now, so it was only slow" : read?.button === "missing" ? "the button is gone" : "",
+    read?.button === "enabled" ? "the button is enabled now, so it was only slow"
+      : read?.button === "missing" ? "the button is gone" : read && read.button !== "disabled" ? `the button is ${read.button}` : "",
     read?.empty.length ? `empty: ${read.empty.join(", ")}` : "",
     read?.rejected.length ? `rejected: ${read.rejected.join(", ")}` : "",
     said.length ? `Myntra shows "${said.join(" | ")}"` : "",
