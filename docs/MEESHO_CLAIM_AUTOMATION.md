@@ -11,7 +11,7 @@ This document explains the end-to-end architecture, field mappings, mobile captu
                                │               Android Warehouse Scanner                │
                                │  - CameraX / Zebra Barcode Scanner                     │
                                │  - Claim Details Capture Activity                      │
-                               │  - 480p SD MP4 unboxing video (template ≤25 MB)        │
+                               │  - 480p SD MP4 unboxing video (template ≤23 MB)        │
                                │  - WorkManager Background Evidence Sync                │
                                └───────────────────────────┬────────────────────────────┘
                                                            │

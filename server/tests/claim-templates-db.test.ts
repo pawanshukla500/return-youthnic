@@ -11,6 +11,7 @@
 //  - A requested switched-off template falls back to the marketplace's one template.
 //  - The claim return-lookup offers only that one template (active fields only) across all 6 Claim Image Store marketplaces.
 //  - Meesho is unchanged: its 'Default claim template' with the five portal slots, and no Meesho template switched off.
+//  - Meesho's unpacking video is limited to 23 MB, what Meesho's upload box takes.
 //  - The switch-off only touches seeded rows: an Admin-edited template stays on and field rows are never changed.
 //  - Re-applying the schema changes nothing, and a template an Admin turns back on or switches off stays that way.
 import { after, before, test } from "node:test"
@@ -266,6 +267,8 @@ test("db: Meesho is unchanged", { skip: skip || false }, async () => {
   assert.deepEqual(await activeFieldKeys(resolved!), MEESHO_SLOTS)
   const off = await pool.query(`SELECT count(*)::int AS n FROM claim_templates WHERE marketplace_id = $1 AND is_active = false`, [meesho])
   assert.equal(off.rows[0].n, 0, "no Meesho template is switched off")
+  const video = await pool.query(`SELECT max_file_size_mb FROM claim_template_fields WHERE template_id = $1 AND field_key = 'unboxing_video'`, [resolved])
+  assert.equal(video.rows[0].max_file_size_mb, 23, "Meesho refuses a video over 23 MB")
 })
 
 test("db: the switch-off touches only seeded, unedited templates and never changes fields", { skip: skip || false }, async () => {

@@ -9,13 +9,17 @@
 //  - At start-up, scheduled checks not yet due move to the start of their run, checks already due stay due, and
 //    running it again changes nothing.
 //  - Meesho tickets whose errors came from desktop 1.3.87's page timeouts are resumed once (stopped ones re-armed,
-//    active ones' error count cleared); a stop after the fix, or another marketplace, is left alone.
+//    active ones' error count cleared).
+//  - An open claim's ticket is never dropped for failed reads: it is checked weekly, and one already dropped is resumed.
+//  - A Flipkart claim submitted with no Incident ID is looked up by the ticket check, and recorded only when the
+//    Incident ID is read; the desktop's open tasks for the claim close then.
 //  - The tracking backup's list of still-tracked tickets keeps to the agent's account scope and skips stopped ones.
 import { after, before, test } from "node:test"
 import assert from "node:assert/strict"
 import pg from "pg"
 import { applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
+import { updateJobProgress } from "../claim-automation-service.js"
 import { enrollUntrackedClaims, leaseNextDueFollowUp, listFollowUps, recordFollowUpResult } from "../claim-follow-up-service.js"
 import { deleteTrackingEntry, readTrackingBackup, trackingKey, writeTrackingEntry } from "../tracking-backup.js"
 
@@ -189,11 +193,13 @@ test("start-up moves scheduled checks to the start of their run and resumes Mees
   const cleared = await row(streak.followUpId)
   assert.equal(cleared.error_streak, 0)
   assert.equal(cleared.is_active, true)
-  for (const left of [afterFix, otherMarketplace, settled]) {
-    const r = await row(left.followUpId)
-    assert.equal(r.is_active, false, "a later stop, another marketplace or a closed claim stays stopped")
-    assert.equal(r.error_streak, 3)
+  for (const open of [afterFix, otherMarketplace]) {
+    const r = await row(open.followUpId)
+    assert.equal(r.is_active, true, "an open claim's ticket is not left dropped")
+    assert.equal(r.error_streak, 3, "its next failed read makes it weekly, not nightly")
   }
+  const closed = await row(settled.followUpId)
+  assert.equal(closed.is_active, false, "a closed claim stays stopped")
   const audit = await pool.query(
     `SELECT action, details FROM register_audit_log WHERE action IN ('claim.follow_up_rearm', 'claim.follow_up_realign') AND entity_id = 'startup' ORDER BY id`,
   )
@@ -209,6 +215,132 @@ test("start-up moves scheduled checks to the start of their run and resumes Mees
   )
   assert.equal(again.rows[0].n, before)
   assert.equal(new Date((await row(scheduled.followUpId)).next_check_at).toISOString(), new Date(moved.next_check_at).toISOString())
+})
+
+/** Hands the follow-up to this test's desktop, as leaseNextDueFollowUp would. */
+const leaseTo = (followUpId: number) => pool.query(
+  `UPDATE claim_automation_follow_ups SET stage = 'leased', agent_id = $2, lease_expires_at = now() + interval '10 minutes' WHERE id = $1`,
+  [followUpId, agentId],
+)
+
+test("a third failed read of an open claim's ticket keeps it tracked, checked weekly", { skip: skip || false }, async () => {
+  const open = await followUp("Meesho", { errorStreak: 2 })
+  await leaseTo(open.followUpId)
+  const result = await recordFollowUpResult(pool, AGENT, open.followUpId, { outcome: "not_found", note: "SYN not listed" }, ALL)
+  assert.equal(result.isActive, true)
+  assert.equal(result.stopReason, "")
+  assert.ok((Date.parse(String(result.nextCheckAt)) - Date.now()) / 86_400_000 > 6, "due in about a week")
+})
+
+test("a Flipkart claim filed without its Incident ID is looked up and recorded when it is read", { skip: skip || false }, async () => {
+  // A job at Submit, with no follow-up yet; the desktop then reports it could not read the ticket.
+  const filed = await followUp("Flipkart", { claimStatus: "processing" })
+  await pool.query(`DELETE FROM claim_automation_follow_ups WHERE id = $1`, [filed.followUpId])
+  const jobId = Number((await pool.query(
+    `INSERT INTO claim_automation_jobs (claim_id, stage, checkpoint) VALUES ($1, 'submitting', 'submitting_clicked') RETURNING id`,
+    [filed.claimId],
+  )).rows[0].id)
+  const task = Number((await pool.query(
+    `INSERT INTO operator_tasks (marketplace_id, claim_id, kind, title, source)
+     VALUES ($1, $2, 'operator_action', 'SYN record the Incident ID', 'worker') RETURNING id`,
+    [marketplaceIds.Flipkart, filed.claimId],
+  )).rows[0].id)
+  const followUpRow = async () => (await pool.query(`SELECT * FROM claim_automation_follow_ups WHERE claim_id = $1`, [filed.claimId])).rows[0]
+  const claimStatus = async () => (await pool.query(`SELECT status FROM claims WHERE id = $1`, [filed.claimId])).rows[0].status
+
+  await updateJobProgress(pool, jobId, { stage: "manual_intervention_required", checkpoint: "ticket_id_missing", manualActionReason: "SYN no ticket" })
+  let tracked = await followUpRow()
+  assert.equal(tracked.marketplace_claim_id, `CLM-${filed.claimId}`)
+  assert.ok(Date.parse(tracked.next_check_at) - Date.now() > 25 * 60_000, "first looked up half an hour later")
+  // Claims already in this state when the server starts are enrolled the same way.
+  await pool.query(`DELETE FROM claim_automation_follow_ups WHERE claim_id = $1`, [filed.claimId])
+  await enrollUntrackedClaims(pool)
+  tracked = await followUpRow()
+  assert.equal(tracked.marketplace_claim_id, `CLM-${filed.claimId}`)
+  assert.equal(tracked.is_active, true)
+  assert.ok(Date.parse(tracked.next_check_at) <= Date.now(), "due at once, not moved to the nightly run")
+  // A lookup that gave up stays stopped over a restart, and comes back when the desktop reports a fresh stop.
+  await pool.query(`UPDATE claim_automation_follow_ups SET is_active = false, stop_reason = 'max_checks_reached' WHERE claim_id = $1`, [filed.claimId])
+  await enrollUntrackedClaims(pool)
+  assert.equal((await followUpRow()).is_active, false)
+  await updateJobProgress(pool, jobId, { stage: "manual_intervention_required", checkpoint: "ticket_id_missing", manualActionReason: "SYN no ticket again" })
+  tracked = await followUpRow()
+  assert.deepEqual([tracked.is_active, tracked.stop_reason, tracked.check_count], [true, "", 0])
+
+  // Found on the SPF Claims page but no Incident ID yet: a miss, and the claim is not moved.
+  await leaseTo(Number(tracked.id))
+  await recordFollowUpResult(pool, AGENT, Number(tracked.id), { outcome: "status_read", statusText: "SYN Approved" }, ALL)
+  tracked = await followUpRow()
+  assert.equal(tracked.is_active, true)
+  assert.equal(tracked.error_streak, 1)
+  assert.equal(await claimStatus(), "manual_action_required")
+
+  const incidentId = `IN${String(Date.now()).padStart(20, "0")}`
+  await leaseTo(Number(tracked.id))
+  await recordFollowUpResult(pool, AGENT, Number(tracked.id), { outcome: "status_read", statusText: "SYN In Progress", incidentId }, ALL)
+  assert.equal(await claimStatus(), "submitted")
+  tracked = await followUpRow()
+  assert.equal(tracked.marketplace_claim_id, incidentId)
+  assert.equal(tracked.is_active, true)
+  assert.equal(tracked.error_streak, 0)
+  assert.ok(Date.parse(tracked.next_check_at) <= Date.now(), "read again at once, for a ticket already decided")
+  const job = (await pool.query(`SELECT stage, marketplace_claim_id FROM claim_automation_jobs WHERE id = $1`, [jobId])).rows[0]
+  assert.deepEqual([job.stage, job.marketplace_claim_id], ["completed", incidentId])
+  assert.equal((await pool.query(`SELECT status FROM operator_tasks WHERE id = $1`, [task])).rows[0].status, "resolved")
+})
+
+test("a reclaimed claim's lookup replaces the old ticket's follow-up, never takes the old ticket, and survives a failed save", { skip: skip || false }, async () => {
+  const oldTicket = `IN${String(Date.now() - 1).padStart(20, "0")}`
+  const filed = await followUp("Flipkart", { claimStatus: "manual_action_required", isActive: false, stopReason: "ticket_resolved" })
+  await pool.query(`UPDATE claim_automation_follow_ups SET marketplace_claim_id = $2 WHERE id = $1`, [filed.followUpId, oldTicket])
+  await pool.query(`UPDATE claims SET remarks = $2 WHERE id = $1`, [filed.claimId, `Marketplace Claim ID: ${oldTicket}`])
+  await pool.query(
+    `INSERT INTO claim_automation_jobs (claim_id, stage, checkpoint) VALUES ($1, 'manual_intervention_required', 'submitting_clicked')`,
+    [filed.claimId],
+  )
+
+  await enrollUntrackedClaims(pool)
+  let tracked = await row(filed.followUpId)
+  assert.equal(tracked.marketplace_claim_id, `CLM-${filed.claimId}`)
+  assert.equal(tracked.is_active, true)
+
+  await leaseTo(filed.followUpId)
+  await recordFollowUpResult(pool, AGENT, filed.followUpId, { outcome: "status_read", statusText: "SYN Rejected", incidentId: oldTicket }, ALL)
+  tracked = await row(filed.followUpId)
+  assert.equal(tracked.error_streak, 1, "the earlier filing's ticket is a miss")
+
+  // Saving fails (another job already holds a different ticket): the lookup must stay to be tried again.
+  await pool.query(
+    `INSERT INTO claim_automation_jobs (claim_id, stage, marketplace_claim_id) VALUES ($1, 'completed', 'SYN-OTHER')`,
+    [filed.claimId],
+  )
+  await pool.query(`UPDATE claim_automation_follow_ups SET job_id = (SELECT min(id) FROM claim_automation_jobs WHERE claim_id = $2) WHERE id = $1`, [filed.followUpId, filed.claimId])
+  await leaseTo(filed.followUpId)
+  const incidentId = `IN${String(Date.now()).padStart(20, "0")}`
+  await assert.rejects(recordFollowUpResult(pool, AGENT, filed.followUpId, { outcome: "status_read", statusText: "Approved", incidentId }, ALL), /different ticket/)
+  tracked = await row(filed.followUpId)
+  assert.deepEqual([tracked.is_active, tracked.stop_reason], [true, ""])
+})
+
+test("old needs-review tasks close once the ticket is read or the claim is decided, and hand-actions stay", { skip: skip || false }, async () => {
+  const task = async (claimId: number, title: string) => Number((await pool.query(
+    `INSERT INTO operator_tasks (marketplace_id, claim_id, kind, title, source, updated_at)
+     VALUES ($1, $2, 'tracking_failure', $3, 'worker', now() - interval '1 day') RETURNING id`,
+    [marketplaceIds.Meesho, claimId, title],
+  )).rows[0].id)
+  const status = async (id: number) => (await pool.query(`SELECT status FROM operator_tasks WHERE id = $1`, [id])).rows[0].status
+
+  const open = await followUp("Meesho")
+  const decided = await followUp("Meesho", { claimStatus: "approved", isActive: false, stopReason: "ticket_resolved" })
+  const waiting = await task(open.claimId, "SYN Meesho: not_found needs review")
+  const byHand = await task(open.claimId, "SYN record this by hand")
+  const moot = await task(decided.claimId, "SYN Meesho: error needs review")
+  await enrollUntrackedClaims(pool)
+  assert.deepEqual([await status(waiting), await status(moot)], ["open", "resolved"])
+
+  await leaseTo(open.followUpId)
+  await recordFollowUpResult(pool, AGENT, open.followUpId, { outcome: "status_read", statusText: "SYN In Progress" }, ALL)
+  assert.deepEqual([await status(waiting), await status(byHand)], ["resolved", "open"])
 })
 
 /** A fake Realtime Database: the tree, and every call the server made to it. */

@@ -2,9 +2,9 @@ import type pg from "pg"
 import { accountCondition, NO_ACCOUNTS, type AccountScope } from "./access.js"
 import { auditClaimChange, claimTransitionError, isValidStatus, updateClaimStatus, type ClaimStatus } from "./claims-service.js"
 import { ServiceError, type Actor } from "./register-service.js"
-import { isActiveFilingAgent, PLACEHOLDER_TICKET, syncClaimTicketToRegister } from "./claim-automation-service.js"
+import { completeJobSubmission, isActiveFilingAgent, PLACEHOLDER_TICKET, SUBMIT_CLICKED_CHECKPOINT, syncClaimTicketToRegister } from "./claim-automation-service.js"
 import { currentNightlyWindowStart, nextEligibleCheckAt, nextNightlyRun, nightlyRunFor } from "./nightly-window.js"
-import { createTask } from "./operator-tasks.js"
+import { createTask, resolveWorkerTasks } from "./operator-tasks.js"
 
 /**
  * Claim follow-ups (marketplace ticket tracking).
@@ -199,6 +199,8 @@ export type FollowUpStep = {
   stopReason: string
   countAsCheck: boolean
   countAsError: boolean
+  /** An open claim's ticket that keeps failing to read is not dropped: it is checked weekly instead. */
+  weekly?: boolean
 }
 
 /**
@@ -237,9 +239,14 @@ export function decideFollowUpStep(input: {
     return { stopReason: "", countAsCheck: true, countAsError: false }
   }
 
-  // not_found | error: the ticket could not be read. Retry a few times, then stop and flag for a human.
+  // not_found | error: the ticket could not be read. Retry a few times; a claim still waiting on the marketplace is
+  // then checked weekly, any other stops and is flagged for a human.
   if (input.errorStreak + 1 >= FOLLOW_UP_MAX_ERROR_STREAK) {
-    return { stopReason: "repeated_errors", countAsCheck: true, countAsError: true }
+    if (!TRACKABLE_CLAIM_STATUSES.includes(String(input.claimStatus || ""))) {
+      return { stopReason: "repeated_errors", countAsCheck: true, countAsError: true }
+    }
+    if (input.checkCount + 1 >= FOLLOW_UP_MAX_CHECKS) return { stopReason: "max_checks_reached", countAsCheck: true, countAsError: true }
+    return { stopReason: "", countAsCheck: true, countAsError: true, weekly: true }
   }
   return { stopReason: "", countAsCheck: true, countAsError: true }
 }
@@ -406,6 +413,51 @@ export async function createFollowUpForJob(
   )
 }
 
+/** How long after the stop the first Incident ID lookup runs: Flipkart posts the incident a while after the claim. */
+export const INCIDENT_LOOKUP_DELAY_MS = 30 * 60_000
+
+/**
+ * A Flipkart claim whose Submit was pressed, or that was found filed, but whose Incident ID never came back is on the
+ * portal and tracked by nobody. This schedules a read-only ticket check for it: the desktop finds the claim by its tracking ID and reads the
+ * Incident ID (a check never files), and recordFollowUpResult records it. The ticket is a CLM- placeholder until then.
+ * A stopped follow-up of an earlier filing (a reclaimed claim) gives way to it, and an active one stays. A stopped
+ * lookup comes back only for a fresh Submit (`jobId`), so a restart never gives one that gave up its checks again.
+ * `jobId` 0 looks at every claim. Returns the claim ids enrolled.
+ */
+export async function startIncidentLookups(client: pg.PoolClient, jobId: number, firstCheckAt: Date): Promise<number[]> {
+  const res = await client.query(
+    `INSERT INTO claim_automation_follow_ups (
+       claim_id, job_id, marketplace_id, marketplace_credential_id, marketplace_claim_id, account_name,
+       stage, is_active, stop_reason, next_check_at, check_interval_hours, last_error, updated_at
+     )
+     SELECT c.id, j.id, c.marketplace_id, j.marketplace_credential_id, 'CLM-' || c.id, COALESCE(mc.account_name, ''),
+            'scheduled', true, '', $1::timestamptz, $2::int, 'Filed on Flipkart; reading its Incident ID.', now()
+     FROM claims c
+     JOIN marketplaces m ON m.id = c.marketplace_id
+     JOIN LATERAL (
+       SELECT id, stage, checkpoint, marketplace_credential_id FROM claim_automation_jobs
+       WHERE claim_id = c.id ORDER BY id DESC LIMIT 1
+     ) j ON true
+     LEFT JOIN marketplace_credentials mc ON mc.id = j.marketplace_credential_id
+     WHERE LOWER(m.name) LIKE 'flipkart%'
+       AND c.status = 'manual_action_required'
+       AND j.stage = 'manual_intervention_required'
+       AND j.checkpoint IN ($4, 'incident_id_missing')
+       AND ($3::int = 0 OR j.id = $3::int)
+     ON CONFLICT (claim_id) DO UPDATE
+       SET job_id = EXCLUDED.job_id, marketplace_credential_id = EXCLUDED.marketplace_credential_id,
+           marketplace_claim_id = EXCLUDED.marketplace_claim_id, account_name = EXCLUDED.account_name,
+           stage = 'scheduled', is_active = true, stop_reason = '', status_at_last_check = '', check_count = 0,
+           error_streak = 0, lease_expires_at = NULL, agent_id = NULL, last_error = EXCLUDED.last_error,
+           next_check_at = EXCLUDED.next_check_at, updated_at = now()
+       WHERE claim_automation_follow_ups.is_active = false
+         AND ($3::int <> 0 OR claim_automation_follow_ups.marketplace_claim_id NOT LIKE 'CLM-%')
+     RETURNING claim_id`,
+    [firstCheckAt.toISOString(), FOLLOW_UP_INTERVAL_HOURS, jobId, SUBMIT_CLICKED_CHECKPOINT],
+  )
+  return res.rows.map((row) => Number(row.claim_id))
+}
+
 /**
  * Start tracking open claims that have a ticket number but no follow-up: claims filed by hand or imported, which
  * never passed through a filing job's completion. The ticket number is the newest non-empty job ticket, else the
@@ -515,12 +567,48 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
         [JSON.stringify({ count: unblockedIds.length, claimIds: unblockedIds, reason: "Meesho page timeouts of desktop 1.3.87 cleared" })],
       )
     }
+    // Tickets stopped after three failed reads while their claim still waits on the marketplace: checked again.
+    const resumed = await client.query(
+      `UPDATE claim_automation_follow_ups f
+       SET is_active = true, stage = 'scheduled', stop_reason = '', last_error = '', next_check_at = $2::timestamptz, updated_at = now()
+       FROM claims c
+       WHERE f.claim_id = c.id AND f.is_active = false AND f.stop_reason = 'repeated_errors' AND c.status = ANY($1::text[])
+       RETURNING f.claim_id`,
+      [TRACKABLE_CLAIM_STATUSES, nextNightlyRun(new Date()).toISOString()],
+    )
+    if (resumed.rows.length > 0) {
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES (NULL, 'claim.follow_up_rearm', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
+        [JSON.stringify({ count: resumed.rows.length, claimIds: resumed.rows.map((r) => Number(r.claim_id)), reason: "open claims are checked weekly, not dropped" })],
+      )
+    }
+    // Old "needs review" tasks for a ticket read since, or a claim since decided.
+    await client.query(
+      `UPDATE operator_tasks t
+       SET status = 'resolved', resolved_at = now(), updated_at = now(),
+           history = t.history || jsonb_build_array(jsonb_build_object('at', now(), 'by', 'server', 'note', 'Closed: the ticket was read again, or the claim is decided.'))
+       FROM claims c LEFT JOIN claim_automation_follow_ups f ON f.claim_id = c.id
+       WHERE t.claim_id = c.id AND t.status = 'open' AND t.source = 'worker'
+         AND t.kind IN ('tracking_failure', 'expired_session') AND t.title LIKE '% needs review'
+         AND (c.status IN ('approved', 'rejected', 'paid', 'reconciled')
+              OR (f.history->-1->>'outcome' = 'status_read' AND f.last_checked_at > t.updated_at))`,
+    )
     const realigned = await realignToNightlyRuns(client)
     if (realigned > 0) {
       await client.query(
         `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
          VALUES (NULL, 'claim.follow_up_realign', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
         [JSON.stringify({ count: realigned, reason: "next check moved to the start of its nightly run (23:00 IST)" })],
+      )
+    }
+    // After the realign, so these stay due now instead of waiting for tonight's run.
+    const lookups = await startIncidentLookups(client, 0, new Date())
+    if (lookups.length > 0) {
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES (NULL, 'claim.follow_up_enroll', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
+        [JSON.stringify({ count: lookups.length, claimIds: lookups, reason: "Flipkart Incident ID lookup" })],
       )
     }
     await client.query("COMMIT")
@@ -1140,7 +1228,7 @@ export async function recordFollowUpResult(
 
     // The claim row is locked with the follow-up, so its status cannot change while this result is applied.
     const leaseRes = await client.query(
-      `SELECT f.id, f.claim_id, f.check_count, f.error_streak, f.status_at_last_check, f.marketplace_claim_id,
+      `SELECT f.id, f.claim_id, f.job_id, f.check_count, f.error_streak, f.status_at_last_check, f.marketplace_claim_id,
               f.check_interval_hours, f.next_check_at,
               f.marketplace_id, COALESCE(m.name, '') AS marketplace, c.status AS claim_status, c.remarks,
               c.receipt_scan_id, COALESCE(c.approved_amount, 0)::numeric AS approved_amount
@@ -1154,12 +1242,22 @@ export async function recordFollowUpResult(
     const row = leaseRes.rows[0]
     if (!row) throw new ServiceError(404, "Follow-up not found or not leased by this agent.")
 
+    const marketplace = String(row.marketplace || "")
+    const currentClaimStatus = String(row.claim_status || "")
+    const incidentId = isFlipkartIncidentId(input.incidentId) ? String(input.incidentId).trim().toUpperCase() : ""
+    // A lookup (startIncidentLookups) has no ticket yet: only the Incident ID counts, anything else read is a miss.
+    const lookup = /flipkart/i.test(marketplace) && currentClaimStatus === "manual_action_required" &&
+      PLACEHOLDER_TICKET.test(String(row.marketplace_claim_id || ""))
+    // An Incident ID already in the claim's remarks is an earlier filing's, not the one being looked up.
+    const lookupFound = lookup && Boolean(incidentId) && input.outcome === "status_read" && !String(row.remarks || "").includes(incidentId)
+    const outcome: FollowUpOutcome = lookup && !lookupFound && input.outcome === "status_read" ? "not_found" : input.outcome
+
     const statusText = String(input.statusText || "").trim()
     // The server reads the ticket text itself (one place for the wording rules). When the desktop's reading
     // differs, the less final of the two is kept, so a disagreement never closes a ticket.
     const reportedStatus = String(input.normalizedStatus || "").trim()
     let normalizedStatus =
-      input.outcome === "status_read" ? agreedFollowUpStatus(normalizeFollowUpStatus(statusText), reportedStatus) : ""
+      outcome === "status_read" ? agreedFollowUpStatus(normalizeFollowUpStatus(statusText), reportedStatus) : ""
     // Text the wording rules leave unclear is decided by a phrase a supervisor taught for this marketplace, if any.
     // The verdict still goes through the same forward-only claim rules below.
     let learnedVerdict = ""
@@ -1177,19 +1275,18 @@ export async function recordFollowUpResult(
         }
       }
     }
-    const marketplace = String(row.marketplace || "")
-    const currentClaimStatus = String(row.claim_status || "")
-
-    const decision = decideFollowUpStep({
-      outcome: input.outcome,
+    // A found lookup stays active whatever the portal says, so a failed save below is tried again.
+    const decision: FollowUpStep = lookupFound ? { stopReason: "", countAsCheck: true, countAsError: false } : decideFollowUpStep({
+      outcome,
       normalizedStatus,
       checkCount: Number(row.check_count || 0),
       errorStreak: Number(row.error_streak || 0),
-      claimStatus: currentClaimStatus,
+      // A lookup's claim is on Flipkart, so it is kept like any open ticket.
+      claimStatus: lookup ? "submitted" : currentClaimStatus,
     })
     // A settled claim is never moved; any other claim moves only along the transition rules.
     const claimChange =
-      input.outcome === "status_read" && decision.stopReason !== "claim_settled"
+      outcome === "status_read" && !lookup && decision.stopReason !== "claim_settled"
         ? followUpClaimChange(currentClaimStatus, normalizedStatus)
         : { toStatus: null, note: "" }
     const refusedChange = claimChange.toStatus ? "" : claimChange.note
@@ -1199,17 +1296,19 @@ export async function recordFollowUpResult(
     const stopMessage = stopping ? stopReasonMessage(decision.stopReason, marketplace) : ""
     const nextCheckAt = stopping
       ? null
-      : nextCheckAfter(input.outcome, new Date(), Number(row.check_interval_hours) || FOLLOW_UP_INTERVAL_HOURS, row.next_check_at ? new Date(row.next_check_at) : null).toISOString()
+      : (decision.weekly
+          ? nextEligibleCheckAt(new Date(), 7 * 24)
+          : nextCheckAfter(outcome, new Date(), Number(row.check_interval_hours) || FOLLOW_UP_INTERVAL_HOURS, row.next_check_at ? new Date(row.next_check_at) : null)).toISOString()
     const lastError = stopping
       ? (refusedChange ? `${stopMessage} The claim was not changed: ${refusedChange}` : stopMessage)
-      : input.outcome === "status_read"
+      : outcome === "status_read"
         ? ""
-        : String(input.note || statusText || `Check reported ${input.outcome}.`).slice(0, 500)
+        : String(input.note || statusText || `Check reported ${outcome}.`).slice(0, 500)
 
     const historyEntry = JSON.stringify([
       {
         at: new Date().toISOString(),
-        outcome: input.outcome,
+        outcome,
         statusText: statusText.slice(0, 500),
         normalizedStatus,
         reportedStatus: reportedStatus.slice(0, 50),
@@ -1338,8 +1437,7 @@ export async function recordFollowUpResult(
 
     // Flipkart's ticket is the Incident ID. One the check read replaces a stored Claim ID; a different stored ticket,
     // or a Claim ID the check found no Incident ID for, is flagged for a person and never guessed.
-    const incidentId = isFlipkartIncidentId(input.incidentId) ? String(input.incidentId).trim().toUpperCase() : ""
-    if (/flipkart/i.test(marketplace)) {
+    if (/flipkart/i.test(marketplace) && !lookup) {
       const claimId = Number(row.claim_id)
       if (incidentId) {
         const correction = await applyFlipkartIncidentId(client, null, scope, claimId, incidentId, "follow_up")
@@ -1352,7 +1450,7 @@ export async function recordFollowUpResult(
             dedupeOnTitle: true,
           })
         }
-      } else if (input.incidentChecked === true && input.outcome === "status_read" && isFlipkartClaimId(ticketCodeHint)) {
+      } else if (input.incidentChecked === true && outcome === "status_read" && isFlipkartClaimId(ticketCodeHint)) {
         await createTask(client, scope, {
           claimId,
           kind: "tracking_failure",
@@ -1363,6 +1461,10 @@ export async function recordFollowUpResult(
       }
     }
 
+    if (outcome === "status_read") {
+      await resolveWorkerTasks(client, Number(row.claim_id), "Closed: the ticket was read again.", { needsReviewOnly: true })
+    }
+
     await client.query(
       `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
        VALUES (NULL, 'claim.follow_up_check', 'claim_automation_follow_up', $1, $2::jsonb)`,
@@ -1371,7 +1473,7 @@ export async function recordFollowUpResult(
         JSON.stringify({
           claimId: Number(row.claim_id),
           marketplaceClaimId: String(row.marketplace_claim_id || ""),
-          outcome: input.outcome,
+          outcome,
           statusText: statusText.slice(0, 200),
           normalizedStatus,
           ...(learnedVerdict ? { decidedBy: "learned_phrase" } : {}),
@@ -1383,6 +1485,22 @@ export async function recordFollowUpResult(
     )
 
     await client.query("COMMIT")
+
+    // The looked-up Incident ID files the claim exactly as the desktop's own completion would: job completed, claim
+    // Submitted, register ticket, and a normal follow-up in place of the lookup. Done after the commit (it locks the
+    // same rows); if it fails, the lookup stays active and a later check tries again.
+    if (lookupFound) {
+      await completeJobSubmission(
+        db,
+        Number(row.job_id),
+        { marketplaceClaimId: incidentId, notes: "Incident ID read by the ticket check after filing." },
+        scope,
+        { operatorOverride: true },
+      )
+      // Read again at once: the portal may already show it approved or rejected, and the normal rules apply that.
+      await db.query(`UPDATE claim_automation_follow_ups SET next_check_at = now() WHERE claim_id = $1`, [Number(row.claim_id)])
+    }
+
     return {
       marketplaceId: row.marketplace_id === null || row.marketplace_id === undefined ? null : Number(row.marketplace_id),
       stopReason: decision.stopReason,
