@@ -276,9 +276,43 @@ test("a Flipkart claim filed without its Incident ID is looked up and recorded w
   assert.equal(tracked.marketplace_claim_id, incidentId)
   assert.equal(tracked.is_active, true)
   assert.equal(tracked.error_streak, 0)
+  assert.ok(Date.parse(tracked.next_check_at) <= Date.now(), "read again at once, for a ticket already decided")
   const job = (await pool.query(`SELECT stage, marketplace_claim_id FROM claim_automation_jobs WHERE id = $1`, [jobId])).rows[0]
   assert.deepEqual([job.stage, job.marketplace_claim_id], ["completed", incidentId])
   assert.equal((await pool.query(`SELECT status FROM operator_tasks WHERE id = $1`, [task])).rows[0].status, "resolved")
+})
+
+test("a reclaimed claim's lookup replaces the old ticket's follow-up, never takes the old ticket, and survives a failed save", { skip: skip || false }, async () => {
+  const oldTicket = `IN${String(Date.now() - 1).padStart(20, "0")}`
+  const filed = await followUp("Flipkart", { claimStatus: "manual_action_required", isActive: false, stopReason: "ticket_resolved" })
+  await pool.query(`UPDATE claim_automation_follow_ups SET marketplace_claim_id = $2 WHERE id = $1`, [filed.followUpId, oldTicket])
+  await pool.query(`UPDATE claims SET remarks = $2 WHERE id = $1`, [filed.claimId, `Marketplace Claim ID: ${oldTicket}`])
+  await pool.query(
+    `INSERT INTO claim_automation_jobs (claim_id, stage, checkpoint) VALUES ($1, 'manual_intervention_required', 'submitting_clicked')`,
+    [filed.claimId],
+  )
+
+  await enrollUntrackedClaims(pool)
+  let tracked = await row(filed.followUpId)
+  assert.equal(tracked.marketplace_claim_id, `CLM-${filed.claimId}`)
+  assert.equal(tracked.is_active, true)
+
+  await leaseTo(filed.followUpId)
+  await recordFollowUpResult(pool, AGENT, filed.followUpId, { outcome: "status_read", statusText: "SYN Rejected", incidentId: oldTicket }, ALL)
+  tracked = await row(filed.followUpId)
+  assert.equal(tracked.error_streak, 1, "the earlier filing's ticket is a miss")
+
+  // Saving fails (another job already holds a different ticket): the lookup must stay to be tried again.
+  await pool.query(
+    `INSERT INTO claim_automation_jobs (claim_id, stage, marketplace_claim_id) VALUES ($1, 'completed', 'SYN-OTHER')`,
+    [filed.claimId],
+  )
+  await pool.query(`UPDATE claim_automation_follow_ups SET job_id = (SELECT min(id) FROM claim_automation_jobs WHERE claim_id = $2) WHERE id = $1`, [filed.followUpId, filed.claimId])
+  await leaseTo(filed.followUpId)
+  const incidentId = `IN${String(Date.now()).padStart(20, "0")}`
+  await assert.rejects(recordFollowUpResult(pool, AGENT, filed.followUpId, { outcome: "status_read", statusText: "Approved", incidentId }, ALL), /different ticket/)
+  tracked = await row(filed.followUpId)
+  assert.deepEqual([tracked.is_active, tracked.stop_reason], [true, ""])
 })
 
 test("old needs-review tasks close once the ticket is read or the claim is decided, and hand-actions stay", { skip: skip || false }, async () => {

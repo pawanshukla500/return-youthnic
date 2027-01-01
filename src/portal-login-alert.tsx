@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react"
 import { api } from "./api"
 import type { AutomationAgent, AutomationPanelStatus } from "./types"
-import { Modal } from "./ui"
 
 const POLL_MS = 60_000
 const SNOOZE_MS = 4 * 60 * 60 * 1000
@@ -26,6 +25,12 @@ export function loginAlertDue(keys: string[], snooze: LoginSnooze | null, now: n
   return !snooze || now >= snooze.until || keys.some((key) => !snooze.keys.includes(key))
 }
 
+/** A snoozed marketplace that has signed back in is forgotten, so its next sign-out is asked about at once. */
+export function forgetSignedIn(snooze: LoginSnooze | null, signedOut: string[]): LoginSnooze | null {
+  if (!snooze || snooze.keys.every((key) => signedOut.includes(key))) return snooze
+  return { until: snooze.until, keys: snooze.keys.filter((key) => signedOut.includes(key)) }
+}
+
 function readSnooze(): LoginSnooze | null {
   try {
     const value = JSON.parse(window.localStorage.getItem(SNOOZE_KEY) || "null") as LoginSnooze | null
@@ -45,7 +50,11 @@ export function PortalLoginAlert() {
     const load = () => {
       api<{ agents: AutomationAgent[] }>("/api/automation/agents")
         .then((data) => {
-          if (live) setState(signedOutPanels(data.agents ?? []))
+          if (!live) return
+          const next = signedOutPanels(data.agents ?? [])
+          setState(next)
+          // Only an online PC says who is signed in again.
+          if (next.agentName) setSnooze((current) => forgetSignedIn(current, next.panels.map((p) => p.key)))
         })
         // The page the user is on reports a lost connection; this only asks when it knows a panel is signed out.
         .catch(() => undefined)
@@ -58,40 +67,33 @@ export function PortalLoginAlert() {
     }
   }, [])
 
-  const keys = state.panels.map((p) => p.key)
-  if (!loginAlertDue(keys, snooze, Date.now())) return null
-
-  const later = () => {
-    const next = { until: Date.now() + SNOOZE_MS, keys }
+  useEffect(() => {
     try {
-      window.localStorage.setItem(SNOOZE_KEY, JSON.stringify(next))
+      if (snooze) window.localStorage.setItem(SNOOZE_KEY, JSON.stringify(snooze))
     } catch {
       // Private mode: the pop-up stays closed until the page is reloaded.
     }
-    setSnooze(next)
-  }
+  }, [snooze])
+
+  const keys = state.panels.map((p) => p.key)
+  if (!loginAlertDue(keys, snooze, Date.now())) return null
+
   const names = state.panels.map((p) => p.name).join(", ")
 
+  // Not a modal: it arrives on a timer, so it must not take the focus from what the person is typing.
   return (
-    <Modal onClose={later} label={`Please sign in to ${names}`}>
-      <h2>Please sign in to {names}</h2>
+    <div className="portal-login-alert" role="alert">
+      <strong>Please sign in to {names}</strong>
       <p>
-        The claim desktop {state.agentName} is signed out, so claims and ticket checks for {names} wait. On that PC, open
-        the Return App, go to <strong>Browsers</strong>, choose the marketplace and log in.
+        The claim desktop {state.agentName} is signed out, so claims and ticket checks for these wait. On that PC, open
+        the Return App, go to <b>Browsers</b>, choose the marketplace and log in.
       </p>
-      <div className="modal-list">
+      <ul>
         {state.panels.map((panel) => (
-          <div key={panel.key}>
-            <p>
-              <strong>{panel.name}</strong>
-              <small>{panel.reloginRequired ? "Needs a person: code, captcha or password" : "Signed out"}</small>
-            </p>
-          </div>
+          <li key={panel.key}>{panel.name}: {panel.reloginRequired ? "needs a person (code, captcha or password)" : "signed out"}</li>
         ))}
-      </div>
-      <div className="modal-actions">
-        <button className="btn primary" onClick={later}>Remind me later</button>
-      </div>
-    </Modal>
+      </ul>
+      <button className="btn secondary small" onClick={() => setSnooze({ until: Date.now() + SNOOZE_MS, keys })}>Remind me later</button>
+    </div>
   )
 }

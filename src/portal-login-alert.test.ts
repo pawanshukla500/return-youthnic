@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { loginAlertDue, signedOutPanels } from "./portal-login-alert"
+import { forgetSignedIn, loginAlertDue, signedOutPanels } from "./portal-login-alert"
 import type { AutomationAgent, AutomationPanelStatus } from "./types"
 
 const panel = (key: string, over: Partial<AutomationPanelStatus> = {}): AutomationPanelStatus => ({
@@ -26,4 +26,12 @@ test("remind me later hides it until the time is up or another panel signs out",
   assert.equal(loginAlertDue(["a"], snooze, 999), false)
   assert.equal(loginAlertDue(["a", "b"], snooze, 999), true)
   assert.equal(loginAlertDue(["a"], snooze, 1000), true)
+})
+
+test("a marketplace that signed back in is asked about at its next sign-out", () => {
+  const snooze = { until: 1000, keys: ["a", "b"] }
+  assert.equal(forgetSignedIn(snooze, ["a", "b", "c"]), snooze)
+  const kept = forgetSignedIn(snooze, ["b"])
+  assert.deepEqual(kept, { until: 1000, keys: ["b"] })
+  assert.equal(loginAlertDue(["a", "b"], kept, 0), true)
 })

@@ -419,8 +419,9 @@ export const INCIDENT_LOOKUP_DELAY_MS = 30 * 60_000
 /**
  * A Flipkart claim whose Submit was pressed, or that was found filed, but whose Incident ID never came back is on the
  * portal and tracked by nobody. This schedules a read-only ticket check for it: the desktop finds the claim by its tracking ID and reads the
- * Incident ID (a check never files), and recordFollowUpResult records it. The ticket is a CLM- placeholder until then;
- * a claim that already has a follow-up keeps it. `jobId` 0 looks at every claim. Returns the claim ids enrolled.
+ * Incident ID (a check never files), and recordFollowUpResult records it. The ticket is a CLM- placeholder until then.
+ * A stopped follow-up of an earlier filing (a reclaimed claim) gives way to it; an active one, or a stopped lookup,
+ * stays. `jobId` 0 looks at every claim. Returns the claim ids enrolled.
  */
 export async function startIncidentLookups(client: pg.PoolClient, jobId: number, firstCheckAt: Date): Promise<number[]> {
   const res = await client.query(
@@ -442,7 +443,13 @@ export async function startIncidentLookups(client: pg.PoolClient, jobId: number,
        AND j.stage = 'manual_intervention_required'
        AND j.checkpoint IN ($4, 'incident_id_missing')
        AND ($3::int = 0 OR j.id = $3::int)
-     ON CONFLICT (claim_id) DO NOTHING
+     ON CONFLICT (claim_id) DO UPDATE
+       SET job_id = EXCLUDED.job_id, marketplace_credential_id = EXCLUDED.marketplace_credential_id,
+           marketplace_claim_id = EXCLUDED.marketplace_claim_id, account_name = EXCLUDED.account_name,
+           stage = 'scheduled', is_active = true, stop_reason = '', status_at_last_check = '', check_count = 0,
+           error_streak = 0, lease_expires_at = NULL, agent_id = NULL, last_error = EXCLUDED.last_error,
+           next_check_at = EXCLUDED.next_check_at, updated_at = now()
+       WHERE claim_automation_follow_ups.is_active = false AND claim_automation_follow_ups.marketplace_claim_id NOT LIKE 'CLM-%'
      RETURNING claim_id`,
     [firstCheckAt.toISOString(), FOLLOW_UP_INTERVAL_HOURS, jobId, SUBMIT_CLICKED_CHECKPOINT],
   )
@@ -1239,7 +1246,8 @@ export async function recordFollowUpResult(
     // A lookup (startIncidentLookups) has no ticket yet: only the Incident ID counts, anything else read is a miss.
     const lookup = /flipkart/i.test(marketplace) && currentClaimStatus === "manual_action_required" &&
       PLACEHOLDER_TICKET.test(String(row.marketplace_claim_id || ""))
-    const lookupFound = lookup && Boolean(incidentId) && input.outcome === "status_read"
+    // An Incident ID already in the claim's remarks is an earlier filing's, not the one being looked up.
+    const lookupFound = lookup && Boolean(incidentId) && input.outcome === "status_read" && !String(row.remarks || "").includes(incidentId)
     const outcome: FollowUpOutcome = lookup && !lookupFound && input.outcome === "status_read" ? "not_found" : input.outcome
 
     const statusText = String(input.statusText || "").trim()
@@ -1265,7 +1273,8 @@ export async function recordFollowUpResult(
         }
       }
     }
-    const decision = decideFollowUpStep({
+    // A found lookup stays active whatever the portal says, so a failed save below is tried again.
+    const decision: FollowUpStep = lookupFound ? { stopReason: "", countAsCheck: true, countAsError: false } : decideFollowUpStep({
       outcome,
       normalizedStatus,
       checkCount: Number(row.check_count || 0),
@@ -1486,6 +1495,8 @@ export async function recordFollowUpResult(
         scope,
         { operatorOverride: true },
       )
+      // Read again at once: the portal may already show it approved or rejected, and the normal rules apply that.
+      await db.query(`UPDATE claim_automation_follow_ups SET next_check_at = now() WHERE claim_id = $1`, [Number(row.claim_id)])
     }
 
     return {
