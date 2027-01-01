@@ -259,6 +259,13 @@ test("a Flipkart claim filed without its Incident ID is looked up and recorded w
   assert.equal(tracked.marketplace_claim_id, `CLM-${filed.claimId}`)
   assert.equal(tracked.is_active, true)
   assert.ok(Date.parse(tracked.next_check_at) <= Date.now(), "due at once, not moved to the nightly run")
+  // A lookup that gave up stays stopped over a restart, and comes back when the desktop reports a fresh stop.
+  await pool.query(`UPDATE claim_automation_follow_ups SET is_active = false, stop_reason = 'max_checks_reached' WHERE claim_id = $1`, [filed.claimId])
+  await enrollUntrackedClaims(pool)
+  assert.equal((await followUpRow()).is_active, false)
+  await updateJobProgress(pool, jobId, { stage: "manual_intervention_required", checkpoint: "ticket_id_missing", manualActionReason: "SYN no ticket again" })
+  tracked = await followUpRow()
+  assert.deepEqual([tracked.is_active, tracked.stop_reason, tracked.check_count], [true, "", 0])
 
   // Found on the SPF Claims page but no Incident ID yet: a miss, and the claim is not moved.
   await leaseTo(Number(tracked.id))

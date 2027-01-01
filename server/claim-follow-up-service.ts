@@ -420,8 +420,9 @@ export const INCIDENT_LOOKUP_DELAY_MS = 30 * 60_000
  * A Flipkart claim whose Submit was pressed, or that was found filed, but whose Incident ID never came back is on the
  * portal and tracked by nobody. This schedules a read-only ticket check for it: the desktop finds the claim by its tracking ID and reads the
  * Incident ID (a check never files), and recordFollowUpResult records it. The ticket is a CLM- placeholder until then.
- * A stopped follow-up of an earlier filing (a reclaimed claim) gives way to it; an active one, or a stopped lookup,
- * stays. `jobId` 0 looks at every claim. Returns the claim ids enrolled.
+ * A stopped follow-up of an earlier filing (a reclaimed claim) gives way to it, and an active one stays. A stopped
+ * lookup comes back only for a fresh Submit (`jobId`), so a restart never gives one that gave up its checks again.
+ * `jobId` 0 looks at every claim. Returns the claim ids enrolled.
  */
 export async function startIncidentLookups(client: pg.PoolClient, jobId: number, firstCheckAt: Date): Promise<number[]> {
   const res = await client.query(
@@ -449,7 +450,8 @@ export async function startIncidentLookups(client: pg.PoolClient, jobId: number,
            stage = 'scheduled', is_active = true, stop_reason = '', status_at_last_check = '', check_count = 0,
            error_streak = 0, lease_expires_at = NULL, agent_id = NULL, last_error = EXCLUDED.last_error,
            next_check_at = EXCLUDED.next_check_at, updated_at = now()
-       WHERE claim_automation_follow_ups.is_active = false AND claim_automation_follow_ups.marketplace_claim_id NOT LIKE 'CLM-%'
+       WHERE claim_automation_follow_ups.is_active = false
+         AND ($3::int <> 0 OR claim_automation_follow_ups.marketplace_claim_id NOT LIKE 'CLM-%')
      RETURNING claim_id`,
     [firstCheckAt.toISOString(), FOLLOW_UP_INTERVAL_HOURS, jobId, SUBMIT_CLICKED_CHECKPOINT],
   )
