@@ -172,7 +172,8 @@ class ClaimMarketplaceConfigTest {
             listOf("barcode_image", "product_images", "reverse_waybill", "unboxing_video", "attachments"),
             meeshoFields.map { it.fieldKey }
         )
-        assertEquals(25, meeshoFields.first { it.fieldKey == "unboxing_video" }.maxFileSizeMb)
+        // Meesho's upload box takes 23 MB at most; the recorder stops just under this limit.
+        assertEquals(23, meeshoFields.first { it.fieldKey == "unboxing_video" }.maxFileSizeMb)
 
         // Ajio keeps the standard 5 slots.
         val ajioFields = ClaimMarketplaceConfig.defaultEvidenceFieldsFor(ClaimMarketplaceConfig.fromName("Ajio"))
