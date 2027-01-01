@@ -2,6 +2,15 @@
 
 This file is for any agent, human or AI, that starts work on the Return App. Read it, then the documents below in the order given. Do not change code until you know the current state.
 
+## Before any work: Taskflow
+
+Before writing code or changing anything, every agent connects to Taskflow (the TaskFlow Pro connector) and opens **Return Project** (key `REP`, project ID `119b9da6-9e9d-4387-a6a9-191c14af7816`).
+
+- Map all work there: one task per piece of work, naming the agent session, the branch and the pull request. Use the project ID; looking the project up by name can create a duplicate.
+- Move the task to in progress when work starts and in review when the pull request is open. Mark a task done only when its work is verified, merged and shipped, and mark the project completed only when all its mapped work is.
+- Rule 22 applies to branches: use the four permanent branches, never a `feat/` or `fix/` branch. Agents working at the same time use separate git worktrees.
+- If Taskflow cannot be reached, tell the user before changing anything, and never say a task was updated when it was not.
+
 ## Before any work: the four required skills
 
 Every agent, human or AI, checks these four skills before reading code or changing anything, installs whichever is missing, and uses them by default on every prompt and task (rule 21). They help an agent ground before editing, understand the code, keep changes small, and verify with real evidence. They never override the rules in this file. If a skill cannot be installed (no network, a missing tool), say so in your reply and in the session log, and do not claim you used it.
