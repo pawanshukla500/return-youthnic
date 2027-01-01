@@ -5050,3 +5050,8 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Ran:** `git bundle verify` exit 0; branch protection and rulesets read with `gh api`.
 - **Not run:** typecheck, build or tests (documentation only; CI runs them on the pull request). `main` still requires 0 approvals: the repository has one GitHub account, which cannot approve its own pull request.
 - **Next agent must not:** create `feat/` or `fix/` branches for Taskflow tasks (rule 22).
+
+### 2027-01-01, Claude, fallback release manifest follows v1.0.184
+- **Changed:** `data/return-scan-release.json`, `server/mobile-release.ts` and `server/tests/mobile-app.test.ts` name APK v1.0.184 (published from `190128a` after PR #239). Checksum and size match the APK build log and `GET /api/app/latest`.
+- **Ran:** `server/tests/mobile-app.test.ts` 15 of 15; `npm run typecheck` exit 0.
+- **Not run:** the full test suite (CI runs it); no install on a real phone.
