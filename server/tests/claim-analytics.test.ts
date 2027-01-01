@@ -18,7 +18,8 @@ import {
 import { applySchema, connectionSettingsFor } from "../db.js"
 import { ensureReferenceData } from "../reference-data.js"
 import { ServiceError } from "../register-service.js"
-import { NO_REASON, OTHER_REASON, rejectionCategory, rejectionReasons, rejectionText } from "../claim-rejections.js"
+import { saveMistakeReview } from "../claim-mistakes.js"
+import { departmentMistakes, NO_REASON, OTHER_REASON, rejectionCategory, rejectionDepartment, rejectionReasons, rejectionText } from "../claim-rejections.js"
 import type { AccountScope } from "../access.js"
 
 test("a month-to-date period is compared with the same days of the month before", () => {
@@ -63,9 +64,9 @@ test("rejection wording is grouped under named reasons", () => {
     ["Meesho RTO Policy: RTO claims require genuine barcoded packet & AWB barcode scanned", "RTO policy: barcoded packet not scanned"],
     ["OBD issue Not Marked", "OBD issue not marked at delivery"],
     ["Sealed Flyer Returned Intact (No Inside Proof)", "Sealed packet returned intact, no proof inside"],
-    ["Wrong Claim / Sub Claim Selected", "Wrong claim type selected"],
-    ["VMS Forward Video Not Recorded", "Packing video not recorded or unclear"],
-    ["Outer packaging video does not clearly show the reverse waybill tracking barcode.", "Packing video not recorded or unclear"],
+    ["Wrong Claim / Sub Claim Selected", "Wrong claim type or sub issue selected"],
+    ["VMS Forward Video Not Recorded", "VMS / packing video missing or unclear"],
+    ["Outer packaging video does not clearly show the reverse waybill tracking barcode.", "VMS / packing video missing or unclear"],
     ["AWB / Reverse waybill barcode is not clear or missing", "AWB or barcode not clear in the proof"],
     ["No Issue Found in Doorstep & Return Verification", "No issue found on verification"],
     ["Missing Required Product Image / Proof", "Images or proof missing or unclear"],
@@ -94,11 +95,32 @@ test("the clearest stored wording wins, and the top reasons come first", () => {
     { text: "", value: 1 },
   ])
   assert.deepEqual(reasons.map((r) => [r.reason, r.count, r.value, r.example]), [
-    ["Packing video not recorded or unclear", 3, 35, "SYN video missing"],
+    ["VMS / packing video missing or unclear", 3, 35, "SYN video missing"],
     ["Images or proof missing or unclear", 1, 100, "SYN image blurred"],
     [NO_REASON, 4, 4, ""],
   ])
   assert.equal(reasons.at(-1)?.named, false, "the most common group, but never ahead of a real reason")
+})
+
+test("each rejection reason has a department, and the departments with the most to check come first", () => {
+  const of = (text: string) => rejectionDepartment(rejectionCategory(text))
+  // The owner's three examples.
+  assert.equal(of("VMS issue"), "Forward Team")
+  assert.equal(of("Packaging not linked"), "Forward Team")
+  assert.equal(of("Wrong sub issue selected"), "Return Team")
+  assert.equal(of("SYN something else entirely"), "Not decided")
+  assert.equal(of(""), "Not decided")
+  const rows = departmentMistakes([
+    { department: "Forward Team", reason: "SYN a", value: 10, resolved: true },
+    { department: "Forward Team", reason: "SYN b", value: 20, resolved: true },
+    { department: "Return Team", reason: "SYN c", value: 5, resolved: false },
+    { department: "Return Team", reason: "SYN c", value: 5, resolved: true },
+  ])
+  assert.deepEqual(rows.map((r) => [r.department, r.count, r.value, r.open, r.resolved]), [
+    ["Return Team", 2, 10, 1, 1],
+    ["Forward Team", 2, 30, 0, 2],
+  ])
+  assert.deepEqual(rows[0].reasons, [{ reason: "SYN c", count: 2 }])
 })
 
 test("the statement has one row per month and marketplace, and totals what is not yet paid", () => {
@@ -124,13 +146,16 @@ test("the Excel summary has the period, the comparison and the change", () => {
     statement: [{ month: "2026-12", marketplaceId: 1, name: "SYN-Meesho", filed: 5, filedValue: 500, approved: 3, approvedValue: 300, rejected: 1, rejectedValue: 90, received: 1, receivedValue: 80 }],
     unpaid: { count: 2, value: 220, withoutAmount: 0 },
     rejectionReasons: [{ reason: "Images or proof missing or unclear", count: 1, value: 90, named: true, example: "SYN image blurred" }],
-    rejectedClaims: [{ day: "2026-12-02", marketplace: "SYN-Meesho", claimId: 7, orderId: "SYN-ORD", awb: "SYN-AWB", ticket: "SYN-TKT", value: 90, text: "SYN image blurred" }],
+    rejectedClaims: [{ day: "2026-12-02", marketplace: "SYN-Meesho", claimId: 7, scanId: 70, orderId: "SYN-ORD", awb: "SYN-AWB", ticket: "SYN-TKT", value: 90, text: "SYN image blurred",
+      reason: "Images or proof missing or unclear", department: "Return Team", resolved: false, note: "SYN note" }],
+    departments: [{ department: "Return Team", count: 1, value: 90, open: 1, resolved: 0, reasons: [{ reason: "Images or proof missing or unclear", count: 1 }] }],
   }
   const sheets = analyticsSheets(data, "All marketplaces")
-  assert.deepEqual(Object.keys(sheets), ["Summary", "Marketplace by month", "Rejection reasons", "Rejected claims", "Month by month", "By marketplace"])
+  assert.deepEqual(Object.keys(sheets), ["Summary", "Marketplace by month", "Rejection reasons", "By department", "Rejected claims", "Month by month", "By marketplace"])
+  assert.deepEqual(sheets["By department"][1], ["Return Team", 1, 90, 1, 0, "Images or proof missing or unclear: 1"])
   assert.deepEqual(sheets["Marketplace by month"][1], ["2026-12", "SYN-Meesho", 5, 500, 3, 300, 1, 90, 1, 80])
   assert.deepEqual(sheets["Rejection reasons"][1], ["Images or proof missing or unclear", 1, 100, 90, "SYN image blurred"])
-  assert.deepEqual(sheets["Rejected claims"][1], ["2026-12-02", "SYN-Meesho", 7, "SYN-ORD", "SYN-AWB", "SYN-TKT", 90, "Images or proof missing or unclear", "SYN image blurred"])
+  assert.deepEqual(sheets["Rejected claims"][1], ["2026-12-02", "SYN-Meesho", 7, "SYN-ORD", "SYN-AWB", "SYN-TKT", 90, "Images or proof missing or unclear", "SYN image blurred", "Return Team", "To check", "SYN note"])
   assert.deepEqual(sheets.Summary[1], ["Period", "2026-12-01 to 2026-12-05"])
   assert.deepEqual(sheets.Summary[7], ["Claims raised", 12, 8, 4, 50])
   assert.deepEqual(sheets.Summary[12], ["Approval rate %", 75, "", "", ""], "no change against an undecided period")
@@ -163,7 +188,7 @@ test("every query is limited to the user's accounts and the chosen marketplace",
   assert.deepEqual(result.months.map((m) => [m.month, m.raised]), [["2026-07", 0], ["2026-08", 0], ["2026-09", 0], ["2026-10", 0], ["2026-11", 7], ["2026-12", 0]])
   assert.deepEqual(result.marketplaces, [{ marketplaceId: 3, name: "SYN-Ajio", previousRaised: 4, ...emptyMetrics(), raised: 5 }])
   assert.deepEqual(result.statement.map((r) => [r.name, r.filed, r.filedValue]), [["SYN-Ajio", 2, 25.5]])
-  assert.deepEqual(result.rejectionReasons.map((r) => [r.reason, r.count]), [["Packing video not recorded or unclear", 1]])
+  assert.deepEqual(result.rejectionReasons.map((r) => [r.reason, r.count]), [["VMS / packing video missing or unclear", 1]])
 })
 
 // ---- Real PostgreSQL ----
@@ -372,4 +397,34 @@ test("db: the statement counts each step on the day it happened, with the reject
     ["2002-04-10", "SYN later note"],
     ["2002-04-09", "SYN old reason"],
   ])
+
+  // A person checks R1: the default department can be corrected, and it is marked resolved.
+  const actor = { id: actorId, name: "SYN statement" }
+  const r1 = mine[1]
+  const order = `SYN-${run}-R1-ORD`
+  const readR1 = async () => (await loadClaimAnalytics(pool, scope, input, "2002-06-10")).rejectedClaims.find((c) => c.orderId === order)!
+  assert.deepEqual([r1.department, r1.resolved, r1.note], ["Return Team", false, ""])
+  const review = { claimId: r1.claimId, scanId: r1.scanId, department: "Forward Team", resolved: true, note: "  SYN lens cleaned  " }
+  await assert.rejects(saveMistakeReview(pool, actor, { all: false, marketplaceIds: [flipkartId + 1000] }, review), (e: ServiceError) => e.status === 404)
+  await assert.rejects(saveMistakeReview(pool, actor, scope, { ...review, department: "SYN team" }), (e: ServiceError) => e.status === 400)
+  await saveMistakeReview(pool, actor, scope, review)
+  assert.deepEqual([(await readR1()).department, (await readR1()).resolved, (await readR1()).note], ["Forward Team", true, "SYN lens cleaned"])
+  // Saved once more without a claim id, as for a register ticket: the same return, the same review.
+  await saveMistakeReview(pool, actor, scope, { ...review, claimId: null, resolved: false })
+  assert.equal((await readR1()).resolved, false)
+  // Rejected again after it was resolved: it comes back to be checked.
+  await pool.query(`UPDATE claim_mistake_reviews SET resolved_at = '2002-05-05T10:00:00+05:30' WHERE receipt_scan_id = $1`, [r1.scanId])
+  assert.equal((await readR1()).resolved, true)
+  await pool.query(
+    `INSERT INTO claim_status_history (claim_id, from_status, to_status, reason, changed_at) VALUES ($1, 'reclaim', 'rejected', 'SYN again', '2002-05-20T10:00:00+05:30')`,
+    [r1.claimId],
+  )
+  assert.equal((await readR1()).resolved, false)
+  // The same day counts by the hour: resolved before the evening rejection is not resolved, after it is.
+  for (const [hour, expected] of [["09", false], ["11", true]] as const) {
+    await pool.query(`UPDATE claim_mistake_reviews SET resolved_at = $2 WHERE receipt_scan_id = $1`, [r1.scanId, `2002-05-20T${hour}:00:00+05:30`])
+    assert.equal((await readR1()).resolved, expected)
+  }
+  const audit = await pool.query(`SELECT count(*)::int AS n FROM register_audit_log WHERE action = 'claim.mistake_reviewed' AND actor_user_id = $1`, [actorId])
+  assert.equal(audit.rows[0].n, 2)
 })

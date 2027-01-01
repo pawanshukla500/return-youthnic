@@ -83,3 +83,12 @@
 @media (max-width: 1180px) { .ov-grid { grid-template-columns: 1fr; } }
 @media (max-width: 860px) { .ov-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } .ov-filters > select { margin-left: 0; } }
 @media (max-width: 520px) { .ov-outcome { grid-template-columns: 1fr; justify-items: center; } .ov-tile-value { font-size: 22px; } }
+
+.ov-link { padding: 0; border: 0; background: none; font: inherit; font-weight: 700; color: var(--ink); text-decoration: underline; cursor: pointer; }
+.ov-link[aria-pressed="true"] { margin: -3px -8px; padding: 3px 8px; border-radius: 6px; background: var(--green); color: #fff; text-decoration: none; }
+.ov-mistake-filters { padding: 12px 18px; border-width: 1px 0; border-radius: 0; box-shadow: none; }
+.ov-mistake-filters > select { margin-left: 0; }
+.ov-why { max-width: 420px; white-space: normal; overflow-wrap: anywhere; }
+.ov-check { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.ov-check input { min-width: 150px; }
+.ov-check input, .ov-panel td select { height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: #fff; font-size: 13px; color: var(--ink); }

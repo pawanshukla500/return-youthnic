@@ -982,6 +982,25 @@ export type ClaimAnalytics = {
   statement: ClaimStatementRow[]
   unpaid: { count: number; value: number; withoutAmount: number }
   rejectionReasons: { reason: string; count: number; value: number; named: boolean; example: string }[]
+  /** The period's rejected claims, newest first. */
+  rejectedClaims: ClaimRejection[]
+  departments: { department: string; count: number; value: number; open: number; resolved: number; reasons: { reason: string; count: number }[] }[]
+}
+
+export type ClaimRejection = {
+  day: string
+  marketplace: string
+  claimId: number | null
+  scanId: number | null
+  orderId: string
+  awb: string
+  ticket: string
+  value: number
+  text: string
+  reason: string
+  department: string
+  resolved: boolean
+  note: string
 }
 
 export type ClaimStatementRow = {

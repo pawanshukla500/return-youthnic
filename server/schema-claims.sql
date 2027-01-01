@@ -207,3 +207,18 @@ FROM claim_templates t
 JOIN marketplaces m ON m.id = t.marketplace_id
 WHERE m.name = 'Flipkart'
 ON CONFLICT (template_id, field_key) DO NOTHING;
+
+-- Who made the mistake behind a rejected claim, and whether it has been dealt with (Claims > Overview). Only rows a
+-- person saved exist. Keyed by the return scan, which is permanent (a register ticket can be replaced when its scan is
+-- saved again); a claim raised without a scan (return not received) is keyed by the claim.
+CREATE TABLE IF NOT EXISTS claim_mistake_reviews (
+  id serial PRIMARY KEY,
+  receipt_scan_id integer UNIQUE REFERENCES receipt_scans(id) ON DELETE RESTRICT,
+  claim_id integer UNIQUE REFERENCES claims(id) ON DELETE RESTRICT,
+  department text NOT NULL DEFAULT '',
+  note text NOT NULL DEFAULT '',
+  resolved_at timestamptz,
+  updated_by integer NOT NULL REFERENCES users(id),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK (num_nonnulls(receipt_scan_id, claim_id) = 1)
+);

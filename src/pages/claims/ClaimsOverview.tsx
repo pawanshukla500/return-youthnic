@@ -8,6 +8,7 @@ import { useLiveChanges } from "../../live"
 import { Loading, PageError } from "../../shell"
 import type { AccountOption, ClaimAnalytics, ClaimMetrics, ClaimStatementRow } from "../../types"
 import { DataTable, MarketplaceBadge } from "../../ui"
+import { MistakesPanel } from "./MistakesPanel"
 import {
   chartScale,
   formatCount,
@@ -65,10 +66,10 @@ export function ClaimsOverview() {
       .catch(() => {})
   }, [])
 
-  const load = () => {
+  const load = async () => {
     if (customProblem) return
     setLoading(true)
-    api<ClaimAnalytics>(`/api/claims/analytics?${query}`)
+    await api<ClaimAnalytics>(`/api/claims/analytics?${query}`)
       .then((d) => {
         setData(d)
         setError("")
@@ -76,9 +77,9 @@ export function ClaimsOverview() {
       .catch((err: Error) => setError(err.message))
       .finally(() => setLoading(false))
   }
-  useEffect(load, [query, customProblem])
+  useEffect(() => void load(), [query, customProblem])
   useLiveChanges((change) => {
-    if (change.kind === "claim.updated") load()
+    if (change.kind === "claim.updated") void load()
   }, 1500)
 
   const download = async () => {
@@ -112,7 +113,7 @@ export function ClaimsOverview() {
           </p>
         </div>
         <div className="ov-actions">
-          <button type="button" className="btn secondary" onClick={load} disabled={loading || Boolean(customProblem)}>
+          <button type="button" className="btn secondary" onClick={() => void load()} disabled={loading || Boolean(customProblem)}>
             {loading ? "Refreshing…" : "↻ Refresh"}
           </button>
           <button
@@ -186,6 +187,7 @@ export function ClaimsOverview() {
 
           <StatementPanel data={data} />
           <ReasonsPanel data={data} />
+          <MistakesPanel key={query} data={data} onSaved={load} />
 
           <section className="ov-grid">
             <TrendPanel data={data} months={months} onMonths={setMonths} />

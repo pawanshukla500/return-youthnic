@@ -12,7 +12,17 @@
 import type pg from "pg"
 import { accountCondition, type AccountScope } from "./access.js"
 import { CLAIM_QUEUE_TAB_STATUSES } from "./claims-service.js"
-import { rejectionCategory, rejectionReasons, rejectionText, type RejectionReason } from "./claim-rejections.js"
+import {
+  DEPARTMENTS,
+  departmentMistakes,
+  rejectionCategory,
+  rejectionDepartment,
+  rejectionReasons,
+  rejectionText,
+  type Department,
+  type DepartmentMistakes,
+  type RejectionReason,
+} from "./claim-rejections.js"
 import { ServiceError } from "./register-service.js"
 
 export type ClaimMetrics = {
@@ -49,11 +59,18 @@ export type RejectedClaim = {
   day: string
   marketplace: string
   claimId: number | null
+  scanId: number | null
   orderId: string
   awb: string
   ticket: string
   value: number
   text: string
+  reason: string
+  /** Who made the mistake: what a person set for this claim, else the default for its reason. */
+  department: Department
+  /** Marked resolved after it was last rejected, so a second rejection comes back to be checked. */
+  resolved: boolean
+  note: string
 }
 
 export type ClaimAnalytics = {
@@ -69,8 +86,10 @@ export type ClaimAnalytics = {
   /** Claims approved in the period that are not marked Paid, and those approved with no amount recorded. */
   unpaid: { count: number; value: number; withoutAmount: number }
   rejectionReasons: RejectionReason[]
-  /** The period's rejected claims, newest first (the Excel report's detail sheet). */
+  /** The period's rejected claims, newest first. */
   rejectedClaims: RejectedClaim[]
+  /** The same claims by the department responsible, the most unchecked first. */
+  departments: DepartmentMistakes[]
 }
 
 const ISO_DAY = /^\d{4}-\d{2}-\d{2}$/
@@ -186,7 +205,7 @@ function allClaimsCte(scope: AccountScope, params: unknown[]): string {
              CASE WHEN c.status = 'paid' THEN COALESCE(c.paid_amount, 0) ELSE 0 END AS recovered_value,
              ${day(`COALESCE(h.filed_at, CASE WHEN c.status = ANY(${filed}) OR (c.status = 'rejected' AND t.ticket_code !~* '^(CLM|NULL)-') THEN c.created_at END)`)} AS filed_day,
              ${day(`COALESCE(h.approved_at, CASE WHEN c.status = ANY(${approved}) THEN c.updated_at END)`)} AS approved_day,
-             ${day(`COALESCE(h.rejected_at, CASE WHEN c.status = ANY(${rejected}) THEN c.updated_at END)`)} AS rejected_day,
+             ${day(`COALESCE(h.rejected_at, CASE WHEN c.status = ANY(${rejected}) THEN c.updated_at END)`)} AS rejected_day, h.rejected_at,
              CASE WHEN c.status = 'paid' THEN COALESCE(c.payout_date, ${day("COALESCE(h.paid_at, c.updated_at)")}) END AS paid_day,
              COALESCE(NULLIF(c.spf_ticket_number, ''), t.ticket_code, '') AS ticket_code,
              t.rejection_reason AS ticket_reason, h.rejected_reason AS history_reason, c.remarks
@@ -213,6 +232,7 @@ function allClaimsCte(scope: AccountScope, params: unknown[]): string {
              ${day("CASE WHEN h.changes = 0 AND ct.status <> 'Draft' THEN rs.scanned_at ELSE h.filed_at END")},
              CASE WHEN ct.status = 'Approved' THEN ${day("COALESCE(h.approved_at, ct.updated_at)")} END,
              CASE WHEN ct.status = 'Rejected' THEN ${day("COALESCE(h.rejected_at, ct.updated_at)")} END,
+             CASE WHEN ct.status = 'Rejected' THEN h.rejected_at END,
              NULL::date, ct.ticket_code, ct.rejection_reason, h.rejected_reason, ''
       FROM claim_tickets ct
       JOIN receipt_scans rs ON rs.id = ct.receipt_scan_id
@@ -221,7 +241,7 @@ function allClaimsCte(scope: AccountScope, params: unknown[]): string {
         SELECT count(*) AS changes,
                min(x.changed_at) FILTER (WHERE x.to_status IN ('Raised', 'Review', 'Approved')) AS filed_at,
                min(x.changed_at) FILTER (WHERE x.to_status = 'Approved') AS approved_at,
-               max(x.changed_at) FILTER (WHERE x.to_status = 'Rejected') AS rejected_at,
+               max(x.changed_at) FILTER (WHERE x.to_status = 'Rejected' AND x.from_status IS DISTINCT FROM x.to_status) AS rejected_at,
                (array_agg(x.reason ORDER BY x.id DESC) FILTER (WHERE x.to_status = 'Rejected'))[1] AS rejected_reason
         FROM claim_ticket_history x WHERE x.claim_ticket_id = ct.id
       ) h ON true
@@ -348,27 +368,40 @@ export async function loadClaimAnalytics(
       const from = bind(params, range.from)
       const to = bind(params, range.to)
       return `${cte}
-        SELECT to_char(a.rejected_day, 'YYYY-MM-DD') AS day, m.name, a.claim_id, a.claim_value, a.ticket_code,
-               a.ticket_reason, a.history_reason, a.remarks, er.order_number, er.tracking_id
+        SELECT to_char(a.rejected_day, 'YYYY-MM-DD') AS day, m.name, a.claim_id, a.receipt_scan_id, a.claim_value, a.ticket_code,
+               a.ticket_reason, a.history_reason, a.remarks, er.order_number, er.tracking_id,
+               rv.department AS review_department, rv.note AS review_note,
+               COALESCE(rv.resolved_at >= a.rejected_at, (rv.resolved_at AT TIME ZONE 'Asia/Kolkata')::date >= a.rejected_day, false) AS resolved
         FROM all_claims a
         JOIN marketplaces m ON m.id = a.marketplace_id
         LEFT JOIN receipt_scans rs ON rs.id = a.receipt_scan_id
         LEFT JOIN expected_returns er ON er.id = rs.expected_return_id
+        LEFT JOIN claim_mistake_reviews rv
+          ON rv.receipt_scan_id = a.receipt_scan_id OR (a.receipt_scan_id IS NULL AND rv.claim_id = a.claim_id)
         WHERE a.rejected_day BETWEEN ${from}::date AND ${to}::date AND (${mp}::int IS NULL OR a.marketplace_id = ${mp}::int)
         ORDER BY a.rejected_day DESC, a.claim_id DESC`
     }),
   ])
 
-  const rejectedClaims: RejectedClaim[] = rejections.rows.map((row) => ({
-    day: String(row.day),
-    marketplace: String(row.name || ""),
-    claimId: row.claim_id ? Number(row.claim_id) : null,
-    orderId: String(row.order_number || ""),
-    awb: String(row.tracking_id || ""),
-    ticket: String(row.ticket_code || ""),
-    value: Number(row.claim_value || 0),
-    text: rejectionText({ ticketReason: row.ticket_reason, historyReason: row.history_reason, remarks: row.remarks }),
-  }))
+  const rejectedClaims: RejectedClaim[] = rejections.rows.map((row) => {
+    const text = rejectionText({ ticketReason: row.ticket_reason, historyReason: row.history_reason, remarks: row.remarks })
+    const reason = rejectionCategory(text)
+    return {
+      day: String(row.day),
+      marketplace: String(row.name || ""),
+      claimId: row.claim_id ? Number(row.claim_id) : null,
+      scanId: row.receipt_scan_id ? Number(row.receipt_scan_id) : null,
+      orderId: String(row.order_number || ""),
+      awb: String(row.tracking_id || ""),
+      ticket: String(row.ticket_code || ""),
+      value: Number(row.claim_value || 0),
+      text,
+      reason,
+      department: DEPARTMENTS.find((name) => name === row.review_department) ?? rejectionDepartment(reason),
+      resolved: row.resolved === true,
+      note: String(row.review_note || ""),
+    }
+  })
 
   const byMonth = new Map(months.rows.map((row) => [String(row.month), row]))
   const { statement, unpaid } = statementFromEvents(events.rows)
@@ -377,6 +410,7 @@ export async function loadClaimAnalytics(
     unpaid,
     rejectionReasons: rejectionReasons(rejectedClaims),
     rejectedClaims,
+    departments: departmentMistakes(rejectedClaims),
     range,
     marketplaceId,
     current: metricsFromRow(periods.rows.find((row) => row.period === "current")),
@@ -411,7 +445,7 @@ export function analyticsSheets(data: ClaimAnalytics, marketplaceName: string): 
       ["Period", `${data.range.from} to ${data.range.to}`],
       ["Compared with", `${data.range.previousFrom} to ${data.range.previousTo}`],
       ["Marketplace", marketplaceName],
-      ["Counted by", "this sheet, Month by month and By marketplace: the date each claim was raised, outcomes as of the download. Marketplace by month, Rejection reasons and Rejected claims: the date each step was recorded."],
+      ["Counted by", "this sheet, Month by month and By marketplace: the date each claim was raised, outcomes as of the download. Marketplace by month, Rejection reasons, By department and Rejected claims: the date each step was recorded."],
       [],
       ["Metric", "This period", "Previous period", "Change", "Change %"],
       ...summaryRows,
@@ -425,9 +459,15 @@ export function analyticsSheets(data: ClaimAnalytics, marketplaceName: string): 
       ["Reason", "Claims", "Share %", "Claim value (INR)", "Marketplace wording (most common)"],
       ...data.rejectionReasons.map((r) => [r.reason, r.count, Math.round((r.count / data.rejectedClaims.length) * 1000) / 10, r.value, r.example]),
     ],
+    "By department": [
+      ["Department", "Rejected claims", "Claim value (INR)", "To check", "Resolved", "Reasons"],
+      ...data.departments.map((d) => [d.department, d.count, d.value, d.open, d.resolved, d.reasons.map((r) => `${r.reason}: ${r.count}`).join("; ")]),
+    ],
     "Rejected claims": [
-      ["Rejected on", "Marketplace", "Claim ID", "Order ID", "AWB", "Ticket", "Claim value (INR)", "Reason", "Marketplace wording"],
-      ...data.rejectedClaims.map((c) => [c.day, c.marketplace, c.claimId ?? "Register ticket", c.orderId, c.awb, c.ticket, c.value, rejectionCategory(c.text), c.text]),
+      ["Rejected on", "Marketplace", "Claim ID", "Order ID", "AWB", "Ticket", "Claim value (INR)", "Reason", "Marketplace wording",
+        "Department", "Status", "Note"],
+      ...data.rejectedClaims.map((c) => [c.day, c.marketplace, c.claimId ?? "Register ticket", c.orderId, c.awb, c.ticket, c.value, c.reason, c.text,
+        c.department, c.resolved ? "Resolved" : "To check", c.note]),
     ],
     "Month by month": [["Month raised", ...metricHeaders], ...data.months.map((m) => [m.month, ...metricRow(m)])],
     "By marketplace": [
