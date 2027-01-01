@@ -373,6 +373,9 @@ test("repeated failures stop the follow-up so a human looks at it", () => {
   const last = decideFollowUpStep({ outcome: "error", checkCount: 2, errorStreak: FOLLOW_UP_MAX_ERROR_STREAK - 1 })
   assert.equal(last.stopReason, "repeated_errors")
   assert.equal(last.countAsError, true)
+
+  const open = decideFollowUpStep({ outcome: "error", checkCount: 2, errorStreak: FOLLOW_UP_MAX_ERROR_STREAK - 1, claimStatus: "submitted" })
+  assert.deepEqual([open.stopReason, open.weekly], ["", true], "a claim still waiting on the marketplace is not dropped")
 })
 
 test("a ticket that cannot be found is retried, then stopped like a failure", () => {
@@ -655,8 +658,8 @@ test("a failed check is recorded and the failure streak grows", async () => {
   assert.equal(result.isActive, true)
 })
 
-test("the third failed check stops the ticket for a human", async () => {
-  const db = fakeDb({ lease: leaseRow({ error_streak: FOLLOW_UP_MAX_ERROR_STREAK - 1 }) })
+test("the third failed check stops the ticket for a human when the claim no longer waits on the marketplace", async () => {
+  const db = fakeDb({ lease: leaseRow({ error_streak: FOLLOW_UP_MAX_ERROR_STREAK - 1, claim_status: "failed" }) })
   const result = await recordFollowUpResult(db.pool, "agent-uuid", 9, { outcome: "error", note: "still failing" })
   assert.equal(result.stopReason, "repeated_errors")
   assert.equal(result.isActive, false)
@@ -1062,7 +1065,8 @@ function fakeEnrollPool(enrolled: number[]) {
   const client = {
     query: async (sql: string, params: unknown[] = []) => {
       queries.push({ sql, params })
-      if (/INSERT INTO claim_automation_follow_ups/.test(sql)) {
+      // Only the ticket enrollment; the Incident ID lookup's insert finds nothing here.
+      if (/INSERT INTO claim_automation_follow_ups/.test(sql) && /t\.ticket IS NOT NULL/.test(sql)) {
         return { rows: enrolled.map((claimId) => ({ claim_id: claimId })), rowCount: enrolled.length }
       }
       return { rows: [], rowCount: 0 }

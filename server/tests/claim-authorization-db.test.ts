@@ -673,7 +673,7 @@ test("db: start-up enrollment tracks open claims filed outside the filing path, 
   const stopped = await openClaim("ENR-STOP", "submitted", { remarks: `SYN-${run} Marketplace Claim ID: ${ticketBase}5` })
   await pool.query(
     `INSERT INTO claim_automation_follow_ups (claim_id, marketplace_id, marketplace_claim_id, stage, is_active, stop_reason)
-     VALUES ($1, $2, $3, 'stopped', false, 'repeated_errors')`,
+     VALUES ($1, $2, $3, 'stopped', false, 'max_checks_reached')`,
     [stopped, meeshoId, `${ticketBase}5`],
   )
 
@@ -692,7 +692,7 @@ test("db: start-up enrollment tracks open claims filed outside the filing path, 
   assert.equal(await followUpOf(noTicket), undefined, "a claim with no ticket number is skipped")
   const stoppedRow = await followUpOf(stopped)
   assert.equal(stoppedRow?.is_active, false, "a stopped follow-up is never re-armed by enrollment")
-  assert.equal(stoppedRow?.stop_reason, "repeated_errors")
+  assert.equal(stoppedRow?.stop_reason, "max_checks_reached")
 
   const audit = await pool.query(
     `SELECT details FROM register_audit_log WHERE action = 'claim.follow_up_enroll' ORDER BY id DESC LIMIT 1`,

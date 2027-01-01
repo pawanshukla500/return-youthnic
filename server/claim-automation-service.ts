@@ -2,7 +2,8 @@ import crypto from "node:crypto"
 import type pg from "pg"
 import { accountCondition, scopeFor, type AccountScope } from "./access.js"
 import { ServiceError, savedScansFor, writeAudit, type Actor } from "./register-service.js"
-import { createFollowUpForJob, flipkartTicketError, isFlipkartClaimId } from "./claim-follow-up-service.js"
+import { createFollowUpForJob, flipkartTicketError, INCIDENT_LOOKUP_DELAY_MS, isFlipkartClaimId, startIncidentLookups } from "./claim-follow-up-service.js"
+import { resolveWorkerTasks } from "./operator-tasks.js"
 import {
   claimDescriptionError,
   claimReasonError,
@@ -1618,6 +1619,8 @@ export async function updateJobProgress(
         `UPDATE claims SET status = 'manual_action_required', remarks = COALESCE(remarks, '') || '\nManual action required: ' || $2, updated_at = now() WHERE id = (SELECT claim_id FROM claim_automation_jobs WHERE id = $1)`,
         [jobId, finalManualReason || "Marketplace portal requires manual intervention"],
       )
+      // Flipkart after Submit with no Incident ID: a read-only ticket check looks it up (never files again).
+      await startIncidentLookups(client, jobId, new Date(Date.now() + INCIDENT_LOOKUP_DELAY_MS))
     } else if (refusedByPolicy) {
       // Never filed, so its evidence is kept (nothing here purges it).
       const { claim_id: claimId, receipt_scan_id: scanId } = currentJob.rows[0]
@@ -1966,6 +1969,8 @@ export async function completeJobSubmission(
     // status until it reaches a final state (server/claim-follow-up-service.ts). One row per claim: re-filing
     // resets the timer instead of adding a second follow-up.
     await createFollowUpForJob(client, jobId, ticket)
+    // The claim is filed and tracked: what the desktop asked a person to do for it is done.
+    await resolveWorkerTasks(client, claimId, `Closed: filed with ticket ${ticket}.`)
     if (incidentPending) {
       await client.query(`UPDATE claim_automation_follow_ups SET next_check_at = now() WHERE claim_id = $1`, [claimId])
     }
