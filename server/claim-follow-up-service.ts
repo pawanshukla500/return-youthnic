@@ -558,14 +558,6 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
         [JSON.stringify({ count: unblockedIds.length, claimIds: unblockedIds, reason: "Meesho page timeouts of desktop 1.3.87 cleared" })],
       )
     }
-    const lookups = await startIncidentLookups(client, 0, new Date())
-    if (lookups.length > 0) {
-      await client.query(
-        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
-         VALUES (NULL, 'claim.follow_up_enroll', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
-        [JSON.stringify({ count: lookups.length, claimIds: lookups, reason: "Flipkart Incident ID lookup" })],
-      )
-    }
     // Tickets stopped after three failed reads while their claim still waits on the marketplace: checked again.
     const resumed = await client.query(
       `UPDATE claim_automation_follow_ups f
@@ -599,6 +591,15 @@ export async function enrollUntrackedClaims(db: pg.Pool): Promise<number> {
         `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
          VALUES (NULL, 'claim.follow_up_realign', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
         [JSON.stringify({ count: realigned, reason: "next check moved to the start of its nightly run (23:00 IST)" })],
+      )
+    }
+    // After the realign, so these stay due now instead of waiting for tonight's run.
+    const lookups = await startIncidentLookups(client, 0, new Date())
+    if (lookups.length > 0) {
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES (NULL, 'claim.follow_up_enroll', 'claim_automation_follow_up', 'startup', $1::jsonb)`,
+        [JSON.stringify({ count: lookups.length, claimIds: lookups, reason: "Flipkart Incident ID lookup" })],
       )
     }
     await client.query("COMMIT")

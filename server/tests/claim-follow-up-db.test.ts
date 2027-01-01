@@ -258,6 +258,7 @@ test("a Flipkart claim filed without its Incident ID is looked up and recorded w
   tracked = await followUpRow()
   assert.equal(tracked.marketplace_claim_id, `CLM-${filed.claimId}`)
   assert.equal(tracked.is_active, true)
+  assert.ok(Date.parse(tracked.next_check_at) <= Date.now(), "due at once, not moved to the nightly run")
 
   // Found on the SPF Claims page but no Incident ID yet: a miss, and the claim is not moved.
   await leaseTo(Number(tracked.id))
