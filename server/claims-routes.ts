@@ -3,6 +3,7 @@
 //  GET    /api/claims/queue              the claims queue (scoped, with filters)
 //  GET    /api/claims/analytics          overview: a period against the previous one, monthly trend, by marketplace
 //  GET    /api/claims/analytics/export   the same overview as an Excel report (statement, rejection reasons, detail)
+//  PATCH  /api/claims/mistakes           set the department behind a rejection and mark it resolved (audited)
 //  GET    /api/claims/:id                one claim with media, status history and its ticket follow-up
 //  POST   /api/claims                    create a claim (duplicate prevention, immutable scan linkage)
 //  PATCH  /api/claims/:id/status         update claim status (audited)
@@ -58,6 +59,7 @@ import { getMeeshoClaimDraft } from "./meesho-claims.js"
 import { createOrQueueAutomationJob, resolveManualClaim } from "./claim-automation-service.js"
 import { getClaimFollowUp, teachClaimStatus, trackClaimTicket } from "./claim-follow-up-service.js"
 import { analyticsSheets, loadClaimAnalytics } from "./claim-analytics.js"
+import { saveMistakeReview } from "./claim-mistakes.js"
 
 function text(value: unknown): string {
   return typeof value === "string" ? value : ""
@@ -167,9 +169,7 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
 
   app.get("/api/claims/analytics", requireUser, async (req, res, next) => {
     try {
-      // The rejected-claim rows are only for the Excel report.
-      const { rejectedClaims: _detail, ...data } = await loadClaimAnalytics(getPool(), scopeOf(req), analyticsInput(req.query as Record<string, unknown>))
-      res.json(data)
+      res.json(await loadClaimAnalytics(getPool(), scopeOf(req), analyticsInput(req.query as Record<string, unknown>)))
     } catch (error) {
       sendError(res, error, next)
     }
@@ -189,6 +189,23 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
       res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
       res.setHeader("Content-Disposition", `attachment; filename="claims-summary-${data.range.from}-to-${data.range.to}.xlsx"`)
       res.send(output)
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.patch("/api/claims/mistakes", requireUser, requireSupervisorOrAdmin, async (req, res, next) => {
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const { marketplaceId } = await saveMistakeReview(getPool(), actorOf(req), scopeOf(req), {
+        claimId: positiveId(body.claimId),
+        scanId: positiveId(body.scanId),
+        department: text(body.department),
+        resolved: body.resolved === true,
+        note: text(body.note),
+      })
+      publishChange({ kind: "claim.updated", marketplaceId, actorId: actorOf(req).id })
+      res.json({ ok: true })
     } catch (error) {
       sendError(res, error, next)
     }

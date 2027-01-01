@@ -196,6 +196,14 @@ function analytics(params: URLSearchParams) {
       { reason: "SYN reason four", count: 1, value: 100, named: true, example: "" },
       { reason: "SYN no reason", count: 5, value: 500, named: false, example: "" },
     ],
+    rejectedClaims: [
+      { day: "2026-12-04", marketplace: "Amazon", claimId: 71, scanId: 701, orderId: "SYN-REJ-1", awb: "SYN-R1-AWB", ticket: "SYN-T1", value: 300, text: "SYN video unclear", reason: "VMS / packing video missing or unclear", department: "Forward Team", resolved: false, note: "" },
+      { day: "2026-12-03", marketplace: "Flipkart", claimId: 72, scanId: 702, orderId: "SYN-REJ-2", awb: "SYN-R2-AWB", ticket: "SYN-T2", value: 200, text: "SYN wrong issue", reason: "Wrong claim type or sub issue selected", department: "Return Team", resolved: true, note: "SYN retrained" },
+    ],
+    departments: [
+      { department: "Forward Team", count: 1, value: 300, open: 1, resolved: 0, reasons: [{ reason: "VMS / packing video missing or unclear", count: 1 }] },
+      { department: "Return Team", count: 1, value: 200, open: 0, resolved: 1, reasons: [{ reason: "Wrong claim type or sub issue selected", count: 1 }] },
+    ],
   }
 }
 
@@ -225,6 +233,7 @@ before(() => {
     calls.push({ method, path: url.pathname, search: url.search, body })
     if (url.pathname === "/api/claims") return json(200, { stats: [], total: "0", slices: [], rows: [] })
     if (url.pathname === "/api/claims/analytics") return json(200, analytics(url.searchParams))
+    if (url.pathname === "/api/claims/mistakes") return json(200, { ok: true })
     if (url.pathname === "/api/claims/queue") {
       const rows = Object.values(CLAIMS)
       return json(200, { rows, total: rows.length, page: 1, pageSize: 25, tabCounts: { all: 2, open: 1, submitted: 1, approved: 0, rejected: 0 } })
@@ -406,6 +415,26 @@ describe("claims overview", () => {
     assert.equal(screen.queryByText("SYN reason four"), null)
     assert.ok(screen.getByText(/SYN no reason: 5 claims \(₹500\)\. 1 more reason\./))
     assert.ok(screen.getByText("SYN wording one"))
+  })
+
+  it("shows each rejection under its department and saves a resolved mark with its note", async () => {
+    await mountQueue()
+    const saves = () => calls.filter((c) => c.path === "/api/claims/mistakes")
+    fireEvent.click(screen.getByRole("button", { name: /Overview & Analytics/ }))
+    await waitFor(() => assert.ok(screen.getByText("Mistakes by department")))
+    assert.ok(screen.getByText("SYN-REJ-1"))
+    assert.equal(screen.queryByText("SYN-REJ-2"), null, "a resolved one is not in the list to check")
+    fireEvent.change(screen.getByLabelText("Note for SYN-REJ-1"), { target: { value: "SYN video added" } })
+    fireEvent.click(screen.getByRole("button", { name: "Mark resolved" }))
+    await waitFor(() => assert.equal(saves().length, 1))
+    assert.equal(saves()[0].method, "PATCH")
+    assert.deepEqual(saves()[0].body, { claimId: 71, scanId: 701, department: "Forward Team", resolved: true, note: "SYN video added" })
+    await waitFor(() => assert.equal((screen.getByRole("button", { name: "Mark resolved" }) as HTMLButtonElement).disabled, false))
+    assert.equal((screen.getByLabelText("Note for SYN-REJ-1") as HTMLInputElement).value, "", "after a save the box shows the server's note, not the old draft")
+    fireEvent.click(screen.getByRole("button", { name: "Return Team" }))
+    assert.equal(screen.queryByText("SYN-REJ-1"), null, "the department filter applies to the list")
+    fireEvent.click(screen.getByRole("button", { name: "All" }))
+    assert.ok(screen.getByText("SYN-REJ-2"))
   })
 
   it("asks for both custom dates before it loads anything", async () => {

@@ -109,3 +109,6 @@ export function statementTable(rows: ClaimStatementRow[]): ClaimStatementRow[] {
   })
   return months.length > 1 ? [...table, addRows("", "All months", rows)] : table
 }
+
+// The same list as server/claim-rejections.ts (the server refuses anything else; a test keeps the two alike).
+export const DEPARTMENTS = ["Forward Team", "Return Team", "Courier", "Marketplace", "Not decided"]

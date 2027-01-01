@@ -1,7 +1,8 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
 import { analyticsRange } from "../../../server/claim-analytics.js"
-import { chartScale, formatInr, formatRange, metricChange, monthLabel, presetRange, statementTable, todayIst } from "./overview-logic.js"
+import { DEPARTMENTS as SERVER_DEPARTMENTS } from "../../../server/claim-rejections.js"
+import { DEPARTMENTS, chartScale, formatInr, formatRange, metricChange, monthLabel, presetRange, statementTable, todayIst } from "./overview-logic.js"
 
 test("the presets give this month to date and whole months before it", () => {
   assert.deepEqual(presetRange("this_month", "2026-12-05"), { from: "2026-12-01", to: "2026-12-05" })
@@ -58,4 +59,8 @@ test("the statement table subtotals a month with several marketplaces and totals
     ["2026-11", "SYN-1", 4, 400],
     ["", "All months", 9, 900],
   ])
+})
+
+test("the department list is the server's", () => {
+  assert.deepEqual(DEPARTMENTS, [...SERVER_DEPARTMENTS])
 })
