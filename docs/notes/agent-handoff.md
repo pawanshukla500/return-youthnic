@@ -5043,3 +5043,10 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Then (owner: do the two follow-ups here):** Meesho's unpacking-video limit was 25 MB against Meesho's 23 MB, so phones saved 23.8 MB videos (claim 1302). `server/schema-meesho-claims.sql` now says 23 (PR #238; phones read it from the server), and the Android fallback too (PR #239, `mobile-app`; `testDebugUnitTest` 208 of 208). Myntra's `submit_disabled` stop now names the empty or rejected fields and Myntra's own message (PR #240, `desktop-app`, 1.3.106; `npm test` 2016 of 2016). It explains the stop and does not fix it; merge #238 before #240.
 - **Left:** claim 1302's stored video is still too large (record it again); the release manifest must follow the APK that #239 publishes (rule 12); the next stop on claim 1261 or 1276 names the cause; Amazon 1177, 1209, 1292 need a person; agent hand-off tasks on rejected claims are not auto-closed; Flipkart report file not received.
 - **Next agent must not:** record a looked-up Flipkart ticket from anything but an Incident ID, or make a lookup file a claim.
+
+### 2027-01-01, Claude, Taskflow setup and local branch cleanup
+- **Asked (owner):** map all agent work to a Taskflow project, and remove redundant branches.
+- **Changed:** `AGENTS.md` (new "Before any work: Taskflow" section) and this entry. Outside the repo: Taskflow project description and tasks; 89 old local branches deleted on the Linux dev machine (GitHub already had only the four). Their names and a bundle are in that checkout's `.git/branch-cleanup-2027-01-01/`.
+- **Ran:** `git bundle verify` exit 0; branch protection and rulesets read with `gh api`.
+- **Not run:** typecheck, build or tests (documentation only; CI runs them on the pull request). `main` still requires 0 approvals: the repository has one GitHub account, which cannot approve its own pull request.
+- **Next agent must not:** create `feat/` or `fix/` branches for Taskflow tasks (rule 22).
