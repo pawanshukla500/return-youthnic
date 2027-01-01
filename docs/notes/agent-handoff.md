@@ -5055,3 +5055,11 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Changed:** `data/return-scan-release.json`, `server/mobile-release.ts` and `server/tests/mobile-app.test.ts` name APK v1.0.184 (published from `190128a` after PR #239). Checksum and size match the APK build log and `GET /api/app/latest`.
 - **Ran:** `server/tests/mobile-app.test.ts` 15 of 15; `npm run typecheck` exit 0.
 - **Not run:** the full test suite (CI runs it); no install on a real phone.
+
+### 2027-01-01, Claude, critical and high dependency alerts (web-app, 1.3.107)
+- **Asked (owner):** fix the critical and high Dependabot alerts (93 open alerts, all in `package-lock.json`).
+- **Changed:** `package.json` and `package-lock.json` only: multer 2.5.0 (from 1.4.5), ws 8.23.4, vite 6.4.6, electron 44.13.4, concurrently 9.2.5, the AI SDK 2.x patch releases (undici 6.29.2), body-parser, cross-spawn, js-yaml, and `overrides.tar` `^8.2.1` because electron-builder and node-gyp still ask for tar 7, which has no complete fix.
+- **Ran:** `npm run typecheck` and `npm run build` exit 0; `npm test` with PostgreSQL 16: 2023 of 2023, 0 skipped (before merging PR #242, then typecheck and `mobile-app.test.ts` again); `npm run desktop:pack` exit 0 on Linux; a production-only install loads the server libraries.
+- **Not run:** the Windows installer locally (CI builds it on the pull request); the packaged app was not started.
+- **Left:** `xlsx` 0.18.5 has 2 high alerts and no fixed release on npm; SheetJS ships fixes only from its own site, which waits for the owner. 12 medium and 6 low alerts were out of scope.
+- **Next agent must not:** remove the `tar` override until electron-builder itself asks for tar 8.
