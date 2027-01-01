@@ -338,6 +338,44 @@ export function myntraConfirmSubmitScript(press: boolean): string {
   })()`
 }
 
+/** What the form says while Submit is off. */
+export type MyntraSubmitBlockers = { button: "missing" | "disabled" | "enabled"; empty: string[]; rejected: string[]; messages: string[] }
+
+/** Reads why Submit is off: the button, the visible fields left empty or rejected, and error or warning text. Presses nothing. */
+export function myntraSubmitBlockersScript(): string {
+  return `/*my:submit-blockers*/(() => {
+    const clean = (s) => (s || '').replace(/\\s+/g, ' ').trim();
+    const shown = (e) => typeof e.checkVisibility !== 'function' || e.checkVisibility();
+    const name = (e) => clean(e.getAttribute('placeholder') || e.getAttribute('aria-label') || (e.closest('label') || {}).textContent || e.getAttribute('name') || e.type).slice(0, 60);
+    const fields = Array.from(document.querySelectorAll('input, textarea, select'))
+      .filter((e) => !['file', 'hidden', 'radio'].includes(e.type) && e.getAttribute('role') !== 'combobox' && shown(e));
+    const messages = Array.from(document.querySelectorAll('[role="alert"], [class*="rror"], [class*="nvalid"], [class*="arning"]'))
+      .filter(shown).map((e) => clean(e.textContent).slice(0, 120)).filter(Boolean);
+    const button = document.getElementById('btn');
+    return {
+      button: !button ? 'missing' : button.disabled || button.getAttribute('aria-disabled') === 'true' ? 'disabled' : 'enabled',
+      empty: fields.filter((e) => (e.type === 'checkbox' ? !e.checked : !e.value)).map(name).slice(0, 6),
+      rejected: fields.filter((e) => e.getAttribute('aria-invalid') === 'true').map(name).slice(0, 6),
+      messages: Array.from(new Set(messages)).slice(0, 4),
+    };
+  })()`
+}
+
+/** Lines that read like a complaint, for a message the form shows outside an error box. */
+const MYNTRA_COMPLAINT = /requir|please|invalid|mandatory|must|should|cannot|can't|not allowed|at least|exceed|fail|error|already|unable|not eligible|expired|closed/i
+
+/** The detail of a `submit_disabled` stop: what is empty, rejected or said, with emails and long numbers masked. */
+export function describeMyntraBlockers(read: MyntraSubmitBlockers | null, newLines: string[]): string {
+  const said = [...new Set([...(read?.messages || []), ...newLines.filter((line) => MYNTRA_COMPLAINT.test(line))])].slice(0, 4)
+  const detail = [
+    read?.button === "enabled" ? "the button is enabled now, so it was only slow" : read?.button === "missing" ? "the button is gone" : "",
+    read?.empty.length ? `empty: ${read.empty.join(", ")}` : "",
+    read?.rejected.length ? `rejected: ${read.rejected.join(", ")}` : "",
+    said.length ? `Myntra shows "${said.join(" | ")}"` : "",
+  ].filter(Boolean).join("; ") || (read ? "it names no empty field and shows no error" : "the form could not be read")
+  return detail.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, "<email>").replace(/\d{7,}/g, "<number>").slice(0, 350)
+}
+
 /**
  * The login the Partner Portal shows in its left menu (live 2026-12-09 on the SPF list and the dashboard, once the
  * Relationship Type is chosen); "" when the menu is not there. Myntra VB and EJ share the portal and differ only here.
@@ -542,7 +580,7 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
       return this.stop("form_changed", "Myntra's form no longer shows the category, amount or text this claim filled in. Nothing was submitted; retry this claim.")
     }
     if (!(await this.browser.evaluate<boolean>(myntraSubmitScript(false)).catch(() => false))) {
-      return this.stop("submit_disabled", "Myntra's Submit button stayed disabled after the form was filled. Check the form in the open browser.")
+      return this.stop("submit_disabled", `Myntra's Submit button stayed disabled after the form was filled: ${await this.submitBlockers(formText)}. Check the form in the open browser.`)
     }
     await this.reportCheckpoint("details_filled", `Filled the ${this.marketplaceName} SPF claim: ${issueLabel}${amount ? ` (Disputed Amount ${amount})` : ""}, 1 label, ${evidence.photos.length} photos${evidence.video ? " and the video" : ""}.`)
 
@@ -625,6 +663,17 @@ export class MyntraAutomation extends BaseMarketplaceAutomation {
         : manual("ticket_id_missing", `Submit was confirmed for ${item}, but its Ticket Number was not found on the SPF list${showed}. Search the order on the SPF page and record the ticket before filing it again; a retry looks there first.`)),
       screenshotPath: confScreenshot,
     }
+  }
+
+  /** Read-only: why Submit is off, and how many uploads each box shows. `opened` is the page text before the form was filled. */
+  private async submitBlockers(opened: string): Promise<string> {
+    const read = await this.browser.evaluate<MyntraSubmitBlockers>(myntraSubmitBlockersScript()).catch(() => null)
+    const detail = describeMyntraBlockers(read && typeof read === "object" ? read : null, newPageLines(opened, await this.pageText()))
+    const uploads: string[] = []
+    for (const [key, { title }] of Object.entries(MYNTRA_UPLOADS)) {
+      uploads.push(`${key} ${await this.browser.evaluate<number>(myntraUploadSectionScript(title, key)).catch(() => -1)}`)
+    }
+    return `${detail} (uploads showing: ${uploads.join(", ")})`
   }
 
   private async pageText(): Promise<string> {

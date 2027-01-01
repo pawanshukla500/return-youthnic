@@ -121,6 +121,8 @@ type PortalOptions = {
   spfListDown?: boolean
   /** Create New Claim opens no box. */
   createClaimMissing?: boolean
+  /** Submit stays off; the form's own answer to why. */
+  submitOff?: { button: "disabled"; empty: string[]; rejected: string[]; messages: string[] }
   /** The ticket page never shows the ticket: still loading inside the portal, the signed-out landing page, or a login form. */
   ticketPage?: "loading" | "landing" | "password"
 }
@@ -299,7 +301,8 @@ function fakePartnerPortal(tmpDir: string, opts: PortalOptions = {}) {
         return page.form.declaration
       }
       if (script.includes("my:field-value")) return script.includes("Disputed Amount") ? page.form?.amount || "" : page.form?.description || ""
-      if (script.includes("my:submit-ready")) return ready()
+      if (script.includes("my:submit-ready")) return !opts.submitOff && ready()
+      if (script.includes("my:submit-blockers")) return opts.submitOff
       if (script.includes("my:submit-press")) {
         if (!ready()) return false
         page.confirmOpen = !opts.confirmMissing
@@ -523,6 +526,17 @@ describe("MyntraAutomation on the live SPF claim flow", () => {
   it("does not submit when the declaration cannot be ticked", async () => {
     const { result, page } = await run({ declarationStuck: true }, makeJob("Myntra EJ", false), "submit")
     assert.equal(result.checkpoint, "declaration_not_ticked")
+    assert.equal(page.submitted, false)
+  })
+
+  it("says what keeps Submit off, without pressing anything or quoting an email or long number", async () => {
+    const submitOff = { button: "disabled" as const, empty: ["Disputed Amount"], rejected: [], messages: ["SYN video could not be verified for syn@example.test 11000000456"] }
+    const { result, page } = await run({ submitOff }, makeJob("Myntra EJ", false), "submit")
+    assert.equal(result.checkpoint, "submit_disabled")
+    assert.equal(result.stage, "manual_intervention_required")
+    assert.ok(result.screenshotPath?.includes("submit_disabled-myntra-701.png"))
+    assert.match(result.manualActionReason || "", /: empty: Disputed Amount; Myntra shows "SYN video could not be verified for <email> <number>" \(uploads showing: label 1, photos 6, video 1\)/)
+    assert.equal(page.confirmOpen, false)
     assert.equal(page.submitted, false)
   })
 

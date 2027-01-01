@@ -8,6 +8,8 @@ import {
   applyClaimHrefScript,
   buildMyntraDescription,
   declarationScript,
+  describeMyntraBlockers,
+  myntraSubmitBlockersScript,
   detectMyntraEarlyBlocker,
   extractMyntraTicketId,
   myntraAccountMismatch,
@@ -186,6 +188,23 @@ function page(html: string) {
 }
 
 describe("Myntra form scripts on the live markup", () => {
+  it("reads why Submit is off from the form's fields and error text, and names nothing filled or hidden from use", () => {
+    const p = page(`<input type="file"><input type="hidden" value=""><input role="combobox" value="">
+      <input placeholder="Disputed Amount" value=""><input placeholder="Issue Category" value="SYN issue">
+      <input placeholder="SYN Return ID" aria-invalid="true" value="x">
+      <label><input type="checkbox">SYN I accept</label><textarea placeholder="type here">SYN text</textarea>
+      <div class="p-form-errorText">SYN  Video is\n required</div><button id="btn" disabled>Submit</button>`)
+    // A copy: the object comes from the test page's own realm.
+    assert.deepEqual(JSON.parse(JSON.stringify(p.run(myntraSubmitBlockersScript()))), {
+      button: "disabled",
+      empty: ["Disputed Amount", "SYN I accept"],
+      rejected: ["SYN Return ID"],
+      messages: ["SYN Video is required"],
+    })
+    assert.equal(describeMyntraBlockers(null, ["SYN-photo.jpg", "Please add the SYN video"]), 'Myntra shows "Please add the SYN video"')
+    assert.equal(describeMyntraBlockers({ button: "enabled", empty: [], rejected: [], messages: [] }, []), "the button is enabled now, so it was only slow")
+  })
+
   // Myntra's own select (aui-input-select): the list opens on a mousedown, or (without page focus) on the combobox's focus event.
   function issueCategory(opensOn: "mousedown" | "focus") {
     const p = page(`<div class="aui-field-container"><label class="aui-field-title"><span>Issue Category *</span></label><div class="aui-input-select-trigger"><div class="aui-input-select-control"><div class="aui-input-select-input-container"><div class="aui-input-select-value" title=""><input class="aui-input-select-input" placeholder="Issue Category" readonly value=""></div><input class="aui-input-select-input" role="combobox" aria-controls="uikit-select-3-options" placeholder=" " value=""></div></div></div></div>`)
