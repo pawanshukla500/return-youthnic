@@ -55,6 +55,14 @@ reported at once and never filed again; a recorded ID that Amazon does not list
 for the order, or lists as Denied, stops for a person. The claim's ticket is
 every ID ("ID1, ID2"): the ticket check stays open while any is open, and one
 granted beside one denied stays open as an unclear reading.
+With approval on, each item takes its own approval: after one is filed the next
+item's form stops at "prepared".
+The filer waits for the item rows and the declaration box to load. When the
+tracking ID opens a different order (two orders returned in one parcel), it
+looks the claim's order up by Order ID. An empty box, a fake item and a missing
+quantity file as `NOCOT-b`, `NOCOT-c` and `MSNG-c`, and SAFE-T Claim IDs other
+claims hold for the order's other items (`claim.otherItemClaimIds`) do not stop
+the claim.
 Amazon's SAFE-T takes no claim until Amazon has charged the buyer's
 refund to the seller ("Seller needs to be debited…"): an Amazon job that
 reports this (`not_eligible`, checkpoint `awaiting_refund_debit`) goes back in
