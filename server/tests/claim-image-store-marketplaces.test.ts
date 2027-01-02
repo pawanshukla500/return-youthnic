@@ -60,7 +60,7 @@ test("[synthetic] buildMarketplaceStandardReasons builds tailored reasons and pr
     ["Myntra VB", "Damaged Returns", 10],
     ["Myntra EJ", "Damaged Returns", 10],
     ["Flipkart", "Flipkart SPF", 5],
-    ["Amazon", "Amazon SAFE-T", 5],
+    ["Amazon", "Amazon SAFE-T", 4], // no wrong-barcode reason: Amazon has none
     ["Ajio", "Ajio:", 5],
   ] as const) {
     const reasons = buildMarketplaceStandardReasons(mkt, base)
@@ -334,7 +334,8 @@ test("[synthetic] createClaim stores issue code, AWB, packet state, and TAT date
           }],
         }
       }
-      if (sql.includes("FROM claim_media cm") || sql.includes("FROM claim_status_history h")) return { rows: [] }
+      // An Amazon claim also asks for the items of the return (one item here, so nothing to choose).
+      if (sql.includes("FROM claim_media cm") || sql.includes("FROM claim_status_history h") || sql.includes("FROM receipt_scan_items")) return { rows: [] }
       if (sql.includes("FROM claim_template_fields")) {
         return { rows: [{ field_key: "product_images", field_label: "Image of product received", min_count: 1 }] }
       }

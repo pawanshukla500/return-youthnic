@@ -459,3 +459,6 @@ ALTER TABLE claims ADD COLUMN IF NOT EXISTS safet_sub_reason text NOT NULL DEFAU
 ALTER TABLE claims ADD COLUMN IF NOT EXISTS observed_condition text NOT NULL DEFAULT '';
 ALTER TABLE claims ADD COLUMN IF NOT EXISTS missing_parts jsonb NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE claims ADD COLUMN IF NOT EXISTS amount_basis text NOT NULL DEFAULT '';
+-- A return of two or more items: what is claimed for each (asin, issueCode, quantity, claimId), chosen in Claims → View
+-- details. The desktop files one SAFE-T claim per item (amazon-safet.ts).
+ALTER TABLE claims ADD COLUMN IF NOT EXISTS safet_items jsonb NOT NULL DEFAULT '[]'::jsonb;
