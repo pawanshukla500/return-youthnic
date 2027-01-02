@@ -13,7 +13,7 @@ import { logger } from "./logger.js"
 import { AgentBackendClient, noteAgentError, setHeartbeatJob } from "./agent-client.js"
 import { BrowserRunner, findSystemBrowser } from "./browser-runner.js"
 import { getAutomationEngine, isMarketplaceSupported } from "./marketplaces/registry.js"
-import type { MarketplaceAutomationResult } from "./marketplaces/base-automation.js"
+import type { MarketplaceAutomationResult, ProgressReporter } from "./marketplaces/base-automation.js"
 import { currentOperator, loginOperator, logoutOperator } from "./operator-session.js"
 import { clearPortalLoginHold, closePortalLoginBrowser, completePortalLogin, ensureMeeshoAutoSubmit, holdPortalBrowser, isPortalLoggedIn, listPortalLogins, PORTAL_CHANNELS, queueOneClaim, READ_PORTAL_PAGE_SCRIPT, requeueMarketplaceJobs, SIGN_IN_IN_PROGRESS_SCRIPT, resolvePortalLoginUrl, savedPortalLoginForOperator, savePortalLogin, secretFromAdminApi, testPortalLogin } from "./portal-login.js"
 import {
@@ -582,13 +582,14 @@ async function pollAndProcessJob(manual = false): Promise<boolean> {
       // backend-issued `submitting` lease (granted when an approved job is
       // leased) selects the submit path; cookie state is not consulted.
       const action = jobHeader.stage === "submitting" ? "submit" : "prepare"
-      if (typeof (engine as { setProgressReporter?: (cb: (checkpoint: string, message?: string) => Promise<void>) => void }).setProgressReporter === "function") {
-        ;(engine as { setProgressReporter: (cb: (checkpoint: string, message?: string) => Promise<void>) => void }).setProgressReporter(
-          async (checkpoint, message) => {
+      if (typeof (engine as { setProgressReporter?: (cb: ProgressReporter) => void }).setProgressReporter === "function") {
+        ;(engine as { setProgressReporter: (cb: ProgressReporter) => void }).setProgressReporter(
+          async (checkpoint, message, extra) => {
             await client.updateProgress(jobHeader.jobId, {
               stage: jobHeader.stage === "submitting" ? "submitting" : "filling_form",
               checkpoint,
               logMessage: message || `Checkpoint: ${checkpoint}`,
+              ...extra,
             })
           },
         )

@@ -25,7 +25,7 @@ pages read on 2026-12-12: it first searches Manage SAFE-T Claims for the order
 (any claim already listed stops for a person: the list shows no AWB, so it
 cannot be tied to this return), looks the return up by Tracking ID (the Order
 ID once if Amazon finds nothing), refuses an order other than the claim's,
-ticks the only item (an order with two items goes to a person), chooses the
+ticks the item (a return of two or more items is described below), chooses the
 claim reason by the claim's issue, uploads every photo one at a time, writes
 the text signed "Return Team VB EXPORT", stops before Submit on an account that
 needs approval, and reads the new SAFE-T Claim ID back from the list. A wrong
@@ -42,6 +42,27 @@ person). The details come in the job bundle's `claim.safeT`; the server never
 makes such a claim `ready_for_claim` without them (a part with no Admin price
 holds it), and the desktop stops with `safet_details_missing` if one reaches
 it. A claim text over 1,000 characters is never cut: it goes to a person.
+**A return of two or more items (desktop 1.3.109, server 1.3.108).** SAFE-T
+takes one claim per ASIN, so a person chooses what happened to each item in
+Claims → View details → "Items on this return" (the job bundle's
+`claim.safeTItems`). Until then the desktop stops with `safet_items_unchosen`
+without opening Amazon. It then files one claim per chosen item: "Wrong item
+received" as `NOCOT-a`, "Not received (not in the parcel)" as "Main product
+missing" (`MSNG-b`), or the claim's own damaged, used or missing-part reason.
+SAFE-T's item rows show no ASIN, so it ticks a row, reads the ASIN on the
+reason step and tries the next row if it differs. Each new SAFE-T Claim ID is
+reported at once and never filed again; a recorded ID that Amazon does not list
+for the order, or lists as Denied, stops for a person. The claim's ticket is
+every ID ("ID1, ID2"): the ticket check stays open while any is open, and one
+granted beside one denied stays open as an unclear reading.
+With approval on, each item takes its own approval: after one is filed the next
+item's form stops at "prepared".
+The filer waits for the item rows and the declaration box to load. When the
+tracking ID opens a different order (two orders returned in one parcel), it
+looks the claim's order up by Order ID. An empty box, a fake item and a missing
+quantity file as `NOCOT-b`, `NOCOT-c` and `MSNG-c`, and SAFE-T Claim IDs other
+claims hold for the order's other items (`claim.otherItemClaimIds`) do not stop
+the claim.
 Amazon's SAFE-T takes no claim until Amazon has charged the buyer's
 refund to the seller ("Seller needs to be debited…"): an Amazon job that
 reports this (`not_eligible`, checkpoint `awaiting_refund_debit`) goes back in
@@ -799,6 +820,8 @@ Full server setup, health checks, systemd and Docker are in
   Submit are retried by the server; Amazon decides a sign-in by the page (`/ap/`,
   a password box, a redirect off Seller Central), never by a slow page, and files
   `wrong_barcode_rto` as Different item received.
+- **1.3.109** — an Amazon return of two or more items files one SAFE-T claim per
+  item chosen in the web app (see Amazon at the top of this guide).
 
 ## 11. Honestly not yet done
 

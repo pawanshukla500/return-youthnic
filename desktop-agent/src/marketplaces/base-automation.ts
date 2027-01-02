@@ -57,9 +57,13 @@ export function newPageLines(before: string, after: string): string[] {
   return String(after || "").split("\n").map(clean).filter((line) => line && !seen.has(line)).map((line) => line.slice(0, 200))
 }
 
+/** What a checkpoint can carry besides its message: Amazon's SAFE-T claim just filed for one item of a return. */
+export type ProgressExtra = { safetItem?: { asin: string; claimId: string } }
+export type ProgressReporter = (checkpoint: string, message?: string, extra?: ProgressExtra) => Promise<void>
+
 export abstract class BaseMarketplaceAutomation {
   abstract readonly marketplaceName: string
-  private progressReporter?: (checkpoint: string, message?: string) => Promise<void>
+  private progressReporter?: ProgressReporter
 
   constructor(
     protected browser: SupplierBrowserApi,
@@ -71,14 +75,14 @@ export abstract class BaseMarketplaceAutomation {
     if (!this.evidenceFilesMap) this.evidenceFilesMap = new Map()
   }
 
-  public setProgressReporter(reporter: (checkpoint: string, message?: string) => Promise<void>): void {
+  public setProgressReporter(reporter: ProgressReporter): void {
     this.progressReporter = reporter
   }
 
   /** Reports a checkpoint to the server. Returns false when the server did not record it. */
-  protected async reportCheckpoint(checkpoint: string, message?: string): Promise<boolean> {
+  protected async reportCheckpoint(checkpoint: string, message?: string, extra?: ProgressExtra): Promise<boolean> {
     if (!this.progressReporter) return true
-    return this.progressReporter(checkpoint, message).then(
+    return this.progressReporter(checkpoint, message, extra).then(
       () => true,
       () => false,
     )
