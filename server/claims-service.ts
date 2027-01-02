@@ -11,7 +11,7 @@
 import type pg from "pg"
 import { accountCondition, allowsAccount, type AccountScope } from "./access.js"
 import { ServiceError, type Actor } from "./register-service.js"
-import { amazonSafeTFromRow, amazonSafeTMissing, isAmazonMarketplace, AMAZON_MISSING_SUB_REASON, amazonSafeTFor, saveAmazonSafeT, SAFET_COLUMNS } from "./amazon-safet.js"
+import { amazonSafeTFromRow, amazonSafeTMissing, isAmazonMarketplace, AMAZON_MISSING_SUB_REASON, amazonSafeTFor, saveAmazonSafeT, SAFET_COLUMNS, loadSafeTLines, safeTItemsFor, readSafeTItems, type SafeTItem } from "./amazon-safet.js"
 import { deleteFromFirebaseStorage, isFirebaseConfigured } from "./firebase-storage.js"
 import { shownTicketSql } from "./format.js"
 import { addDays, istDate, normalizeMeeshoPacketState, prepareMeeshoClaim } from "./meesho-claims.js"
@@ -157,6 +157,8 @@ export type ClaimDetail = ClaimRow & {
   missingEvidence: string[]
   /** The Return Register ticket of the claim's scan (claim_tickets.ticket_code), "" when none. */
   registerTicketCode?: string
+  /** An Amazon return of two or more items: what is claimed for each (amazon-safet.ts). */
+  safetItems?: SafeTItem[]
 }
 
 // The claim queue's four tabs. "open" is not filed yet (with the bot, or a person must file it); "submitted" is
@@ -333,6 +335,60 @@ export function evidenceContentError(fieldType: string, content: Uint8Array): st
     return "The uploaded file content is not a supported PDF or image document."
   }
   return null
+}
+
+/**
+ * Stores what is claimed for each item of a multi-item Amazon return. Refused while the desktop is filing it or once it
+ * is filed. `retryJobId` is the held job the choice releases: one that never pressed Submit and has its evidence.
+ */
+export async function saveSafeTItems(
+  db: pg.Pool,
+  actor: Actor,
+  scope: AccountScope,
+  claimId: number,
+  body: unknown,
+): Promise<{ marketplaceId: number; retryJobId: number | null }> {
+  const client = await db.connect()
+  try {
+    await client.query("BEGIN")
+    const params: unknown[] = [claimId]
+    const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
+    const claim = (await client.query(
+      `SELECT c.marketplace_id, c.receipt_scan_id, c.status, c.marketplace_issue_code, c.safet_items, m.name AS marketplace
+       FROM claims c JOIN marketplaces m ON m.id = c.marketplace_id
+       WHERE c.id = $1 AND ${scopeCondition}
+       FOR UPDATE OF c`,
+      params,
+    )).rows[0]
+    if (!claim) throw new ServiceError(404, "Claim not found.")
+    const lines = claim.receipt_scan_id && isAmazonMarketplace(String(claim.marketplace))
+      ? await loadSafeTLines(client, Number(claim.receipt_scan_id))
+      : []
+    if (!lines.length) throw new ServiceError(409, "This claim is not an Amazon return of two or more items.")
+    if (FILED_CLAIM_STATUSES.includes(String(claim.status))) {
+      throw new ServiceError(409, `This claim is already filed (${String(claim.status).replace(/_/g, " ")}), so its items cannot change.`)
+    }
+    const job = (await client.query(
+      `SELECT id, stage, checkpoint, lease_expires_at > now() AS leased
+       FROM claim_automation_jobs WHERE claim_id = $1 ORDER BY id DESC LIMIT 1`,
+      [claimId],
+    )).rows[0]
+    if (job?.leased) throw new ServiceError(409, "The desktop is filing this claim now. Try again when it stops.")
+    const items = readSafeTItems(safeTItemsFor(lines, claim.safet_items), String(claim.marketplace_issue_code || ""), body)
+    await client.query("UPDATE claims SET safet_items = $2::jsonb, updated_at = now() WHERE id = $1", [claimId, JSON.stringify(items)])
+    await auditClaimChange(client, actor.id, "claim.safet_items_set", String(claimId), { from: claim.safet_items, to: items })
+    // "submitting_clicked" (claim-automation-service.ts): Submit may have reached Amazon, so only a person's Retry re-arms it.
+    const releasable =
+      job && ["failed", "manual_intervention_required", "prepared"].includes(String(job.stage)) && job.checkpoint !== "submitting_clicked"
+    const retryJobId = releasable && (await evidenceReadiness(client, claimId)).complete ? Number(job.id) : null
+    await client.query("COMMIT")
+    return { marketplaceId: Number(claim.marketplace_id), retryJobId }
+  } catch (error) {
+    await client.query("ROLLBACK")
+    throw error
+  } finally {
+    client.release()
+  }
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -945,6 +1001,7 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
     .filter((field: Record<string, unknown>) => (activeCounts.get(String(field.field_key)) || 0) < Number(field.min_count))
     .map((field: Record<string, unknown>) => String(field.field_label))
   missingEvidence.push(...amazonSafeTMissing(String(row.marketplace || ""), String(row.marketplace_issue_code || ""), amazonSafeTFromRow(row)))
+  const safeTLines = row.receipt_scan_id && isAmazonMarketplace(String(row.marketplace || "")) ? await loadSafeTLines(db, Number(row.receipt_scan_id)) : []
 
   return {
     id: Number(row.id),
@@ -977,6 +1034,7 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
     packetId: String(row.packet_id_snapshot || ""),
     returnType: String(row.return_type_snapshot || ""),
     registerTicketCode: String(row.register_ticket_code || ""),
+    ...(safeTLines.length ? { safetItems: safeTItemsFor(safeTLines, row.safet_items) } : {}),
     receivedDate: row.received_date ? String(row.received_date).slice(0, 10) : "",
     dueDate: row.claim_due_date ? String(row.claim_due_date).slice(0, 10) : "",
     daysRemaining: row.days_remaining === null || row.days_remaining === undefined ? null : Number(row.days_remaining),

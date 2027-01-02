@@ -1639,3 +1639,11 @@ test("the operator route's correction answers 409 with both ids on a mismatch an
   )
   assert.equal(matching(ok.queries, /^COMMIT$/).length, 1)
 })
+
+test("an Amazon return with one SAFE-T claim granted and one denied stays open as an unclear reading", () => {
+  // The desktop reports "approved" beside this text (desktop-agent/src/marketplaces/amazon.ts), so neither closes it.
+  const text = "SAFE-T 900-1: Granted; SAFE-T 900-2: Denied"
+  assert.equal(agreedFollowUpStatus(normalizeFollowUpStatus(text), "approved"), "unknown")
+  const open = "SAFE-T 900-1: Granted; SAFE-T 900-2: Under Investigation"
+  assert.equal(agreedFollowUpStatus(normalizeFollowUpStatus(open), "under_review"), "under_review")
+})

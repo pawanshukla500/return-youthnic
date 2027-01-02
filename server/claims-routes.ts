@@ -7,6 +7,7 @@
 //  GET    /api/claims/:id                one claim with media, status history and its ticket follow-up
 //  POST   /api/claims                    create a claim (duplicate prevention, immutable scan linkage)
 //  PATCH  /api/claims/:id/status         update claim status (audited)
+//  POST   /api/claims/:id/safet-items    what to claim for each item of a multi-item Amazon return (audited)
 //  POST   /api/claims/:id/track-ticket   start or restart ticket tracking with the marketplace ticket number (audited)
 //  POST   /api/claims/:id/teach-status   say what the last ticket text means; moves the claim and learns the phrase (audited)
 //  POST   /api/claims/:id/media/upload   validate and upload one evidence file to Firebase (streamed via a temp file)
@@ -50,13 +51,14 @@ import {
   listClaims,
   prepareClaimMediaUpload,
   purgeFiledClaimEvidence,
+  saveSafeTItems,
   searchClaimScans,
   updateClaimStatus,
   updateClaimTemplate,
 } from "./claims-service.js"
 import { ServiceError } from "./register-service.js"
 import { getMeeshoClaimDraft } from "./meesho-claims.js"
-import { createOrQueueAutomationJob, resolveManualClaim } from "./claim-automation-service.js"
+import { createOrQueueAutomationJob, resolveManualClaim, retryAutomationJob } from "./claim-automation-service.js"
 import { getClaimFollowUp, teachClaimStatus, trackClaimTicket } from "./claim-follow-up-service.js"
 import { analyticsSheets, loadClaimAnalytics } from "./claim-analytics.js"
 import { saveMistakeReview } from "./claim-mistakes.js"
@@ -325,6 +327,28 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
       await purgeFiledClaimEvidence(getPool(), result.id, actorOf(req).id)
       publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actorOf(req).id })
       res.json(result)
+    } catch (error) {
+      sendError(res, error, next)
+    }
+  })
+
+  app.post("/api/claims/:id(\\d+)/safet-items", requireUser, requireSupervisorOrAdmin, async (req, res, next) => {
+    try {
+      const id = positiveId(req.params.id)
+      if (!id) throw new ServiceError(404, "Claim not found.")
+      const items = (req.body as Record<string, unknown> | undefined)?.items
+      const result = await saveSafeTItems(getPool(), actorOf(req), scopeOf(req), id, items)
+      let queued = false
+      if (result.retryJobId) {
+        try {
+          await retryAutomationJob(getPool(), actorOf(req), scopeOf(req), result.retryJobId)
+          queued = true
+        } catch (err) {
+          console.warn("[claims-safet-items] the choice is saved; the job was not re-queued:", err)
+        }
+      }
+      publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actorOf(req).id })
+      res.json({ ok: true, queued })
     } catch (error) {
       sendError(res, error, next)
     }

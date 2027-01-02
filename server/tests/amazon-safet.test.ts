@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { AMAZON_DAMAGE_OPTIONS, amazonMissingParts, amazonSafeTFromRow, amazonSafeTMissing, readAmazonDamage } from "../amazon-safet.js"
+import { AMAZON_DAMAGE_OPTIONS, amazonMissingParts, amazonSafeTFromRow, amazonSafeTMissing, readAmazonDamage, readSafeTItems, safeTItemsFor } from "../amazon-safet.js"
 import type { MissingPartRow } from "../partial-return.js"
 import { ServiceError } from "../register-service.js"
 
@@ -57,4 +57,19 @@ test("SAFE-T details: what an Amazon claim still lacks; other marketplaces and a
   const priced = amazonSafeTFromRow({ missing_parts: [{ part: "SYN", quantity: 1, amount: "120.00" }], missing_item_amount: "120.00", amount_basis: "SYN" })
   assert.deepEqual(amazonSafeTMissing("Amazon", "missing_items", priced), [])
   assert.deepEqual(amazonSafeTMissing("Amazon", "missing_items", { ...priced, missingParts: [{ part: "SYN", quantity: 1, amount: "" }] }), ["Admin price per part"])
+})
+
+test("SAFE-T items: a filed item keeps its claim id, and only one item carries the claim's own damage details", () => {
+  const lines = [{ asin: "SYNA", sku: "SYN-1", name: "SYN one", maxQuantity: 2 }, { asin: "SYNB", sku: "SYN-2", name: "SYN two", maxQuantity: 1 }]
+  const filed = safeTItemsFor(lines, [{ asin: "SYNA", issueCode: "wrong_return", quantity: 1, claimId: "900-1" }, { asin: "SYNGONE", issueCode: "wrong_return" }])
+  assert.deepEqual(filed.map((item) => [item.asin, item.issueCode, item.quantity, item.claimId]), [["SYNA", "wrong_return", 1, "900-1"], ["SYNB", "", 1, ""]])
+  assert.deepEqual(readSafeTItems(filed, "damaged_return", [{ asin: "SYNA", issueCode: "wrong_return", quantity: 1 }, { asin: "SYNB", issueCode: "damaged_return", quantity: 1 }]), [
+    { asin: "SYNA", issueCode: "wrong_return", quantity: 1, claimId: "900-1" },
+    { asin: "SYNB", issueCode: "damaged_return", quantity: 1, claimId: "" },
+  ])
+  assert.equal(status(() => readSafeTItems(filed, "damaged_return", [{ asin: "SYNA", issueCode: "item_not_received" }])), 409, "the filed choice cannot change")
+  assert.equal(readSafeTItems(filed, "damaged_return", [{ asin: "SYNA", issueCode: "wrong_return", claimId: "" }])[0].claimId, "", "a blank ID clears a mistyped one")
+  const both = safeTItemsFor(lines, [])
+  assert.equal(status(() => readSafeTItems(both, "damaged_return", [{ asin: "SYNA", issueCode: "damaged_return", quantity: 1 }, { asin: "SYNB", issueCode: "damaged_return", quantity: 1 }])), 400)
+  assert.equal(status(() => readSafeTItems(both, "wrong_return", "SYN")), 400)
 })

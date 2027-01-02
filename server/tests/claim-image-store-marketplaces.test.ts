@@ -334,7 +334,8 @@ test("[synthetic] createClaim stores issue code, AWB, packet state, and TAT date
           }],
         }
       }
-      if (sql.includes("FROM claim_media cm") || sql.includes("FROM claim_status_history h")) return { rows: [] }
+      // An Amazon claim also asks for the items of the return (one item here, so nothing to choose).
+      if (sql.includes("FROM claim_media cm") || sql.includes("FROM claim_status_history h") || sql.includes("FROM receipt_scan_items")) return { rows: [] }
       if (sql.includes("FROM claim_template_fields")) {
         return { rows: [{ field_key: "product_images", field_label: "Image of product received", min_count: 1 }] }
       }

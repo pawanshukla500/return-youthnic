@@ -33,6 +33,7 @@ import {
   trackingStateLabel,
 } from "../claim-tracking"
 import { useWorkspace } from "../workspace"
+import { SafeTItems } from "./claims/SafeTItems"
 import { useLiveChanges } from "../live"
 import { ClaimsOverview } from "./claims/ClaimsOverview"
 import { DesktopAutomationTab } from "./claims/DesktopAutomation"
@@ -872,6 +873,8 @@ function ClaimDetailModal({
               </form>
             </div>
           )}
+
+          <SafeTItems key={claim.id} claim={claim} canSave={canApprove} onSaved={load} />
 
           {/* Filed by hand: the ticket ID moves the claim to Claim Submitted and starts tracking it */}
           {canEnterManualTicket(claim.status, Boolean(claim.spfState)) && (

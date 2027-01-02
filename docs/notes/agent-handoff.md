@@ -5063,3 +5063,12 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not run:** the Windows installer locally (CI builds it on the pull request); the packaged app was not started.
 - **Left:** `xlsx` 0.18.5 has 2 high alerts and no fixed release on npm; SheetJS ships fixes only from its own site, which waits for the owner. 12 medium and 6 low alerts were out of scope.
 - **Next agent must not:** remove the `tar` override until electron-builder itself asks for tar 8.
+
+### 2027-01-02, Claude, Amazon two-item return: wrong item plus item not received (web-app, 1.3.108)
+- **Asked (owner):** one claim is an RTO with two SKUs on one tracking; one came back wrong and the other did not come back. Work out how to claim both and build it.
+- **Found (read-only, nothing filed):** a claim records one issue and the register put it on the first line only, so the other line reads as received. SAFE-T lists both items for the tracking ID, takes the reason per ASIN and files one claim for one ASIN at a time. The desktop stopped because two rows matched one claim.
+- **Changed:** `claims.safet_items` (additive), `server/amazon-safet.ts` (items by ASIN, choices, checks), `GET /api/claims/:id` `safetItems`, `POST /api/claims/:id/safet-items`, job bundle `claim.safeTItems`, progress `safetItem`; Claims → View details "Items on this return" (`src/pages/claims/SafeTItems.tsx`). The desktop filer that files one claim per item is its own pull request from `desktop-app` (1.3.109).
+- **Ran:** `npm run typecheck`, `npm run build`, and `npm test` with a local PostgreSQL 16 test database: 2,027 tests, 2,027 pass, 0 skipped (desktop branch: 2,031 of 2,031). No filing was run against Amazon.
+- **Not done:** until desktop 1.3.109 is installed an Amazon two-item claim still stops for a person. The phone does not ask per item, and the bench has no "item not received" option, so the register still shows such an item as received.
+- **Do not change:** the web sends a SAFE-T Claim ID only when a person edited it, so an old screen never clears the one the desktop recorded; a job whose checkpoint is `submitting_clicked` is only re-armed by a person's Retry.
+

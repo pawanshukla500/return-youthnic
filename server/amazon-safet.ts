@@ -1,3 +1,4 @@
+import type pg from "pg"
 import { ServiceError } from "./register-service.js"
 import { loadMissingPartRows, type MissingPartRow } from "./partial-return.js"
 
@@ -130,5 +131,103 @@ export async function saveAmazonSafeT(db: Queryable, claimId: number, details: A
   )
 }
 
+/*
+ * A return of two or more different items in one parcel (one can come back wrong and another not come back at all).
+ * SAFE-T lists each item on its own row and files one claim per ASIN, so a person says what happened to each, and the
+ * desktop files one claim per chosen item.
+ */
+export const SAFET_ITEM_WRONG = "wrong_return"
+export const SAFET_ITEM_NOT_RECEIVED = "item_not_received"
+
+/** One item of a multi-item return as the bench scanned it. */
+export type SafeTLine = { asin: string; sku: string; name: string; maxQuantity: number }
+/** What is claimed for one item: issueCode "" claims nothing; claimId is Amazon's SAFE-T Claim ID once filed. */
+export type SafeTItem = SafeTLine & { issueCode: string; quantity: number; claimId: string }
+type StoredSafeTItem = { asin: string; issueCode: string; quantity: number; claimId: string }
+
+const CLAIM_ID = /^\d[\d-]*\d$/
+
+/**
+ * What an item can be claimed as: wrong, not received, or the claim's own damaged, used or missing-part issue (the claim
+ * records one damage option and one parts list, so only one item can carry that).
+ */
+export function safeTItemIssueCodes(claimIssueCode: string): string[] {
+  const own = DAMAGE_ISSUES.has(claimIssueCode) || claimIssueCode === MISSING_ISSUE ? [claimIssueCode] : []
+  return [SAFET_ITEM_WRONG, SAFET_ITEM_NOT_RECEIVED, ...own]
+}
+
+/** The scan's items by ASIN, or [] for a return of one item (nothing to choose). The caller has checked the claim's scope. */
+export async function loadSafeTLines(db: Pick<pg.Pool, "query">, scanId: number): Promise<SafeTLine[]> {
+  const result = await db.query(
+    `SELECT btrim(marketplace_sku_identifier) AS asin, MAX(btrim(product_sku)) AS sku, MAX(product_name) AS name,
+            SUM(expected_qty)::int AS max_quantity
+     FROM receipt_scan_items
+     WHERE receipt_scan_id = $1 AND btrim(marketplace_sku_identifier) <> ''
+     GROUP BY 1
+     ORDER BY MIN(line_no)`,
+    [scanId],
+  )
+  if (result.rows.length < 2) return []
+  return result.rows.map((row) => ({ asin: String(row.asin), sku: String(row.sku || ""), name: String(row.name || ""), maxQuantity: Number(row.max_quantity) }))
+}
+
+const storedSafeTItems = (value: unknown): StoredSafeTItem[] =>
+  (Array.isArray(value) ? (value as Array<Record<string, unknown>>) : []).map((item) => ({
+    asin: String(item.asin || ""),
+    issueCode: String(item.issueCode || ""),
+    quantity: Number(item.quantity) || 0,
+    claimId: String(item.claimId || ""),
+  }))
+
+/** Every item of the return with what is stored for it (claims.safet_items). */
+export function safeTItemsFor(lines: SafeTLine[], stored: unknown): SafeTItem[] {
+  const byAsin = new Map(storedSafeTItems(stored).map((item) => [item.asin, item]))
+  return lines.map((line) => {
+    const item = byAsin.get(line.asin)
+    return { ...line, issueCode: item?.issueCode || "", quantity: item?.quantity || line.maxQuantity, claimId: item?.claimId || "" }
+  })
+}
+
+/**
+ * The choices a person sent, checked against the return's items. An item with a SAFE-T Claim ID cannot be dropped or
+ * change its issue: that claim exists on Amazon. A recorded ID stays unless the request sends one, and a blank one clears
+ * a mistyped ID (the desktop still files nothing while Amazon lists a claim the record does not name).
+ */
+export function readSafeTItems(items: SafeTItem[], claimIssueCode: string, body: unknown): StoredSafeTItem[] {
+  if (!Array.isArray(body)) throw new ServiceError(400, "Send the choice for each item.")
+  const allowed = safeTItemIssueCodes(claimIssueCode)
+  const sent = new Map<string, Record<string, unknown>>()
+  for (const entry of body as Array<Record<string, unknown>>) {
+    const asin = oneLine(entry?.asin)
+    if (!items.some((item) => item.asin === asin)) throw new ServiceError(400, `"${asin.slice(0, 20)}" is not an item of this return.`)
+    if (sent.has(asin)) throw new ServiceError(400, `Item ${asin} is listed twice.`)
+    sent.set(asin, entry)
+  }
+  const chosen = items.flatMap((item) => {
+    const entry = sent.get(item.asin)
+    const issueCode = oneLine(entry ? entry.issueCode : item.issueCode)
+    const claimId = entry && "claimId" in entry ? oneLine(entry.claimId) : item.claimId
+    if (item.claimId && issueCode !== item.issueCode) {
+      throw new ServiceError(409, `Item ${item.asin} already has SAFE-T claim ${item.claimId}, so its choice cannot change.`)
+    }
+    if (!issueCode) {
+      if (claimId) throw new ServiceError(400, `Choose what SAFE-T claim ${claimId.slice(0, 40)} was filed for.`)
+      return []
+    }
+    if (!allowed.includes(issueCode)) throw new ServiceError(400, `"${issueCode.slice(0, 30)}" cannot be claimed for an item of this return.`)
+    const quantity = Number(entry?.quantity ?? item.quantity)
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > item.maxQuantity) {
+      throw new ServiceError(400, `Item ${item.asin} takes a quantity from 1 to ${item.maxQuantity}.`)
+    }
+    if (claimId && !CLAIM_ID.test(claimId)) throw new ServiceError(400, `"${claimId.slice(0, 40)}" is not a SAFE-T Claim ID.`)
+    return [{ asin: item.asin, issueCode, quantity, claimId }]
+  })
+  if (!chosen.length) throw new ServiceError(400, "Choose at least one item to claim.")
+  if (chosen.filter((item) => item.issueCode !== SAFET_ITEM_WRONG && item.issueCode !== SAFET_ITEM_NOT_RECEIVED).length > 1) {
+    throw new ServiceError(400, "Only one item can carry the claim's damage or missing-part details.")
+  }
+  return chosen
+}
+
 /** The claim columns amazonSafeTFromRow reads, for a query on `claims c`. */
-export const SAFET_COLUMNS = "c.safet_sub_reason, c.observed_condition, c.missing_parts, c.missing_item_amount, c.amount_basis"
+export const SAFET_COLUMNS = "c.safet_sub_reason, c.observed_condition, c.missing_parts, c.missing_item_amount, c.amount_basis, c.safet_items"

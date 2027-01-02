@@ -32,7 +32,7 @@ import pg from "pg"
 import type { AccountScope } from "../access.js"
 import { createDeviceSession } from "../auth.js"
 import { mountClaimAutomationRoutes } from "../claim-automation-routes.js"
-import { activeFilingAgentId, getJobExecutionBundle } from "../claim-automation-service.js"
+import { activeFilingAgentId, completeJobSubmission, getJobExecutionBundle, updateJobProgress } from "../claim-automation-service.js"
 import { mountClaimsRoutes } from "../claims-routes.js"
 import { addClaimMedia, getClaim, isEvidenceStorageConfigured } from "../claims-service.js"
 import { applySchema, connectionSettingsFor, getPool } from "../db.js"
@@ -382,6 +382,110 @@ describe("http: the phone's claim calls", () => {
     })
     const damagedRow = (await pool.query(`SELECT safet_sub_reason, observed_condition FROM claims WHERE id = $1`, [damaged.claimId])).rows[0]
     assert.deepEqual(damagedRow, { safet_sub_reason: "ADMGD-b", observed_condition: "SYN scratch on the front panel" })
+  })
+
+  test("http: a two-item Amazon return files what a person chose for each item, and keeps each SAFE-T claim id", { skip: skip || false }, async () => {
+    const amazonId = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = 'Amazon'`)).rows[0].id)
+    const all: AccountScope = { all: true }
+    const first = await makeReturn("AMZTWO", amazonId, courierId, skuId)
+    const second = Number((await pool.query(
+      `INSERT INTO expected_return_items (expected_return_id, sku_id, qty, sort_order, label) VALUES ($1, $2, 1, 2, 'SYN second') RETURNING id`,
+      [first.id, skuId],
+    )).rows[0].id)
+    for (const [itemId, asin] of [[first.itemId, "SYNASIN001"], [second, "SYNASIN002"]] as const) {
+      await pool.query(`UPDATE expected_return_items SET marketplace_sku_identifier = $2, marketplace_sku_identifier_kind = 'asin' WHERE id = $1`, [itemId, asin])
+    }
+    const scan = await recordScan(pool, supervisorActor, {
+      submission: {
+        shipmentId: first.id, clientScanKey: `SYN-${run}-${first.id}`, notes: "", scannedTracking: first.tracking,
+        items: [first.itemId, second].map((itemId) => ({ itemId, receivedQty: 1, verified: true, issues: [] })),
+      },
+      photoCount: 0,
+      hasVideo: false,
+    }, all)
+    const created = await call("/api/claims/unified-create", {
+      method: "POST", token: supervisorToken,
+      body: {
+        receiptScanId: scan.scan.id, claimTitle: "SYN two", claimDescription: "SYN two", awb: first.tracking,
+        subOrderId: `SYN-${run}-AMZTWO-ORD`, claimReason: "SYN wrong", marketplaceIssueCode: "wrong_barcode_rto",
+      },
+    })
+    assert.equal(created.status, 201, await created.clone().text())
+    const claimId = Number(((await created.json()) as { claim: { id: number } }).claim.id)
+    for (const fieldKey of ["return_contents", "return_package_with_shipping_label", "item_serial_number"]) {
+      await addClaimMedia(pool, supervisorActor, all, claimId, {
+        fieldKey, storageObjectPath: `SYN/${run}/${claimId}/${fieldKey}.jpg`, contentHash: crypto.randomUUID(), sizeBytes: 10,
+        mimeType: "image/jpeg", originalFilename: `SYN-${fieldKey}.jpg`, capturedAt: null,
+      })
+    }
+    // The desktop stopped the claim: nobody had said which item is which.
+    const jobId = Number((await pool.query(
+      `INSERT INTO claim_automation_jobs (claim_id, stage, manual_action_reason) VALUES ($1, 'manual_intervention_required', 'SYN') RETURNING id`,
+      [claimId],
+    )).rows[0].id)
+    await pool.query(`UPDATE claims SET status = 'manual_action_required' WHERE id = $1`, [claimId])
+    assert.deepEqual(
+      (await getClaim(pool, all, claimId)).safetItems?.map((item) => [item.asin, item.issueCode, item.maxQuantity, item.claimId]),
+      [["SYNASIN001", "", 1, ""], ["SYNASIN002", "", 1, ""]],
+    )
+    assert.deepEqual((await getJobExecutionBundle(pool, jobId)).claim.safeTItems, [], "two items and no choice yet")
+
+    const save = (items: unknown, as = supervisorToken) => call(`/api/claims/${claimId}/safet-items`, { method: "POST", token: as, body: { items } })
+    const wrong = { asin: "SYNASIN001", issueCode: "wrong_return", quantity: 1 }
+    const absent = { asin: "SYNASIN002", issueCode: "item_not_received", quantity: 1 }
+    assert.equal((await save([wrong], token)).status, 403, "an operator")
+    assert.equal((await save([wrong], scopedSupervisorToken)).status, 404, "a supervisor of another account")
+    assert.equal((await save([{ ...wrong, asin: "SYNASIN999" }])).status, 400, "an item that is not on the return")
+    assert.equal((await save([{ ...wrong, quantity: 2 }])).status, 400, "more than was expected")
+    assert.equal((await save([{ ...wrong, issueCode: "damaged_return" }])).status, 400, "the claim is not a damaged one")
+    assert.equal((await save([{ ...wrong, claimId: "SYN-not-a-number" }])).status, 400)
+    assert.equal((await save([])).status, 400, "nothing to claim")
+
+    const before = process.env.CLAIM_AUTOMATION_MARKETPLACES
+    process.env.CLAIM_AUTOMATION_MARKETPLACES = "meesho,amazon"
+    try {
+      const saved = await save([wrong, absent])
+      assert.equal(saved.status, 200, await saved.clone().text())
+      assert.deepEqual(await saved.json(), { ok: true, queued: true })
+    } finally {
+      if (before === undefined) delete process.env.CLAIM_AUTOMATION_MARKETPLACES
+      else process.env.CLAIM_AUTOMATION_MARKETPLACES = before
+    }
+    assert.equal((await pool.query(`SELECT stage FROM claim_automation_jobs WHERE id = $1`, [jobId])).rows[0].stage, "queued")
+    const bundle = await getJobExecutionBundle(pool, jobId)
+    assert.deepEqual(bundle.claim.safeTItems?.map((item) => [item.asin, item.issueCode, item.quantity, item.claimId]), [
+      ["SYNASIN001", "wrong_return", 1, ""], ["SYNASIN002", "item_not_received", 1, ""],
+    ])
+
+    // The desktop files the first item and reports its SAFE-T Claim ID while it holds the lease.
+    const agentId = Number((await pool.query(
+      `INSERT INTO claim_automation_agents (agent_uuid, agent_name, api_key_hash, is_authorized, registered_by_user_id)
+       VALUES ($1, $2, 'SYN-HASH', true, $3) RETURNING id`,
+      [`SYN-${run}-AGENT-SAFET`, `SYN safet ${run}`, supervisorActor.id],
+    )).rows[0].id)
+    await pool.query(`UPDATE claim_automation_jobs SET stage = 'filling_form', checkpoint = 'submitting_clicked', agent_id = $2, lease_expires_at = now() + interval '10 minutes' WHERE id = $1`, [jobId, agentId])
+    assert.equal((await save([wrong, absent])).status, 409, "the desktop is filing it")
+    await updateJobProgress(pool, jobId, { stage: "filling_form", safetItem: { asin: "SYNASIN001", claimId: "900-1" } }, agentId)
+    await assert.rejects(updateJobProgress(pool, jobId, { stage: "filling_form", safetItem: { asin: "SYNASIN999", claimId: "900-2" } }, agentId))
+    assert.equal((await pool.query(`SELECT checkpoint FROM claim_automation_jobs WHERE id = $1`, [jobId])).rows[0].checkpoint, "safet_item_filed",
+      "the filed item's Submit marker is cleared")
+    await pool.query(`UPDATE claim_automation_jobs SET stage = 'manual_intervention_required', lease_expires_at = NULL WHERE id = $1`, [jobId])
+
+    // A filed item keeps its id when the form is saved again, and cannot be dropped.
+    assert.equal((await save([{ ...wrong, issueCode: "" }, absent])).status, 409, "a filed item cannot be dropped")
+    assert.equal((await save([wrong, absent])).status, 200)
+    assert.deepEqual((await getClaim(pool, all, claimId)).safetItems?.map((item) => item.claimId), ["900-1", ""])
+    assert.equal(
+      Number((await pool.query(`SELECT COUNT(*)::int AS n FROM register_audit_log WHERE action LIKE 'claim.safet%' AND entity_id = $1`, [String(claimId)])).rows[0].n),
+      3,
+      "two saves and one filed item",
+    )
+    // The second item is filed: the claim's ticket is both IDs, and it is tracked.
+    await pool.query(`UPDATE claim_automation_jobs SET stage = 'submitting', agent_id = $2, lease_expires_at = now() + interval '10 minutes' WHERE id = $1`, [jobId, agentId])
+    await completeJobSubmission(pool, jobId, { marketplaceClaimId: "900-1, 900-2" }, all, { agentId })
+    assert.equal((await pool.query(`SELECT status FROM claims WHERE id = $1`, [claimId])).rows[0].status, "submitted")
+    assert.equal((await pool.query(`SELECT marketplace_claim_id FROM claim_automation_follow_ups WHERE claim_id = $1`, [claimId])).rows[0].marketplace_claim_id, "900-1, 900-2")
+    await pool.query(`UPDATE claims SET status = 'rejected' WHERE id = $1`, [claimId])
   })
 
   // A claim on a fresh bench scan, saved by the all-accounts supervisor.

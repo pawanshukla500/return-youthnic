@@ -907,6 +907,17 @@ export type ClaimAgentDecision = {
   createdAt: string
 }
 
+/** One item of a multi-item Amazon return: what is claimed for it, and its SAFE-T Claim ID once filed. */
+export type SafeTItem = {
+  asin: string
+  sku: string
+  name: string
+  maxQuantity: number
+  issueCode: string
+  quantity: number
+  claimId: string
+}
+
 export type ClaimDetail = ClaimRow & {
   media: ClaimMediaRow[]
   history: ClaimStatusHistoryRow[]
@@ -916,6 +927,7 @@ export type ClaimDetail = ClaimRow & {
   agentDecision?: ClaimAgentDecision | null
   /** The Return Register ticket of the claim's scan; the last place a ticket is looked for. */
   registerTicketCode?: string
+  safetItems?: SafeTItem[]
 }
 
 export type ClaimScanSearchRow = {

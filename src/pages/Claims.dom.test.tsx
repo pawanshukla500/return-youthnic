@@ -97,6 +97,12 @@ const CLAIMS: Record<number, ClaimDetail> = {
       lastCheckedAt: null, nextCheckAt: null, statusAtLastCheck: "", lastStatusText: "",
     },
   },
+  // An Amazon return of two items in one parcel, held because nobody said which item is which.
+  17: {
+    ...claim(17, "manual_action_required", []),
+    marketplaceIssueCode: "wrong_barcode_rto",
+    safetItems: ["A", "B"].map((x) => ({ asin: `SYNASIN${x}`, sku: `SYN-SKU-${x}`, name: `SYN item ${x}`, maxQuantity: 1, issueCode: "", quantity: 1, claimId: "" })),
+  },
 }
 
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString()
@@ -271,6 +277,7 @@ before(() => {
       return json(200, { ok: true, packetState: body.packetState })
     }
     if (/^\/api\/claims\/\d+\/manual-resolve$/.test(url.pathname)) return json(200, { ok: true })
+    if (url.pathname === "/api/claims/17/safet-items") return json(200, { ok: true, queued: true })
     if (url.pathname === "/api/claims/15/flipkart-incident") {
       CLAIMS[15].followUp!.marketplaceClaimId = String(body.incidentId)
       return json(200, { ok: true, from: "20261208000000000000001", to: body.incidentId, changed: true })
@@ -681,5 +688,27 @@ describe("Flipkart Incident ID", () => {
     await mountQueue()
     await openDetails(1)
     assert.equal(screen.queryByLabelText("Flipkart Incident ID"), null)
+  })
+})
+
+describe("Amazon two-item return", () => {
+  it("saves what happened to each item, and only once something is chosen", async () => {
+    await mountQueue()
+    await openDetails(5)
+    const save = screen.getByRole("button", { name: "Save items" }) as HTMLButtonElement
+    assert.equal(save.disabled, true)
+    assert.equal(save.title, "Choose what happened to at least one item.")
+    assert.ok(!screen.queryByRole("option", { name: "Received damaged" }), "the claim is not a damaged one")
+    fireEvent.change(screen.getByLabelText("What happened to SYN-SKU-A"), { target: { value: "wrong_return" } })
+    fireEvent.change(screen.getByLabelText("What happened to SYN-SKU-B"), { target: { value: "item_not_received" } })
+    fireEvent.click(save)
+    await waitFor(() => assert.ok(screen.getByText("Saved. The claim is queued for the claim bot.")))
+    assert.deepEqual(calls.find((c) => c.path === "/api/claims/17/safet-items")?.body, {
+      items: [
+        // No claim ID was typed, so none is sent and the server keeps what it has.
+        { asin: "SYNASINA", issueCode: "wrong_return", quantity: 1 },
+        { asin: "SYNASINB", issueCode: "item_not_received", quantity: 1 },
+      ],
+    })
   })
 })

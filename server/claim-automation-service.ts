@@ -29,7 +29,7 @@ import {
 import { loadMissingPartRows, loadPartialReturn, type PartialReturn } from "./partial-return.js"
 import { claimWithTicket, isMyntraTicket, lockOrder, MYNTRA_TICKET_ERROR, saveSpfTicket } from "./return-tracking.js"
 import { OBD_ISSUE_FAMILIES } from "./register-rules.js"
-import { amazonSafeTFromRow, amazonSafeTMissing, isAmazonMarketplace, AMAZON_MISSING_SUB_REASON, amazonMissingParts, amazonSafeTFor, saveAmazonSafeT, SAFET_COLUMNS, type AmazonSafeT } from "./amazon-safet.js"
+import { amazonSafeTFromRow, amazonSafeTMissing, isAmazonMarketplace, AMAZON_MISSING_SUB_REASON, amazonMissingParts, amazonSafeTFor, saveAmazonSafeT, SAFET_COLUMNS, loadSafeTLines, safeTItemsFor, type AmazonSafeT, type SafeTItem } from "./amazon-safet.js"
 
 // AES-256-GCM encryption for marketplace portal credentials. Production must provide a unique key; there is no
 // source-code fallback because that would make every installation's encrypted supplier password recoverable.
@@ -1276,6 +1276,8 @@ export async function getJobExecutionBundle(
     partialReturn?: PartialReturn
     /** Amazon: the SAFE-T sub-reason, observed condition, missing parts, INR amount and its basis (amazon-safet.ts). */
     safeT?: AmazonSafeT
+    /** Amazon return of two or more items: the chosen ones, [] until a person chooses (amazon-safet.ts). */
+    safeTItems?: SafeTItem[]
     /** Flipkart: the "OBD Remarks" saved with the scan and the server's OBD check (advisory; the desktop decides). */
     obdRemarks: string
     obdCheck: string
@@ -1352,6 +1354,8 @@ export async function getJobExecutionBundle(
     ? await loadPartialReturn(db, Number(row.receipt_scan_id), String(row.sub_order_id_snapshot || ""))
     : undefined
 
+  const safeTLines = isAmazonMarketplace(String(row.marketplace)) ? await loadSafeTLines(db, Number(row.receipt_scan_id)) : []
+
   const rawUser = decryptSecret(String(row.username_encrypted || ""))
   const rawPass = decryptSecret(String(row.password_encrypted || ""))
 
@@ -1391,6 +1395,7 @@ export async function getJobExecutionBundle(
       affectedQuantity: Number(issueRes.rows[0]?.affected_quantity || 0),
       ...(partialReturn ? { partialReturn } : {}),
       ...(isAmazonMarketplace(String(row.marketplace)) ? { safeT: amazonSafeTFromRow(row) } : {}),
+      ...(safeTLines.length ? { safeTItems: safeTItemsFor(safeTLines, row.safet_items).filter((item) => item.issueCode) } : {}),
       obdRemarks: String(row.obd_remarks_snapshot || ""),
       obdCheck: String(row.obd_check || "not_applicable"),
     },
@@ -1417,6 +1422,8 @@ export async function updateJobProgress(
     screenshotPath?: string
     manualActionReason?: string
     nextRetrySeconds?: number
+    /** Amazon multi-item return: the SAFE-T claim just filed for one item, kept so a later run never files it again. */
+    safetItem?: { asin: string; claimId: string }
   },
   /**
    * M9: the desktop worker's agent id. When provided, the update is accepted
@@ -1473,6 +1480,26 @@ export async function updateJobProgress(
     }
     if (data.stage === "submitting" && String(currentJob.rows[0].stage) !== "submitting") {
       throw new ServiceError(409, submittingRefused)
+    }
+    if (data.safetItem) {
+      const { asin, claimId: filedId } = data.safetItem
+      if (agentId == null || !/^\d[\d-]*\d$/.test(filedId)) throw new ServiceError(400, "Send the ASIN and its SAFE-T Claim ID.")
+      const saved = await client.query(
+        `UPDATE claims
+         SET safet_items = (SELECT jsonb_agg(CASE WHEN t.item->>'asin' = $2 THEN jsonb_set(t.item, '{claimId}', to_jsonb($3::text)) ELSE t.item END ORDER BY t.n)
+                            FROM jsonb_array_elements(safet_items) WITH ORDINALITY AS t(item, n)),
+             updated_at = now()
+         WHERE id = $1 AND safet_items @> jsonb_build_array(jsonb_build_object('asin', $2::text))`,
+        [currentJob.rows[0].claim_id, asin, filedId],
+      )
+      if (!saved.rowCount) throw new ServiceError(409, `This claim has no item ${asin.slice(0, 20)}.`)
+      // That Submit's outcome is now known, so the marker must not hold the next item's filing.
+      await client.query("UPDATE claim_automation_jobs SET checkpoint = 'safet_item_filed' WHERE id = $1", [jobId])
+      await client.query(
+        `INSERT INTO register_audit_log (actor_user_id, action, entity_type, entity_id, details)
+         VALUES (NULL, 'claim.safet_item_filed', 'claim', $1, $2::jsonb)`,
+        [String(currentJob.rows[0].claim_id), JSON.stringify({ asin, safeTClaimId: filedId, jobId })],
+      )
     }
     const attempts = Number(currentJob.rows[0].attempts || 0)
     const maxAttempts = Number(currentJob.rows[0].max_attempts || 3)
