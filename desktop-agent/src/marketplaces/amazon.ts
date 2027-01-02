@@ -342,6 +342,8 @@ type Filing = {
   known: string[]
   /** Each claim names its item's ASIN, so a row of another lookup can be checked against it. */
   byAsin: boolean
+  /** A person approved the prepared form: good for the one claim they saw, the next item's form waits for its own. */
+  approved: boolean
 }
 
 /** Where a person records an item's SAFE-T Claim ID: the ticket box would mark the whole claim filed after one item. */
@@ -523,13 +525,14 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       }
     }
 
-    const filing: Filing = { action, orderId, awb, photos, known: [...filed, ...others], byAsin: Boolean(items) }
+    const filing: Filing = { action, orderId, awb, photos, known: [...filed, ...others], byAsin: Boolean(items), approved: action === "submit" }
     let screenshotPath: string | undefined
     for (const item of planned.plans.filter((p) => !p.claimId)) {
       const result = await this.fileClaim(item, filing)
       if ("stop" in result) return result.stop
       filing.known.push(result.claimId)
       filed.push(result.claimId)
+      filing.approved = false
       screenshotPath = result.screenshotPath
       // Recorded now, so a run that stops on the next item never files this one again.
       if (item.asin && !(await this.reportCheckpoint("safet_item_filed", `SAFE-T claim ${result.claimId} filed for ASIN ${item.asin}.`, { safetItem: { asin: item.asin, claimId: result.claimId } }))) {
@@ -727,7 +730,7 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     }
     const prepared = await this.shot("prepared")
     await this.reportCheckpoint("details_filled", `SAFE-T claim filled for order ${orderId}: ${reasonLabel}, quantity ${quantity}, ${photos.length} photos.`)
-    if (action === "prepare" && this.job.requireApprovalBeforeSubmit) {
+    if (this.job.requireApprovalBeforeSubmit && !filing.approved) {
       logger.info(`Amazon SAFE-T claim prepared for Job #${this.job.jobId}. Awaiting operator review.`)
       return { stop: { success: true, stage: "prepared", screenshotPath: prepared, checkpoint: "details_filled" } }
     }

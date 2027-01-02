@@ -739,6 +739,23 @@ describe("Amazon SAFE-T on a return of two items: one claim per item", () => {
     assert.deepEqual(site.state.picked, ["MSNG", "MSNG-b"])
   })
 
+  it("with approval on, each item is approved on its own: an approval never files a form nobody saw", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: BOTH }, newClaimIds: [ID1, ID2] })
+    const job = (items: Array<typeof GREEN>) => makeJob(true, { marketplaceIssueCode: "wrong_barcode_rto", safeTItems: items })
+    const prepared = await filing(site, job([GREEN, MAROON])).automation.execute("prepare")
+    assert.equal(prepared.stage, "prepared", prepared.manualActionReason)
+    assert.equal(site.state.submitted, 0)
+    const approved = filing(site, job([GREEN, MAROON]))
+    const second = await approved.automation.execute("submit")
+    assert.equal(second.stage, "prepared", second.manualActionReason)
+    assert.equal(site.state.submitted, 1, "only the item whose form was seen")
+    assert.deepEqual(approved.filedItems, [{ asin: GREEN.asin, claimId: ID1 }])
+    const last = await filing(site, job([{ ...GREEN, claimId: ID1 }, MAROON])).automation.execute("submit")
+    assert.equal(last.stage, "completed", last.manualActionReason)
+    assert.equal(last.marketplaceClaimId, `${ID1}, ${ID2}`)
+    assert.equal(site.state.submitted, 2)
+  })
+
   it("stops before Amazon is opened while nobody has chosen what happened to each item", async () => {
     const site = amazonSite({ byTracking: { [AWB]: BOTH } })
     const result = await filing(site, two([])).automation.execute("prepare")
