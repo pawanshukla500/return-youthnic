@@ -32,7 +32,7 @@ import pg from "pg"
 import type { AccountScope } from "../access.js"
 import { createDeviceSession } from "../auth.js"
 import { mountClaimAutomationRoutes } from "../claim-automation-routes.js"
-import { activeFilingAgentId, completeJobSubmission, getJobExecutionBundle, updateJobProgress } from "../claim-automation-service.js"
+import { activeFilingAgentId, completeJobSubmission, getJobExecutionBundle, retryAutomationJob, updateJobProgress } from "../claim-automation-service.js"
 import { mountClaimsRoutes } from "../claims-routes.js"
 import { addClaimMedia, getClaim, isEvidenceStorageConfigured } from "../claims-service.js"
 import { applySchema, connectionSettingsFor, getPool } from "../db.js"
@@ -440,6 +440,8 @@ describe("http: the phone's claim calls", () => {
     assert.equal((await save([{ ...wrong, issueCode: "damaged_return" }])).status, 400, "the claim is not a damaged one")
     assert.equal((await save([{ ...wrong, claimId: "SYN-not-a-number" }])).status, 400)
     assert.equal((await save([])).status, 400, "nothing to claim")
+    const oneReason = await call(`/api/claims/${claimId}/safet-reason`, { method: "POST", token: supervisorToken, body: { subReason: "NOCOT-a" } })
+    assert.equal(oneReason.status, 409, "a two-item return is chosen per item")
 
     const before = process.env.CLAIM_AUTOMATION_MARKETPLACES
     process.env.CLAIM_AUTOMATION_MARKETPLACES = "meesho,amazon"
@@ -486,6 +488,92 @@ describe("http: the phone's claim calls", () => {
     assert.equal((await pool.query(`SELECT status FROM claims WHERE id = $1`, [claimId])).rows[0].status, "submitted")
     assert.equal((await pool.query(`SELECT marketplace_claim_id FROM claim_automation_follow_ups WHERE claim_id = $1`, [claimId])).rows[0].marketplace_claim_id, "900-1, 900-2")
     await pool.query(`UPDATE claims SET status = 'rejected' WHERE id = $1`, [claimId])
+  })
+
+  test("http: an Amazon claim's reason changes until it is filed, and the order's other item is not a duplicate", { skip: skip || false }, async () => {
+    const amazonId = Number((await pool.query(`SELECT id FROM marketplaces WHERE name = 'Amazon'`)).rows[0].id)
+    const all: AccountScope = { all: true }
+    const order = `SYN-${run}-AMZWHY-ORD`
+    const ticket = "11111-22222-3333333"
+    const create = async (label: string, asin: string) => {
+      const ret = await makeReturn(label, amazonId, courierId, skuId)
+      await pool.query(`UPDATE expected_returns SET order_number = $2 WHERE id = $1`, [ret.id, order])
+      await pool.query(`UPDATE expected_return_items SET marketplace_sku_identifier = $2, marketplace_sku_identifier_kind = 'asin' WHERE id = $1`, [ret.itemId, asin])
+      const res = await call("/api/claims/unified-create", {
+        method: "POST", token: supervisorToken,
+        body: {
+          receiptScanId: await benchScan(ret, supervisorActor, all), claimTitle: `SYN ${label}`, claimDescription: `SYN ${label}`,
+          awb: ret.tracking, subOrderId: order, claimReason: "SYN wrong", marketplaceIssueCode: "wrong_barcode_rto",
+        },
+      })
+      assert.equal(res.status, 201, await res.clone().text())
+      const claimId = Number(((await res.json()) as { claim: { id: number } }).claim.id)
+      for (const fieldKey of ["return_contents", "return_package_with_shipping_label", "item_serial_number"]) {
+        await addClaimMedia(pool, supervisorActor, all, claimId, {
+          fieldKey, storageObjectPath: `SYN/${run}/${claimId}/${fieldKey}.jpg`, contentHash: crypto.randomUUID(), sizeBytes: 10,
+          mimeType: "image/jpeg", originalFilename: `SYN-${fieldKey}.jpg`, capturedAt: null,
+        })
+      }
+      return claimId
+    }
+    const stored = async (claimId: number) =>
+      (await pool.query(`SELECT marketplace_issue_code AS code, marketplace_issue_label AS label FROM claims WHERE id = $1`, [claimId])).rows[0]
+    const save = (claimId: number, body: Record<string, unknown>, as = supervisorToken) =>
+      call(`/api/claims/${claimId}/safet-reason`, { method: "POST", token: as, body })
+
+    const before = process.env.CLAIM_AUTOMATION_MARKETPLACES
+    process.env.CLAIM_AUTOMATION_MARKETPLACES = "meesho,amazon"
+    try {
+      const first = await create("AMZWHY1", "SYNASIN011")
+      assert.deepEqual(await stored(first), { code: "wrong_return", label: "Wrong / Different Item Returned" }, "Amazon has no barcode reason")
+      assert.equal((await getClaim(pool, all, first)).safeTReason?.subReason, "NOCOT-a")
+      assert.equal((await getClaim(pool, all, first)).safeTReason?.options.length, 12)
+      // The first item is filed on Amazon.
+      await pool.query(`DELETE FROM claim_automation_jobs WHERE claim_id = $1`, [first])
+      await pool.query(`INSERT INTO claim_automation_jobs (claim_id, stage, marketplace_claim_id) VALUES ($1, 'completed', $2)`, [first, ticket])
+      await pool.query(`UPDATE claims SET status = 'submitted' WHERE id = $1`, [first])
+
+      const second = await create("AMZWHY2", "SYNASIN012")
+      const job = (await pool.query(`SELECT id, stage FROM claim_automation_jobs WHERE claim_id = $1`, [second])).rows[0]
+      assert.equal(job?.stage, "queued", "another item of the order is queued")
+      assert.deepEqual((await getJobExecutionBundle(pool, Number(job.id))).claim.otherItemClaimIds, [ticket])
+      const same = await create("AMZWHY3", "SYNASIN011")
+      assert.match((await pool.query(`SELECT remarks FROM claims WHERE id = $1`, [same])).rows[0].remarks, /Duplicate prevented: existing ticket/)
+
+      assert.equal((await save(second, { subReason: "NOCOT-b" }, token)).status, 403, "an operator")
+      assert.equal((await save(second, { subReason: "NOCOT-b" }, scopedSupervisorToken)).status, 404, "a supervisor of another account")
+      assert.equal((await save(second, { subReason: "RNOTR-a" })).status, 400)
+      assert.equal((await save(second, { subReason: "ADMGD-a" })).status, 400, "a damage option needs the observed condition")
+      assert.equal((await save(first, { subReason: "NOCOT-b" })).status, 409, "a filed claim")
+
+      await pool.query(`UPDATE claim_automation_jobs SET stage = 'manual_intervention_required' WHERE id = $1`, [job.id])
+      await pool.query(`UPDATE claims SET status = 'manual_action_required' WHERE id = $1`, [second])
+      const saved = await save(second, { subReason: "NOCOT-b" })
+      assert.equal(saved.status, 200, await saved.clone().text())
+      assert.deepEqual(await saved.json(), { ok: true, queued: true })
+      assert.deepEqual(await stored(second), { code: "empty_box", label: "Empty Box Received" })
+      assert.equal((await pool.query(`SELECT stage FROM claim_automation_jobs WHERE id = $1`, [job.id])).rows[0].stage, "queued")
+
+      // A rejected claim is changed after Reclaim.
+      await pool.query(`UPDATE claims SET status = 'rejected' WHERE id = $1`, [second])
+      assert.equal((await save(second, { subReason: "NOCOT-a" })).status, 409)
+      const reclaim = await call(`/api/claims/${second}/status`, { method: "PATCH", token: supervisorToken, body: { status: "reclaim", reason: "SYN again" } })
+      assert.equal(reclaim.status, 200, await reclaim.clone().text())
+      assert.equal((await save(second, { subReason: "NOCOT-a" })).status, 200)
+
+      await pool.query(`UPDATE claim_automation_jobs SET stage = 'filling_form', lease_expires_at = now() + interval '10 minutes' WHERE id = $1`, [job.id])
+      assert.equal((await save(second, { subReason: "NOCOT-a" })).status, 409, "the desktop is filing it")
+      await assert.rejects(retryAutomationJob(pool, supervisorActor, all, Number(job.id), { heldOnly: true }), /not re-queued/, "a lease taken after the save stays")
+      await pool.query(`UPDATE claim_automation_jobs SET stage = 'manual_intervention_required', lease_expires_at = NULL, checkpoint = 'submitting_clicked' WHERE id = $1`, [job.id])
+      assert.equal((await save(second, { subReason: "NOCOT-a" })).status, 409, "Submit may have reached Amazon")
+      assert.equal(
+        (await pool.query(`SELECT COUNT(*)::int AS n FROM register_audit_log WHERE action = 'claim.safet_reason_set' AND entity_id = $1`, [String(second)])).rows[0].n,
+        2,
+      )
+    } finally {
+      if (before === undefined) delete process.env.CLAIM_AUTOMATION_MARKETPLACES
+      else process.env.CLAIM_AUTOMATION_MARKETPLACES = before
+    }
   })
 
   // A claim on a fresh bench scan, saved by the all-accounts supervisor.

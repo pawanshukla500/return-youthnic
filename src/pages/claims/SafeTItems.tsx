@@ -29,17 +29,27 @@ export function SafeTItems({ claim, canSave, onSaved }: { claim: ClaimDetail; ca
   const choice = (item: SafeTItem): Choice => ({ issueCode: item.issueCode, quantity: item.quantity, claimId: item.claimId, ...edits[item.asin] })
   const edit = (asin: string, change: Partial<Choice>) => setEdits((all) => ({ ...all, [asin]: { ...all[asin], ...change } }))
   const chosen = items.filter((item) => choice(item).issueCode)
+  // A filed item keeps its quantity; the others need a whole number of what was expected.
+  const badQuantity = chosen.find((item) => {
+    const { quantity } = choice(item)
+    return !item.claimId && !(Number.isInteger(quantity) && quantity >= 1 && quantity <= item.maxQuantity)
+  })
   const blocked = locked
     ? "This claim is filed or being filed, so its items cannot change."
     : !canSave
       ? "Only a supervisor or administrator can choose what is claimed."
       : !chosen.length
         ? "Choose what happened to at least one item."
-        : ""
+        : badQuantity
+          ? `Enter a quantity from 1 to ${badQuantity.maxQuantity} for ${badQuantity.sku || badQuantity.asin}.`
+          : ""
   const disabledTitle = locked || !canSave ? blocked : ""
 
   const save = async () => {
-    const summary = chosen.map((item) => `${item.sku || item.asin}: ${ISSUE_LABELS[choice(item).issueCode]}`).join("\n")
+    const summary = chosen.map((item) => {
+      const { issueCode, quantity, claimId } = choice(item)
+      return `${item.sku || item.asin}: ${ISSUE_LABELS[issueCode]} × ${quantity}${claimId ? ` (already filed: SAFE-T claim ${claimId})` : ""}`
+    }).join("\n")
     if (!window.confirm(`Claim #${claim.id}: the claim bot files one SAFE-T claim for each of these.\n\n${summary}`)) return
     setSaving(true)
     setError("")
@@ -70,7 +80,7 @@ export function SafeTItems({ claim, canSave, onSaved }: { claim: ClaimDetail; ca
         const value = choice(item)
         const name = item.sku || item.asin
         return (
-          <div key={item.asin} style={{ display: "grid", gap: 6, padding: "10px 0", borderTop: "1px solid #e2e8f0" }}>
+          <div key={item.asin} style={{ display: "grid", gap: 6, padding: "10px 0", borderTop: "1px solid var(--line)" }}>
             <div style={{ fontSize: 13 }}>
               <strong>{name}</strong> <span style={{ color: "var(--muted)" }}>({item.asin}) × {item.maxQuantity}</span>
               {item.name && <div style={{ color: "var(--muted)", fontSize: 12 }}>{item.name}</div>}
@@ -83,7 +93,7 @@ export function SafeTItems({ claim, canSave, onSaved }: { claim: ClaimDetail; ca
                 disabled={Boolean(disabledTitle) || saving || Boolean(item.claimId)}
                 title={disabledTitle || (item.claimId ? `SAFE-T claim ${item.claimId} is filed for this item.` : "")}
                 onChange={(e) => edit(item.asin, { issueCode: e.target.value })}
-                style={{ minWidth: 240 }}
+                style={{ flex: "1 1 240px", minWidth: 0 }}
               >
                 <option value="">Do not claim</option>
                 {codes.map((code) => <option key={code} value={code}>{ISSUE_LABELS[code]}</option>)}
@@ -94,10 +104,10 @@ export function SafeTItems({ claim, canSave, onSaved }: { claim: ClaimDetail; ca
                   aria-label={`Quantity of ${name}`}
                   min={1}
                   max={item.maxQuantity}
-                  value={value.quantity}
+                  value={Number.isNaN(value.quantity) ? "" : value.quantity}
                   disabled={Boolean(disabledTitle) || saving || Boolean(item.claimId)}
                   title={disabledTitle}
-                  onChange={(e) => edit(item.asin, { quantity: Number(e.target.value) })}
+                  onChange={(e) => edit(item.asin, { quantity: e.target.value === "" ? NaN : Number(e.target.value) })}
                   style={{ width: 80 }}
                 />
               )}
@@ -110,7 +120,7 @@ export function SafeTItems({ claim, canSave, onSaved }: { claim: ClaimDetail; ca
                 disabled={Boolean(disabledTitle) || saving}
                 title={disabledTitle}
                 onChange={(e) => edit(item.asin, { claimId: e.target.value.trim() })}
-                style={{ flex: 1, minWidth: 220 }}
+                style={{ flex: "1 1 220px", minWidth: 0 }}
               />
             </div>
           </div>

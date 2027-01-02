@@ -1,6 +1,6 @@
 import { test } from "node:test"
 import assert from "node:assert/strict"
-import { AMAZON_DAMAGE_OPTIONS, amazonMissingParts, amazonSafeTFromRow, amazonSafeTMissing, readAmazonDamage, readSafeTItems, safeTItemsFor } from "../amazon-safet.js"
+import { AMAZON_CHOICES, AMAZON_DAMAGE_OPTIONS, amazonMissingParts, amazonSafeTFromRow, amazonSafeTMissing, amazonSubReasonOf, readAmazonDamage, readAmazonReason, readSafeTItems, safeTItemsFor } from "../amazon-safet.js"
 import type { MissingPartRow } from "../partial-return.js"
 import { ServiceError } from "../register-service.js"
 
@@ -68,8 +68,29 @@ test("SAFE-T items: a filed item keeps its claim id, and only one item carries t
     { asin: "SYNB", issueCode: "damaged_return", quantity: 1, claimId: "" },
   ])
   assert.equal(status(() => readSafeTItems(filed, "damaged_return", [{ asin: "SYNA", issueCode: "item_not_received" }])), 409, "the filed choice cannot change")
+  assert.equal(status(() => readSafeTItems(filed, "damaged_return", [{ asin: "SYNA", issueCode: "wrong_return", quantity: 2 }])), 409, "nor its quantity")
   assert.equal(readSafeTItems(filed, "damaged_return", [{ asin: "SYNA", issueCode: "wrong_return", claimId: "" }])[0].claimId, "", "a blank ID clears a mistyped one")
   const both = safeTItemsFor(lines, [])
   assert.equal(status(() => readSafeTItems(both, "damaged_return", [{ asin: "SYNA", issueCode: "damaged_return", quantity: 1 }, { asin: "SYNB", issueCode: "damaged_return", quantity: 1 }])), 400)
   assert.equal(status(() => readSafeTItems(both, "wrong_return", "SYN")), 400)
+})
+
+test("SAFE-T reason: one claim issue per sub-reason, and the phone's RTO barcode pick is a different item", () => {
+  assert.equal(new Set(AMAZON_CHOICES.map((choice) => choice.subReason)).size, AMAZON_CHOICES.length)
+  assert.equal(amazonSubReasonOf("wrong_barcode_rto", ""), "NOCOT-a")
+  assert.equal(amazonSubReasonOf("shortage_in_return", ""), "MSNG-c")
+  assert.equal(amazonSubReasonOf("damaged_return", "ADMGD-c"), "ADMGD-c")
+  assert.equal(amazonSubReasonOf("damaged_return", ""), "", "four damage options, so a person must pick one")
+  assert.equal(readAmazonReason({ subReason: "ADMGD-e", observedCondition: " SYN  worn\nsole " }).observedCondition, "SYN worn sole")
+  assert.equal(readAmazonReason({ subReason: "NOCOT-c", observedCondition: "SYN unused" }).observedCondition, "")
+  assert.equal(status(() => readAmazonReason({ subReason: "RNOTR-a" })), 400, "return not received is not offered")
+  assert.equal(status(() => readAmazonReason({ subReason: "ADMGD-a" })), 400)
+  assert.equal(status(() => readAmazonReason({ subReason: "ADMGD-a", observedCondition: "x".repeat(301) })), 400)
+})
+
+test("SAFE-T readiness: a multi-item return needs the claim's damage details only when an item is claimed as damaged", () => {
+  const none = amazonSafeTFromRow({})
+  assert.deepEqual(amazonSafeTMissing("Amazon", "damaged_return", none, [{ issueCode: "wrong_return" }, { issueCode: "item_not_received" }]), [])
+  assert.deepEqual(amazonSafeTMissing("Amazon", "damaged_return", none, [{ issueCode: "damaged_return" }]), ["Amazon damage option", "Observed condition"])
+  assert.deepEqual(amazonSafeTMissing("Amazon", "damaged_return", none, []), ["Amazon damage option", "Observed condition"])
 })

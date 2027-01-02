@@ -341,6 +341,9 @@ export function evidenceContentError(fieldType: string, content: Uint8Array): st
 
 type SafeTEdit = { marketplaceId: number; retryJobId: number | null }
 
+/** Job stages that wait for a person: the desktop never leases them. */
+export const HELD_JOB_STAGES: readonly string[] = ["failed", "manual_intervention_required", "prepared"]
+
 /**
  * A person's change to what the desktop files for an Amazon claim. Refused while the desktop is filing it or once it is
  * filed. `retryJobId` is the held job the change releases: one that never pressed Submit and has its evidence.
@@ -378,7 +381,7 @@ async function editUnfiledAmazonClaim(
     await change(client, claim, await loadSafeTLines(client, Number(claim.receipt_scan_id)), String(job?.checkpoint || ""))
     // "submitting_clicked" (claim-automation-service.ts): Submit may have reached Amazon, so only a person's Retry re-arms it.
     const releasable =
-      job && ["failed", "manual_intervention_required", "prepared"].includes(String(job.stage)) && job.checkpoint !== "submitting_clicked"
+      job && HELD_JOB_STAGES.includes(String(job.stage)) && job.checkpoint !== "submitting_clicked"
     const retryJobId = releasable && (await evidenceReadiness(client, claimId)).complete ? Number(job.id) : null
     await client.query("COMMIT")
     return { marketplaceId: Number(claim.marketplace_id), retryJobId }
@@ -1032,7 +1035,7 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
   const missingEvidence = requiredFields
     .filter((field: Record<string, unknown>) => (activeCounts.get(String(field.field_key)) || 0) < Number(field.min_count))
     .map((field: Record<string, unknown>) => String(field.field_label))
-  missingEvidence.push(...amazonSafeTMissing(String(row.marketplace || ""), String(row.marketplace_issue_code || ""), amazonSafeTFromRow(row)))
+  missingEvidence.push(...amazonSafeTMissing(String(row.marketplace || ""), String(row.marketplace_issue_code || ""), amazonSafeTFromRow(row), row.safet_items))
   const safeTLines = row.receipt_scan_id && isAmazonMarketplace(String(row.marketplace || "")) ? await loadSafeTLines(db, Number(row.receipt_scan_id)) : []
 
   return {
@@ -1816,7 +1819,7 @@ async function evidenceReadiness(
     `SELECT m.name AS marketplace, c.marketplace_issue_code, ${SAFET_COLUMNS} FROM claims c JOIN marketplaces m ON m.id = c.marketplace_id WHERE c.id = $1`,
     [claimId],
   )).rows[0]
-  if (claim) missing.push(...amazonSafeTMissing(String(claim.marketplace), String(claim.marketplace_issue_code || ""), amazonSafeTFromRow(claim)))
+  if (claim) missing.push(...amazonSafeTMissing(String(claim.marketplace), String(claim.marketplace_issue_code || ""), amazonSafeTFromRow(claim), claim.safet_items))
   return { complete: result.rows.length > 0 && missing.length === 0, missing }
 }
 

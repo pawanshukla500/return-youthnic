@@ -108,8 +108,10 @@ export function amazonSafeTFromRow(row: Record<string, unknown>): AmazonSafeT {
  * damaged or used return needs its damage option and observed condition; a missing-part return the bench scan's parts,
  * each with its Admin price. Other marketplaces and issues need nothing here.
  */
-export function amazonSafeTMissing(marketplace: string, issueCode: string, details: AmazonSafeT): string[] {
+export function amazonSafeTMissing(marketplace: string, issueCode: string, details: AmazonSafeT, items?: unknown): string[] {
   if (!isAmazonMarketplace(marketplace)) return []
+  // On a multi-item return the claim's own details matter only when a chosen item is claimed under its issue.
+  if (Array.isArray(items) && items.length && !items.some((item) => item?.issueCode === issueCode)) return []
   const missing: string[] = []
   if (DAMAGE_ISSUES.has(issueCode)) {
     if (!AMAZON_DAMAGE_OPTIONS[details.subReason]) missing.push("Amazon damage option")
@@ -306,6 +308,9 @@ export function readSafeTItems(items: SafeTItem[], claimIssueCode: string, body:
     const quantity = Number(entry?.quantity ?? item.quantity)
     if (!Number.isInteger(quantity) || quantity < 1 || quantity > item.maxQuantity) {
       throw new ServiceError(400, `Item ${item.asin} takes a quantity from 1 to ${item.maxQuantity}.`)
+    }
+    if (item.claimId && claimId && quantity !== item.quantity) {
+      throw new ServiceError(409, `Item ${item.asin} already has SAFE-T claim ${item.claimId}, so its quantity cannot change.`)
     }
     if (claimId && !CLAIM_ID.test(claimId)) throw new ServiceError(400, `"${claimId.slice(0, 40)}" is not a SAFE-T Claim ID.`)
     return [{ asin: item.asin, issueCode, quantity, claimId }]

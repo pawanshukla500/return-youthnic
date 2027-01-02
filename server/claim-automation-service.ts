@@ -12,6 +12,7 @@ import {
   getClaimTemplate,
   marketplaceClaimTatDays,
   resolveClaimTemplateId,
+  HELD_JOB_STAGES,
 } from "./claims-service.js"
 import {
   MEESHO_TAT_DAYS,
@@ -2138,6 +2139,8 @@ export async function retryAutomationJob(
   actor: Actor,
   scope: AccountScope,
   jobId: number,
+  /** An automatic re-queue: only a job still waiting for a person, never one retried or leased since. */
+  options: { heldOnly?: boolean } = {},
 ): Promise<number> {
   const log = JSON.stringify([
     {
@@ -2176,6 +2179,9 @@ export async function retryAutomationJob(
     // A finished or mid-flight submission must never be re-armed by retry.
     if (jobStage === "completed" || jobStage === "submitting") {
       throw new ServiceError(409, `Job in stage ${jobStage} cannot be retried; file a new claim or use manual-resolve.`)
+    }
+    if (options.heldOnly && !HELD_JOB_STAGES.includes(jobStage)) {
+      throw new ServiceError(409, `Job moved to ${jobStage} meanwhile, so it was not re-queued.`)
     }
     // A recorded claim outcome must never be re-filed by retry.
     if (["submitted", "under_review", "approved", "reconciled", "paid"].includes(claimStatus)) {

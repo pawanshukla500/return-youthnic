@@ -5072,3 +5072,14 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not done:** until desktop 1.3.109 is installed an Amazon two-item claim still stops for a person. A scan can already mark an item "Missing product or component" (received 0), but that does not pre-fill the card: a person still chooses for each item.
 - **Do not change:** the web sends a SAFE-T Claim ID only when a person edited it, so an old screen never clears the one the desktop recorded; a job whose checkpoint is `submitting_clicked` is only re-armed by a person's Retry.
 
+
+### 2027-01-02, Claude, Amazon reason from the web, and why claims were stuck (web-app PR 244, desktop-app PR 245)
+- **Asked (owner):** where "Wrong Barcode / LPN Mismatch" comes from, let a person change the Amazon reason and sub-reason, and find and fix the stuck Amazon claims.
+- **Found:** the label is ours (`normalizeClaimIssueCode` renames a wrong product on an RTO); Amazon has no such reason. Stuck claims, read only: most wait for Amazon to charge the refund. The rest were the filer reading the page before it had loaded (item rows, declaration box), two orders returned in one parcel, two-item returns, and the server blocking an order's second item as a duplicate. One item already has a claim on Amazon, which a person must decide.
+- **Changed (web):** `POST /api/claims/:id/safet-reason` and the card in Claims → View details (`src/pages/claims/SafeTReason.tsx`), 12 sub-reasons with their own issue codes, `wrong_barcode_rto` stored as `wrong_return` for Amazon, the duplicate guards compare ASINs, bundle `claim.otherItemClaimIds`.
+- **Changed (desktop):** waits for item rows and the declaration box, falls back to the Order ID when the tracking ID opens another order, files the chosen sub-reason, leaves other items' claim IDs alone, and with approval on takes one approval per item (review finding).
+- **Review fixes:** a filed item keeps its quantity; a multi-item return needs damage details only when an item is claimed as damaged; the automatic re-queue only re-arms a job still waiting for a person; the item card checks quantities and confirms what it sends. A rejected claim is still changed after Reclaim, by design (Reclaim queues it at once).
+- **Ran:** `npm run typecheck`, `npm run build`, and `npm test` with a local PostgreSQL 16 test database: 2,032 tests, 2,032 pass, 0 skipped.
+- **Not run:** nothing was filed or retried on Amazon. The server change is not deployed and the desktop build is not installed.
+- **After deploy:** a claim the old duplicate guard blocked has no job, so it must be queued again; held claims need Retry Automation once the warehouse PC runs the new desktop.
+- **Do not change:** each sub-reason keeps its own issue code, so an older desktop stops on a new one instead of filing the wrong reason. Return-not-received sub-reasons are not offered: these claims come from parcels that arrived.

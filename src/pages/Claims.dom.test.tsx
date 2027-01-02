@@ -278,6 +278,7 @@ before(() => {
     }
     if (/^\/api\/claims\/\d+\/manual-resolve$/.test(url.pathname)) return json(200, { ok: true })
     if (url.pathname === "/api/claims/17/safet-items") return json(200, { ok: true, queued: true })
+    if (url.pathname === "/api/claims/11/safet-reason") return json(200, { ok: true, queued: true })
     if (url.pathname === "/api/claims/15/flipkart-incident") {
       CLAIMS[15].followUp!.marketplaceClaimId = String(body.incidentId)
       return json(200, { ok: true, from: "20261208000000000000001", to: body.incidentId, changed: true })
@@ -710,5 +711,65 @@ describe("Amazon two-item return", () => {
         { asin: "SYNASINB", issueCode: "item_not_received", quantity: 1 },
       ],
     })
+  })
+})
+
+describe("Amazon reason and sub-reason", () => {
+  it("saves a changed sub-reason, and asks for the observed condition of a damaged return", async () => {
+    CLAIMS[11].safeTReason = {
+      subReason: "NOCOT-a",
+      observedCondition: "",
+      options: [
+        { subReason: "NOCOT-a", reason: "SYN wrong item", text: "SYN different item" },
+        { subReason: "ADMGD-a", reason: "SYN damaged", text: "SYN damaged item" },
+      ],
+    }
+    try {
+      await mountQueue()
+      await openDetails(0)
+      const save = screen.getByRole("button", { name: "Save reason" }) as HTMLButtonElement
+      assert.equal(save.title, "Change the reason or the observed condition first.")
+      fireEvent.change(screen.getByLabelText("Amazon reason and sub-reason"), { target: { value: "ADMGD-a" } })
+      assert.equal(save.title, "Describe the observed condition.")
+      assert.equal(save.disabled, true)
+      fireEvent.change(screen.getByLabelText("Observed condition"), { target: { value: "SYN torn" } })
+      fireEvent.click(save)
+      await waitFor(() => assert.ok(screen.getByText("Saved. The claim is queued for the claim bot.")))
+      assert.deepEqual(calls.find((c) => c.path === "/api/claims/11/safet-reason")?.body, { subReason: "ADMGD-a", observedCondition: "SYN torn" })
+    } finally {
+      delete CLAIMS[11].safeTReason
+    }
+  })
+})
+
+describe("Amazon two-item return: quantities", () => {
+  it("holds Save for a quantity that is not one of what came, and confirms exactly what is sent", async () => {
+    const [first] = CLAIMS[17].safetItems!
+    const real = window.confirm
+    let asked = ""
+    first.maxQuantity = 2
+    window.confirm = (message?: string) => {
+      asked = String(message)
+      return true
+    }
+    try {
+      await mountQueue()
+      await openDetails(5)
+      fireEvent.change(screen.getByLabelText("What happened to SYN-SKU-A"), { target: { value: "wrong_return" } })
+      const save = screen.getByRole("button", { name: "Save items" }) as HTMLButtonElement
+      const quantity = screen.getByLabelText("Quantity of SYN-SKU-A") as HTMLInputElement
+      for (const bad of ["", "3"]) {
+        fireEvent.change(quantity, { target: { value: bad } })
+        assert.equal(quantity.value, bad, "a cleared field stays cleared")
+        assert.equal(save.title, "Enter a quantity from 1 to 2 for SYN-SKU-A.")
+      }
+      fireEvent.change(quantity, { target: { value: "2" } })
+      fireEvent.click(save)
+      await waitFor(() => assert.ok(screen.getByText("Saved. The claim is queued for the claim bot.")))
+      assert.ok(asked.includes("SYN-SKU-A: Wrong item received × 2"), asked)
+    } finally {
+      first.maxQuantity = 1
+      window.confirm = real
+    }
   })
 })

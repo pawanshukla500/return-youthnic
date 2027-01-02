@@ -343,7 +343,7 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
         let queued = false
         if (result.retryJobId) {
           try {
-            await retryAutomationJob(getPool(), actorOf(req), scopeOf(req), result.retryJobId)
+            await retryAutomationJob(getPool(), actorOf(req), scopeOf(req), result.retryJobId, { heldOnly: true })
             queued = true
           } catch (err) {
             console.warn(`[claims-${path}] the choice is saved; the job was not re-queued:`, err)
