@@ -192,8 +192,7 @@ object ClaimMarketplaceConfig {
         IssueOption("wrong_return", "Wrong / Different Item Returned"),
         IssueOption("missing_items", "Missing Item / Empty Package"),
         IssueOption("damaged_return", "Damaged / Defective Return"),
-        IssueOption("used_product", "Used / Unsellable Item Returned"),
-        IssueOption("wrong_barcode_rto", "Wrong Barcode / LPN Mismatch")
+        IssueOption("used_product", "Used / Unsellable Item Returned")
     )
 
     val AJIO_ISSUES: List<IssueOption> = listOf(
