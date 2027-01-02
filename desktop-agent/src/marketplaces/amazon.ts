@@ -25,21 +25,27 @@ export const SAFET_WIZARD_URL = "https://sellercentral.amazon.in/safet-claims/cr
 /**
  * Claim issue code → Amazon's live claim reason. A wrong item, and an RTO whose barcode or LPN did not match (owner,
  * 2026-12-14, like Flipkart's RTO rule), always files "Different item received"; the sub-reason of a damaged, used or
- * missing-part return is the one the phone recorded (the job bundle's safeT). Other codes wait for a person.
+ * missing-part return is the one recorded on the claim (the job bundle's safeT). The other wrong and missing sub-reasons
+ * each have their own code, picked by a person in Claims (server/amazon-safet.ts). Other codes wait for a person.
  */
 export const AMAZON_SAFE_T_REASONS: Record<string, { reason: string; label: string; subReason?: string }> = {
   wrong_return: { reason: "NOCOT", subReason: "NOCOT-a", label: "I received different item/ empty box" },
   wrong_barcode_rto: { reason: "NOCOT", subReason: "NOCOT-a", label: "I received different item/ empty box" },
+  empty_box: { reason: "NOCOT", subReason: "NOCOT-b", label: "I received different item/ empty box" },
+  fake_product: { reason: "NOCOT", subReason: "NOCOT-c", label: "I received different item/ empty box" },
   damaged_return: { reason: "ADMGD", label: "I received damaged/ used item" },
   used_product: { reason: "ADMGD", label: "I received damaged/ used item" },
   missing_items: { reason: "MSNG", label: "I received item with missing parts/ accessories or incorrect quantity" },
-  // One item of a multi-item return that was not in the parcel at all (chosen per item, never a claim's own issue).
+  // One item of a multi-item return that was not in the parcel at all, or a claim a person marked "Main product missing".
   item_not_received: { reason: "MSNG", subReason: "MSNG-b", label: "I received item with missing parts/ accessories or incorrect quantity" },
+  shortage_in_return: { reason: "MSNG", subReason: "MSNG-c", label: "I received item with missing parts/ accessories or incorrect quantity" },
 }
 
-/** The sub-reasons the desktop files, as Amazon labels them (live values, read on 2026-12-12; owner's document §3). */
+/** The sub-reasons the desktop files, as Amazon labels them (live values, read on 2027-01-02; owner's document §3). */
 export const AMAZON_SUB_REASONS: Record<string, string> = {
   "NOCOT-a": "Different item received",
+  "NOCOT-b": "Empty box received",
+  "NOCOT-c": "Fake/ replica/ counterfeit item received",
   "ADMGD-a": "Product heavily damaged",
   "ADMGD-b": "Product with minor damaged/dents/scratches",
   "ADMGD-c": "Only product packaging damaged",
@@ -48,6 +54,7 @@ export const AMAZON_SUB_REASONS: Record<string, string> = {
   "ADMGD-f": "Heavily used product received",
   "MSNG-a": "Missing parts/ accessories/ components",
   "MSNG-b": "Main product missing",
+  "MSNG-c": "Missing quantity",
 }
 
 type SafeT = NonNullable<JobExecutionBundle["claim"]["safeT"]>
@@ -92,14 +99,18 @@ function withShippedItem(head: string, shippedItem: string): string {
   return `${head}${item}${tail}`
 }
 
-/** The additional information for a wrong-item claim, from verified facts only; the AWB phrase is left out without one. */
-export function amazonClaimText(input: { orderId: string; sku: string; awb: string; shippedItem: string }): string {
-  return withShippedItem(`The return for Amazon order ${input.orderId}${idsPhrase(input.sku, input.awb)} contained a different item from the one shipped.`, input.shippedItem)
+/** What the return showed, for each sub-reason that needs no further detail. */
+const ITEM_FACTS: Record<string, string> = {
+  "NOCOT-a": "contained a different item from the one shipped.",
+  "NOCOT-b": "was an empty package: the item was not inside it.",
+  "NOCOT-c": "contained a fake or counterfeit item, not the one shipped.",
+  "MSNG-b": "did not include this item: it was not in the returned parcel.",
+  "MSNG-c": "did not contain the full quantity that was shipped.",
 }
 
-/** The additional information for an item of the order that was not in the returned parcel at all. */
-export function amazonNotReceivedText(input: { orderId: string; sku: string; awb: string; shippedItem: string }): string {
-  return withShippedItem(`The return for Amazon order ${input.orderId}${idsPhrase(input.sku, input.awb)} did not include this item: it was not in the returned parcel.`, input.shippedItem)
+/** The additional information for a wrong or missing item, from verified facts only; the AWB phrase is left out without one. */
+export function amazonClaimText(input: { orderId: string; sku: string; awb: string; shippedItem: string; subReason?: string }): string {
+  return withShippedItem(`The return for Amazon order ${input.orderId}${idsPhrase(input.sku, input.awb)} ${ITEM_FACTS[input.subReason || "NOCOT-a"]}`, input.shippedItem)
 }
 
 const idsPhrase = (sku: string, awb: string): string => {
@@ -219,8 +230,8 @@ export function itemsScript(): string {
       while (row && row.parentElement && !row.querySelector('kat-input[type="number"]')) row = row.parentElement;
       const qty = row ? row.querySelector('kat-input[type="number"]') : null;
       const lines = ((row && row.innerText) || '').split('\\n').map((l) => l.trim()).filter(Boolean);
-      const note = lines.find((l) => /eligible|debited|charged/i.test(l)) || '';
-      const title = lines.find((l) => l.length > 15 && !/eligible|debited|charged|quantity|max allowed/i.test(l)) || '';
+      const note = lines.find((l) => /eligible|debited|charged|already exists/i.test(l)) || '';
+      const title = lines.find((l) => l.length > 15 && !/eligible|debited|charged|already exists|quantity|max allowed/i.test(l)) || '';
       return { title, eligible: !box.hasAttribute('disabled'), max: Number(qty ? qty.getAttribute('max') : 0) || 0, note };
     });
     return { orderId: link ? String(link.getAttribute('label') || '') : '', rows, alert };
@@ -327,8 +338,10 @@ type Filing = {
   orderId: string
   awb: string
   photos: string[]
-  /** SAFE-T Claim IDs of this return filed before this one: a claim listed with another ID is the new one. */
+  /** SAFE-T Claim IDs of the order that are not the next one: a claim listed with another ID is the new one. */
   known: string[]
+  /** Each claim names its item's ASIN, so a row of another lookup can be checked against it. */
+  byAsin: boolean
 }
 
 /** Where a person records an item's SAFE-T Claim ID: the ticket box would mark the whole claim filed after one item. */
@@ -489,12 +502,13 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       if (await this.signInShown()) return this.loginStop("Manage SAFE-T Claims")
       return this.retryLater(action, "safet_list_unreadable", "Manage SAFE-T Claims did not show its search results.")
     }
-    // The list shows no AWB, so a listed claim cannot be tied to this return (two returns of one order, a Reclaim of a
-    // denied claim): any claim on the order that is not recorded on this claim stops for a person, who records the right
-    // SAFE-T Claim ID. Nothing is filed.
+    // The list shows no AWB, so a listed claim cannot be tied to this return (two returns of one item, a Reclaim of a
+    // denied claim): any claim on the order that is not recorded on this claim, or on a claim of another item of the
+    // order (the server's list), stops for a person, who records the right SAFE-T Claim ID. Nothing is filed.
     const filed = planned.plans.map((item) => item.claimId).filter(Boolean)
+    const others = claim.otherItemClaimIds ?? []
     const onOrder = before.filter((row) => row.orderId === orderId)
-    const unknown = onOrder.filter((row) => !filed.includes(row.claimId))
+    const unknown = onOrder.filter((row) => !filed.includes(row.claimId) && !others.includes(row.claimId))
     if (unknown.length) {
       const listed = unknown.map((r) => `${r.claimId || "no ID"} (${r.reason || "no reason"}, ${r.status})`).join("; ")
       return this.manual("safet_claims_existing", `Manage SAFE-T Claims already lists ${unknown.length === 1 ? "a claim" : `${unknown.length} claims`} for order ${orderId}: ${listed}. If one is this return's, record its SAFE-T Claim ID ${items ? ITEM_ID_PLACE : "on the claim"}; nothing was filed.`)
@@ -509,39 +523,53 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       }
     }
 
-    const filing: Filing = { action, orderId, awb, photos, known: [...filed] }
+    const filing: Filing = { action, orderId, awb, photos, known: [...filed, ...others], byAsin: Boolean(items) }
     let screenshotPath: string | undefined
     for (const item of planned.plans.filter((p) => !p.claimId)) {
       const result = await this.fileClaim(item, filing)
       if ("stop" in result) return result.stop
       filing.known.push(result.claimId)
+      filed.push(result.claimId)
       screenshotPath = result.screenshotPath
       // Recorded now, so a run that stops on the next item never files this one again.
       if (item.asin && !(await this.reportCheckpoint("safet_item_filed", `SAFE-T claim ${result.claimId} filed for ASIN ${item.asin}.`, { safetItem: { asin: item.asin, claimId: result.claimId } }))) {
         return this.manual("safet_item_not_recorded", `SAFE-T claim ${result.claimId} was filed for ASIN ${item.asin}, but the server did not record it. Enter it ${ITEM_ID_PLACE}, then retry.`, screenshotPath)
       }
     }
-    return { success: true, stage: "completed", marketplaceClaimId: filing.known.join(", "), ...(screenshotPath && { screenshotPath }), checkpoint: "ticket_extracted" }
+    return { success: true, stage: "completed", marketplaceClaimId: filed.join(", "), ...(screenshotPath && { screenshotPath }), checkpoint: "ticket_extracted" }
+  }
+
+  /** The wizard's first step, the fulfilment channel: null once the lookup can be used. */
+  private async openWizard(action: "prepare" | "submit"): Promise<Stop | null> {
+    // A slow page without the navigation falls through to the wizard wait below, which ends as a portal stop.
+    if (!(await this.open(SAFET_WIZARD_URL)) && (await this.signInShown())) return this.loginStop("File a SAFE-T Claim")
+    if (!(await this.waitFor<boolean>(`Boolean(document.querySelector('kat-dropdown.ClaimTypeDropdown'))`, 20))) {
+      return this.retryLater(action, "safet_wizard_unreadable", "File a SAFE-T Claim did not open.")
+    }
+    await this.browser.evaluate(katPickScript("kat-dropdown.ClaimTypeDropdown", "SAFET")).catch(() => false)
+    const channel = await this.waitFor<{ value: string } | null>(katDropdownScript("kat-dropdown.ClaimTypeDropdown"), 5, (v) => v?.value === "SAFET")
+    if (!channel || !(await this.press("Next"))) return this.manual("channel_not_set", "SAFE-T's fulfilment channel (Easy Ship/ Self Ship/ Seller Flex) could not be chosen.", await this.shot("channel"))
+    return null
   }
 
   /** The wizard up to the item step of this return: fulfilment channel, then the Tracking ID / Order ID lookup. */
   private async openItems(filing: Filing): Promise<{ items: SafeTItems } | { stop: Stop }> {
     const { action, orderId, awb } = filing
-    // 2. The wizard: fulfilment channel.
-    // A slow page without the navigation falls through to the wizard wait below, which ends as a portal stop.
-    if (!(await this.open(SAFET_WIZARD_URL)) && (await this.signInShown())) return { stop: this.loginStop("File a SAFE-T Claim") }
-    if (!(await this.waitFor<boolean>(`Boolean(document.querySelector('kat-dropdown.ClaimTypeDropdown'))`, 20))) {
-      return { stop: this.retryLater(action, "safet_wizard_unreadable", "File a SAFE-T Claim did not open.") }
-    }
-    await this.browser.evaluate(katPickScript("kat-dropdown.ClaimTypeDropdown", "SAFET")).catch(() => false)
-    const channel = await this.waitFor<{ value: string } | null>(katDropdownScript("kat-dropdown.ClaimTypeDropdown"), 5, (v) => v?.value === "SAFET")
-    if (!channel || !(await this.press("Next"))) return { stop: this.manual("channel_not_set", "SAFE-T's fulfilment channel (Easy Ship/ Self Ship/ Seller Flex) could not be chosen.", await this.shot("channel")) }
+    // 2. The wizard.
+    const closed = await this.openWizard(action)
+    if (closed) return { stop: closed }
 
-    // 3. Look up the return: Tracking ID first, the Order ID once when Amazon finds nothing for the AWB.
+    // 3. Look up the return: Tracking ID first, the Order ID when Amazon finds nothing for the AWB, or (with an ASIN to
+    // check the row against) when the AWB opens another order: two orders can ship back in one parcel.
     const lookups: Array<["trackingId" | "orderId", string]> = awb ? [["trackingId", awb], ["orderId", orderId]] : [["orderId", orderId]]
     let items: SafeTItems | null = null
     const tried: string[] = []
     for (const [kind, value] of lookups) {
+      // A hit replaces the lookup, so the next one starts the wizard again.
+      if (items?.orderId || items?.rows.length) {
+        const stop = await this.openWizard(action)
+        if (stop) return { stop }
+      }
       if (!(await this.waitFor<boolean>(`Boolean(document.querySelector('kat-radiobutton[value="${kind}"]'))`, 15))) break
       // Re-run until the page shows it: the radio and the box take effect on the component's next update.
       const typed = await this.waitFor<{ kind: string; value: string } | null>(lookupScript(kind, value), 5, (t) => t?.kind === kind && t.value === value)
@@ -549,9 +577,13 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
       // The miss before an Order ID retry leaves its alert on the page: only a new answer counts.
       const priorAlert: string = items?.alert || ""
       if (!(await this.press("Check Eligibility"))) return { stop: this.manual("lookup_not_pressed", "SAFE-T's Check Eligibility button could not be pressed.", await this.shot("lookup")) }
-      items = await this.waitFor<SafeTItems>(itemsScript(), 20, (v) => Boolean(v && (v.orderId || v.rows.length || (v.alert && v.alert !== priorAlert))))
+      // The order number shows before the item rows, and a row before the reason it cannot be ticked (claim 1067 was
+      // called "not eligible" from a page read in between). A last read settles for whatever shows after 20 seconds.
+      items = await this.waitFor<SafeTItems>(itemsScript(), 20, (v) => Boolean(v && (v.rows.length ? v.rows.every((row) => row.eligible || row.note) : v.alert && v.alert !== priorAlert)))
+        ?? await this.browser.evaluate<SafeTItems>(itemsScript()).catch(() => null)
       tried.push(`${kind === "trackingId" ? "Tracking ID" : "Order ID"} ${value}: ${items?.orderId ? `order ${items.orderId}` : items?.alert || "nothing found"}`)
-      if (items?.orderId || items?.rows.length) break
+      const found = Boolean(items?.orderId || items?.rows.length)
+      if (found && (items?.orderId === orderId || !filing.byAsin)) break
       // Nothing found: back to the lookup for the Order ID (the page keeps the lookup open on a miss).
     }
     if (!items || (!items.orderId && !items.rows.length)) {
@@ -559,6 +591,9 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     }
     if (items.orderId !== orderId) {
       return { stop: this.manual("order_mismatch", `SAFE-T's lookup opened order ${items.orderId || "(none shown)"}, not this claim's order ${orderId} (${tried.join("; ")}). Nothing was filed; check the return's AWB and Order ID.`, await this.shot("order-mismatch")) }
+    }
+    if (!items.rows.length && !items.alert) {
+      return { stop: this.retryLater(action, "safet_items_unread", `SAFE-T showed order ${orderId} but none of its items.`) }
     }
     return { items }
   }
@@ -674,8 +709,7 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     const text =
       plan.reason === "ADMGD" && safeT ? amazonDamageText({ orderId, sku, awb, condition: safeT.observedCondition, subReason })
       : subReason === "MSNG-a" && safeT ? amazonMissingText({ orderId, sku, awb, parts: safeT.missingParts, amount: safeT.amount, basis: safeT.amountBasis })
-      : subReason === "MSNG-b" ? amazonNotReceivedText({ orderId, sku, awb, shippedItem })
-      : amazonClaimText({ orderId, sku, awb, shippedItem })
+      : amazonClaimText({ orderId, sku, awb, shippedItem, subReason })
     // Facts are never cut to fit: a text over Amazon's limit goes to a person.
     if (text.length > AMAZON_DESCRIPTION_LIMIT) {
       return stop("description_too_long", `The claim text is ${text.length} characters, over SAFE-T's ${AMAZON_DESCRIPTION_LIMIT}. Shorten the recorded details and file it by hand.`, await this.shot("summary"))
@@ -687,7 +721,8 @@ export class AmazonAutomation extends BaseMarketplaceAutomation {
     if (summaryOrder !== orderId && !summary.includes(orderId)) {
       return stop("summary_mismatch", `SAFE-T's summary shows order ${summaryOrder || "(none)"}, not ${orderId}. Nothing was submitted.`, await this.shot("summary"))
     }
-    if ((await this.browser.evaluate<boolean | null>(declarationScript(false)).catch(() => null)) === null) {
+    // The summary draws its declaration after the text box (claim 1177 was stopped by reading it once, too early).
+    if ((await this.waitFor<boolean | null>(declarationScript(false), 15, (v) => v !== null)) === null) {
       return stop("declaration_missing", "SAFE-T's declaration box was not found on the summary.", await this.shot("summary"))
     }
     const prepared = await this.shot("prepared")

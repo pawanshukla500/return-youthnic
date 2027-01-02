@@ -190,6 +190,8 @@ export type JobExecutionBundle = {
      * Claim ID of any already filed; [] until someone chooses. Absent for a one-item return.
      */
     safeTItems?: Array<{ asin: string; sku: string; name: string; maxQuantity: number; issueCode: string; quantity: number; claimId: string }>
+    /** Amazon: SAFE-T Claim IDs that other claims hold for the order's other items, which are not this return's. */
+    otherItemClaimIds?: string[]
     /** Flipkart: the uploaded "OBD Remarks" saved with the scan and the server's OBD check of the issues against them. */
     obdRemarks?: string
     obdCheck?: string

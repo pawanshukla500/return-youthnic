@@ -12,7 +12,6 @@ import {
   amazonClaimText,
   amazonDamageText,
   amazonMissingText,
-  amazonNotReceivedText,
   amazonSubReason,
   normalizeSafeTStatus,
   parseSafeTList,
@@ -86,6 +85,9 @@ type SiteOptions = {
   newClaimId?: string
   /** One ID per Submit, for a return that files more than one claim. */
   newClaimIds?: string[]
+  /** The item rows, or the summary's declaration, are drawn after the rest of their page. */
+  rowsLate?: boolean
+  declarationLate?: boolean
 }
 
 /** A stand-in for Seller Central's SAFE-T pages as read live on 2026-12-12: Katal parts with open shadow roots, changed in place. */
@@ -232,6 +234,7 @@ function amazonSite(options: SiteOptions) {
   const showItems = () => {
     const found = state.found!
     doc.body.innerHTML = `${nav}<h1>File a SAFE-T Claim</h1><div>Order ID : <kat-link href="/orders-v3/order/${found.orderId}" label="${found.orderId}"></kat-link></div><p>Select the ASIN and enter quantity for which you want to file a SAFE-T claim</p>`
+    const draw = () => {
     for (const item of found.items) {
       const row = doc.createElement("div")
       row.innerHTML = `<kat-checkbox class="QuantityCheckbox"${item.eligible === false ? ' disabled="true"' : ""}></kat-checkbox><div>${item.title}</div>${item.note ? `<div>${item.note}</div>` : ""}<div>Enter Quantity</div><div>Max Allowed : ${item.max ?? 1}</div><kat-input type="number" max="${item.max ?? 1}"${item.eligible === false ? ' disabled="true"' : ""}></kat-input>`
@@ -244,11 +247,14 @@ function amazonSite(options: SiteOptions) {
       const ticked = (Array.from(doc.querySelectorAll("kat-checkbox.QuantityCheckbox")) as any[]).findIndex((box) => box.checked)
       showReason(found.items[ticked]?.asin)
     }, true))
+    }
+    if (options.rowsLate) setTimeout(draw, 5)
+    else draw()
   }
 
   // Every sub-reason SAFE-T offered live on 2026-12-12 under these three reasons.
   const SUBS: Record<string, Array<{ name: string; value: string }>> = {
-    NOCOT: [{ name: "Different item received", value: "NOCOT-a" }, { name: "Empty box received", value: "NOCOT-b" }],
+    NOCOT: [{ name: "Different item received", value: "NOCOT-a" }, { name: "Empty box received", value: "NOCOT-b" }, { name: "Fake/ replica/ counterfeit item received", value: "NOCOT-c" }],
     ADMGD: ["a", "b", "c", "d", "e", "f"].map((x) => ({ name: `SYN damage ${x}`, value: `ADMGD-${x}` })),
     MSNG: ["a", "b", "c"].map((x) => ({ name: `SYN missing ${x}`, value: `MSNG-${x}` })),
   }
@@ -273,8 +279,15 @@ function amazonSite(options: SiteOptions) {
 
   const showSummary = () => {
     const found = state.found!
-    doc.body.innerHTML = `${nav}<h1>File a SAFE-T Claim</h1><div>Order ID : <kat-link href="/orders-v3/order/${found.orderId}" label="${found.orderId}"></kat-link></div><p>Additional information</p><kat-textarea></kat-textarea><div><kat-checkbox class="declaration"></kat-checkbox><span>I confirm that the above mentioned details are true and that any mis-statement may lead to suspension of my selling privileges</span></div>`
-    doc.querySelector("kat-checkbox.declaration")!.addEventListener("change", () => enable("Submit SAFE-T Claim", true))
+    doc.body.innerHTML = `${nav}<h1>File a SAFE-T Claim</h1><div>Order ID : <kat-link href="/orders-v3/order/${found.orderId}" label="${found.orderId}"></kat-link></div><p>Additional information</p><kat-textarea></kat-textarea>`
+    const declare = () => {
+      const line = doc.createElement("div")
+      line.innerHTML = '<kat-checkbox class="declaration"></kat-checkbox><span>I confirm that the above mentioned details are true and that any mis-statement may lead to suspension of my selling privileges</span>'
+      doc.body.appendChild(line)
+      line.querySelector("kat-checkbox")!.addEventListener("change", () => enable("Submit SAFE-T Claim", true))
+    }
+    if (options.declarationLate) setTimeout(declare, 5)
+    else declare()
     doc.body.appendChild(button("Submit SAFE-T Claim", () => {
       state.submitted++
       state.texts.push((doc.querySelector("kat-textarea") as any).value)
@@ -424,6 +437,48 @@ describe("Amazon SAFE-T filer on the live wizard's shape", () => {
     assert.equal(result.marketplaceClaimId, NEW_ID)
   })
 
+  for (const [issue, reason, sub, says] of [
+    ["empty_box", "NOCOT", "NOCOT-b", /was an empty package/],
+    ["fake_product", "NOCOT", "NOCOT-c", /fake or counterfeit item/],
+    ["item_not_received", "MSNG", "MSNG-b", /was not in the returned parcel/],
+    ["shortage_in_return", "MSNG", "MSNG-c", /full quantity/],
+  ] as const) {
+    it(`a claim a person marked ${sub} is filed under it, with its own statement`, async () => {
+      const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID })
+      const result = await filer(site, makeJob(false, { marketplaceIssueCode: issue })).automation.execute("prepare")
+      assert.equal(result.stage, "completed", result.manualActionReason)
+      assert.deepEqual(site.state.picked, [reason, sub])
+      assert.match(site.state.texts[0], says)
+    })
+  }
+
+  it("rows drawn after the order number are waited for, never read as not eligible", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID, rowsLate: true })
+    const result = await filer(site, makeJob(false)).automation.execute("prepare")
+    assert.equal(result.stage, "completed", result.manualActionReason)
+  })
+
+  it("an order that never shows its rows is tried again, not refused", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: { orderId: ORDER, items: [] } } })
+    const result = await filer(site, makeJob(false)).automation.execute("prepare")
+    assert.equal(result.stage, "failed")
+    assert.equal(result.checkpoint, "safet_items_unread")
+  })
+
+  it("a declaration drawn after the summary's text box is waited for", async () => {
+    const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID, declarationLate: true })
+    const result = await filer(site, makeJob(false)).automation.execute("prepare")
+    assert.equal(result.stage, "completed", result.manualActionReason)
+  })
+
+  it("a claim of another item of the order does not stop this one, and its ID is not recorded here", async () => {
+    const other = "9990000000021-1-1"
+    const site = amazonSite({ list: [{ orderId: ORDER, status: "Granted", claimId: other, reason: WRONG }], byTracking: { [AWB]: ELIGIBLE }, newClaimId: NEW_ID })
+    const result = await filer(site, makeJob(false, { otherItemClaimIds: [other] })).automation.execute("prepare")
+    assert.equal(result.stage, "completed", result.manualActionReason)
+    assert.equal(result.marketplaceClaimId, NEW_ID)
+  })
+
   it("an order with two items waits for a person to pick the item", async () => {
     const site = amazonSite({ byTracking: { [AWB]: { orderId: ORDER, items: [{ title: TITLE }, { title: `${TITLE} SYN second` }] } } })
     const result = await filer(site, makeJob(false)).automation.execute("prepare")
@@ -449,7 +504,7 @@ describe("Amazon SAFE-T filer on the live wizard's shape", () => {
 
   it("an issue with no SAFE-T reason still waits for a person", async () => {
     const site = amazonSite({ byTracking: { [AWB]: ELIGIBLE } })
-    const result = await filer(site, makeJob(false, { marketplaceIssueCode: "empty_box" })).automation.execute("prepare")
+    const result = await filer(site, makeJob(false, { marketplaceIssueCode: "non_barcode_rto" })).automation.execute("prepare")
     assert.equal(result.checkpoint, "reason_unmapped")
     assert.deepEqual(site.state.visited, [])
   })
@@ -679,7 +734,7 @@ describe("Amazon SAFE-T on a return of two items: one claim per item", () => {
     assert.deepEqual(filedItems, [{ asin: GREEN.asin, claimId: ID1 }, { asin: MAROON.asin, claimId: ID2 }])
     assert.deepEqual(site.state.texts, [
       amazonClaimText({ orderId: ORDER, sku: GREEN.sku, awb: AWB, shippedItem: "SYN green listing" }),
-      amazonNotReceivedText({ orderId: ORDER, sku: MAROON.sku, awb: AWB, shippedItem: "SYN maroon listing" }),
+      amazonClaimText({ orderId: ORDER, sku: MAROON.sku, awb: AWB, shippedItem: "SYN maroon listing", subReason: "MSNG-b" }),
     ])
     assert.deepEqual(site.state.picked, ["MSNG", "MSNG-b"])
   })
@@ -719,6 +774,17 @@ describe("Amazon SAFE-T on a return of two items: one claim per item", () => {
     const site = amazonSite({ list: [{ orderId: ORDER, status: "Under Investigation", claimId: ID1, reason: WRONG }], byTracking: { [AWB]: rows } })
     const result = await filing(site, two([{ ...GREEN, claimId: ID1 }, MAROON])).automation.execute("prepare")
     assert.equal(result.checkpoint, "awaiting_refund_debit", result.manualActionReason)
+  })
+
+  it("two orders in one parcel: the AWB opens the other one, so the Order ID is looked up and the row checked by ASIN", async () => {
+    const site = amazonSite({
+      byTracking: { [AWB]: { orderId: OTHER_ORDER, items: [{ title: "SYN other order's item" }] } },
+      byOrder: { [ORDER]: { orderId: ORDER, items: [{ title: "SYN green listing", asin: GREEN.asin }] } },
+      newClaimIds: [ID1],
+    })
+    const result = await filing(site, two([GREEN])).automation.execute("prepare")
+    assert.equal(result.stage, "completed", result.manualActionReason)
+    assert.equal(result.marketplaceClaimId, ID1)
   })
 
   it("files nothing when no row names the item's ASIN", async () => {
