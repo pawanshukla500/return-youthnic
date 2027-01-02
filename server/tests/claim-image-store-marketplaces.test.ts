@@ -60,7 +60,7 @@ test("[synthetic] buildMarketplaceStandardReasons builds tailored reasons and pr
     ["Myntra VB", "Damaged Returns", 10],
     ["Myntra EJ", "Damaged Returns", 10],
     ["Flipkart", "Flipkart SPF", 5],
-    ["Amazon", "Amazon SAFE-T", 5],
+    ["Amazon", "Amazon SAFE-T", 4], // no wrong-barcode reason: Amazon has none
     ["Ajio", "Ajio:", 5],
   ] as const) {
     const reasons = buildMarketplaceStandardReasons(mkt, base)

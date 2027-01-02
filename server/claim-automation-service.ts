@@ -29,7 +29,7 @@ import {
 import { loadMissingPartRows, loadPartialReturn, type PartialReturn } from "./partial-return.js"
 import { claimWithTicket, isMyntraTicket, lockOrder, MYNTRA_TICKET_ERROR, saveSpfTicket } from "./return-tracking.js"
 import { OBD_ISSUE_FAMILIES } from "./register-rules.js"
-import { amazonSafeTFromRow, amazonSafeTMissing, isAmazonMarketplace, AMAZON_MISSING_SUB_REASON, amazonMissingParts, amazonSafeTFor, saveAmazonSafeT, SAFET_COLUMNS, loadSafeTLines, safeTItemsFor, type AmazonSafeT, type SafeTItem } from "./amazon-safet.js"
+import { amazonSafeTFromRow, amazonSafeTMissing, isAmazonMarketplace, AMAZON_MISSING_SUB_REASON, amazonMissingParts, amazonSafeTFor, saveAmazonSafeT, SAFET_COLUMNS, loadSafeTLines, safeTItemsFor, amazonIssueCode, loadOtherItemClaimIds, otherAmazonItemSql, type AmazonSafeT, type SafeTItem } from "./amazon-safet.js"
 
 // AES-256-GCM encryption for marketplace portal credentials. Production must provide a unique key; there is no
 // source-code fallback because that would make every installation's encrypted supplier password recoverable.
@@ -848,6 +848,7 @@ export async function createOrQueueAutomationJob(
        WHERE c.id = $1
          AND c.status <> 'reclaim'
          AND other_j.claim_id <> c.id
+         AND NOT ${otherAmazonItemSql("c.receipt_scan_id", "other_c")}
          AND (
            (NULLIF(BTRIM(c.sub_order_id_snapshot), '') IS NOT NULL
              AND NULLIF(BTRIM(other_c.sub_order_id_snapshot), '') IS NOT NULL
@@ -1134,6 +1135,7 @@ export async function pollNextAutomationJob(
            WHERE other_j.stage = 'completed'
              AND other_j.marketplace_claim_id <> ''
              AND other_j.claim_id <> $2
+             AND NOT ${otherAmazonItemSql("(SELECT receipt_scan_id FROM claims WHERE id = $2)", "other_c")}
              AND (
                (NULLIF(BTRIM($3::text), '') IS NOT NULL
                  AND NULLIF(BTRIM(other_c.sub_order_id_snapshot), '') IS NOT NULL
@@ -1278,6 +1280,8 @@ export async function getJobExecutionBundle(
     safeT?: AmazonSafeT
     /** Amazon return of two or more items: the chosen ones, [] until a person chooses (amazon-safet.ts). */
     safeTItems?: SafeTItem[]
+    /** Amazon: SAFE-T Claim IDs that other claims hold for the order's other items. */
+    otherItemClaimIds?: string[]
     /** Flipkart: the "OBD Remarks" saved with the scan and the server's OBD check (advisory; the desktop decides). */
     obdRemarks: string
     obdCheck: string
@@ -1356,6 +1360,8 @@ export async function getJobExecutionBundle(
 
   const safeTLines = isAmazonMarketplace(String(row.marketplace)) ? await loadSafeTLines(db, Number(row.receipt_scan_id)) : []
 
+  const otherItemClaimIds = isAmazonMarketplace(String(row.marketplace)) ? await loadOtherItemClaimIds(db, Number(row.claim_id)) : []
+
   const rawUser = decryptSecret(String(row.username_encrypted || ""))
   const rawPass = decryptSecret(String(row.password_encrypted || ""))
 
@@ -1396,6 +1402,7 @@ export async function getJobExecutionBundle(
       ...(partialReturn ? { partialReturn } : {}),
       ...(isAmazonMarketplace(String(row.marketplace)) ? { safeT: amazonSafeTFromRow(row) } : {}),
       ...(safeTLines.length ? { safeTItems: safeTItemsFor(safeTLines, row.safet_items).filter((item) => item.issueCode) } : {}),
+      ...(otherItemClaimIds.length ? { otherItemClaimIds } : {}),
       obdRemarks: String(row.obd_remarks_snapshot || ""),
       obdCheck: String(row.obd_check || "not_applicable"),
     },
@@ -2764,12 +2771,6 @@ export function buildMarketplaceStandardReasons(
                 title: `Amazon SAFE-T: Used / Unsellable Return - Order ${refOrder}`,
                 body: `Amazon return was received used/soiled/without original tags${skuNote}. Evidence photographs attached: return contents, package with shipping label, and item serial number where applicable.`,
               },
-              {
-                code: "wrong_barcode_rto",
-                label: "Wrong Barcode / LPN Mismatch",
-                title: `Amazon SAFE-T: LPN / Barcode Mismatch - Order ${refOrder}`,
-                body: `Returned parcel barcode/LPN does not match Amazon Order ${refOrder}${skuNote}. Attached photographs of the returned package with its shipping label showing the barcode mismatch.`,
-              },
             ]
           : [
               {
@@ -3071,6 +3072,7 @@ export async function lookupReturnForClaim(
     }))
   } else {
     normalizedDetected = normalizeClaimIssueCode(row.detected_issue_code ? String(row.detected_issue_code) : null, isRto)
+    if (normalizedDetected && isAmazonMarketplace(marketplaceName)) normalizedDetected = amazonIssueCode(normalizedDetected)
     standardReasons = buildMarketplaceStandardReasons(marketplaceName, {
       orderId,
       subOrderId,
@@ -3248,8 +3250,10 @@ export async function updateExistingClaimForSubmission(
     const leaseValid =
       latestJob?.lease_expires_at != null && new Date(String(latestJob.lease_expires_at)).getTime() > Date.now()
 
-    const reqIssueCode = (input.marketplaceIssueCode || "").trim().slice(0, 80)
-    const reqReason = (input.claimReason || "").trim().slice(0, 200)
+    const sentIssueCode = (input.marketplaceIssueCode || "").trim().slice(0, 80)
+    const reqIssueCode = isAmazonMarketplace(mktName) ? amazonIssueCode(sentIssueCode) : sentIssueCode
+    const sentReason = (input.claimReason || "").trim().slice(0, 200)
+    const reqReason = reqIssueCode !== sentIssueCode ? "Wrong / Different Item Returned" : sentReason
     const reqTitle = (input.claimTitle || "").trim().slice(0, 200)
     const reqDescription = (input.claimDescription || input.claimContent || "").trim().slice(0, 2000)
 

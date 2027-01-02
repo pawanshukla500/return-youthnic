@@ -8,6 +8,7 @@
 //  POST   /api/claims                    create a claim (duplicate prevention, immutable scan linkage)
 //  PATCH  /api/claims/:id/status         update claim status (audited)
 //  POST   /api/claims/:id/safet-items    what to claim for each item of a multi-item Amazon return (audited)
+//  POST   /api/claims/:id/safet-reason   the Amazon reason and sub-reason of an unfiled claim (audited)
 //  POST   /api/claims/:id/track-ticket   start or restart ticket tracking with the marketplace ticket number (audited)
 //  POST   /api/claims/:id/teach-status   say what the last ticket text means; moves the claim and learns the phrase (audited)
 //  POST   /api/claims/:id/media/upload   validate and upload one evidence file to Firebase (streamed via a temp file)
@@ -26,7 +27,7 @@
 // until approved).
 
 import path from "node:path"
-import type { Express, RequestHandler } from "express"
+import type { Express, Request, RequestHandler } from "express"
 import * as XLSX from "xlsx"
 import { openFirebaseStorageDownload, uploadFileToFirebaseStorage } from "./firebase-storage.js"
 import { evidenceUpload, removeEvidenceTempFile, sendStoredEvidence, type EvidenceTempFile } from "./evidence-stream.js"
@@ -51,7 +52,7 @@ import {
   listClaims,
   prepareClaimMediaUpload,
   purgeFiledClaimEvidence,
-  saveSafeTItems,
+  saveSafeTItems, saveSafeTReason,
   searchClaimScans,
   updateClaimStatus,
   updateClaimTemplate,
@@ -332,27 +333,30 @@ export function mountClaimsRoutes(app: Express, requireUser: RequestHandler): vo
     }
   })
 
-  app.post("/api/claims/:id(\\d+)/safet-items", requireUser, requireSupervisorOrAdmin, async (req, res, next) => {
-    try {
-      const id = positiveId(req.params.id)
-      if (!id) throw new ServiceError(404, "Claim not found.")
-      const items = (req.body as Record<string, unknown> | undefined)?.items
-      const result = await saveSafeTItems(getPool(), actorOf(req), scopeOf(req), id, items)
-      let queued = false
-      if (result.retryJobId) {
-        try {
-          await retryAutomationJob(getPool(), actorOf(req), scopeOf(req), result.retryJobId)
-          queued = true
-        } catch (err) {
-          console.warn("[claims-safet-items] the choice is saved; the job was not re-queued:", err)
+  // What the desktop files for an Amazon claim, changed by a person; a held job the change releases is queued again.
+  const safeTEdit = (path: string, save: (req: Request, claimId: number, body: Record<string, unknown>) => ReturnType<typeof saveSafeTItems>) =>
+    app.post(`/api/claims/:id(\\d+)/${path}`, requireUser, requireSupervisorOrAdmin, async (req, res, next) => {
+      try {
+        const id = positiveId(req.params.id)
+        if (!id) throw new ServiceError(404, "Claim not found.")
+        const result = await save(req, id, (req.body ?? {}) as Record<string, unknown>)
+        let queued = false
+        if (result.retryJobId) {
+          try {
+            await retryAutomationJob(getPool(), actorOf(req), scopeOf(req), result.retryJobId)
+            queued = true
+          } catch (err) {
+            console.warn(`[claims-${path}] the choice is saved; the job was not re-queued:`, err)
+          }
         }
+        publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actorOf(req).id })
+        res.json({ ok: true, queued })
+      } catch (error) {
+        sendError(res, error, next)
       }
-      publishChange({ kind: "claim.updated", marketplaceId: result.marketplaceId, actorId: actorOf(req).id })
-      res.json({ ok: true, queued })
-    } catch (error) {
-      sendError(res, error, next)
-    }
-  })
+    })
+  safeTEdit("safet-items", (req, id, body) => saveSafeTItems(getPool(), actorOf(req), scopeOf(req), id, body.items))
+  safeTEdit("safet-reason", (req, id, body) => saveSafeTReason(getPool(), actorOf(req), scopeOf(req), id, body))
 
   app.post("/api/claims/:id(\\d+)/manual-resolve", requireUser, requireSupervisorOrAdmin, async (req, res, next) => {
     try {

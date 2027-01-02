@@ -11,7 +11,7 @@
 import type pg from "pg"
 import { accountCondition, allowsAccount, type AccountScope } from "./access.js"
 import { ServiceError, type Actor } from "./register-service.js"
-import { amazonSafeTFromRow, amazonSafeTMissing, isAmazonMarketplace, AMAZON_MISSING_SUB_REASON, amazonSafeTFor, saveAmazonSafeT, SAFET_COLUMNS, loadSafeTLines, safeTItemsFor, readSafeTItems, type SafeTItem } from "./amazon-safet.js"
+import { amazonSafeTFromRow, amazonSafeTMissing, isAmazonMarketplace, AMAZON_MISSING_SUB_REASON, amazonSafeTFor, saveAmazonSafeT, SAFET_COLUMNS, loadSafeTLines, safeTItemsFor, readSafeTItems, AMAZON_CHOICES, amazonIssueCode, amazonSubReasonOf, readAmazonReason, type SafeTItem } from "./amazon-safet.js"
 import { deleteFromFirebaseStorage, isFirebaseConfigured } from "./firebase-storage.js"
 import { shownTicketSql } from "./format.js"
 import { addDays, istDate, normalizeMeeshoPacketState, prepareMeeshoClaim } from "./meesho-claims.js"
@@ -159,6 +159,8 @@ export type ClaimDetail = ClaimRow & {
   registerTicketCode?: string
   /** An Amazon return of two or more items: what is claimed for each (amazon-safet.ts). */
   safetItems?: SafeTItem[]
+  /** An Amazon return of one item: the SAFE-T sub-reason it files under ("" when none is chosen) and the others. */
+  safeTReason?: { subReason: string; observedCondition: string; options: Array<{ subReason: string; text: string; reason: string }> }
 }
 
 // The claim queue's four tabs. "open" is not filed yet (with the bot, or a person must file it); "submitted" is
@@ -337,36 +339,35 @@ export function evidenceContentError(fieldType: string, content: Uint8Array): st
   return null
 }
 
+type SafeTEdit = { marketplaceId: number; retryJobId: number | null }
+
 /**
- * Stores what is claimed for each item of a multi-item Amazon return. Refused while the desktop is filing it or once it
- * is filed. `retryJobId` is the held job the choice releases: one that never pressed Submit and has its evidence.
+ * A person's change to what the desktop files for an Amazon claim. Refused while the desktop is filing it or once it is
+ * filed. `retryJobId` is the held job the change releases: one that never pressed Submit and has its evidence.
  */
-export async function saveSafeTItems(
+async function editUnfiledAmazonClaim(
   db: pg.Pool,
-  actor: Actor,
   scope: AccountScope,
   claimId: number,
-  body: unknown,
-): Promise<{ marketplaceId: number; retryJobId: number | null }> {
+  change: (client: pg.PoolClient, claim: Record<string, unknown>, lines: Awaited<ReturnType<typeof loadSafeTLines>>, checkpoint: string) => Promise<void>,
+): Promise<SafeTEdit> {
   const client = await db.connect()
   try {
     await client.query("BEGIN")
     const params: unknown[] = [claimId]
     const scopeCondition = accountCondition(scope, "c.marketplace_id", params)
     const claim = (await client.query(
-      `SELECT c.marketplace_id, c.receipt_scan_id, c.status, c.marketplace_issue_code, c.safet_items, m.name AS marketplace
+      `SELECT c.marketplace_id, c.receipt_scan_id, c.status, c.marketplace_issue_code, c.safet_items, c.safet_sub_reason,
+              m.name AS marketplace
        FROM claims c JOIN marketplaces m ON m.id = c.marketplace_id
        WHERE c.id = $1 AND ${scopeCondition}
        FOR UPDATE OF c`,
       params,
     )).rows[0]
     if (!claim) throw new ServiceError(404, "Claim not found.")
-    const lines = claim.receipt_scan_id && isAmazonMarketplace(String(claim.marketplace))
-      ? await loadSafeTLines(client, Number(claim.receipt_scan_id))
-      : []
-    if (!lines.length) throw new ServiceError(409, "This claim is not an Amazon return of two or more items.")
+    if (!claim.receipt_scan_id || !isAmazonMarketplace(String(claim.marketplace))) throw new ServiceError(409, "This claim is not an Amazon return.")
     if (FILED_CLAIM_STATUSES.includes(String(claim.status))) {
-      throw new ServiceError(409, `This claim is already filed (${String(claim.status).replace(/_/g, " ")}), so its items cannot change.`)
+      throw new ServiceError(409, `This claim is already filed (${String(claim.status).replace(/_/g, " ")}), so it cannot change.`)
     }
     const job = (await client.query(
       `SELECT id, stage, checkpoint, lease_expires_at > now() AS leased
@@ -374,9 +375,7 @@ export async function saveSafeTItems(
       [claimId],
     )).rows[0]
     if (job?.leased) throw new ServiceError(409, "The desktop is filing this claim now. Try again when it stops.")
-    const items = readSafeTItems(safeTItemsFor(lines, claim.safet_items), String(claim.marketplace_issue_code || ""), body)
-    await client.query("UPDATE claims SET safet_items = $2::jsonb, updated_at = now() WHERE id = $1", [claimId, JSON.stringify(items)])
-    await auditClaimChange(client, actor.id, "claim.safet_items_set", String(claimId), { from: claim.safet_items, to: items })
+    await change(client, claim, await loadSafeTLines(client, Number(claim.receipt_scan_id)), String(job?.checkpoint || ""))
     // "submitting_clicked" (claim-automation-service.ts): Submit may have reached Amazon, so only a person's Retry re-arms it.
     const releasable =
       job && ["failed", "manual_intervention_required", "prepared"].includes(String(job.stage)) && job.checkpoint !== "submitting_clicked"
@@ -389,6 +388,39 @@ export async function saveSafeTItems(
   } finally {
     client.release()
   }
+}
+
+/** Stores what is claimed for each item of a multi-item Amazon return. */
+export function saveSafeTItems(db: pg.Pool, actor: Actor, scope: AccountScope, claimId: number, body: unknown): Promise<SafeTEdit> {
+  return editUnfiledAmazonClaim(db, scope, claimId, async (client, claim, lines) => {
+    if (!lines.length) throw new ServiceError(409, "This claim is not an Amazon return of two or more items.")
+    const items = readSafeTItems(safeTItemsFor(lines, claim.safet_items), String(claim.marketplace_issue_code || ""), body)
+    await client.query("UPDATE claims SET safet_items = $2::jsonb, updated_at = now() WHERE id = $1", [claimId, JSON.stringify(items)])
+    await auditClaimChange(client, actor.id, "claim.safet_items_set", String(claimId), { from: claim.safet_items, to: items })
+  })
+}
+
+/** Changes the reason and sub-reason an Amazon return of one item is filed under. */
+export function saveSafeTReason(db: pg.Pool, actor: Actor, scope: AccountScope, claimId: number, body: Record<string, unknown>): Promise<SafeTEdit> {
+  return editUnfiledAmazonClaim(db, scope, claimId, async (client, claim, lines, checkpoint) => {
+    if (lines.length) throw new ServiceError(409, "This return has two or more items: choose what to claim for each item.")
+    if (checkpoint === "submitting_clicked") throw new ServiceError(409, "Submit was already pressed for this claim, so its reason cannot change.")
+    const { choice, observedCondition } = readAmazonReason(body)
+    // Missing parts come from the bench scan at their Admin prices, as when the claim was raised.
+    const details = choice.subReason === AMAZON_MISSING_SUB_REASON
+      ? (await amazonSafeTFor(client, Number(claim.receipt_scan_id), choice.issueCode, {}))!
+      : { subReason: choice.subReason, observedCondition, missingParts: [], amount: "", amountBasis: "" }
+    await saveAmazonSafeT(client, claimId, details)
+    await client.query(
+      `UPDATE claims SET marketplace_issue_code = $2, marketplace_issue_label = $3, claim_reason = $3,
+              missing_item_amount = $4, updated_at = now() WHERE id = $1`,
+      [claimId, choice.issueCode, choice.label, Number(details.amount) || 0],
+    )
+    await auditClaimChange(client, actor.id, "claim.safet_reason_set", String(claimId), {
+      from: { issueCode: claim.marketplace_issue_code, subReason: claim.safet_sub_reason },
+      to: { issueCode: choice.issueCode, subReason: choice.subReason },
+    })
+  })
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1035,6 +1067,15 @@ export async function getClaim(db: pg.Pool, scope: AccountScope, claimId: number
     returnType: String(row.return_type_snapshot || ""),
     registerTicketCode: String(row.register_ticket_code || ""),
     ...(safeTLines.length ? { safetItems: safeTItemsFor(safeTLines, row.safet_items) } : {}),
+    ...(!safeTLines.length && row.receipt_scan_id && isAmazonMarketplace(String(row.marketplace || ""))
+      ? {
+          safeTReason: {
+            subReason: amazonSubReasonOf(String(row.marketplace_issue_code || ""), String(row.safet_sub_reason || "")),
+            observedCondition: String(row.observed_condition || ""),
+            options: AMAZON_CHOICES.map(({ subReason, text, reason }) => ({ subReason, text, reason })),
+          },
+        }
+      : {}),
     receivedDate: row.received_date ? String(row.received_date).slice(0, 10) : "",
     dueDate: row.claim_due_date ? String(row.claim_due_date).slice(0, 10) : "",
     daysRemaining: row.days_remaining === null || row.days_remaining === undefined ? null : Number(row.days_remaining),
@@ -1218,6 +1259,10 @@ export async function createClaim(
       receivedDate = prepared.receivedDate
       dueDate = prepared.dueDate
       missingAmount = prepared.missingAmount
+    }
+    if (isAmazonMarketplace(String(scan.marketplace || "")) && marketplaceIssueCode !== amazonIssueCode(marketplaceIssueCode)) {
+      marketplaceIssueCode = amazonIssueCode(marketplaceIssueCode)
+      claimReason = marketplaceIssueLabel = "Wrong / Different Item Returned"
     }
     const reasonErr = claimReasonError(claimReason)
     if (reasonErr) throw new ServiceError(400, reasonErr)

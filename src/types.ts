@@ -928,6 +928,8 @@ export type ClaimDetail = ClaimRow & {
   /** The Return Register ticket of the claim's scan; the last place a ticket is looked for. */
   registerTicketCode?: string
   safetItems?: SafeTItem[]
+  /** An Amazon return of one item: the SAFE-T sub-reason it files under ("" when none is chosen) and the others. */
+  safeTReason?: { subReason: string; observedCondition: string; options: Array<{ subReason: string; text: string; reason: string }> }
 }
 
 export type ClaimScanSearchRow = {

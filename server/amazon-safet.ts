@@ -156,6 +156,94 @@ export function safeTItemIssueCodes(claimIssueCode: string): string[] {
   return [SAFET_ITEM_WRONG, SAFET_ITEM_NOT_RECEIVED, ...own]
 }
 
+/*
+ * The reason a claim is filed under, which a person can change before it is filed (Claims → View details).
+ */
+
+/** Amazon's words for each reason a return that came back is filed under (live values, read on 2027-01-02). */
+const AMAZON_REASON_NAMES: Record<string, string> = {
+  NOCOT: "I received different item/ empty box",
+  ADMGD: "I received damaged/ used item",
+  MSNG: "I received item with missing parts/ accessories or incorrect quantity",
+}
+
+/**
+ * Every sub-reason the desktop files, with the issue code and label the claim is stored under. Each wrong or missing
+ * sub-reason has a code of its own, so a desktop too old to know it stops for a person instead of filing another reason
+ * (desktop-agent/src/marketplaces/amazon.ts). The damage options share two codes and are told apart by safet_sub_reason.
+ */
+export const AMAZON_CHOICES = ([
+  ["NOCOT-a", "Different item received", "wrong_return", "Wrong / Different Item Returned"],
+  ["NOCOT-b", "Empty box received", "empty_box", "Empty Box Received"],
+  ["NOCOT-c", "Fake/ replica/ counterfeit item received", "fake_product", "Fake / Counterfeit Item Returned"],
+  ...Object.entries(AMAZON_DAMAGE_OPTIONS).map(([sub, text]) =>
+    sub === "ADMGD-e" || sub === "ADMGD-f"
+      ? [sub, text, "used_product", "Used / Unsellable Item Returned"]
+      : [sub, text, "damaged_return", "Damaged / Defective Return"]),
+  ["MSNG-a", "Missing parts/ accessories/ components", MISSING_ISSUE, "Missing Item / Empty Package"],
+  ["MSNG-b", "Main product missing", SAFET_ITEM_NOT_RECEIVED, "Main Product Missing"],
+  ["MSNG-c", "Missing quantity", "shortage_in_return", "Missing Quantity"],
+] as Array<[string, string, string, string]>).map(([subReason, text, issueCode, label]) => (
+  { subReason, text, issueCode, label, reason: AMAZON_REASON_NAMES[subReason.split("-")[0]] }
+))
+
+/** Amazon has no wrong-barcode reason: the phone's RTO pick is a different item received (owner, 2026-12-14). */
+export const amazonIssueCode = (code: string): string => (code === "wrong_barcode_rto" ? "wrong_return" : code)
+
+/** The sub-reason a claim files under now, "" when one still has to be chosen. */
+export function amazonSubReasonOf(issueCode: string, stored: string): string {
+  const matches = AMAZON_CHOICES.filter((choice) => choice.issueCode === amazonIssueCode(issueCode))
+  return matches.length === 1 ? matches[0].subReason : matches.find((choice) => choice.subReason === stored)?.subReason || ""
+}
+
+/** A person's choice of sub-reason, with the observed condition a damaged or used return's claim text is written from. */
+export function readAmazonReason(body: Record<string, unknown>): { choice: (typeof AMAZON_CHOICES)[number]; observedCondition: string } {
+  const choice = AMAZON_CHOICES.find((entry) => entry.subReason === oneLine(body.subReason))
+  if (!choice) throw new ServiceError(400, "Choose one of Amazon's sub-reasons.")
+  const damaged = choice.subReason.startsWith("ADMGD-")
+  const observedCondition = damaged ? oneLine(body.observedCondition) : ""
+  if (damaged && !observedCondition) throw new ServiceError(400, "Describe the observed condition: it goes into the claim text.")
+  if (observedCondition.length > CONDITION_LIMIT) throw new ServiceError(400, `Describe the observed condition in ${CONDITION_LIMIT} characters or fewer.`)
+  return { choice, observedCondition }
+}
+
+/*
+ * Amazon takes one claim per item, so two claims of one order are duplicates only when their returns share an item.
+ */
+
+/** SQL, true when claim `other` is an Amazon return holding none of the items (ASINs) of the scan `scanId`. */
+export const otherAmazonItemSql = (scanId: string, other: string): string => `(
+  EXISTS (SELECT 1 FROM marketplaces am WHERE am.id = ${other}.marketplace_id AND am.name ILIKE 'amazon%')
+  AND EXISTS (SELECT 1 FROM receipt_scan_items a WHERE a.receipt_scan_id = ${scanId} AND btrim(a.marketplace_sku_identifier) <> '')
+  AND EXISTS (SELECT 1 FROM receipt_scan_items b WHERE b.receipt_scan_id = ${other}.receipt_scan_id AND btrim(b.marketplace_sku_identifier) <> '')
+  AND NOT EXISTS (
+    SELECT 1 FROM receipt_scan_items a JOIN receipt_scan_items b ON btrim(b.marketplace_sku_identifier) = btrim(a.marketplace_sku_identifier)
+    WHERE a.receipt_scan_id = ${scanId} AND b.receipt_scan_id = ${other}.receipt_scan_id)
+)`
+
+/**
+ * SAFE-T Claim IDs other claims of the same order hold for its other items: Amazon's list names no item, so the desktop
+ * is told which listed claims are not this return's. The caller has checked the claim's scope.
+ */
+export async function loadOtherItemClaimIds(db: Pick<pg.Pool, "query">, claimId: number): Promise<string[]> {
+  const result = await db.query(
+    `SELECT t.ticket
+     FROM claims c
+     JOIN receipt_scans rs ON rs.id = c.receipt_scan_id
+     JOIN expected_returns er ON er.id = rs.expected_return_id
+     JOIN claims o ON o.marketplace_id = c.marketplace_id AND o.id <> c.id
+     JOIN receipt_scans ors ON ors.id = o.receipt_scan_id
+     JOIN expected_returns oer ON oer.id = ors.expected_return_id AND upper(btrim(oer.order_number)) = upper(btrim(er.order_number))
+     JOIN (
+       SELECT claim_id, marketplace_claim_id AS ticket FROM claim_automation_jobs
+       UNION SELECT claim_id, marketplace_claim_id FROM claim_automation_follow_ups
+     ) t ON t.claim_id = o.id AND t.ticket <> ''
+     WHERE c.id = $1 AND btrim(er.order_number) <> '' AND ${otherAmazonItemSql("c.receipt_scan_id", "o")}`,
+    [claimId],
+  )
+  return [...new Set(result.rows.flatMap((row) => String(row.ticket).split(",").map((id) => id.trim()).filter(Boolean)))]
+}
+
 /** The scan's items by ASIN, or [] for a return of one item (nothing to choose). The caller has checked the claim's scope. */
 export async function loadSafeTLines(db: Pick<pg.Pool, "query">, scanId: number): Promise<SafeTLine[]> {
   const result = await db.query(
