@@ -5083,3 +5083,11 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not run:** nothing was filed or retried on Amazon. The server change is not deployed and the desktop build is not installed.
 - **After deploy:** a claim the old duplicate guard blocked has no job, so it must be queued again; held claims need Retry Automation once the warehouse PC runs the new desktop.
 - **Do not change:** each sub-reason keeps its own issue code, so an older desktop stops on a new one instead of filing the wrong reason. Return-not-received sub-reasons are not offered: these claims come from parcels that arrived.
+
+### 2027-01-02, Claude, Amazon "Wrong Barcode / LPN Mismatch" removed from the phone (mobile-app)
+
+- **Changed:** `AMAZON_ISSUES` in `ClaimMarketplaceConfig.kt` no longer offers `wrong_barcode_rto`; Amazon has no such reason. A code saved by an older build falls back to the first entry, Wrong / Different Item Returned. Other marketplaces are unchanged.
+- **Ran:** Android unit tests, 208 pass, 0 failures (the updated test failed before the line was removed).
+- **Not run:** no APK installed on a phone.
+- **After merge:** the APK workflow publishes a new release; the fallback manifest (`data/return-scan-release.json`, `server/mobile-release.ts`) then follows it in a second commit (rule 12).
+- **Do not change:** `wrong_return` must stay first in `AMAZON_ISSUES`, because unknown codes fall back to it.

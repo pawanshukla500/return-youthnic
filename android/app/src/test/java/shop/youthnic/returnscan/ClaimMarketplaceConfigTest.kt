@@ -33,7 +33,7 @@ class ClaimMarketplaceConfigTest {
             assertTrue("${spec.displayName} soft bg hex", spec.softBgHex.matches(Regex("^#[0-9A-Fa-f]{6}$")))
             assertTrue("${spec.displayName} brandfetch domain", spec.brandfetchDomain.contains("."))
             assertTrue("${spec.displayName} brandfetch id", spec.brandfetchId.isNotBlank())
-            assertTrue("${spec.displayName} issues", spec.issues.size >= 5)
+            assertTrue("${spec.displayName} issues", spec.issues.size >= 4)
             assertTrue("${spec.displayName} tatDays", spec.tatDays in 7..15)
         }
         assertEquals(7, ClaimMarketplaceConfig.fromName("Meesho").tatDays)
@@ -144,7 +144,11 @@ class ClaimMarketplaceConfigTest {
             assertEquals("${spec.displayName} damaged_product", "damaged_return", spec.issues[damagedIdx].code)
 
             val rtoIdx = ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "sku_change")
-            val expectedRto = if (ClaimMarketplaceConfig.isMyntraSection(spec)) "wrong_return_other_seller" else "wrong_barcode_rto"
+            val expectedRto = when {
+                ClaimMarketplaceConfig.isMyntraSection(spec) -> "wrong_return_other_seller"
+                spec.key == Key.AMAZON -> "wrong_return"
+                else -> "wrong_barcode_rto"
+            }
             assertEquals("${spec.displayName} sku_change", expectedRto, spec.issues[rtoIdx].code)
 
             val usedIdx = ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "used_product")
@@ -153,6 +157,11 @@ class ClaimMarketplaceConfigTest {
             assertEquals(0, ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, "SYN-unknown-code"))
             assertEquals(0, ClaimMarketplaceConfig.mapDetectedIssueIndex(spec, null))
         }
+
+        // Amazon has no wrong-barcode reason: a code saved by an older build resolves to Wrong Item.
+        val amazon = ClaimMarketplaceConfig.fromName("Amazon")
+        assertEquals(listOf("wrong_return", "missing_items", "damaged_return", "used_product"), amazon.issues.map { it.code })
+        assertEquals("wrong_return", amazon.issues[ClaimMarketplaceConfig.mapDetectedIssueIndex(amazon, "wrong_barcode_rto")].code)
 
         // Myntra centralized 10: legacy barcode codes resolve to Wrong Other Seller on both VB and EJ.
         val vb = ClaimMarketplaceConfig.fromName("Myntra VB")
