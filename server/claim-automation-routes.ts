@@ -405,6 +405,9 @@ export function mountClaimAutomationRoutes(app: Express, requireUser: RequestHan
         screenshotPath: text(body.screenshotPath),
         manualActionReason: text(body.manualActionReason),
         nextRetrySeconds: Number.isFinite(Number(body.nextRetrySeconds)) ? Number(body.nextRetrySeconds) : undefined,
+        ...(body.safetItem && typeof body.safetItem === "object"
+          ? { safetItem: { asin: text((body.safetItem as Record<string, unknown>).asin), claimId: text((body.safetItem as Record<string, unknown>).claimId) } }
+          : {}),
       }, agent.id)
       publishChange({ kind: "claim.updated", marketplaceId })
       res.json({ ok: true })
