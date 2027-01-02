@@ -185,6 +185,11 @@ export type JobExecutionBundle = {
       amount: string
       amountBasis: string
     }
+    /**
+     * Amazon return of two or more items: what a person chose to claim for each (Claims → View details), with the SAFE-T
+     * Claim ID of any already filed; [] until someone chooses. Absent for a one-item return.
+     */
+    safeTItems?: Array<{ asin: string; sku: string; name: string; maxQuantity: number; issueCode: string; quantity: number; claimId: string }>
     /** Flipkart: the uploaded "OBD Remarks" saved with the scan and the server's OBD check of the issues against them. */
     obdRemarks?: string
     obdCheck?: string
@@ -735,7 +740,10 @@ export class AgentBackendClient {
 
   async updateProgress(
     jobId: number,
-    data: { stage: string; checkpoint?: string; logMessage?: string; screenshotPath?: string; manualActionReason?: string; nextRetrySeconds?: number },
+    data: {
+      stage: string; checkpoint?: string; logMessage?: string; screenshotPath?: string; manualActionReason?: string; nextRetrySeconds?: number
+      safetItem?: { asin: string; claimId: string }
+    },
   ): Promise<void> {
     try {
       const url = `${this.config.backendUrl}/api/automation/jobs/${jobId}/progress`
