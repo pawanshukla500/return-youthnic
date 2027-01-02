@@ -5091,3 +5091,8 @@ These are facts about the code as of 2026-10-10. The Application Security Engine
 - **Not run:** no APK installed on a phone.
 - **After merge:** the APK workflow publishes a new release; the fallback manifest (`data/return-scan-release.json`, `server/mobile-release.ts`) then follows it in a second commit (rule 12).
 - **Do not change:** `wrong_return` must stay first in `AMAZON_ISSUES`, because unknown codes fall back to it.
+
+### 2027-01-02, Claude, fallback release manifest follows v1.0.186
+- **Changed:** `data/return-scan-release.json`, `server/mobile-release.ts` and `server/tests/mobile-app.test.ts` name APK v1.0.186 (published from `5d6c53d` after PR #246, the Amazon reason removal). Checksum matches the APK build log and `GET /api/app/latest`; size matches the GitHub release asset.
+- **Ran:** `server/tests/mobile-app.test.ts` 15 of 15; `npm run typecheck` exit 0.
+- **Not run:** the full test suite (CI runs it); no install on a real phone.
